@@ -41,12 +41,14 @@ add_library(mometal_core STATIC
     src/kgen_ple.cpp
     src/kgen_q4dec.cpp
     src/kgen_qsa.cpp
+    src/kgen_ane.cpp
     src/qwen38.mm
     src/qwen4.mm
     src/qwen4_hc.mm
     src/qwen4_moe.mm
     src/qwen4_ple.mm
     src/qwen4_qsa.mm
+    src/qwen4_ane.mm
     src/inkling2.mm
     src/server.cpp
 )
@@ -245,7 +247,7 @@ if(BUILD_TESTING)
     # Qwen4-35B-A3B parts against mlx-lm reference activations (single layers of the real model). They run only when
     # MOMETAL_QWEN4_REF names a directory holding refdump_f32/ and refdump/; otherwise they pass with a message. See
     # tests/qwen4_ref_test.sh for the variables.
-    foreach(_test IN ITEMS test_qwen4_hc test_qwen4_ple test_qwen4_layers)
+    foreach(_test IN ITEMS test_qwen4_hc test_qwen4_ple test_qwen4_layers test_qwen4_ane)
         add_executable(${_test} tests/${_test}.mm)
         target_link_libraries(${_test} PRIVATE mometal_core)
         mometal_target_defaults(${_test})
@@ -258,7 +260,7 @@ if(BUILD_TESTING)
     target_link_libraries(test_qwen4_moe PRIVATE "-framework Metal" "-framework Foundation")
     mometal_target_defaults(test_qwen4_moe)
     target_compile_options(test_qwen4_moe PRIVATE -Werror)
-    foreach(_test IN ITEMS test_qwen4_hc test_qwen4_moe test_qwen4_ple test_qwen4_layers)
+    foreach(_test IN ITEMS test_qwen4_hc test_qwen4_moe test_qwen4_ple test_qwen4_layers test_qwen4_ane)
         add_test(NAME ${_test}
                  COMMAND sh "${CMAKE_SOURCE_DIR}/tests/qwen4_ref_test.sh" ${_test} $<TARGET_FILE:${_test}> "${CMAKE_SOURCE_DIR}")
     endforeach()

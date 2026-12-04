@@ -426,7 +426,25 @@ struct ShardPool {
                 }
             }
         }
-        std::vector<std::string> files(files_set.begin(), files_set.end());
+        return open_files(model_dir, std::vector<std::string>(files_set.begin(), files_set.end()));
+    }
+
+    // Opens the shards that hold the given tensors (each name with its .weight, .scales and .biases).
+    bool load_tensors(const std::string& model_dir,
+                      const std::unordered_map<std::string, std::string>& wmap,
+                      const std::vector<std::string>& prefixes) {
+        std::unordered_set<std::string> files_set;
+        for (const std::string& p : prefixes) {
+            for (const char* sf : {".weight", ".scales", ".biases"}) {
+                auto it = wmap.find(p + sf);
+                if (it != wmap.end() && !shards.count(it->second)) files_set.insert(it->second);
+            }
+        }
+        if (files_set.empty()) return true;
+        return open_files(model_dir, std::vector<std::string>(files_set.begin(), files_set.end()));
+    }
+
+    bool open_files(const std::string& model_dir, const std::vector<std::string>& files) {
         if (files.empty()) return false;
 
         std::error_code ec_base;
@@ -2829,6 +2847,435 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
         return res;
     } catch (const std::exception& e) {
         res.ok = false;
+        res.error = e.what();
+        res.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return res;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linear packs (one conv1x1 per group of weights sharing an input; see ane_builder.hpp)
+// ---------------------------------------------------------------------------
+namespace {
+
+std::unordered_map<std::string, std::string> read_weight_map(const std::string& model_dir) {
+    std::unordered_map<std::string, std::string> wmap;
+    const std::string idx_path = model_dir + "/model.safetensors.index.json";
+    if (fs::is_regular_file(idx_path)) {
+        Json idx = parse_json(read_file_to_string(idx_path));
+        for (const auto& kv : idx["weight_map"].as_object()) wmap.emplace(kv.first, kv.second.as_string());
+        return wmap;
+    }
+    std::vector<std::string> sf_files;
+    std::error_code ec;
+    for (auto it = fs::directory_iterator(model_dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::error_code ec_f;
+        if (!it->is_regular_file(ec_f) || ec_f) continue;
+        std::string fn = it->path().filename().string();
+        if (fn.size() > 12u && fn.compare(fn.size() - 12u, 12u, ".safetensors") == 0) sf_files.push_back(std::move(fn));
+    }
+    std::sort(sf_files.begin(), sf_files.end());
+    for (const auto& fn : sf_files) {
+        RawShard sh;
+        if (!sh.open_file(model_dir + "/" + fn)) throw std::runtime_error("cannot open safetensors shard " + fn);
+        for (const auto& kv : sh.metas) wmap.emplace(kv.first, fn);
+    }
+    return wmap;
+}
+
+// The [out, in] shape of a weight in the pool: MLX 4-bit (uint32 [out, in / 8]) or a float matrix.
+bool weight_shape(const ShardPool& pool, const std::unordered_map<std::string, std::string>& wmap,
+                  const std::string& prefix, uint32_t& out_O, uint32_t& out_K) {
+    auto it = wmap.find(prefix + ".weight");
+    if (it == wmap.end()) return false;
+    const RawShard* sh = pool.get(it->second);
+    if (sh == nullptr) return false;
+    auto mit = sh->metas.find(prefix + ".weight");
+    if (mit == sh->metas.end() || mit->second.shape.size() != 2) return false;
+    const int64_t d0 = mit->second.shape[0], d1 = mit->second.shape[1];
+    if (d0 <= 0 || d1 <= 0 || d0 > (1 << 24) || d1 > (1 << 24)) return false;
+    out_O = static_cast<uint32_t>(d0);
+    out_K = static_cast<uint32_t>(mit->second.dtype == DType::U32 ? d1 * 8 : d1);
+    return true;
+}
+
+std::string linear_meta_string(const std::string& canon_model_dir, const std::string& model_fp, const std::string& fmt,
+                               int rows, const std::vector<AneLinearPack>& packs) {
+    uint64_t h = 14695981039346656037ull;
+    for (const auto& p : packs) {
+        h = fnv1a_update(h, p.name.data(), p.name.size());
+        for (const auto& t : p.tensors) h = fnv1a_update(h, t.data(), t.size());
+        h = fnv1a_update(h, &p.in, sizeof(p.in));
+    }
+    char hb[24];
+    std::snprintf(hb, sizeof(hb), "%016llx", static_cast<unsigned long long>(h));
+    std::ostringstream oss;
+    oss << "v=1|kind=linear|model=" << canon_model_dir << "|fp=" << model_fp << "|fmt=" << fmt << "|rows=" << rows
+        << "|packs=" << packs.size() << "|plan=" << hb << "\n";
+    return oss.str();
+}
+
+// Writes one pack bundle: model.mil, weights/weight.bin and coremldata.bin, installed by an atomic rename.
+bool build_one_linear_pack(const ShardPool& pool, const std::unordered_map<std::string, std::string>& wmap,
+                           const AneLinearPack& pk, const std::string& out_dir, const std::string& fmt, int rows,
+                           WorkerScratch& ws, std::string& err) {
+    const uint32_t K = pk.in, O = pk.out;
+    const bool is_f16 = (fmt == "f16");
+    std::vector<RawWeightRef> refs(pk.tensors.size());
+    for (size_t t = 0; t < pk.tensors.size(); ++t) {
+        uint32_t o = 0, k = 0;
+        if (!weight_shape(pool, wmap, pk.tensors[t], o, k) || k != K ||
+            !resolve_weight_ref(pool, wmap, pk.tensors[t], o, k, refs[t])) {
+            err = "cannot read " + pk.tensors[t] + " as a [*, " + std::to_string(K) + "] weight";
+            return false;
+        }
+    }
+    // f16: the dequantized weights rounded to FP16 (relative error at most 2^-11).
+    // i8: int8 per output row, scale = max|w| / 127 (FP16), q = round(w / scale).
+    std::vector<uint8_t> data(is_f16 ? size_t(O) * K * 2u : size_t(O) * K);
+    std::vector<uint16_t> scale(is_f16 ? 0u : O);
+    ws.row_f32.resize(K);
+    uint32_t r_out = 0;
+    for (const RawWeightRef& ref : refs) {
+        for (uint32_t r = 0; r < ref.O; ++r, ++r_out) {
+            float mn = 0, mx = 0, mean = 0, rms = 0;
+            dequant_row_slice_scaled(ref, r, 0u, K, nullptr, 1.0f, ws.row_f32.data(), mn, mx, mean, rms);
+            if (is_f16) {
+                uint16_t* dst = reinterpret_cast<uint16_t*>(data.data()) + size_t(r_out) * K;
+                for (uint32_t k = 0; k < K; ++k) dst[k] = f32_to_f16_bits(ws.row_f32[k]);
+            } else {
+                const float amax = std::max(std::fabs(mn), std::fabs(mx));
+                const uint16_t sh = scale_to_f16_bits(amax > 0.0f ? amax / 127.0f : 1e-6f);
+                const float inv = 1.0f / f16_bits_to_scale(sh);
+                scale[r_out] = sh;
+                int8_t* dst = reinterpret_cast<int8_t*>(data.data()) + size_t(r_out) * K;
+                for (uint32_t k = 0; k < K; ++k)
+                    dst[k] = static_cast<int8_t>(std::clamp(std::nearbyintf(ws.row_f32[k] * inv), -127.0f, 127.0f));
+            }
+        }
+    }
+    if (r_out != O) {
+        err = "pack " + pk.name + ": row count mismatch";
+        return false;
+    }
+
+    constexpr uint32_t kDTypeInt8 = 4u;   // MIL blob storage type
+    ws.bw.reset();
+    const uint64_t d_off = ws.bw.add_blob(is_f16 ? BlobWriter::kDTypeFP16 : kDTypeInt8, data.data(), data.size());
+    const uint64_t s_off = is_f16 ? 0u : ws.bw.add_blob(BlobWriter::kDTypeFP16, scale.data(), scale.size() * 2u);
+    auto sh4 = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+        return "[" + std::to_string(a) + ", " + std::to_string(b) + ", " + std::to_string(c) + ", " + std::to_string(d) + "]";
+    };
+    auto blob = [](uint64_t off) {
+        return "BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" + std::to_string(off) + "))";
+    };
+    const std::string ws_sh = sh4(O, K, 1, 1), ps_sh = sh4(O, 1, 1, 1);
+    std::ostringstream mil;
+    mil << "program(1.3)\n"
+        << "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3600.16.1\"}, {\"coremlc-version\", \"3600.25.2\"}})]\n"
+        << "{\n"
+        << "    func main<ios18>(tensor<fp16, " << sh4(1, K, 1, uint32_t(rows)) << "> x) {\n"
+        << "            tensor<int32, [2]> conv_strides = const()[name = string(\"conv_strides\"), val = tensor<int32, [2]>([1, 1])];\n"
+        << "            tensor<int32, [2]> conv_dilations = const()[name = string(\"conv_dilations\"), val = tensor<int32, [2]>([1, 1])];\n"
+        << "            tensor<int32, [4]> conv_pad = const()[name = string(\"conv_pad\"), val = tensor<int32, [4]>([0, 0, 0, 0])];\n"
+        << "            string conv_pad_type = const()[name = string(\"conv_pad_type\"), val = string(\"valid\")];\n"
+        << "            int32 conv_groups = const()[name = string(\"conv_groups\"), val = int32(1)];\n";
+    if (is_f16) {
+        mil << "            tensor<fp16, " << ws_sh << "> linear_0_weight = const()[name = string(\"linear_0_weight\"), val = tensor<fp16, " << ws_sh
+            << ">(" << blob(d_off) << ")];\n";
+    } else {
+        mil << "            tensor<fp16, " << ws_sh << "> linear_0_weight = constexpr_blockwise_shift_scale(data = tensor<int8, " << ws_sh
+            << ">(" << blob(d_off) << "), scale = tensor<fp16, " << ps_sh << ">(" << blob(s_off) << "))[name = string(\"linear_0_weight\")];\n";
+    }
+    mil << "            tensor<fp16, " << sh4(1, O, 1, uint32_t(rows)) << "> y = conv(dilations = conv_dilations, groups = conv_groups, "
+        << "pad = conv_pad, pad_type = conv_pad_type, strides = conv_strides, weight = linear_0_weight, x = x)[name = string(\"y\")];\n"
+        << "        } -> (y);\n"
+        << "}\n";
+
+    // coremldata.bin: input x [1, K, 1, rows], output y [1, O, 1, rows].
+    std::vector<uint8_t> proto;
+    const auto in_fd = pb_feature_fp16_dims("x", {1, K, 1, rows});
+    const auto out_fd = pb_feature_fp16_dims("y", {1, O, 1, rows});
+    pb_bytes_field(proto, 1u, in_fd.data(), in_fd.size());
+    pb_bytes_field(proto, 10u, out_fd.data(), out_fd.size());
+    std::vector<uint8_t> cmd;
+    auto push_u32 = [&](uint32_t v) { uint8_t b[4]; std::memcpy(b, &v, 4); cmd.insert(cmd.end(), b, b + 4); };
+    auto push_u64 = [&](uint64_t v) { uint8_t b[8]; std::memcpy(b, &v, 8); cmd.insert(cmd.end(), b, b + 8); };
+    push_u32(502u); push_u32(9u); cmd.insert(cmd.end(), 20u, 0u); push_u64(7u);
+    const char* gen = "generic";
+    cmd.insert(cmd.end(), gen, gen + 7);
+    push_u32(9u); cmd.insert(cmd.end(), 28u, 0u); push_u64(proto.size());
+    cmd.insert(cmd.end(), proto.begin(), proto.end());
+    push_u32(502u); cmd.insert(cmd.end(), 12u, 0u);
+
+    const std::string mlc = out_dir + "/" + pk.name + "_" + fmt + ".mlmodelc";
+    const std::string uniq = std::to_string(static_cast<long long>(::getpid())) + "." +
+                             std::to_string(g_tmp_seq.fetch_add(1, std::memory_order_relaxed));
+    const std::string tmp = mlc + ".tmp." + uniq, bak = mlc + ".bak." + uniq;
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp + "/weights", ec);
+    if (ec) { err = "cannot create " + tmp; return false; }
+    const std::string ms = mil.str();
+    if (!write_bytes_fd(tmp + "/coremldata.bin", cmd.data(), cmd.size()) || !write_bytes_fd(tmp + "/model.mil", ms.data(), ms.size()) ||
+        !ws.bw.write_to(tmp + "/weights/weight.bin")) {
+        fs::remove_all(tmp, ec);
+        err = "cannot write " + tmp;
+        return false;
+    }
+    bool had_old = false;
+    if (fs::exists(mlc, ec)) {
+        fs::rename(mlc, bak, ec);
+        if (ec) { fs::remove_all(tmp, ec); err = "cannot move " + mlc + " aside"; return false; }
+        had_old = true;
+    }
+    fs::rename(tmp, mlc, ec);
+    if (ec) {
+        std::error_code ec2;
+        if (had_old) fs::rename(bak, mlc, ec2);
+        fs::remove_all(tmp, ec2);
+        err = "cannot install " + mlc;
+        return false;
+    }
+    if (had_old) fs::remove_all(bak, ec);
+    return true;
+}
+
+bool linear_bundle_present(const std::string& dir, const AneLinearPack& p, const std::string& fmt) {
+    const std::string mlc = dir + "/" + p.name + "_" + fmt + ".mlmodelc";
+    std::error_code ec;
+    const uint64_t min_w = uint64_t(p.out) * p.in * (fmt == "f16" ? 2u : 1u);
+    if (!fs::is_regular_file(mlc + "/model.mil", ec) || !fs::is_regular_file(mlc + "/coremldata.bin", ec)) return false;
+    const auto sz = fs::file_size(mlc + "/weights/weight.bin", ec);
+    return !ec && sz >= min_w;
+}
+
+// Fills in each pack's `out` from the weight shapes and checks that its tensors share `in`.
+bool resolve_pack_shapes(const std::string& model_dir, std::vector<AneLinearPack>& packs, ShardPool& pool,
+                         const std::unordered_map<std::string, std::string>& wmap, std::string& err) {
+    std::vector<std::string> all;
+    for (const auto& p : packs) all.insert(all.end(), p.tensors.begin(), p.tensors.end());
+    if (!pool.load_tensors(model_dir, wmap, all)) { err = "cannot open the safetensors shards"; return false; }
+    for (auto& p : packs) {
+        p.out = 0;
+        for (const auto& t : p.tensors) {
+            uint32_t o = 0, k = 0;
+            if (!weight_shape(pool, wmap, t, o, k)) { err = "missing weight " + t; return false; }
+            if (p.in == 0) p.in = k;
+            if (k != p.in) { err = "pack " + p.name + ": " + t + " has " + std::to_string(k) + " inputs, expected " + std::to_string(p.in); return false; }
+            p.out += o;
+        }
+        if (p.out == 0 || p.in % 64u != 0u) { err = "pack " + p.name + ": unsupported shape"; return false; }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool is_ane_linear_format(const std::string& f) { return f == "f16" || f == "i8"; }
+
+std::vector<AneLinearPack> qwen4_ane_linear_packs(const std::string& model_dir) {
+    std::vector<AneLinearPack> packs;
+    Json cfg = parse_json(read_file_to_string(model_dir + "/config.json"));
+    const std::string mt = cfg["model_type"].is_string() ? cfg["model_type"].as_string() : "";
+    if (mt != "qwen4_moe" && mt != "qwen4_moe_text") return packs;
+    const Json& tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
+    const int n = static_cast<int>(tc["num_hidden_layers"].as_int(0));
+    const Json::Array& lt = tc["layer_types"].as_array();
+    const int interval = static_cast<int>(tc.contains("full_attention_interval") ? tc["full_attention_interval"].as_int(4) : 4);
+    for (int i = 0; i < n; ++i) {
+        bool attn = ((i + 1) % std::max(1, interval)) == 0;
+        if (static_cast<int>(lt.size()) == n) {
+            const std::string& t = lt[static_cast<size_t>(i)].as_string();
+            attn = (t == "full_attention" || t == "indexed_attention");
+        }
+        const std::string p = "model.layers." + std::to_string(i);
+        AneLinearPack in;
+        in.name = "L" + std::to_string(i) + "_in";
+        if (attn) in.tensors = {p + ".self_attn.q_proj", p + ".self_attn.k_proj", p + ".self_attn.v_proj"};
+        else      in.tensors = {p + ".linear_attn.in_proj_qkv", p + ".linear_attn.in_proj_z"};
+        packs.push_back(std::move(in));
+    }
+    return packs;
+}
+
+uint64_t qwen4_ane_linear_pack_bytes(const std::string& model_dir, const std::string& format) {
+    try {
+        std::vector<AneLinearPack> packs = qwen4_ane_linear_packs(model_dir);
+        if (packs.empty() || !is_ane_linear_format(format)) return 0;
+        const auto wmap = read_weight_map(model_dir);
+        ShardPool pool;
+        std::string err;
+        if (!resolve_pack_shapes(model_dir, packs, pool, wmap, err)) return 0;
+        uint64_t n = 0;
+        for (const auto& p : packs) n += uint64_t(p.out) * p.in * (format == "f16" ? 2u : 1u) + (format == "f16" ? 0u : uint64_t(p.out) * 2u);
+        return n;
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
+
+std::string default_ane_linear_dir(const std::string& model_dir, const std::string& format, int rows) {
+    // The MLP cache path with a "lin-<format>" tag: <root>/<basename>-lin-<format>-r<rows>
+    std::string d = default_ane_cache_dir(model_dir, "lin-" + format, rows, /*conv4d=*/false);
+    if (rows == 256) d += "-r256";
+    return d;
+}
+
+bool verify_ane_linear_packs(const AneLinearBuildOptions& opts, const std::string& dir, std::string* out_reason) {
+    auto fail = [&](const std::string& r) { if (out_reason) *out_reason = r; return false; };
+    try {
+        std::error_code ec;
+        if (!fs::is_directory(dir, ec)) return fail("pack directory missing");
+        if (!is_ane_linear_format(opts.format)) return fail("unknown pack format " + opts.format);
+        const auto wmap = read_weight_map(opts.model_dir);
+        std::vector<AneLinearPack> packs = opts.packs;
+        ShardPool pool;
+        std::string err;
+        if (!resolve_pack_shapes(opts.model_dir, packs, pool, wmap, err)) return fail(err);
+        const std::string meta_path = dir + "/.ane_linear_meta_" + opts.format;
+        std::ifstream mf(meta_path, std::ios::binary);
+        if (!mf) return fail("missing .ane_linear_meta_" + opts.format);
+        std::ostringstream ss;
+        ss << mf.rdbuf();
+        std::error_code ec_c;
+        fs::path canon = fs::weakly_canonical(fs::path(opts.model_dir), ec_c);
+        const std::string want = linear_meta_string(ec_c ? opts.model_dir : canon.string(), compute_model_fingerprint(opts.model_dir, wmap),
+                                                    opts.format, opts.rows, packs);
+        if (ss.str() != want) return fail("build metadata does not match the model, format or rows");
+        for (const auto& p : packs)
+            if (!linear_bundle_present(dir, p, opts.format)) return fail("missing or truncated bundle " + p.name);
+        return true;
+    } catch (const std::exception& e) {
+        return fail(e.what());
+    }
+}
+
+AneBuildResult build_ane_linear_packs(const AneLinearBuildOptions& opts_in) {
+    const auto t0 = std::chrono::steady_clock::now();
+    AneBuildResult res;
+    try {
+        AneLinearBuildOptions opts = opts_in;
+        if (!is_ane_linear_format(opts.format)) {
+            res.error = "Invalid linear pack format \"" + opts.format + "\" (expected f16 or i8)";
+            return res;
+        }
+        if (opts.rows < 64 || opts.rows > 512 || (opts.rows % 16) != 0) {
+            res.error = "Invalid ANE rows for linear packs (expected a multiple of 16 in 64..512): " + std::to_string(opts.rows);
+            return res;
+        }
+        if (opts.packs.empty()) {
+            res.error = "No linear packs to build";
+            return res;
+        }
+        const std::string out_dir = opts.out_dir.empty() ? default_ane_linear_dir(opts.model_dir, opts.format, opts.rows) : opts.out_dir;
+        res.out_dir = out_dir;
+        res.format = opts.format;
+        res.tag = opts.format;
+        res.total_layers = static_cast<int>(opts.packs.size());
+
+        const auto wmap = read_weight_map(opts.model_dir);
+        ShardPool pool;
+        std::string err;
+        if (!resolve_pack_shapes(opts.model_dir, opts.packs, pool, wmap, err)) {
+            res.error = err;
+            return res;
+        }
+        std::error_code ec;
+        fs::create_directories(out_dir, ec);
+        if (!fs::is_directory(out_dir)) {
+            res.error = "Failed to create output directory: " + out_dir;
+            return res;
+        }
+        AdvisoryFileLock lock;
+        if (!lock.acquire(out_dir + "/.ane_build_lock_linear_" + opts.format)) {
+            res.error = "Failed acquiring build lock in " + out_dir;
+            return res;
+        }
+        cleanup_stale_tmp_entries(out_dir);
+
+        std::error_code ec_c;
+        fs::path canon = fs::weakly_canonical(fs::path(opts.model_dir), ec_c);
+        const std::string meta = linear_meta_string(ec_c ? opts.model_dir : canon.string(), compute_model_fingerprint(opts.model_dir, wmap),
+                                                    opts.format, opts.rows, opts.packs);
+        const std::string meta_path = out_dir + "/.ane_linear_meta_" + opts.format;
+        bool meta_match = false;
+        {
+            std::ifstream mf(meta_path, std::ios::binary);
+            if (mf) {
+                std::ostringstream ss;
+                ss << mf.rdbuf();
+                meta_match = (ss.str() == meta);
+            }
+        }
+        std::vector<size_t> todo;
+        for (size_t i = 0; i < opts.packs.size(); ++i)
+            if (!meta_match || !linear_bundle_present(out_dir, opts.packs[i], opts.format)) todo.push_back(i);
+        res.cached_layers = static_cast<int>(opts.packs.size() - todo.size());
+        if (todo.empty()) {
+            res.ok = true;
+            res.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return res;
+        }
+        fs::remove(meta_path, ec);
+
+        const int hw = static_cast<int>(std::thread::hardware_concurrency());
+        const int n_workers = std::max(1, std::min<int>(opts.workers > 0 ? opts.workers : std::min(12, std::max(4, hw)),
+                                                        static_cast<int>(todo.size())));
+        std::fprintf(stderr, "[ane-build] linear packs | format=%s | rows=%d | workers=%d | building %zu/%zu packs -> %s\n",
+                     opts.format.c_str(), opts.rows, n_workers, todo.size(), opts.packs.size(), out_dir.c_str());
+        std::atomic<size_t> next{0};
+        std::atomic<int> done{0};
+        std::atomic<bool> failed{false};
+        std::mutex err_mtx;
+        std::string err_msg;
+        std::vector<std::thread> threads;
+        {
+            ThreadJoinGuard guard{threads, failed, true};
+            for (int w = 0; w < n_workers; ++w) {
+                threads.emplace_back([&]() {
+                    try {
+                        WorkerScratch ws;
+                        while (!failed.load(std::memory_order_relaxed)) {
+                            const size_t ti = next.fetch_add(1);
+                            if (ti >= todo.size()) break;
+                            std::string e;
+                            if (!build_one_linear_pack(pool, wmap, opts.packs[todo[ti]], out_dir, opts.format, opts.rows, ws, e)) {
+                                failed.store(true);
+                                std::lock_guard<std::mutex> lk(err_mtx);
+                                if (err_msg.empty()) err_msg = e;
+                                break;
+                            }
+                            done.fetch_add(1);
+                        }
+                    } catch (const std::exception& e) {
+                        failed.store(true);
+                        std::lock_guard<std::mutex> lk(err_mtx);
+                        if (err_msg.empty()) err_msg = e.what();
+                    }
+                });
+            }
+            for (auto& th : threads) th.join();
+            threads.clear();
+            guard.dismiss();
+        }
+        res.built_layers = done.load();
+        res.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (failed.load()) {
+            cleanup_stale_tmp_entries(out_dir);
+            res.error = err_msg.empty() ? "linear pack build failed" : err_msg;
+            return res;
+        }
+        const std::string tmp_meta = meta_path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+        if (write_bytes_fd(tmp_meta, meta.data(), meta.size())) {
+            fs::rename(tmp_meta, meta_path, ec);
+            if (ec) fs::remove(tmp_meta, ec);
+        }
+        std::fprintf(stderr, "[ane-build] Built %d linear packs (+%d cached) in %.2fs -> %s\n", res.built_layers, res.cached_layers,
+                     res.elapsed_sec, out_dir.c_str());
+        res.ok = true;
+        return res;
+    } catch (const std::exception& e) {
         res.error = e.what();
         res.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return res;

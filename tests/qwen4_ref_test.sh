@@ -1,5 +1,5 @@
 #!/bin/sh
-# CTest wrapper for the Qwen4-35B-A3B reference tests (test_qwen4_{hc,moe,ple,layers}).
+# CTest wrapper for the Qwen4-35B-A3B reference tests (test_qwen4_{hc,moe,ple,layers,ane}).
 #
 # The tests compare single layers with mlx-lm reference activations and need the model weights, so they run only when
 # MOMETAL_QWEN4_REF is set; otherwise this script prints a message and passes.
@@ -40,6 +40,9 @@ fi
 case "$name" in
     test_qwen4_hc|test_qwen4_layers)
         exec "$exe" "$model" "$f32" "$bf16"
+        ;;
+    test_qwen4_ane)
+        exec "$exe" "$model" "$f32"
         ;;
     test_qwen4_moe)
         out="${TMPDIR:-/tmp}/mometal_test_qwen4_moe.$$"

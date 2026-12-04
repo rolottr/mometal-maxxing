@@ -27,6 +27,7 @@
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -43,7 +44,8 @@ static void print_usage() {
         "  mometal verify    --model <dir> --tokens 1,2,3 [--top 10]\n"
         "  mometal eval-ppl  --model <dir> --tokens-file <path> [--prefix-len 256] [--save-ref <file> | --eval-ref <file>]\n"
         "  mometal serve     --model <dir> [--host 127.0.0.1] [--port 8089] [options]\n"
-        "  mometal build-ane --model <dir> [--out <dir>] [--format auto|hf4|lut4|nf4] [--ane-rows N] [--ane-layout conv4d|linear2d] [--layers all|0-63] [--workers N]\n\n"
+        "  mometal build-ane --model <dir> [--out <dir>] [--format auto|hf4|lut4|nf4] [--ane-rows N] [--ane-layout conv4d|linear2d] [--layers all|0-63] [--workers N]\n"
+        "                    (Qwen4: --format auto|f16|i8, the input-projection packs; auto = f16)\n\n"
         "Options:\n"
         "  --max-tokens N         Max tokens to generate (default: 256)\n"
         "  --max-seq N            KV cache capacity for full-attention layers (default: 8192; Qwen4: 262144, allocated as the context grows)\n"
@@ -70,6 +72,8 @@ static void print_usage() {
         "  --ane-layout MODE      ANE MLP tensor layout: conv4d|linear2d (default: conv4d for build-ane; alias: --ane-conv4d / --ane-linear2d)\n"
         "  --ane-share            Enable single-copy ANE-Share (default: on; auto-builds .mlmodelc natively in C++ if missing)\n"
         "  --no-ane-share         Disable single-copy ANE-Share and use SIP-safe CoreML ANE prefill (auto-enabled on >=36GB Macs when SIP is on; use --ane-models off for pure GPU)\n"
+        "                         Qwen4: prefill runs its input projections on the ANE from a separate FP16 copy (--ane-tag i8: int8),\n"
+        "                         on by default when RAM allows; --ane-share and --no-ane-share both select it, --ane-models off turns it off\n"
         "  --cache-dir DIR        Enable disk-backed prefix/state cache in DIR\n"
         "  --max-disk-cache-gb N  Disk prefix cache size cap in GiB (default: 6; 0 = unlimited)\n"
         "  --min-cache-tokens N   Minimum prompt/turn tokens before saving a .micache checkpoint to SSD (default: 1024)\n"
@@ -117,24 +121,74 @@ static std::unique_ptr<Model> load_model(
                                              ane_conv4d, ane_share_explicit);
     }
     if (mtype == "qwen4_moe" || mtype == "qwen4_moe_text") {
-        // Qwen4-35B-A3B runs on the GPU only, with a 16-bit KV cache and no speculative decoding: report the options
-        // given for other models and go on without them.
+        // Qwen4-35B-A3B runs with a 16-bit KV cache and no speculative decoding: report the options given for other models
+        // and go on without them.
         std::vector<std::string> ignored;
         if (!mtp_dir.empty() && mtp_dir != "auto" && mtp_dir != "off" && mtp_dir != "none") ignored.push_back("--mtp");
         if (mtp_depth > 0) ignored.push_back("--mtp-depth");
         if (dflash_explicit && !dflash_dir.empty() && dflash_dir != "auto" && dflash_dir != "off" && dflash_dir != "none")
             ignored.push_back("--dflash");
         if (kv_bits_explicit && kv_bits != 16) ignored.push_back("--kv-bits");
-        if (ane_share_explicit && ane_share_layers > 0) ignored.push_back("--ane-share");
-        if (ane_models_dir != "auto" && ane_models_dir != "off" && ane_models_dir != "none") ignored.push_back("--ane-models");
         if (sparse_kv_budget > 0) ignored.push_back("--sparse-kv-budget");
         if (!ignored.empty()) {
             std::fprintf(stderr, "[mometal] Warning: Qwen4 does not support these options and ignores them:");
             for (const auto& f : ignored) std::fprintf(stderr, " %s", f.c_str());
-            std::fprintf(stderr, " (GPU only, 16-bit KV cache, no MTP or DFlash)\n");
+            std::fprintf(stderr, " (16-bit KV cache, no MTP or DFlash)\n");
+        }
+        // ANE prefill: the input projections run as CoreML packs, a separate copy of those weights (FP16 by default, --ane-tag
+        // i8 for int8 per output row), built into the cache directory on first use. Qwen4 has no single-copy ANE-share mode:
+        // --ane-share and --no-ane-share both select this path. --ane-models off (or none) keeps the GPU-only prefill;
+        // --ane-models <dir> uses the packs in <dir> as they are. With --ane-models auto (the default) it is on when the
+        // weights, the packs and a 4 GB reserve fit in 85% of the RAM.
+        Qwen4AneConfig acfg;
+        const bool models_off = (ane_models_dir == "off" || ane_models_dir == "none");
+        if (ane_share_explicit && ane_share_layers > 0)
+            std::fprintf(stderr, "[mometal] Note: Qwen4 has no single-copy --ane-share; it uses the separate-copy CoreML path "
+                                 "(its own copy of the input projections, works with SIP on)%s\n",
+                         models_off ? ", which --ane-models off turns off" : "");
+        if (!models_off) {
+            AneLinearBuildOptions lo;
+            lo.model_dir = dir;
+            lo.format = (ane_tag == "auto" || ane_tag.empty()) ? "f16" : ane_tag;
+            lo.rows = ane_rows;
+            lo.packs = qwen4_ane_linear_packs(dir);
+            const bool auto_dir = (ane_models_dir == "auto");
+            bool want = !auto_dir || ane_share_explicit;
+            if (!want) {
+                uint64_t weights = 0, ram = 0;
+                size_t len = sizeof(ram);
+                if (sysctlbyname("hw.memsize", &ram, &len, nullptr, 0) != 0) ram = 0;
+                std::error_code ec;
+                for (const auto& f : std::filesystem::directory_iterator(dir, ec))
+                    if (f.path().extension() == ".safetensors") weights += f.file_size(ec);
+                const uint64_t packs = qwen4_ane_linear_pack_bytes(dir, lo.format);
+                want = ram > 0 && weights + packs + (4ull << 30) <= ram / 100 * 85;
+                if (!want)
+                    std::fprintf(stderr, "[mometal] Qwen4 prefill on the GPU only: the weights (%.1f GB) and the ANE packs (%.1f GB) "
+                                         "leave too little of %.0f GB RAM (pass --no-ane-share to use the ANE anyway)\n",
+                                 weights / 1e9, packs / 1e9, ram / 1e9);
+            }
+            if (want) {
+                const std::string pdir = auto_dir ? default_ane_linear_dir(dir, lo.format, ane_rows) : ane_models_dir;
+                std::string why;
+                bool ok = verify_ane_linear_packs(lo, pdir, &why);
+                if (!ok && auto_dir) {
+                    lo.out_dir = pdir;
+                    const AneBuildResult br = build_ane_linear_packs(lo);
+                    ok = br.ok;
+                    if (!ok) why = br.error;
+                }
+                if (ok) {
+                    acfg.dir = pdir;
+                    acfg.format = lo.format;
+                } else {
+                    std::fprintf(stderr, "[mometal] Warning: Qwen4 ANE packs in %s are not usable (%s); prefill runs on the GPU only\n",
+                                 pdir.c_str(), why.c_str());
+                }
+            }
         }
         // Without --max-seq, Qwen4 takes its own default limit (its KV caches grow with the context).
-        return std::make_unique<Qwen4Model>(ctx, dir, g_max_seq_explicit ? max_seq : Qwen4Model::kDefaultMaxContext);
+        return std::make_unique<Qwen4Model>(ctx, dir, g_max_seq_explicit ? max_seq : Qwen4Model::kDefaultMaxContext, acfg);
     }
     if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
         std::vector<std::string> ignored;
@@ -474,6 +528,22 @@ bool Cli::parse_args(int argc, char** argv) {
 int Cli::build_ane() {
     try {
         @autoreleasepool {
+            // Qwen4: the input projection packs (FP16 by default, i8 for int8 per output row).
+            if (std::vector<AneLinearPack> lp = qwen4_ane_linear_packs(model_dir); !lp.empty()) {
+                AneLinearBuildOptions lo;
+                lo.model_dir = model_dir;
+                lo.out_dir = ane_out_dir;
+                lo.format = (ane_format == "auto" || ane_format.empty()) ? "f16" : ane_format;
+                lo.rows = ane_rows;
+                lo.workers = ane_workers;
+                lo.packs = std::move(lp);
+                AneBuildResult r = build_ane_linear_packs(lo);
+                if (!r.ok) {
+                    std::fprintf(stderr, "Error: %s\n", r.error.c_str());
+                    return 1;
+                }
+                return 0;
+            }
             AneBuildOptions bopt;
             bopt.model_dir = model_dir;
             bopt.out_dir = ane_out_dir;

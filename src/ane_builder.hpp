@@ -55,4 +55,44 @@ bool verify_ane_pack_matches_model(const std::string& model_dir,
                                    int expected_conv4d = -1,
                                    std::string* out_reason = nullptr);
 
+// ---- Linear packs: one CoreML conv1x1 bundle per group of weights that share an input.
+// A pack computes y [1, sum(out), 1, rows] = W x for x [1, in, 1, rows], both FP16, with the rows of its weights stacked in
+// order. It is written as <out_dir>/<name>_<format>.mlmodelc (input "x", output "y"), targeting iOS18 (macOS 15+).
+struct AneLinearPack {
+    std::string name;                  // bundle stem, e.g. "L0_in"
+    std::vector<std::string> tensors;  // weight prefixes (<p>.weight, .scales, .biases), stacked along the output rows
+    uint32_t in = 0;                   // input features, shared by every tensor of the pack
+    uint32_t out = 0;                  // total output rows (filled in by the builder)
+};
+
+struct AneLinearBuildOptions {
+    std::string model_dir;
+    std::string out_dir;               // empty -> default_ane_linear_dir()
+    std::string format = "f16";        // "f16": the dequantized weights rounded to FP16; "i8": int8 per output row with an
+                                       // FP16 scale (half the size; about 1.7% relative weight error on MLX 4-bit weights)
+    int rows = 256;                    // rows per ANE dispatch, a multiple of 16 in 64..512
+    int workers = 0;                   // 0 = auto
+    std::vector<AneLinearPack> packs;
+};
+
+// True for the formats build_ane_linear_packs writes: f16, i8.
+bool is_ane_linear_format(const std::string& format);
+
+// Builds the packs from MLX 4-bit (or unquantized) safetensors. Bundles whose build metadata matches are kept.
+// res.total_layers counts packs.
+AneBuildResult build_ane_linear_packs(const AneLinearBuildOptions& opts);
+
+// The input projection packs of a Qwen4 (qwen4_moe) model, one per decoder layer i: "L<i>_in" (Gated DeltaNet in_proj_qkv
+// and in_proj_z, or attention q_proj, k_proj and v_proj). Empty for other models.
+std::vector<AneLinearPack> qwen4_ane_linear_packs(const std::string& model_dir);
+
+// Bytes of the weights in qwen4_ane_linear_packs(model_dir) at `format` (0 when they cannot be read).
+uint64_t qwen4_ane_linear_pack_bytes(const std::string& model_dir, const std::string& format);
+
+// ~/.cache/mometal/ane/<basename>-lin-<format>-r<rows>
+std::string default_ane_linear_dir(const std::string& model_dir, const std::string& format, int rows);
+
+// True when `dir` holds every pack of `opts` (out filled in), built from opts.model_dir with the same format and rows.
+bool verify_ane_linear_packs(const AneLinearBuildOptions& opts, const std::string& dir, std::string* out_reason = nullptr);
+
 } // namespace mi
