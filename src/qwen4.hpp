@@ -3,13 +3,15 @@
 // layers in ple_layer_ids. The MoE, hyper-connection and PLE parts are behind src/qwen4_parts.hpp; this file holds the
 // recurrent and attention branches, the Q4 linear layers, the LM head and the model.
 //
-// The spec is mlx-lm's qwen4_exp (layers.py, model.py). This version has no QSA indexer: the indexer only changes
-// attention once the context exceeds indexer_budget (2048 tokens), so the model refuses any forward past 2048 tokens.
+// The spec is mlx-lm's qwen4_exp (layers.py, model.py). The QSA indexer and sparse attention are in src/qwen4_qsa.*: up
+// to indexer_budget (2048) visible tokens per query the attention layers run their dense causal pass; past it, each query
+// attends to its indexer_budget / indexer_compress_ratio best key blocks and its own partial block.
 #pragma once
 
 #include "metal_ctx.hpp"
 #include "model.hpp"
 #include "qwen4_parts.hpp"
+#include "qwen4_qsa.hpp"
 #include "safetensors.hpp"
 
 #include <cstdint>
@@ -29,7 +31,9 @@ struct BranchDims {
     float eps = 1e-6f;                                     // rms_norm_eps
     bool gate_sigmoid = true;                              // output_gate_type of RMSNormGated: sigmoid, else silu
     uint32_t max_rows = 512;                               // the largest M of any encode call
-    uint32_t kv_capacity = 2048;                           // tokens per KV cache
+    uint32_t kv_capacity = 2048;                           // tokens per KV cache at creation (grow_kv adds more)
+    bool qsa = true;                                       // the attention layers have the QSA indexer
+    QsaDims qsa_dims;                                      // its shapes (D, heads, rotary and max_rows are copied from here)
     uint32_t C() const { return 2 * Hk * Dk + Hv * Dv; }   // channels of in_proj_qkv and the conv
 };
 
@@ -42,10 +46,11 @@ struct GdnWeights {
 };
 GdnWeights load_gdn(const mi::SafetensorsStore& st, const std::string& prefix);
 
-// Attention weights ("model.layers.<i>.self_attn"); the QSA indexer weights are not read.
+// Attention weights ("model.layers.<i>.self_attn"), with the QSA indexer's when the model has one.
 struct AttnWeights {
     Q4W q, k, v, o;               // q_proj [2 Hq Dh, D] (per head: q then gate), k_proj / v_proj [Hkv Dh, D], o_proj [D, Hq Dh]
     mi::TensorView q_norm, k_norm;// bf16 [Dh], folded (1 + w)
+    QsaWeights idx;               // "indexer.*" (idx.proj.out == 0: none)
 };
 AttnWeights load_attn(const mi::SafetensorsStore& st, const std::string& prefix);
 
@@ -54,10 +59,12 @@ struct GdnState {
     id conv = nil;
     id ssm = nil;
 };
-// KV cache of one attention layer: half [kv_capacity, Hkv, Dh] each; K after k_norm and RoPE.
+// KV cache of one attention layer: half [cap, Hkv, Dh] each; K after k_norm and RoPE. idx: the QSA indexer state.
 struct KvCache {
     id k = nil;
     id v = nil;
+    uint32_t cap = 0;   // tokens
+    QsaState idx;
 };
 
 // Kernels and scratch of the recurrent and attention branches, the Q4 linear layers and the LM head, generated from the
@@ -77,15 +84,21 @@ public:
               int gpu_cores, double bw_gbs);
     const BranchDims& dims() const;
 
-    // Shared-storage state buffers, zeroed.
+    // Shared-storage state buffers, zeroed. new_kv_cache holds `tokens` tokens (0: kv_capacity); grow_kv reallocates for
+    // `tokens` and records into `blit` (an MTLBlitCommandEncoder) the copy of the first `valid` tokens. The new rows are not
+    // cleared: nothing reads a KV row or block key before it is written.
     GdnState new_gdn_state();
-    KvCache new_kv_cache();
+    KvCache new_kv_cache(uint32_t tokens = 0);
+    void grow_kv(KvCache& c, uint32_t tokens, uint32_t valid, id blit);
+    static size_t kv_bytes(const BranchDims& d, uint32_t tokens);
     static void zero(const GdnState& s);   // CPU memset; the GPU must not be using the buffers
+    Qsa& qsa();
 
     // y (float32 [M, D]) = GatedDeltaNet(x), x half [M, D]; advances the conv and delta-rule state by M tokens.
     void encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, const GdnState& s, id x, id y, uint32_t M);
-    // y (float32 [M, D]) = Attention(x) for the M tokens at positions pos..pos+M-1 (causal over the cache); writes their K
-    // and V into rows pos..pos+M-1 of the cache. Throws when pos + M > kv_capacity.
+    // y (float32 [M, D]) = Attention(x) for the M tokens at positions pos..pos+M-1 (causal over the cache, or over the QSA
+    // selection once a token has more than topk complete blocks); writes their K and V into rows pos..pos+M-1 of the
+    // cache and their indexer keys into c.idx. Throws when pos + M > c.cap.
     void encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, id y, uint32_t M,
                      uint32_t pos);
     // y (float32 [M, out]) = x W^T, x half [M, in] at x_off. One dispatch (two when M > 64 is not a multiple of 64).
@@ -100,6 +113,8 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    // encode_attn past the projections and the Q/KV/indexer prep of a chunk that selects: selection, sparse pass, o_proj.
+    void encode_attn_sparse(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id y, uint32_t M, uint32_t pos);
 };
 
 }  // namespace q4m
@@ -109,9 +124,12 @@ namespace mi {
 class Qwen4Model : public Model {
 public:
     // Loads config.json and the weights of model_dir (skipping the vision tower, embed_tokens, which is read on the CPU,
-    // and the n-gram tables, which the PLE part opens), and compiles the kernels. The context is at most
-    // min(max_seq_len, indexer_budget = 2048) tokens.
-    Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = 2048);
+    // and the n-gram tables, which the PLE part opens), and compiles the kernels. The context is at most max_seq_len
+    // tokens (<= 0: kDefaultMaxContext), and at most max_position_embeddings. The KV caches start at 4096 tokens and
+    // grow with the context (each forward call reserves its tokens plus a quarter, at least 4096): about 20 KB per token
+    // for the KV and 1.3 KB per token for the indexer block keys (5.7 GB at 262144 tokens).
+    static constexpr int kDefaultMaxContext = 262144;
+    Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = kDefaultMaxContext);
     ~Qwen4Model() override;
 
     const ModelInfo& info() const override;

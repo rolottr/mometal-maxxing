@@ -7,6 +7,7 @@
 //            recurrence with an FP32 state, the gated RMSNorm with the sigmoid (or SiLU) gate
 //   attn     kgen_attn: Q prep (q_norm, RoPE, gate split) and the split combine; kgen_attn_kv: KV prep into a flat
 //            16-bit cache and the flat 24-query-row attention pass (FP32 scores and P V accumulators)
+//   qsa      kgen_qsa (src/qwen4_qsa.mm): the indexer prep, scores, top-k and the sparse attention pass
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -199,6 +200,8 @@ struct Branches::Impl {
     // Scratch. The attention buffers alias recurrent ones: the two branches never run at the same time.
     id qkv = nil, z = nil, a = nil, b = nil, qkvc = nil, q = nil, k = nil, g = nil, beta = nil, yg = nil, gn = nil;
     id split_o = nil, split_lse = nil, parts = nil, dummy = nil;
+    mutable Qsa qsa;   // keeps scratch and pipelines; encode_* run from const paths
+    bool has_qsa = false;
 
     const LinSet& lin(const Q4W& w) const {
         const bool al = aligned16(w);
@@ -317,6 +320,19 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         I.q_prep = make_pipeline(dev, lib4, "q4_q_prep");
         I.combine = make_pipeline(dev, lib4, "q4_attn_combine");
     }
+    if (d.qsa) {   // library 5: the QSA indexer and the sparse attention pass
+        QsaDims qd = d.qsa_dims;
+        qd.D = d.D;
+        qd.Hq = d.Hq;
+        qd.Hkv = d.Hkv;
+        qd.Dh = d.Dh;
+        qd.rotary_dim = d.rotary_dim;
+        qd.rope_theta = d.rope_theta;
+        qd.eps = d.eps;
+        qd.max_rows = d.max_rows;
+        I.qsa.init(dev, qd);
+        I.has_qsa = true;
+    }
 
     // Scratch, for d.max_rows rows.
     const size_t R = d.max_rows, C = d.C(), VD = size_t(d.Hv) * d.Dv, QD = size_t(d.Hq) * d.Dh, KVD = size_t(d.Hkv) * d.Dh;
@@ -349,16 +365,43 @@ GdnState Branches::new_gdn_state() {
     return s;
 }
 
-KvCache Branches::new_kv_cache() {
+KvCache Branches::new_kv_cache(uint32_t tokens) {
     const BranchDims& d = impl_->d;
-    const size_t bytes = size_t(d.kv_capacity) * d.Hkv * d.Dh * 2;
+    if (tokens == 0) tokens = d.kv_capacity;
+    const size_t bytes = size_t(tokens) * d.Hkv * d.Dh * 2;
     KvCache c;
     c.k = impl_->buffer(bytes, true);
     c.v = impl_->buffer(bytes, true);
     std::memset([(id<MTLBuffer>)c.k contents], 0, bytes);
     std::memset([(id<MTLBuffer>)c.v contents], 0, bytes);
+    c.cap = tokens;
+    if (impl_->has_qsa) c.idx = impl_->qsa.new_state(tokens);
     return c;
 }
+
+void Branches::grow_kv(KvCache& c, uint32_t tokens, uint32_t valid, id blit) {
+    const BranchDims& d = impl_->d;
+    if (tokens <= c.cap) return;
+    const size_t row = size_t(d.Hkv) * d.Dh * 2, bytes = size_t(tokens) * row, keep = size_t(std::min(valid, c.cap)) * row;
+    auto grow = [&](id old) {
+        id nb = impl_->buffer(bytes, true);
+        if (keep > 0)
+            [(id<MTLBlitCommandEncoder>)blit copyFromBuffer:(id<MTLBuffer>)old sourceOffset:0 toBuffer:(id<MTLBuffer>)nb
+                                          destinationOffset:0 size:keep];
+        return nb;
+    };
+    c.k = grow(c.k);
+    c.v = grow(c.v);
+    if (impl_->has_qsa) impl_->qsa.grow(c.idx, tokens, valid, blit);
+    c.cap = tokens;
+}
+
+size_t Branches::kv_bytes(const BranchDims& d, uint32_t tokens) {
+    QsaDims qd = d.qsa_dims;
+    return size_t(tokens) * d.Hkv * d.Dh * 2u * 2u + (d.qsa ? Qsa::state_bytes(qd, tokens) : 0u);
+}
+
+Qsa& Branches::qsa() { return impl_->qsa; }
 
 void Branches::zero(const GdnState& s) {
     for (id b : {s.conv, s.ssm}) std::memset([(id<MTLBuffer>)b contents], 0, [(id<MTLBuffer>)b length]);
@@ -476,9 +519,9 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
     const BranchDims& d = I.d;
     if (M == 0 || M > d.max_rows) throw std::runtime_error("qwen4: encode_attn row count " + std::to_string(M) + " outside 1.." +
                                                            std::to_string(d.max_rows));
-    if (uint64_t(pos) + M > d.kv_capacity)
+    if (uint64_t(pos) + M > c.cap)
         throw std::runtime_error("qwen4: attention at positions " + std::to_string(pos) + ".." + std::to_string(pos + M - 1) +
-                                 " is past the KV cache capacity of " + std::to_string(d.kv_capacity) + " tokens");
+                                 " is past the KV cache capacity of " + std::to_string(c.cap) + " tokens");
     if (w.q.out != 2u * d.Hq * d.Dh || w.k.out != d.Hkv * d.Dh || w.v.out != d.Hkv * d.Dh || w.o.out != d.D)
         throw std::runtime_error("qwen4: attention weights do not match the configured shapes");
     id qp = I.qkv, kp = I.q, vp = I.k, aq = I.yg, gate = I.z, ao = I.gn;   // aliases, see Impl
@@ -487,6 +530,9 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
     encode_linear(enc, w.q, x, 0, qp, 0, M);
     encode_linear(enc, w.k, x, 0, kp, 0, M);
     encode_linear(enc, w.v, x, 0, vp, 0, M);
+    // QSA: the full index_qk_proj when this chunk selects, else only its key rows (the block keys are kept from the start).
+    const bool qsa = I.has_qsa && w.idx.proj.out != 0, sparse = qsa && I.qsa.sparse(pos, M);
+    if (qsa) encode_linear(enc, sparse ? w.idx.proj : w.idx.proj_k, x, 0, I.qsa.proj(), 0, M);
     barrier(enc);
 
     const FullAttnParams fp{M,          d.Hq, d.Hkv, d.Dh, d.rotary_dim, pos, kv_len, d.rope_theta, d.eps,
@@ -502,7 +548,12 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
     [enc setBytes:&fp length:sizeof(fp) atIndex:3];
     bind_buffers(enc, {c.k, c.v}, 4);
     [enc dispatchThreadgroups:MTLSizeMake(d.Hkv, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    if (qsa) I.qsa.encode_prep(enc, w.idx, c.idx, M, pos, sparse);
     barrier(enc);
+    if (sparse) {
+        encode_attn_sparse(enc, w, c, y, M, pos);
+        return;
+    }
 
     // Causal attention over kv_len keys, out * sigmoid(gate) as half [M, Hq Dh], at every row count with the 24-row pass:
     // its scores and P V accumulate in FP32. The 8-row and 48-row passes accumulate the 64-dim partial scores (and the
@@ -532,6 +583,35 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(q_rows, BQ), d.Hkv, splits) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
     if (splits > 1u) {
         barrier(enc);
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)I.combine];
+        bind_buffers(enc, {I.split_o, I.split_lse, gate, ao});
+        [enc setBytes:&up length:sizeof(up) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(d.Hq, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    barrier(enc);
+    encode_linear(enc, w.o, ao, 0, y, 0, M);
+}
+
+void Branches::encode_attn_sparse(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id y, uint32_t M,
+                                  uint32_t pos) {
+    Impl& I = *impl_;
+    const BranchDims& d = I.d;
+    id aq = I.yg, gate = I.z, ao = I.gn;   // as in encode_attn
+    I.qsa.encode_select(enc, c.idx, M, pos);
+    barrier(enc);
+    // Each token reads at most topk + 1 blocks; one threadgroup per (token, KV head) and split.
+    const QsaDims& qd = I.qsa.dims();
+    const uint32_t splits = choose_splits((qd.topk + 1u) * qd.compress, M, d.Hq, d.Hkv, d.Dh, I.gpu_cores, I.bw_gbs, kMaxSplitSlots,
+                                          d.Hq / d.Hkv);
+    I.qsa.encode_attn(enc, aq, c.k, c.v, gate, splits == 1u ? ao : I.split_o, splits == 1u ? I.dummy : I.split_lse, M, pos, splits);
+    if (splits > 1u) {
+        barrier(enc);
+        UnifiedAttnParams up{};
+        up.Q_batch = M;
+        up.num_splits = splits;
+        up.num_q_heads = d.Hq;
+        up.num_kv_heads = d.Hkv;
+        up.head_dim = d.Dh;
         [enc setComputePipelineState:(id<MTLComputePipelineState>)I.combine];
         bind_buffers(enc, {I.split_o, I.split_lse, gate, ao});
         [enc setBytes:&up length:sizeof(up) atIndex:4];
@@ -578,6 +658,7 @@ struct Qwen4Model::Impl {
     q4m::Dims dims;
     q4m::BranchDims bd;
     int ctx_limit = 2048;
+    size_t gdn_state_bytes = 0;
     struct Layer {
         bool attn = false;
         int state = -1;   // index into gdn or kv
@@ -629,6 +710,7 @@ struct Qwen4Model::Impl {
     } dump;
 
     void run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms);
+    void ensure_capacity(uint32_t tokens);
     void dump_files(const int* tokens, uint32_t M);
 };
 
@@ -682,9 +764,17 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     if (gate_type != "sigmoid" && gate_type != "silu") throw std::runtime_error("qwen4: unsupported output_gate_type " + gate_type);
     bd.gate_sigmoid = (gate_type == "sigmoid");
     bd.max_rows = dm.max_rows;
-    const int64_t budget = cfg_int(tc, "indexer_budget", 2048);
-    I.ctx_limit = static_cast<int>(std::min<int64_t>(budget, max_seq_len > 0 ? max_seq_len : budget));
-    bd.kv_capacity = static_cast<uint32_t>(I.ctx_limit);
+    // QSA indexer (one key head: indexer_kv_heads 1). The KV caches start at 4096 tokens and grow (ensure_capacity).
+    q4m::QsaDims& qd = bd.qsa_dims;
+    qd.IH = static_cast<uint32_t>(cfg_int(tc, "indexer_n_heads", 4));
+    qd.ID = static_cast<uint32_t>(cfg_int(tc, "indexer_head_dim", 128));
+    qd.compress = static_cast<uint32_t>(cfg_int(tc, "indexer_compress_ratio", 4));
+    if (qd.compress == 0 || cfg_int(tc, "indexer_kv_heads", 1) != 1) throw std::runtime_error("qwen4: the QSA indexer needs indexer_kv_heads 1");
+    qd.topk = static_cast<uint32_t>(cfg_int(tc, "indexer_budget", 2048) / qd.compress);
+    const int64_t max_pos = cfg_int(tc, "max_position_embeddings", 1048576);
+    I.ctx_limit = static_cast<int>(std::min<int64_t>(max_seq_len > 0 ? max_seq_len : kDefaultMaxContext, max_pos));
+    if (I.ctx_limit <= 0) throw std::runtime_error("qwen4: the context limit must be positive");
+    bd.kv_capacity = static_cast<uint32_t>(std::min(I.ctx_limit, 4096));
     if (tc["tie_word_embeddings"].as_bool(false)) throw std::runtime_error("qwen4: tied word embeddings are not supported");
 
     const int n_layers = static_cast<int>(cfg_int(tc, "num_hidden_layers", 40));
@@ -732,8 +822,9 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         L.moe = q4m::load_moe(I.store, p + ".mlp");
         if (L.attn) {
             L.at = q4m::load_attn(I.store, p + ".self_attn");
+            L.at.idx = q4m::load_qsa(I.store, p + ".self_attn.indexer", bd.qsa_dims);
             L.state = n_attn++;
-            for (const q4m::Q4W* w : {&L.at.q, &L.at.k, &L.at.v, &L.at.o}) linears.push_back(w);
+            for (const q4m::Q4W* w : {&L.at.q, &L.at.k, &L.at.v, &L.at.o, &L.at.idx.proj, &L.at.idx.proj_k}) linears.push_back(w);
         } else {
             L.gdn = q4m::load_gdn(I.store, p + ".linear_attn");
             L.state = n_gdn++;
@@ -802,8 +893,8 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     if (std::find(info.eos_token_ids.begin(), info.eos_token_ids.end(), text_eos) == info.eos_token_ids.end())
         info.eos_token_ids.push_back(text_eos);
     info.mapped_weight_bytes = I.store.total_mapped_bytes();
-    info.kv_cache_bytes = size_t(n_attn) * 2u * bd.kv_capacity * bd.Hkv * bd.Dh * 2u +
-                          size_t(n_gdn) * (size_t(bd.conv_kernel - 1) * bd.C() + size_t(bd.Hv) * bd.Dv * bd.Dk) * 4u;
+    I.gdn_state_bytes = size_t(n_gdn) * (size_t(bd.conv_kernel - 1) * bd.C() + size_t(bd.Hv) * bd.Dv * bd.Dk) * 4u;
+    info.kv_cache_bytes = size_t(n_attn) * q4m::Branches::kv_bytes(bd, bd.kv_capacity) + I.gdn_state_bytes;
     info.load_time_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -907,6 +998,23 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     if (dumping) dump_files(tokens, M);
 }
 
+// Grows every KV cache (and its indexer state) to hold `tokens` tokens plus a quarter more (at least 4096), up to the
+// context limit; the kept rows are copied on the GPU. Runs between command buffers. forward() asks for the whole call
+// up front, so a fresh prompt allocates once and copies nothing, and decode grows rarely.
+void Qwen4Model::Impl::ensure_capacity(uint32_t tokens) {
+    if (kv.empty() || tokens <= kv.front().cap) return;
+    const uint64_t want = (uint64_t(tokens) + std::max<uint64_t>(4096u, tokens / 4u) + 4095u) & ~uint64_t(4095u);
+    const uint32_t cap = static_cast<uint32_t>(std::min<uint64_t>(want, static_cast<uint64_t>(ctx_limit)));
+    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    for (q4m::KvCache& c : kv) br.grow_kv(c, cap, static_cast<uint32_t>(pos), blit);
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    MetalContext::check_command_buffer(cb, "qwen4 KV cache growth");
+    info.kv_cache_bytes = kv.size() * q4m::Branches::kv_bytes(bd, cap) + gdn_state_bytes;
+}
+
 // Appends this chunk's rows to the dump files of the current forward call (number dump.seq, from 0):
 //   <dir>/f<seq>_tokens.i32   int32 [n]          the input token ids
 //   <dir>/f<seq>_argmax.i32   int32 [n]          argmax of every position
@@ -948,9 +1056,8 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
     Impl& I = *impl_;
     if (tokens == nullptr || n_tokens <= 0) throw std::invalid_argument("qwen4: forward needs at least one token");
     if (static_cast<int64_t>(I.pos) + n_tokens > I.ctx_limit)
-        throw std::runtime_error("qwen4: the context would reach " + std::to_string(I.pos + n_tokens) + " tokens; this build supports " +
-                                 std::to_string(I.ctx_limit) +
-                                 " (no QSA indexer, which changes attention once the context exceeds indexer_budget = 2048)");
+        throw std::runtime_error("qwen4: the context would reach " + std::to_string(I.pos + n_tokens) + " tokens; the limit is " +
+                                 std::to_string(I.ctx_limit) + " (max_seq_len)");
     for (int i = 0; i < n_tokens; ++i)
         if (tokens[i] < 0 || tokens[i] >= I.info.vocab_size)
             throw std::invalid_argument("qwen4: token id " + std::to_string(tokens[i]) + " outside the vocabulary");
@@ -990,8 +1097,10 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
     int chunk = static_cast<int>(I.dims.max_rows);
     if (const char* c = std::getenv("MOMETAL_QWEN4_CHUNK"); c != nullptr && std::atoi(c) > 0) chunk = std::min(chunk, std::atoi(c));
     double gpu_ms = 0.0;
+    I.ensure_capacity(static_cast<uint32_t>(I.pos + n_tokens));
     for (int done = 0; done < n_tokens;) {
         const int M = std::min(n_tokens - done, chunk);
+        I.ensure_capacity(static_cast<uint32_t>(I.pos + M));
         I.run_chunk(tokens + done, static_cast<uint32_t>(M), done + M == n_tokens, &gpu_ms);
         done += M;
         I.pos += M;
