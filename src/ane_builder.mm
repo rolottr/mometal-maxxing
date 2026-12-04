@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -2858,54 +2859,103 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
 // ---------------------------------------------------------------------------
 namespace {
 
-// 64-bit hash for pack integrity (not cryptographic): 8 bytes per step, a multiply-xorshift mix.
-struct PackHash {
-    uint64_t h = 0x9E3779B97F4A7C15ull;
-    void add(const void* data, size_t n) {
-        const uint8_t* p = static_cast<const uint8_t*>(data);
-        auto mix = [&](uint64_t v) {
-            h ^= v * 0xBF58476D1CE4E5B9ull;
-            h = (h << 27 | h >> 37) * 0x94D049BB133111EBull;
-        };
-        size_t i = 0;
-        for (; i + 8 <= n; i += 8) {
-            uint64_t v;
-            std::memcpy(&v, p + i, 8);
-            mix(v);
-        }
-        uint64_t tail = 0;
-        std::memcpy(&tail, p + i, n - i);
-        mix(tail ^ (uint64_t(n) << 56));
-    }
-};
+// 64-bit hash for pack integrity (not cryptographic), the XXH64 construction: four independent multiply-rotate lanes
+// over 32-byte stripes, then the tail and a final avalanche.
+constexpr uint64_t kH1 = 0x9E3779B185EBCA87ull, kH2 = 0xC2B2AE3D27D4EB4Full, kH3 = 0x165667B19E3779F9ull,
+                   kH4 = 0x85EBCA77C2B2AE63ull, kH5 = 0x27D4EB2F165667C5ull;
+inline uint64_t rotl64(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
+inline uint64_t load64(const uint8_t* p) {
+    uint64_t v;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+inline uint64_t hround(uint64_t acc, uint64_t in) { return rotl64(acc + in * kH2, 31) * kH1; }
+inline uint64_t hmerge(uint64_t acc, uint64_t v) { return (acc ^ hround(0, v)) * kH1 + kH4; }
 
-// The hash of a bundle: model.mil and coremldata.bin in full, weights/weight.bin's size and four 64 KB samples (start,
-// one third, two thirds, end), as 16 hex digits.
+uint64_t pack_hash64(const void* data, size_t n, uint64_t seed) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    const uint8_t* const end = p + n;
+    uint64_t h;
+    if (n >= 32) {
+        uint64_t v1 = seed + kH1 + kH2, v2 = seed + kH2, v3 = seed, v4 = seed - kH1;
+        for (; p + 32 <= end; p += 32) {
+            v1 = hround(v1, load64(p));
+            v2 = hround(v2, load64(p + 8));
+            v3 = hround(v3, load64(p + 16));
+            v4 = hround(v4, load64(p + 24));
+        }
+        h = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
+        h = hmerge(hmerge(hmerge(hmerge(h, v1), v2), v3), v4);
+    } else {
+        h = seed + kH5;
+    }
+    h += n;
+    for (; p + 8 <= end; p += 8) h = rotl64(h ^ hround(0, load64(p)), 27) * kH1 + kH4;
+    if (p + 4 <= end) {
+        uint32_t v;
+        std::memcpy(&v, p, 4);
+        h = rotl64(h ^ (uint64_t(v) * kH1), 23) * kH2 + kH3;
+        p += 4;
+    }
+    for (; p < end; ++p) h = rotl64(h ^ (uint64_t(*p) * kH5), 11) * kH1;
+    h ^= h >> 33;
+    h *= kH2;
+    h ^= h >> 29;
+    h *= kH3;
+    h ^= h >> 32;
+    return h;
+}
+
+constexpr const char* kSumTag = "v2 ";   // mometal.sum: this tag, then 16 hex digits
+
+// The hash of a bundle (mometal.sum): model.mil, coremldata.bin and every byte of weights/weight.bin. weight.bin is
+// read and hashed in 2 MB segments on all cores (each segment seeded with its index; pread, which reads a file that is
+// not in the page cache about 3x faster than faulting in a mapping), then the parts in order: the two small files'
+// hashes, weight.bin's size and its segments' hashes.
 bool linear_bundle_sum(const std::string& mlc, std::string& out) {
-    PackHash ph;
+    std::vector<uint64_t> parts;
     for (const char* f : {"/model.mil", "/coremldata.bin"}) {
         std::ifstream in(mlc + f, std::ios::binary);
         if (!in) return false;
         std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        ph.add(data.data(), data.size());
+        parts.push_back(pack_hash64(data.data(), data.size(), parts.size()));
     }
-    std::ifstream w(mlc + "/weights/weight.bin", std::ios::binary | std::ios::ate);
-    if (!w) return false;
-    const uint64_t size = static_cast<uint64_t>(w.tellg());
-    ph.add(&size, sizeof(size));
-    constexpr uint64_t kSample = 64 * 1024;
-    std::vector<char> buf(kSample);
-    for (int k = 0; k < 4; ++k) {
-        const uint64_t at = size <= kSample ? 0 : (k == 3 ? size - kSample : (size - kSample) / 3 * uint64_t(k));
-        const uint64_t n = std::min(size, kSample);
-        w.seekg(static_cast<std::streamoff>(at));
-        w.read(buf.data(), static_cast<std::streamsize>(n));
-        if (static_cast<uint64_t>(w.gcount()) != n) return false;
-        ph.add(buf.data(), n);
+    const std::string wpath = mlc + "/weights/weight.bin";
+    const int fd = ::open(wpath.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    struct stat stw{};
+    if (::fstat(fd, &stw) != 0) {
+        ::close(fd);
+        return false;
     }
+    const uint64_t size = static_cast<uint64_t>(stw.st_size);
+    parts.push_back(size);
+    constexpr uint64_t kSeg = 2ull << 20;
+    const size_t nseg = static_cast<size_t>((size + kSeg - 1) / kSeg);
+    std::vector<uint64_t> seg(nseg);
+    uint64_t* segp = seg.data();
+    std::atomic<bool> short_read{false};
+    std::atomic<bool>* bad = &short_read;
+    dispatch_apply(nseg, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        const uint64_t at = uint64_t(i) * kSeg;
+        const size_t n = static_cast<size_t>(std::min(kSeg, size - at));
+        std::vector<uint8_t> buf(n);
+        size_t got = 0;
+        while (got < n) {
+            const ssize_t r = ::pread(fd, buf.data() + got, n - got, static_cast<off_t>(at + got));
+            if (r <= 0) break;
+            got += static_cast<size_t>(r);
+        }
+        if (got != n) bad->store(true);
+        segp[i] = pack_hash64(buf.data(), n, i);
+    });
+    ::close(fd);
+    if (short_read.load()) return false;
+    parts.insert(parts.end(), seg.begin(), seg.end());
     char hex[17];
-    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(ph.h));
-    out = hex;
+    std::snprintf(hex, sizeof(hex), "%016llx",
+                  static_cast<unsigned long long>(pack_hash64(parts.data(), parts.size() * sizeof(uint64_t), 0x6d6f6d6574616c32ull)));
+    out = std::string(kSumTag) + hex;
     return true;
 }
 
@@ -2916,6 +2966,8 @@ bool ane_linear_bundle_check(const std::string& mlc, std::string* out_reason) {
     std::ifstream f(mlc + "/mometal.sum", std::ios::binary);
     if (!f) return fail(mlc + ": no mometal.sum (built before integrity sums, or not by build_ane_linear_packs)");
     std::string want((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (want.rfind(kSumTag, 0) != 0)
+        return fail(mlc + ": mometal.sum is from an older build that hashed only samples of weight.bin (rebuild the packs)");
     std::string got;
     if (!linear_bundle_sum(mlc, got)) return fail(mlc + ": unreadable bundle");
     if (got != want) return fail(mlc + ": contents do not match mometal.sum");

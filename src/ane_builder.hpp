@@ -97,9 +97,9 @@ std::string default_ane_linear_dir(const std::string& model_dir, const std::stri
 bool verify_ane_linear_packs(const AneLinearBuildOptions& opts, const std::string& dir, std::string* out_reason = nullptr);
 
 // Integrity of one linear-pack bundle (<name>_<format>.mlmodelc): build_ane_linear_packs writes mometal.sum into it, a
-// 64-bit hash of model.mil and coremldata.bin and of the size and four 64 KB samples of weights/weight.bin.
-// ane_linear_bundle_check recomputes it, so a truncated or edited model.mil (which can crash CoreML's loader) or a bundle
-// without the file is rejected before CoreML opens it.
+// 64-bit hash of every byte of model.mil, coremldata.bin and weights/weight.bin. ane_linear_bundle_check recomputes it,
+// so a truncated or edited model.mil (which can crash CoreML's loader), changed weights, or a bundle without the file
+// or with a sum from before full-weight hashing is rejected before CoreML opens it.
 bool ane_linear_bundle_check(const std::string& mlc, std::string* out_reason = nullptr);
 
 } // namespace mi

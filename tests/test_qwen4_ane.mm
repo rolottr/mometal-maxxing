@@ -7,6 +7,8 @@
 // L<i>.attn_hc.mixed of p_chat (31 rows, one partial sub-block) and 300 random rows (two sub-blocks), in both slots.
 // Bars (relative L2 error against the GPU): f16 2e-3 (the ANE's FP16 output rounding: about 3e-4), i8 3e-2 (int8 per
 // output row requantizes the weights: about 5e-3 on the reference activations, 1.6e-2 on random rows).
+// Also checks the bundles' integrity sum (f16): 4 MB of changed weights, and a sum file from before the full-weight
+// hash, are rejected by ane_linear_bundle_check, verify_ane_linear_packs and AneProj.
 // Loads the weights of these two layers only. Uses the GPU and the ANE.
 //
 // Run: build/test_qwen4_ane MODEL_DIR REFDUMP_F32_DIR (tests/qwen4_ref_test.sh passes them from MOMETAL_QWEN4_REF).
@@ -116,6 +118,58 @@ int main(int argc, char** argv) {
                 if (!mi::verify_ane_linear_packs(lo, dir + "/" + fmt, &why)) {
                     std::printf("FAIL %s: verify_ane_linear_packs rejects the packs it just built (%s)\n", fmt, why.c_str());
                     ++failures;
+                }
+                if (std::string(fmt) == "f16") {
+                    // Integrity sum: 4 MB of weight.bin rewritten at a sixth of its size (away from its start, thirds and
+                    // end), and a sum file in the format before full-weight hashing, must each be rejected before CoreML.
+                    const std::string mlc = dir + "/f16/L0_in_f16.mlmodelc", wpath = mlc + "/weights/weight.bin";
+                    const uintmax_t wsize = std::filesystem::file_size(wpath);
+                    const size_t at = static_cast<size_t>(wsize / 6), n = size_t(4) << 20;
+                    std::vector<char> keep(n), bad(n);
+                    {
+                        std::fstream f(wpath, std::ios::in | std::ios::out | std::ios::binary);
+                        f.seekg(static_cast<std::streamoff>(at));
+                        f.read(keep.data(), static_cast<std::streamsize>(n));
+                        for (size_t i = 0; i < n; ++i) bad[i] = static_cast<char>(keep[i] ^ 0x5A);
+                        f.seekp(static_cast<std::streamoff>(at));
+                        f.write(bad.data(), static_cast<std::streamsize>(n));
+                    }
+                    bool threw = false;
+                    try {
+                        q4m::AneProj bad_proj(dev, dir + "/f16", "f16", {false, true}, ch, static_cast<int>(max_rows));
+                    } catch (const std::exception&) {
+                        threw = true;
+                    }
+                    std::string why2;
+                    const bool rejected = !mi::ane_linear_bundle_check(mlc, &why2) && !mi::verify_ane_linear_packs(lo, dir + "/f16") && threw;
+                    std::printf("%s f16  4 MB of L0 weight.bin changed at byte %zu of %ju: rejected by the bundle check, "
+                                "verify_ane_linear_packs and AneProj (%s)\n", rejected ? "ok  " : "FAIL", at, wsize, why2.c_str());
+                    if (!rejected) ++failures;
+                    {
+                        std::fstream f(wpath, std::ios::in | std::ios::out | std::ios::binary);
+                        f.seekp(static_cast<std::streamoff>(at));
+                        f.write(keep.data(), static_cast<std::streamsize>(n));
+                    }
+                    const std::string sum_path = mlc + "/mometal.sum";
+                    std::string sum;
+                    {
+                        std::ifstream f(sum_path, std::ios::binary);
+                        sum.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                    }
+                    const bool restored = mi::ane_linear_bundle_check(mlc);
+                    {
+                        std::ofstream f(sum_path, std::ios::binary | std::ios::trunc);
+                        f << "e16a98ee236bdc72";   // 16 hex digits: the earlier sampled sum's format
+                    }
+                    why2.clear();
+                    const bool old_rejected = !mi::ane_linear_bundle_check(mlc, &why2);
+                    {
+                        std::ofstream f(sum_path, std::ios::binary | std::ios::trunc);
+                        f << sum;
+                    }
+                    std::printf("%s f16  restored weights pass the check again; a sum in the earlier format is rejected (%s)\n",
+                                restored && old_rejected ? "ok  " : "FAIL", why2.c_str());
+                    if (!restored || !old_rejected) ++failures;
                 }
                 q4m::AneProj ane(dev, dir + "/" + fmt, fmt, {false, true}, ch, static_cast<int>(max_rows));
                 const uint32_t R = static_cast<uint32_t>(ane.rows());
