@@ -8,8 +8,10 @@
 #   - block_inject_weight rows appended to input_mix_weight_down (before quantization, as sanitize does)
 #   - every linear weight quantized with mx.quantize(group_size=64, bits=4) (affine), scales and biases BF16;
 #     the MoE router (mlp.gate.weight) stays BF16
-# Writes OUT_DIR/model-mtp.safetensors and OUT_DIR/manifest.json; `mometal ... --mtp OUT_DIR` loads it. Needs mlx.
-#   python3 -I scripts/qwen4_mtp_quantize.py WORK_DIR/mtp_bf16.safetensors OUT_DIR
+# Writes OUT_DIR/model-mtp.safetensors and OUT_DIR/manifest.json; `mometal ... --mtp OUT_DIR` loads it. With OUT_DIR =
+# ~/.cache/mometal/mtp/<name> (<name>: the Hugging Face repo name of the 4-bit model, e.g. Qwen4-35B-A3B-4bit for
+# mlx-community/Qwen4-35B-A3B-4bit) the default `--mtp auto` finds it (Qwen4Model::find_mtp). Needs mlx.
+#   python3 -I scripts/qwen4_mtp_quantize.py WORK_DIR/mtp_bf16.safetensors ~/.cache/mometal/mtp/Qwen4-35B-A3B-4bit
 import json
 import os
 import sys

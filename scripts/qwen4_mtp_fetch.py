@@ -1,6 +1,7 @@
 # Qwen4-35B-A3B MTP head, step 1 of 2: fetches the mtp.* tensors of Qwen/Qwen4-35B-A3B at a pinned revision with HTTP
 # range requests (only the shards' headers and those tensors, about 1.7 GB) and writes them, unchanged (BF16), into
-# OUT_DIR/mtp_bf16.safetensors. Step 2: scripts/qwen4_mtp_quantize.py.
+# OUT_DIR/mtp_bf16.safetensors. Step 2: scripts/qwen4_mtp_quantize.py. OUT_DIR is a work directory (it can be deleted
+# after step 2).
 #   python3 -I scripts/qwen4_mtp_fetch.py OUT_DIR
 import json
 import os

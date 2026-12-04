@@ -1051,7 +1051,7 @@ struct Qwen4Model::Impl {
     // a new user turn), that row runs again with the real token (pend == 1 or guess mismatch).
     struct Mtp {
         bool on = false;
-        int depth = 2;            // draft tokens per round (at most)
+        int depth = 1;            // draft tokens per round (at most)
         int max_spec = 0;         // set_max_spec_tokens
         // Drafting stops at the first draft whose cumulative probability (the product of draft_conf() over the drafts
         // so far) is below tau; below it on the first draft, the round is a one-token step. A verify row costs about a
@@ -1989,7 +1989,7 @@ void Qwen4Model::Impl::load_mtp(const std::string& model_dir, const std::string&
     T.estore.load_dir_only(ctx.device(), model_dir, {"model.embed_tokens."}, /*prefetch_now=*/false, /*allow_unaligned_q4=*/true);
     T.emb = q4m::load_q4w(T.estore, "model.embed_tokens");
     if (T.emb.in != D) throw std::runtime_error("qwen4: model.embed_tokens is not [vocab, hidden_size] (4-bit g64)");
-    T.depth = depth > 0 ? depth : 2;
+    T.depth = depth > 0 ? depth : 1;   // one draft per round: as fast as two (tau2 0.7-0.9) on the 4 greedy prompts, simpler
     if (const char* e = std::getenv("MOMETAL_QWEN4_MTP_TAU")) T.tau = std::strtof(e, nullptr);
     if (T.tau <= 0.0f) T.tau2 = 0.0f;
     if (const char* e = std::getenv("MOMETAL_QWEN4_MTP_TAU2")) T.tau2 = std::strtof(e, nullptr);

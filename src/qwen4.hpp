@@ -185,7 +185,7 @@ public:
     // for the KV and 1.3 KB per token for the indexer block keys (5.7 GB at 262144 tokens). With ane.dir set, also loads
     // the ANE packs; if they cannot be loaded the model warns and runs on the GPU only.
     // mtp_dir: the MTP head (a directory of .safetensors or one file with the mtp.* tensors, 4-bit g64 as the model),
-    // "auto" (see find_mtp) or "" / "off" (none); mtp_depth: draft tokens per round (0: 2).
+    // "auto" (see find_mtp) or "" / "off" (none); mtp_depth: draft tokens per round (0: 1).
     static constexpr int kDefaultMaxContext = 262144;
     Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = kDefaultMaxContext, const Qwen4AneConfig& ane = {},
                const std::string& mtp_dir = "", int mtp_depth = 0);

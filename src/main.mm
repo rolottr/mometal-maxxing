@@ -61,7 +61,7 @@ static void print_usage() {
         "  --raw                  Skip chat template, tokenize prompt directly\n"
         "  --synthetic            Use uniform random token IDs as the bench prompt\n"
         "  --mtp MODE             MTP speculative decoding: auto|off|<path> (default: auto)\n"
-        "  --mtp-depth N          Number of speculative draft tokens per round (default: auto [5 Qwen3.8, 2 Qwen4, 3 Inkling])\n"
+        "  --mtp-depth N          Number of speculative draft tokens per round (default: auto [5 Qwen3.8, 1 Qwen4, 3 Inkling])\n"
         "  --dflash [DIR]         DFlash 2 speculative drafter: auto|off|<dir> (default: auto; falls back to MTP)\n"
         "  --no-dflash            Disable DFlash 2 speculative drafter (use built-in MTP)\n"
         "  --no-pld               Disable suffix-cache & Wide-DAG prompt-lookup speculative drafting\n"
@@ -286,7 +286,7 @@ struct Cli {
     int max_disk_cache_gb = 6;
     int min_disk_cache_tokens = 1024;
     std::vector<std::string> suffix_dirs;
-    int mtp_depth = 0; // 0 = auto per arch (5 Qwen3.8, 2 Qwen4, 3 Inkling)
+    int mtp_depth = 0; // 0 = auto per arch (5 Qwen3.8, 1 Qwen4, 3 Inkling)
     int port = 8089;
     int max_tokens = 256;
     int max_seq = 8192;
