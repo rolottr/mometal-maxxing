@@ -379,19 +379,20 @@ KvCache Branches::new_kv_cache(uint32_t tokens) {
     return c;
 }
 
-void Branches::grow_kv(KvCache& c, uint32_t tokens, uint32_t valid) {
+void Branches::grow_kv(KvCache& c, uint32_t tokens, uint32_t valid, id blit) {
     const BranchDims& d = impl_->d;
     if (tokens <= c.cap) return;
     const size_t row = size_t(d.Hkv) * d.Dh * 2, bytes = size_t(tokens) * row, keep = size_t(std::min(valid, c.cap)) * row;
     auto grow = [&](id old) {
         id nb = impl_->buffer(bytes, true);
-        std::memcpy([(id<MTLBuffer>)nb contents], [(id<MTLBuffer>)old contents], keep);
-        std::memset(static_cast<uint8_t*>([(id<MTLBuffer>)nb contents]) + keep, 0, bytes - keep);
+        if (keep > 0)
+            [(id<MTLBlitCommandEncoder>)blit copyFromBuffer:(id<MTLBuffer>)old sourceOffset:0 toBuffer:(id<MTLBuffer>)nb
+                                          destinationOffset:0 size:keep];
         return nb;
     };
     c.k = grow(c.k);
     c.v = grow(c.v);
-    if (impl_->has_qsa) impl_->qsa.grow(c.idx, tokens, valid);
+    if (impl_->has_qsa) impl_->qsa.grow(c.idx, tokens, valid, blit);
     c.cap = tokens;
 }
 
@@ -997,14 +998,20 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     if (dumping) dump_files(tokens, M);
 }
 
-// Grows every KV cache (and its indexer state) to hold `tokens` tokens, doubling the capacity, up to the context limit.
-// Runs between command buffers.
+// Grows every KV cache (and its indexer state) to hold `tokens` tokens plus a quarter more (at least 4096), up to the
+// context limit; the kept rows are copied on the GPU. Runs between command buffers. forward() asks for the whole call
+// up front, so a fresh prompt allocates once and copies nothing, and decode grows rarely.
 void Qwen4Model::Impl::ensure_capacity(uint32_t tokens) {
     if (kv.empty() || tokens <= kv.front().cap) return;
-    uint32_t cap = kv.front().cap;
-    while (cap < tokens) cap = std::max(cap * 2u, 4096u);
-    cap = std::min<uint32_t>(std::max(cap, tokens), static_cast<uint32_t>(ctx_limit));
-    for (q4m::KvCache& c : kv) br.grow_kv(c, cap, static_cast<uint32_t>(pos));
+    const uint64_t want = (uint64_t(tokens) + std::max<uint64_t>(4096u, tokens / 4u) + 4095u) & ~uint64_t(4095u);
+    const uint32_t cap = static_cast<uint32_t>(std::min<uint64_t>(want, static_cast<uint64_t>(ctx_limit)));
+    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    for (q4m::KvCache& c : kv) br.grow_kv(c, cap, static_cast<uint32_t>(pos), blit);
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    MetalContext::check_command_buffer(cb, "qwen4 KV cache growth");
     info.kv_cache_bytes = kv.size() * q4m::Branches::kv_bytes(bd, cap) + gdn_state_bytes;
 }
 
@@ -1090,6 +1097,7 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
     int chunk = static_cast<int>(I.dims.max_rows);
     if (const char* c = std::getenv("MOMETAL_QWEN4_CHUNK"); c != nullptr && std::atoi(c) > 0) chunk = std::min(chunk, std::atoi(c));
     double gpu_ms = 0.0;
+    I.ensure_capacity(static_cast<uint32_t>(I.pos + n_tokens));
     for (int done = 0; done < n_tokens;) {
         const int M = std::min(n_tokens - done, chunk);
         I.ensure_capacity(static_cast<uint32_t>(I.pos + M));

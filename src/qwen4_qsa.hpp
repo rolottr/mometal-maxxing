@@ -54,10 +54,10 @@ public:
     void init(id<MTLDevice> dev, const QsaDims& d);
     const QsaDims& dims() const;
 
-    // State for a context of `tokens` tokens; grow() reallocates for more tokens and keeps the block keys of the first
-    // `valid_tokens` tokens and the ring. Shared storage; the GPU must not be using the old buffers.
+    // State for a context of `tokens` tokens; grow() reallocates for more tokens and records into `blit` (an
+    // MTLBlitCommandEncoder) the copy of the block keys of the first `valid_tokens` tokens; the ring stays.
     QsaState new_state(uint32_t tokens);
-    void grow(QsaState& s, uint32_t tokens, uint32_t valid_tokens);
+    void grow(QsaState& s, uint32_t tokens, uint32_t valid_tokens, id blit);
     static size_t state_bytes(const QsaDims& d, uint32_t tokens);
 
     // Whether the M tokens at pos..pos+M-1 need the selection: the last one has more than topk complete blocks.
@@ -71,8 +71,8 @@ public:
     void encode_prep(id<MTLComputeCommandEncoder> enc, const QsaWeights& w, const QsaState& s, uint32_t M, uint32_t pos,
                      bool with_q);
     // Scores and top-k blocks of every row (needs encode_prep with with_q before it, then a barrier). Ends with the last
-    // top-k dispatch; puts barriers between its own dispatches.
-    void encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uint32_t M, uint32_t pos);
+    // top-k dispatch; puts barriers between its own dispatches. steps (timing): 1 scores only, 2 top-k only, 3 both.
+    void encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uint32_t M, uint32_t pos, int steps = 3);
     // Attention of each row over its selection (needs encode_select, then a barrier): q and gate float32 [M, Hq, Dh]
     // (the attention's Q prep), K and V the flat half caches [token, Hkv, Dh]. splits == 1: gated half output into
     // out [M, Hq Dh]; else split partials into out [M, Hq, splits, Dh] and part_lse for attn_combine.

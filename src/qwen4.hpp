@@ -85,10 +85,11 @@ public:
     const BranchDims& dims() const;
 
     // Shared-storage state buffers, zeroed. new_kv_cache holds `tokens` tokens (0: kv_capacity); grow_kv reallocates for
-    // `tokens` and keeps the first `valid` tokens (CPU copy; the GPU must not be using the buffers).
+    // `tokens` and records into `blit` (an MTLBlitCommandEncoder) the copy of the first `valid` tokens. The new rows are not
+    // cleared: nothing reads a KV row or block key before it is written.
     GdnState new_gdn_state();
     KvCache new_kv_cache(uint32_t tokens = 0);
-    void grow_kv(KvCache& c, uint32_t tokens, uint32_t valid);
+    void grow_kv(KvCache& c, uint32_t tokens, uint32_t valid, id blit);
     static size_t kv_bytes(const BranchDims& d, uint32_t tokens);
     static void zero(const GdnState& s);   // CPU memset; the GPU must not be using the buffers
     Qsa& qsa();
@@ -125,7 +126,8 @@ public:
     // Loads config.json and the weights of model_dir (skipping the vision tower, embed_tokens, which is read on the CPU,
     // and the n-gram tables, which the PLE part opens), and compiles the kernels. The context is at most max_seq_len
     // tokens (<= 0: kDefaultMaxContext), and at most max_position_embeddings. The KV caches start at 4096 tokens and
-    // double as the context grows: about 20 KB per token for the KV and 1.3 KB per token for the indexer block keys.
+    // grow with the context (each forward call reserves its tokens plus a quarter, at least 4096): about 20 KB per token
+    // for the KV and 1.3 KB per token for the indexer block keys (5.6 GB at 262144 tokens).
     static constexpr int kDefaultMaxContext = 262144;
     Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = kDefaultMaxContext);
     ~Qwen4Model() override;

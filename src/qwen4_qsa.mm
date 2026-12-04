@@ -98,10 +98,10 @@ struct Qsa::Impl {
     id<MTLBuffer> proj = nil, q = nil, sel = nil, cnt = nil, scores = nil;
     uint32_t sel_stride = 0;
 
-    id<MTLBuffer> buffer(size_t bytes) {
+    id<MTLBuffer> buffer(size_t bytes, bool zero = true) {
         id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
         if (b == nil) throw std::runtime_error("qwen4 QSA: buffer allocation of " + std::to_string(bytes) + " bytes failed");
-        std::memset([b contents], 0, [b length]);
+        if (zero) std::memset([b contents], 0, [b length]);
         return b;
     }
     QsaParams params(uint32_t M, uint32_t pos) const {
@@ -173,13 +173,14 @@ QsaState Qsa::new_state(uint32_t tokens) {
     return s;
 }
 
-void Qsa::grow(QsaState& s, uint32_t tokens, uint32_t valid_tokens) {
+void Qsa::grow(QsaState& s, uint32_t tokens, uint32_t valid_tokens, id blit) {
     Impl& I = *impl_;
     const uint32_t blocks = tokens / I.d.compress + 64u;
     if (blocks <= s.blocks) return;
-    id<MTLBuffer> nb = I.buffer(size_t(blocks) * I.d.ID * 4u);
+    id<MTLBuffer> nb = I.buffer(size_t(blocks) * I.d.ID * 4u, false);
     const size_t keep = std::min<size_t>(valid_tokens / I.d.compress, s.blocks) * I.d.ID * 4u;
-    std::memcpy([nb contents], [(id<MTLBuffer>)s.bkeys contents], keep);
+    if (keep > 0)
+        [(id<MTLBlitCommandEncoder>)blit copyFromBuffer:(id<MTLBuffer>)s.bkeys sourceOffset:0 toBuffer:nb destinationOffset:0 size:keep];
     s.bkeys = nb;
     s.blocks = blocks;
 }
@@ -205,7 +206,7 @@ void Qsa::encode_prep(id<MTLComputeCommandEncoder> enc, const QsaWeights& w, con
     [enc dispatchThreadgroups:MTLSizeMake(I.d.IH + 1u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
-void Qsa::encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uint32_t M, uint32_t pos) {
+void Qsa::encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uint32_t M, uint32_t pos, int steps) {
     Impl& I = *impl_;
     const uint32_t nb = (pos + M) / I.d.compress;          // complete blocks of the last row
     const uint32_t stride = (nb + 31u) & ~31u;
@@ -222,16 +223,20 @@ void Qsa::encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uin
         p.n_blocks = nb;
         p.stride = stride;
         if (row0 > 0) barrier(enc);
-        [enc setComputePipelineState:(small ? I.score2 : I.score8)];
-        bind_buffers(enc, {I.q, s.bkeys, I.scores});
-        [enc setBytes:&p length:sizeof(p) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(ceil_div((pos + row0 + mp) / I.d.compress, 32u), ceil_div(mp, TQ), 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        barrier(enc);
-        [enc setComputePipelineState:I.topk];
-        bind_buffers(enc, {I.scores, I.sel, I.cnt});
-        [enc setBytes:&p length:sizeof(p) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(mp, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        if (steps & 1) {
+            [enc setComputePipelineState:(small ? I.score2 : I.score8)];
+            bind_buffers(enc, {I.q, s.bkeys, I.scores});
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div((pos + row0 + mp) / I.d.compress, 32u), ceil_div(mp, TQ), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        if (steps == 3) barrier(enc);
+        if (steps & 2) {
+            [enc setComputePipelineState:I.topk];
+            bind_buffers(enc, {I.scores, I.sel, I.cnt});
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(mp, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        }
     }
 }
 
