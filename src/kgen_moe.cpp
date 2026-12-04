@@ -10,6 +10,8 @@ using namespace kgen::util;
 namespace {
 
 const char* ld16(bool a16) { return a16 ? "moe_ld16a" : "moe_ld16u"; }
+// The prefill GEMMs read unaligned weight words as two aligned 16-byte loads and a byte shift (moe_ld16s).
+const char* ld16p(bool a16) { return a16 ? "moe_ld16a" : "moe_ld16s"; }
 const char* al(bool a16) { return a16 ? "_a16" : "_u"; }
 
 // q * scale + bias for the 32 4-bit values of one uint4, as half, in K order, into 8 threadgroup half4. One half fma per
@@ -518,7 +520,7 @@ $
         const uint r = rb * 8u + fm;
         if (rb < nrb && r < cnt) {
 )K",
-           U, U, ld16(a16), store("0"), ld16(a16), U, bload, U, U, store("b2"), U);
+           U, U, ld16p(a16), store("0"), ld16p(a16), U, bload, U, U, store("b2"), U);
     if (gu) {
         o += F(R"K(            device half* yr = MID + (ulong)(p0 + r) * N;
             $
@@ -535,6 +537,201 @@ $
             $
             for (uint j = 0u; j < 4u; ++j)
                 *(device float2*)(yr + n0 + sg * 32u + 8u * j + fn) = float2(acc[rb][j].thread_elements()[0], acc[rb][j].thread_elements()[1]);
+)K",
+               U);
+    }
+    o += "        }\n    }\n}";
+    return o;
+}
+
+// Work items of up to MOE_BM64 rows: the dense tiled GEMM's layout (a 64 x 64 tile, four simdgroups of 32 x 32, one
+// barrier per double-buffered 32-wide K step) with the A rows gathered through the sorted slot list. Each thread loads
+// row tid / 2 of the A and B tiles, 16 K values of each step. gate/up: 32 gate columns and the 32 matching up columns
+// per threadgroup (each simdgroup 16 + 16), SwiGLU in registers; down: 64 columns. A simdgroup multiplies only the
+// 8-row blocks that hold rows of the item.
+std::string tiled64(const std::string& name, const MoeShape& s, bool gu, bool a16) {
+    const uint32_t KD = gu ? s.D : s.I, N = gu ? s.I : s.D, TN = gu ? 32u : 64u;
+    check(MOE_BM64 == 64 && KD % 64 == 0 && N % TN == 0, gu ? "moe gate/up 64: D % 64 == 0, I % 32 == 0" : "moe down 64: I % 64 == 0, D % 64 == 0");
+    std::string o;
+    if (gu) {
+        o = F(R"K(kernel void $(const device uchar* WG [[buffer(0)]], const device uchar* SG [[buffer(1)]], const device uchar* BG [[buffer(2)]],
+    const device uchar* WU [[buffer(3)]], const device uchar* SU [[buffer(4)]], const device uchar* BU [[buffer(5)]],
+    const device uchar* WSG [[buffer(6)]], const device uchar* SSG [[buffer(7)]], const device uchar* BSG [[buffer(8)]],
+    const device uchar* WSU [[buffer(9)]], const device uchar* SSU [[buffer(10)]], const device uchar* BSU [[buffer(11)]],
+    const device half* X [[buffer(12)]], const device uint* SORTED [[buffer(13)]], const device uint4* ITEMS [[buffer(14)]],
+    const device uint* NIT [[buffer(15)]], device half* MID [[buffer(16)]], constant MoeRt& rt [[buffer(17)]],
+)K",
+              name);
+    } else {
+        o = F(R"K(kernel void $(const device uchar* WD [[buffer(0)]], const device uchar* SD [[buffer(1)]], const device uchar* BD [[buffer(2)]],
+    const device uchar* WSD [[buffer(3)]], const device uchar* SSD [[buffer(4)]], const device uchar* BSD [[buffer(5)]],
+    const device half* MID [[buffer(6)]], const device uint* SORTED [[buffer(7)]], const device uint4* ITEMS [[buffer(8)]],
+    const device uint* NIT [[buffer(9)]], device float* SO [[buffer(10)]], constant MoeRt& rt [[buffer(11)]],
+)K",
+              name);
+    }
+    o += F(R"K(    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint KD = $u, N = $u, E = $u, BK = 32u, KW = KD / 8u, G = KD / 64u;$
+    constexpr ulong EW = (ulong)N * KW * 4u, ES = (ulong)N * G * 2u;
+    if (tgid.y >= NIT[0]) return;
+    const uint4 item = ITEMS[tgid.y];
+    const uint e = item.x, p0 = item.y, cnt = item.z;
+    const bool sh = e >= E;
+)K",
+           KD, N, s.E, gu ? F(" constexpr uint KT = $u;", s.K) : std::string());
+    if (gu) {
+        o += expert_ptrs("G", "G", "e", "sh") + expert_ptrs("U", "U", "e", "sh");
+        o += R"K(    const uint lr = tid >> 1, lc = (tid & 1u) * 16u;
+    const bool is_u = lr >= 32u;
+    const device uchar* W_ = is_u ? W_U : W_G;
+    const device uchar* S_ = is_u ? S_U : S_G;
+    const device uchar* B_ = is_u ? B_U : B_G;
+    const ulong wrow = tgid.x * 32u + (lr & 31u);
+    const bool aok = lr < cnt;
+    const uint S = rt.M * KT;
+    uint arow = 0u;
+    if (aok) { const uint sl = SORTED[p0 + lr]; arow = (sl < S) ? sl / KT : sl - S; }
+    const device half* ap = X + (ulong)arow * KD + lc;
+    const uint sg_m = (sg >> 1) * 32u, sg_n = (sg & 1u) * 16u;
+)K";
+    } else {
+        o += expert_ptrs("D", "D", "e", "sh");
+        o += R"K(    const uint lr = tid >> 1, lc = (tid & 1u) * 16u;
+    const device uchar* W_ = W_D;
+    const device uchar* S_ = S_D;
+    const device uchar* B_ = B_D;
+    const ulong wrow = tgid.x * 64u + lr;
+    const bool aok = lr < cnt;
+    const device half* ap = MID + (ulong)(aok ? p0 + lr : p0) * KD + lc;
+    const uint sg_m = (sg >> 1) * 32u, sg_n = (sg & 1u) * 32u;
+)K";
+    }
+    // B fragment j of a simdgroup: gate/up rows sg_n, sg_n + 8 (gate) and 32 + sg_n, 40 + sg_n (up); down sg_n + 8 j.
+    const std::string brow = gu ? "sg_n + (j & 1u) * 8u + (j >> 1) * 32u" : "sg_n + 8u * j";
+    auto store = [&](const char* b) {
+        return F(R"K(        {
+            const half2 sc2 = half2(half(sc)), bi2 = half2(half(bi));
+            threadgroup half4* d = (threadgroup half4*)(&sB[$][lr][lc]);
+            $
+            for (uint w = 0u; w < 2u; ++w) {
+                const uint u = wq[w];
+                const half2 h0 = fma(as_type<half2>(( u        & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc2, bi2);
+                const half2 h1 = fma(as_type<half2>(((u >> 4)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc2, bi2);
+                const half2 h2 = fma(as_type<half2>(((u >> 8)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc2, bi2);
+                const half2 h3 = fma(as_type<half2>(((u >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc2, bi2);
+                d[2u * w]      = half4(h0.x, h1.x, h2.x, h3.x);
+                d[2u * w + 1u] = half4(h0.y, h1.y, h2.y, h3.y);
+            }
+            threadgroup uint4* a4 = (threadgroup uint4*)(&sA[$][lr][lc]);
+            a4[0] = xa0;
+            a4[1] = xa1;
+        })K",
+                 b, U, b);
+    };
+    auto compute = [&](const char* b) {
+        return F(R"K(        if (nrb == 4u) {   // the fragments of the next 8-wide K step load while this one multiplies
+            simdgroup_half8x8 a[4], bm[4];
+            $
+            for (uint j = 0u; j < 4u; ++j) simdgroup_load(bm[j], &sB[$][$][0], BK, ulong2(0, 0), true);
+            $
+            for (uint i = 0u; i < 4u; ++i) simdgroup_load(a[i], &sA[$][sg_m + 8u * i][0], BK);
+            $
+            for (uint kk = 0u; kk < BK; kk += 8u) {
+                simdgroup_half8x8 an[4], bn[4];
+                if (kk + 8u < BK) {
+                    $
+                    for (uint j = 0u; j < 4u; ++j) simdgroup_load(bn[j], &sB[$][$][kk + 8u], BK, ulong2(0, 0), true);
+                    $
+                    for (uint i = 0u; i < 4u; ++i) simdgroup_load(an[i], &sA[$][sg_m + 8u * i][kk + 8u], BK);
+                }
+                $
+                for (uint i = 0u; i < 4u; ++i) {
+                    $
+                    for (uint j = 0u; j < 4u; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+                }
+                if (kk + 8u < BK) {
+                    $
+                    for (uint i = 0u; i < 4u; ++i) { a[i] = an[i]; bm[i] = bn[i]; }
+                }
+            }
+        } else if (nrb != 0u) {
+            $
+            for (uint kk = 0u; kk < BK; kk += 8u) {
+                simdgroup_half8x8 bm[4];
+                $
+                for (uint j = 0u; j < 4u; ++j) simdgroup_load(bm[j], &sB[$][$][kk], BK, ulong2(0, 0), true);
+                $
+                for (uint i = 0u; i < 4u; ++i) {
+                    if (i < nrb) {
+                        simdgroup_half8x8 a;
+                        simdgroup_load(a, &sA[$][sg_m + 8u * i][kk], BK);
+                        $
+                        for (uint j = 0u; j < 4u; ++j) simdgroup_multiply_accumulate(acc[i][j], a, bm[j], acc[i][j]);
+                    }
+                }
+            }
+        })K",
+                 U, b, brow, U, b, U, U, b, brow, U, b, U, U, U, U, U, b, brow, U, b, U);
+    };
+    const char* ld8 = a16 ? "moe_ld8a" : "moe_ld8s";
+    o += F(R"K(    const device uchar* wp = W_ + wrow * (KW * 4u) + lc / 2u;
+    const device uchar* sp = S_ + wrow * (G * 2u);
+    const device uchar* bp = B_ + wrow * (G * 2u);
+    const uint nrb = (cnt > sg_m) ? min(4u, (cnt - sg_m + 7u) / 8u) : 0u;   // 8-row blocks of this simdgroup that hold rows
+    threadgroup half sA[2][64][BK];
+    threadgroup half sB[2][64][BK];
+    simdgroup_float8x8 acc[4][4];
+    $
+    for (uint i = 0u; i < 4u; ++i) {
+        $
+        for (uint j = 0u; j < 4u; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    uint2 wq = $(wp);
+    float sc = moe_bf(sp), bi = moe_bf(bp);
+    uint4 xa0 = uint4(0u), xa1 = uint4(0u);
+    if (aok) { const device uint4* xp = (const device uint4*)ap; xa0 = xp[0]; xa1 = xp[1]; }
+$
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint ks = 0u; ks < KD / BK; ++ks) {
+        const uint b = ks & 1u;
+        const bool nxt = (ks + 1u) < KD / BK;
+        if (nxt) {
+            const uint k1 = (ks + 1u) * BK;
+            wq = $(wp + k1 / 2u);
+            if ((k1 & 63u) == 0u) { sc = moe_bf(sp + (k1 / 64u) * 2u); bi = moe_bf(bp + (k1 / 64u) * 2u); }
+            if (aok) { const device uint4* xp = (const device uint4*)(ap + k1); xa0 = xp[0]; xa1 = xp[1]; }
+        }
+$
+        if (nxt) {
+            const uint b2 = b ^ 1u;
+$
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    $
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint r = sg_m + 8u * i + fm;
+        if (i < nrb && r < cnt) {
+)K",
+           U, U, ld8, store("0"), ld8, compute("b"), store("b2"), U);
+    if (gu) {
+        o += F(R"K(            device half* yr = MID + (ulong)(p0 + r) * N;
+            $
+            for (uint c = 0u; c < 2u; ++c) {
+                const uint col = tgid.x * 32u + sg_n + 8u * c + fn;
+                const float g0 = acc[i][c].thread_elements()[0], g1 = acc[i][c].thread_elements()[1];
+                const float u0 = acc[i][2u + c].thread_elements()[0], u1 = acc[i][2u + c].thread_elements()[1];
+                *(device half2*)(yr + col) = half2(clamp_h(silu(g0) * u0), clamp_h(silu(g1) * u1));
+            }
+)K",
+               U);
+    } else {
+        o += F(R"K(            device float* yr = SO + (ulong)SORTED[p0 + r] * N + tgid.x * 64u + sg_n;
+            $
+            for (uint j = 0u; j < 4u; ++j)
+                *(device float2*)(yr + 8u * j + fn) = float2(acc[i][j].thread_elements()[0], acc[i][j].thread_elements()[1]);
 )K",
                U);
     }
@@ -715,6 +912,39 @@ inline uint4 moe_ld16u(const device uchar* p) {
     return uint4(as_type<uint>(uchar4(*(const device packed_uchar4*)p)), as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 4))),
                  as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 8))), as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 12))));
 }
+// 16 bytes at any address: the two aligned 16-byte blocks that hold them, shifted by the address's offset in the first.
+inline uint4 moe_ld16s(const device uchar* p) {
+    const ulong a = reinterpret_cast<ulong>(p);
+    const device uint4* q = reinterpret_cast<const device uint4*>(a & ~15ul);
+    const uint o = uint(a) & 15u;
+    const uint4 l0 = q[0];
+    if (o == 0u) return l0;
+    const uint4 l1 = q[1];
+    const bool w2 = (o & 8u) != 0u, w1 = (o & 4u) != 0u;
+    const uint t0 = w2 ? l0.z : l0.x, t1 = w2 ? l0.w : l0.y, t2 = w2 ? l1.x : l0.z, t3 = w2 ? l1.y : l0.w, t4 = w2 ? l1.z : l1.x,
+               t5 = w2 ? l1.w : l1.y;
+    const uint s0 = w1 ? t1 : t0, s1 = w1 ? t2 : t1, s2 = w1 ? t3 : t2, s3 = w1 ? t4 : t3, s4 = w1 ? t5 : t4;
+    const uint bs = (o & 3u) * 8u;
+    if (bs == 0u) return uint4(s0, s1, s2, s3);
+    const uint cs = 32u - bs;
+    return uint4((s0 >> bs) | (s1 << cs), (s1 >> bs) | (s2 << cs), (s2 >> bs) | (s3 << cs), (s3 >> bs) | (s4 << cs));
+}
+inline uint2 moe_ld8a(const device uchar* p) { return *(const device uint2*)p; }
+// 8 bytes at any address: the two aligned 8-byte blocks that hold them, shifted by the address's offset in the first.
+inline uint2 moe_ld8s(const device uchar* p) {
+    const ulong a = reinterpret_cast<ulong>(p);
+    const device uint2* q = reinterpret_cast<const device uint2*>(a & ~7ul);
+    const uint o = uint(a) & 7u;
+    const uint2 l0 = q[0];
+    if (o == 0u) return l0;
+    const uint2 l1 = q[1];
+    const bool w1 = (o & 4u) != 0u;
+    const uint s0 = w1 ? l0.y : l0.x, s1 = w1 ? l1.x : l0.y, s2 = w1 ? l1.y : l1.x;
+    const uint bs = (o & 3u) * 8u;
+    if (bs == 0u) return uint2(s0, s1);
+    const uint cs = 32u - bs;
+    return uint2((s0 >> bs) | (s1 << cs), (s1 >> bs) | (s2 << cs));
+}
 inline float moe_bf(const device uchar* p) { return bf16f(as_type<ushort>(uchar2(*(const device packed_uchar2*)p))); }
 inline float4 moe_bf4(uint2 w) {
     return float4(as_type<float>(w.x << 16), as_type<float>(w.x & 0xFFFF0000u), as_type<float>(w.y << 16), as_type<float>(w.y & 0xFFFF0000u));
@@ -729,8 +959,10 @@ inline float moe_dot8bf(uint4 w, uint4 xu) {
 
 std::string moe_name(int role, const MoeShape& s) {
     static const char* tag[MOE_COUNT] = {"r1", "r1", "rt", "rt", "topk", "topk", "sort", "gu1", "gu1", "dn1", "dn1",
-                                         "gut", "gut", "dnt", "dnt", "red", "sort8", "guv", "guv", "dnv", "dnv"};
-    static const int layout[MOE_COUNT] = {1, 0, 1, 0, 1, 0, -1, 1, 0, 1, 0, 1, 0, 1, 0, -1, -1, 1, 0, 1, 0};   // 1 A16, 0 U, -1 none
+                                         "gut", "gut", "dnt", "dnt", "red", "sort8", "guv", "guv", "dnv", "dnv",
+                                         "sort64", "gut64", "gut64", "dnt64", "dnt64"};
+    static const int layout[MOE_COUNT] = {1, 0, 1, 0, 1, 0, -1, 1, 0, 1, 0, 1, 0, 1, 0, -1, -1, 1, 0, 1, 0,
+                                          -1, 1, 0, 1, 0};   // 1 A16, 0 U, -1 none
     return F("moe_$_d$_e$_k$_i$$", tag[role], s.D, s.E, s.K, s.I, layout[role] < 0 ? "" : al(layout[role] == 1));
 }
 
@@ -766,6 +998,9 @@ Library moe_library(const MoeShape& s) {
     add(MOE_SORT8, sort(moe_name(MOE_SORT8, s), s, MOE_BMV));
     for (bool a : {true, false}) add(a ? MOE_GUV_A16 : MOE_GUV_U, guv(moe_name(a ? MOE_GUV_A16 : MOE_GUV_U, s), s, a));
     for (bool a : {true, false}) add(a ? MOE_DNV_A16 : MOE_DNV_U, dnv(moe_name(a ? MOE_DNV_A16 : MOE_DNV_U, s), s, a));
+    add(MOE_SORT64, sort(moe_name(MOE_SORT64, s), s, MOE_BM64));
+    for (bool a : {true, false}) add(a ? MOE_GUT64_A16 : MOE_GUT64_U, tiled64(moe_name(a ? MOE_GUT64_A16 : MOE_GUT64_U, s), s, true, a));
+    for (bool a : {true, false}) add(a ? MOE_DNT64_A16 : MOE_DNT64_U, tiled64(moe_name(a ? MOE_DNT64_A16 : MOE_DNT64_U, s), s, false, a));
     out.source = join(parts, "\n\n") + "\n";
     return out;
 }

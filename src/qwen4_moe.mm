@@ -6,7 +6,8 @@
 //                         slot order (4 dispatches)
 //   8 < M <= 96 (GEMV):   router GEMM -> top-k -> bucket sort by expert (items of <= 8 rows) -> gate/up GEMV per item
 //                         -> down GEMV per item -> reduce of each token's K + 1 slot outputs in slot order (6 dispatches)
-//   M > 96 (tiled):       as above with items of <= 32 rows and simdgroup-matrix GEMMs for gate/up and down
+//   M > 96 (tiled):       as above with items of <= 32 rows and simdgroup-matrix GEMMs for gate/up and down; from
+//                         kTiled64MinRows rows, items of <= 64 rows and 64-row tiles
 // The shared expert is slot K of each token (expert index E in the kernels). Scratch buffers are owned by the Moe and
 // sized for Dims::max_rows (about 43 MB at 512 rows); one Moe serves every layer as long as its encodes are ordered.
 #import <Foundation/Foundation.h>
@@ -66,6 +67,8 @@ MoeWeights load_moe(const mi::SafetensorsStore& st, const std::string& prefix) {
 
 namespace moe_detail {
 
+constexpr uint32_t kTiled64MinRows = 1024;   // M at or above this: the tiled path on 64-row work items
+
 // The whole block; Moe::Impl holds one. Public so tests can read the intermediate buffers.
 struct Core {
     id<MTLDevice> dev = nil;
@@ -84,7 +87,8 @@ struct Core {
     id<MTLBuffer> mid = nil;      // half [M * (K + 1), I] SwiGLU outputs (decode: slot order; prefill: sorted order)
     id<MTLBuffer> slots = nil;    // float [M * (K + 1), D] raw expert outputs per slot (prefill)
     uint32_t max_items = 0;
-    int force_path = 0;           // 0: by M; 1: decode path (M <= 8); 2: tiled prefill path; 3: grouped GEMV path
+    int force_path = 0;           // 0: by M; 1: decode path (M <= 8); 2: tiled prefill path; 3: grouped GEMV path;
+                                  // 4: tiled prefill path on 64-row work items
     int stop_after = 0;           // > 0: record only the first stop_after dispatches (stage timing in tests)
 
     void init(id<MTLDevice> device, const Dims& dims) {
@@ -108,7 +112,8 @@ struct Core {
             expect(fn != nil, "no kernel " + lib.kernels[r]);
             pso[r] = [dev newComputePipelineStateWithFunction:fn error:&err];
             expect(pso[r] != nil, "pipeline " + lib.kernels[r]);
-            const NSUInteger need = (r == kgen::MOE_SORT || r == kgen::MOE_SORT8) ? kgen::MOE_SORT_TG : (r == kgen::MOE_REDUCE ? kgen::MOE_RED_TG : 128);
+            const NSUInteger need = (r == kgen::MOE_SORT || r == kgen::MOE_SORT8 || r == kgen::MOE_SORT64) ? kgen::MOE_SORT_TG
+                                                                                                           : (r == kgen::MOE_REDUCE ? kgen::MOE_RED_TG : 128);
             expect(pso[r].maxTotalThreadsPerThreadgroup >= need, "pipeline " + lib.kernels[r] + " allows fewer than " + std::to_string(need) + " threads");
         }
         const size_t R = d.max_rows, K = d.K, slots_n = R * (K + 1);
@@ -153,7 +158,8 @@ struct Core {
         expect(M <= d.max_rows, "M = " + std::to_string(M) + " exceeds max_rows = " + std::to_string(d.max_rows));
         check_weights(w);
         const int path = force_path != 0 ? force_path
-                                         : (M <= kgen::MOE_DECODE_MAX_ROWS ? 1 : (M <= kgen::MOE_GEMV_MAX_ROWS ? 3 : 2));
+                                         : (M <= kgen::MOE_DECODE_MAX_ROWS ? 1
+                                                                          : (M <= kgen::MOE_GEMV_MAX_ROWS ? 3 : (M < kTiled64MinRows ? 2 : 4)));
         const bool decode = (path == 1);
         expect(!decode || M <= kgen::MOE_DECODE_MAX_ROWS, "decode path takes at most 8 rows");
         const uint32_t rt = M, K = d.K;
@@ -208,27 +214,29 @@ struct Core {
             return;
         }
         // Bucket the slots by expert (work items of up to 32 rows for the tiled path, 8 for the grouped GEMV path).
-        const bool gv = (path == 3);
-        [enc setComputePipelineState:pso[gv ? kgen::MOE_SORT8 : kgen::MOE_SORT]];
+        const bool gv = (path == 3), t64 = (path == 4);
+        [enc setComputePipelineState:pso[gv ? kgen::MOE_SORT8 : (t64 ? kgen::MOE_SORT64 : kgen::MOE_SORT)]];
         b(idx, 0); b(sorted, 1); b(items, 2); b(nitems, 3); b(counts, 4);
         [enc setBytes:&rt length:4 atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kgen::MOE_SORT_TG, 1, 1)];
         if (done()) return;
         barrier();
         // Grid bound on the work items; threadgroups past the sort's count return at once.
-        const uint32_t n_items = kgen::moe_max_items(shape, M, gv ? kgen::MOE_BMV : kgen::MOE_BM);
-        pick(gv ? kgen::MOE_GUV_A16 : kgen::MOE_GUT_A16, gu_al);
+        const uint32_t n_items = kgen::moe_max_items(shape, M, gv ? kgen::MOE_BMV : (t64 ? kgen::MOE_BM64 : kgen::MOE_BM));
+        pick(gv ? kgen::MOE_GUV_A16 : (t64 ? kgen::MOE_GUT64_A16 : kgen::MOE_GUT_A16), gu_al);
         q4(w.gate, 0); q4(w.up, 3); q4(w.sh_gate, 6); q4(w.sh_up, 9);
         [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:12]; b(sorted, 13); b(items, 14); b(nitems, 15); b(mid, 16);
         [enc setBytes:&rt length:4 atIndex:17];
-        [enc dispatchThreadgroups:MTLSizeMake(gv ? d.I / (4 * kgen::MOE_GUV_R) : d.I / kgen::MOE_GU_BN, n_items, 1) threadsPerThreadgroup:t128];
+        [enc dispatchThreadgroups:MTLSizeMake(gv ? d.I / (4 * kgen::MOE_GUV_R) : (t64 ? d.I / 32 : d.I / kgen::MOE_GU_BN), n_items, 1)
+            threadsPerThreadgroup:t128];
         if (done()) return;
         barrier();
-        pick(gv ? kgen::MOE_DNV_A16 : kgen::MOE_DNT_A16, dn_al);
+        pick(gv ? kgen::MOE_DNV_A16 : (t64 ? kgen::MOE_DNT64_A16 : kgen::MOE_DNT_A16), dn_al);
         q4(w.down, 0); q4(w.sh_down, 3);
         b(mid, 6); b(sorted, 7); b(items, 8); b(nitems, 9); b(slots, 10);
         [enc setBytes:&rt length:4 atIndex:11];
-        [enc dispatchThreadgroups:MTLSizeMake(gv ? d.D / (4 * kgen::MOE_DNV_R) : d.D / kgen::MOE_DN_BN, n_items, 1) threadsPerThreadgroup:t128];
+        [enc dispatchThreadgroups:MTLSizeMake(gv ? d.D / (4 * kgen::MOE_DNV_R) : (t64 ? d.D / 64 : d.D / kgen::MOE_DN_BN), n_items, 1)
+            threadsPerThreadgroup:t128];
         if (done()) return;
         barrier();
         [enc setComputePipelineState:pso[kgen::MOE_REDUCE]];
