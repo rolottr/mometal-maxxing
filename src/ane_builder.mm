@@ -3161,13 +3161,20 @@ bool build_one_linear_pack(const ShardPool& pool, const std::unordered_map<std::
     return true;
 }
 
-bool linear_bundle_present(const std::string& dir, const AneLinearPack& p, const std::string& fmt) {
+// why (optional): what is wrong when it returns false.
+bool linear_bundle_present(const std::string& dir, const AneLinearPack& p, const std::string& fmt, std::string* why = nullptr) {
     const std::string mlc = dir + "/" + p.name + "_" + fmt + ".mlmodelc";
     std::error_code ec;
     const uint64_t min_w = uint64_t(p.out) * p.in * (fmt == "f16" ? 2u : 1u);
-    if (!fs::is_regular_file(mlc + "/model.mil", ec) || !fs::is_regular_file(mlc + "/coremldata.bin", ec)) return false;
+    auto no = [&](const std::string& r) {
+        if (why) *why = r;
+        return false;
+    };
+    if (!fs::is_regular_file(mlc + "/model.mil", ec) || !fs::is_regular_file(mlc + "/coremldata.bin", ec))
+        return no("missing bundle files in " + mlc);
     const auto sz = fs::file_size(mlc + "/weights/weight.bin", ec);
-    return !ec && sz >= min_w && ane_linear_bundle_check(mlc);
+    if (ec || sz < min_w) return no("missing or truncated " + mlc + "/weights/weight.bin");
+    return ane_linear_bundle_check(mlc, why);
 }
 
 // Fills in each pack's `out` from the weight shapes and checks that its tensors share `in`.
@@ -3264,7 +3271,7 @@ bool verify_ane_linear_packs(const AneLinearBuildOptions& opts, const std::strin
                                                     opts.format, opts.rows, packs);
         if (ss.str() != want) return fail("build metadata does not match the model, format or rows");
         for (const auto& p : packs)
-            if (!linear_bundle_present(dir, p, opts.format)) return fail("missing or truncated bundle " + p.name);
+            if (std::string why; !linear_bundle_present(dir, p, opts.format, &why)) return fail(why);
         return true;
     } catch (const std::exception& e) {
         return fail(e.what());
