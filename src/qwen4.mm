@@ -2505,7 +2505,6 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
     };
     if (anchor_token < 0 || anchor_token >= V)
         throw std::invalid_argument("qwen4: token id " + std::to_string(anchor_token) + " outside the vocabulary");
-    OnUnwind on_fail([&]() { I.fail_reset(); });
     int k = T.on ? T.depth : 0;
     if (T.max_spec > 0) k = std::min(k, T.max_spec - 1);
     k = std::min<int>(k, static_cast<int>(q4m::Branches::kVerifyRows) - 1);
@@ -2514,6 +2513,7 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
         one_step(stats);
         return;
     }
+    OnUnwind on_fail([&]() { I.fail_reset(); });
     // The verify call's KV rows and the MTP rows of the draft steps (up to pos + k) exist before anything is recorded.
     I.ensure_capacity(static_cast<uint32_t>(I.pos + k + 1));
     double ms = 0.0;
@@ -2581,10 +2581,32 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
     int n = 0;
     uint32_t fix_rows = 0;   // sampled: MTP rows run again with their real next tokens (run_mtp_rows)
     if (sampler == nullptr) {
-        while (n < k && vt[static_cast<size_t>(n) + 1] == static_cast<int>(a[n])) ++n;
-        if (n_gpu != static_cast<uint32_t>(n)) throw std::logic_error("qwen4: the GPU and the CPU disagree on the accepted draft count");
-        for (int j = 0; j <= n; ++j) out_tokens.push_back(static_cast<int>(a[j]));
-        T.guess = static_cast<int>(a[n]);
+        const std::vector<int>& eos = I.info.eos_token_ids;
+        uint32_t n_raw = 0;
+        while (n_raw < static_cast<uint32_t>(k) && vt[n_raw + 1u] == static_cast<int>(a[n_raw])) ++n_raw;
+        if (n_gpu != n_raw) throw std::logic_error("qwen4: the GPU and the CPU disagree on the accepted draft count");
+        bool hit_eos = false;
+        for (uint32_t j = 0; j < n_raw; ++j) {
+            const int tok = static_cast<int>(a[j]);
+            out_tokens.push_back(tok);
+            if (std::find(eos.begin(), eos.end(), tok) != eos.end()) {   // accepted EOS ends the round uncommitted
+                hit_eos = true;
+                break;
+            }
+            ++n;
+        }
+        if (!hit_eos) {
+            out_tokens.push_back(static_cast<int>(a[n]));
+            T.guess = static_cast<int>(a[n]);
+        } else {
+            // An accepted EOS draft was not committed (n < n_gpu): restore MTP's pending row to row n.
+            ms += I.run_mtp_rows(static_cast<uint32_t>(n), 1u, &out_tokens.back());
+            fix_rows = 1u;
+            T.pend = 2;
+            T.guess = out_tokens.back();
+            T.d1 = draft();
+            T.c1 = I.draft_conf();
+        }
     } else {
         const float* lg = static_cast<const float*>([(id<MTLBuffer>)T.vlogits contents]);
         const std::vector<int>& eos = I.info.eos_token_ids;
