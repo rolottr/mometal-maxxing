@@ -51,6 +51,7 @@ enum HcRole : int {
     HC_UPV1, HC_UPV2, HC_UPV3, HC_UPV4,
     HC_NORM_C, HC_NORM_F, HC_DOWN_MM_S, HC_DOWN_MM_L, HC_REDUCE, HC_UP_MM_S, HC_UP_MM_L,
     HC_NORM_CI,   // NORM_C after h += inject * y (the previous branch's inject), h written back
+    HC_DOWN_T, HC_UP_T,   // DOWN_MM and UP_MM on 64 x 64 tiles (DOWN_T split-K: hc_split_k_t)
     HC_COUNT
 };
 
@@ -59,6 +60,7 @@ struct HcGrid { uint32_t x = 1, y = 1, z = 1, threads = 32; };
 HcGrid hc_grid(int role, const HcShape& s, const HcTune& t, uint32_t M);
 bool hc_mm_small(const HcTune& t, uint32_t M);                          // use the _S GEMM tiles
 uint32_t hc_split_k(const HcShape& s, const HcTune& t, uint32_t M);     // DOWN_MM splits (grid z); > 1 needs REDUCE
+uint32_t hc_split_k_t(const HcShape& s, uint32_t M);                    // DOWN_T splits (grid z); > 1 needs REDUCE
 
 std::string hc_name(int role, const HcShape& s, bool aligned);
 bool hc_supported(const HcShape& s, const HcTune& t, std::string* why_not = nullptr);
@@ -75,5 +77,6 @@ Library hc_library(const HcShape& s, bool aligned, const HcTune& t = {}, std::st
 //   DOWN_MM  W S B (0-2: down), N (3), A half [M, R] (4), M (5), P f32 [splits, M, R] (6)
 //   REDUCE   P (0), A half (1), (M, splits) (2: uint2)
 //   UP_MM    W S B (0-2: up), A half (3), H (4), norm w (5), RINV (6), X (7), M (8)
+//   DOWN_T, UP_T: as DOWN_MM, UP_MM
 
 }  // namespace kgen

@@ -128,8 +128,8 @@ struct HyperConn::Impl {
             }
             return;
         }
-        const bool small = kgen::hc_mm_small(tune, M);
-        const uint32_t sk = kgen::hc_split_k(shape, tune, M);
+        const bool small = kgen::hc_mm_small(tune, M);   // else the 64 x 64 tile kernels DOWN_T and UP_T
+        const uint32_t sk = small ? kgen::hc_split_k(shape, tune, M) : kgen::hc_split_k_t(shape, M);
         [enc setBuffer:h offset:0 atIndex:0];
         [enc setBuffer:w.norm.buffer offset:w.norm.offset atIndex:1];
         [enc setBuffer:w.down.w.buffer offset:w.down.w.offset atIndex:2];
@@ -149,7 +149,7 @@ struct HyperConn::Impl {
         [enc setBuffer:a offset:0 atIndex:4];
         [enc setBytes:&M length:sizeof(uint32_t) atIndex:5];
         [enc setBuffer:part offset:0 atIndex:6];
-        dispatch(enc, small ? kgen::HC_DOWN_MM_S : kgen::HC_DOWN_MM_L, al_d, M);
+        dispatch(enc, small ? kgen::HC_DOWN_MM_S : kgen::HC_DOWN_T, al_d, M);
         barrier(enc);
         if (sk > 1) {
             const uint32_t msk[2] = {M, sk};
@@ -168,7 +168,7 @@ struct HyperConn::Impl {
         [enc setBuffer:rinv offset:0 atIndex:6];
         [enc setBuffer:x offset:0 atIndex:7];
         [enc setBytes:&M length:sizeof(uint32_t) atIndex:8];
-        dispatch(enc, small ? kgen::HC_UP_MM_S : kgen::HC_UP_MM_L, al_u, M);
+        dispatch(enc, small ? kgen::HC_UP_MM_S : kgen::HC_UP_T, al_u, M);
     }
 };
 
@@ -203,7 +203,7 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
     I.n = [dev newBufferWithLength:rows * d.HC * d.D * 2u options:opt];
     size_t part_floats = 1;   // the largest split-K partial set over M = small_max + 1 .. max_rows
     for (uint32_t M = I.small_max + 1; M <= d.max_rows; ++M)
-        part_floats = std::max<size_t>(part_floats, size_t(kgen::hc_split_k(I.shape, I.tune, M)) * M * d.R);
+        part_floats = std::max<size_t>(part_floats, size_t(std::max(kgen::hc_split_k(I.shape, I.tune, M), kgen::hc_split_k_t(I.shape, M))) * M * d.R);
     I.part = [dev newBufferWithLength:part_floats * sizeof(float) options:opt];
     I.inj_dummy = [dev newBufferWithLength:16 options:opt];
     if (I.a == nil || I.rinv == nil || I.n == nil || I.part == nil || I.inj_dummy == nil) throw std::runtime_error("HyperConn::init: scratch allocation failed");
