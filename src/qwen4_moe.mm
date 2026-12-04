@@ -11,6 +11,8 @@
 //                         an item of the 32-row kernels
 // The shared expert is slot K of each token (expert index E in the kernels). Scratch buffers are owned by the Moe and
 // sized for Dims::max_rows (about 43 MB at 512 rows); one Moe serves every layer as long as its encodes are ordered.
+// encode() writes no buffer from the CPU: the 64-row path's shared-expert work items come from a table filled once in
+// init() for every row count, so encodes of different row counts can be recorded while earlier ones run on the GPU.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -22,6 +24,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace q4m {
 
@@ -89,12 +92,16 @@ struct Core {
     id<MTLBuffer> sg = nil;       // float [M], sigmoid(shared_expert_gate x)
     id<MTLBuffer> sorted = nil;   // uint [M * (K + 1)] slot ids bucketed by expert (prefill)
     id<MTLBuffer> items = nil;    // uint4 [max_items] (expert, first sorted position, rows, 0) (prefill)
-    id<MTLBuffer> nitems = nil;   // uint [1]
+    id<MTLBuffer> nitems = nil;   // uint [2] item counts of the sort's lists (prefill)
     id<MTLBuffer> counts = nil;   // uint [2 * (E + 1)] rows and first sorted position per expert, shared last (prefill)
     id<MTLBuffer> mid = nil;      // half [M * (K + 1), I] SwiGLU outputs (decode: slot order; prefill: sorted order)
     id<MTLBuffer> slots = nil;    // float [M * (K + 1), D] raw expert outputs per slot (prefill)
-    uint32_t max_items = 0, small_items = 0, shared_items = 0;
-    uint32_t shared_items_M = 0;   // row count the shared expert items in `items` were written for (0: none)
+    // The 64-row path's shared-expert work items for every row count M in 1..max_rows, written once in init() and only
+    // read after: sh_items uint4 at item sh_off[M] (ceil(M / 64) items: expert E, first slot M K + 64 j, rows), sh_nit
+    // uint [max_rows + 1] their count.
+    id<MTLBuffer> sh_items = nil, sh_nit = nil;
+    std::vector<uint32_t> sh_off;
+    uint32_t max_items = 0, small_items = 0;
     int force_path = 0;           // 0: by M; 1: decode path (M <= 8); 2: tiled prefill path; 3: grouped GEMV path;
                                   // 4: tiled prefill path on 64-row work items
     int stop_after = 0;           // > 0: record only the first stop_after dispatches (stage timing in tests)
@@ -144,9 +151,8 @@ struct Core {
         }
         const size_t R = d.max_rows, K = d.K, slots_n = R * (K + 1);
         max_items = std::max(kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BM), kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BMV));
-        small_items = kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BM64);   // the 64-row path's second list starts here,
-        shared_items = small_items + d.E + 1;                                     // then its shared expert items
-        max_items = std::max(max_items, shared_items + (d.max_rows + kgen::MOE_BM64 - 1) / kgen::MOE_BM64);
+        small_items = kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BM64);   // the 64-row path's second list starts here
+        max_items = std::max(max_items, small_items + d.E + 1);
         auto buf = [&](size_t bytes) {
             id<MTLBuffer> b = [dev newBufferWithLength:(bytes < 16 ? 16 : bytes) options:MTLResourceStorageModeShared];
             expect(b != nil, "buffer allocation (" + std::to_string(bytes) + " bytes)");
@@ -162,6 +168,22 @@ struct Core {
         counts = buf(2 * (d.E + 1) * 4);
         mid = buf(slots_n * d.I * 2);
         slots = buf(slots_n * d.D * 4);
+        sh_off.assign(size_t(d.max_rows) + 2u, 0u);
+        for (uint32_t m = 1; m <= d.max_rows; ++m) sh_off[m + 1] = sh_off[m] + (m + kgen::MOE_BM64 - 1) / kgen::MOE_BM64;
+        sh_items = buf(size_t(sh_off[d.max_rows + 1]) * 16);
+        sh_nit = buf((size_t(d.max_rows) + 1) * 4);
+        uint32_t* it = static_cast<uint32_t*>([sh_items contents]);
+        uint32_t* nit = static_cast<uint32_t*>([sh_nit contents]);
+        for (uint32_t m = 1; m <= d.max_rows; ++m) {
+            nit[m] = sh_off[m + 1] - sh_off[m];
+            for (uint32_t j = 0; j < nit[m]; ++j) {
+                uint32_t* e = it + size_t(sh_off[m] + j) * 4;
+                e[0] = d.E;
+                e[1] = m * d.K + j * kgen::MOE_BM64;
+                e[2] = std::min(kgen::MOE_BM64, m - j * kgen::MOE_BM64);
+                e[3] = 0;
+            }
+        }
     }
 
     // Byte offsets of the weight words a kernel reads with 16-byte loads; true when all are 16-byte aligned.
@@ -205,34 +227,21 @@ struct Core {
         // The 64-row path runs the shared expert (every token, slots S.., items listed here) on its own: from
         // kSharedEarlyRows rows its gate/up alongside the router and its down alongside the sort, below that with the
         // routed experts' gate/up and down.
-        uint32_t n_sh = 0;
+        const uint32_t n_sh = t64 ? (M + kgen::MOE_BM64 - 1) / kgen::MOE_BM64 : 0u;
         const bool sh_early = t64 && M >= kSharedEarlyRows;
-        if (t64) {
-            n_sh = (M + kgen::MOE_BM64 - 1) / kgen::MOE_BM64;
-            if (shared_items_M != M) {   // the GPU is idle or running this chunk's layers, which list the same items
-                uint32_t* it = static_cast<uint32_t*>([items contents]) + size_t(shared_items) * 4;
-                for (uint32_t j = 0; j < n_sh; ++j) {
-                    it[4 * j] = d.E;
-                    it[4 * j + 1] = M * K + j * kgen::MOE_BM64;
-                    it[4 * j + 2] = std::min(kgen::MOE_BM64, M - j * kgen::MOE_BM64);
-                    it[4 * j + 3] = 0;
-                }
-                static_cast<uint32_t*>([nitems contents])[2] = n_sh;
-                shared_items_M = M;
-            }
-        }
+        const size_t sh_it = size_t(sh_off[M]) * 16, sh_n = size_t(M) * 4;   // this M's items and count in the table
         auto shared_gu = [&]() {
             pick(kgen::MOE_GUT64_A16, gu_al);
             q4(w.gate, 0); q4(w.up, 3); q4(w.sh_gate, 6); q4(w.sh_up, 9);
             [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:12]; b(sorted, 13);
-            [enc setBuffer:items offset:size_t(shared_items) * 16 atIndex:14]; [enc setBuffer:nitems offset:8 atIndex:15]; b(mid, 16);
+            [enc setBuffer:sh_items offset:sh_it atIndex:14]; [enc setBuffer:sh_nit offset:sh_n atIndex:15]; b(mid, 16);
             [enc setBytes:&rt length:4 atIndex:17];
             [enc dispatchThreadgroups:MTLSizeMake(d.I / 32, n_sh, 1) threadsPerThreadgroup:t128];
         };
         auto shared_dn = [&]() {
             pick(kgen::MOE_DNT64_A16, dn_al);
             q4(w.down, 0); q4(w.sh_down, 3);
-            b(mid, 6); b(sorted, 7); [enc setBuffer:items offset:size_t(shared_items) * 16 atIndex:8]; [enc setBuffer:nitems offset:8 atIndex:9];
+            b(mid, 6); b(sorted, 7); [enc setBuffer:sh_items offset:sh_it atIndex:8]; [enc setBuffer:sh_nit offset:sh_n atIndex:9];
             b(slots, 10);
             [enc setBytes:&rt length:4 atIndex:11];
             [enc dispatchThreadgroups:MTLSizeMake(d.D / 64, n_sh, 1) threadsPerThreadgroup:t128];
