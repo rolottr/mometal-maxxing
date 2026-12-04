@@ -213,9 +213,10 @@ struct Branches::Impl {
     uint32_t head_n = 0, head_k = 0;
     id gdn_prework = nil, gdn_conv = nil, gdn_rec = nil, gdn_norm = nil, gdn_wy_factor = nil, gdn_wy_rec = nil;
     id q_prep = nil, combine = nil, kv_prep = nil, attn_2d = nil;
-    // Decode: fused GDN core (M <= kDecodeRows), 1-row output projection (D x Hv Dv, also the attention o_proj) with the HC inject.
-    id gdn_core = nil, out_inj = nil;
-    uint32_t out_inj_n = 0, out_inj_k = 0;
+    // Decode: fused GDN core (M <= kDecodeRows), 1-row output projections (GDN out_proj, attention o_proj) with the HC inject.
+    id gdn_core = nil;
+    uint32_t out_inj_n = 0;
+    std::vector<std::pair<uint32_t, id>> out_inj;   // (in features, pipeline): Hv Dv (GDN out_proj) and Hq Dh (o_proj)
     id tr_h2h = nil, tr_h2f = nil;   // kgen_ane transposes between token-major rows and the ANE's [channel][token] planes
     // Scratch. The attention buffers alias recurrent ones: the two branches never run at the same time.
     id qkv = nil, z = nil, a = nil, b = nil, qkvc = nil, q = nil, k = nil, g = nil, beta = nil, yg = nil, gn = nil;
@@ -336,13 +337,15 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     const std::string L4 = join_src({kgen::prelude(), kgen::attn_structs(), kgen::attn_q_prep("q4_q_prep", d.Dh, false),
                                             kgen::attn_combine("q4_attn_combine", d.Dh)});
 
-    // Library 5: decode kernels: the fused GDN core (1..kDecodeRows tokens), the 1-row output projection D x (Hv Dv) with
-    // the HC inject epilogue, and a 1-row GEMV per linear shape.
+    // Library 5: decode kernels: the fused GDN core (1..kDecodeRows tokens), the 1-row output projections D x (Hv Dv) and
+    // D x (Hq Dh) with the HC inject epilogue (one kernel when the two are the same shape), and a 1-row GEMV per linear shape.
     I.out_inj_n = d.D;
-    I.out_inj_k = d.Hv * d.Dv;
+    std::vector<uint32_t> inj_k = {d.Hv * d.Dv};
+    if (d.Hq * d.Dh != d.Hv * d.Dv) inj_k.push_back(d.Hq * d.Dh);
+    auto inj_name = [](uint32_t k) { return "q4d_out_inj_k" + std::to_string(k); };
     std::vector<std::string> l5 = {kgen::prelude(), kgen::gemv_helpers(), kgen::q4d_helpers(),
-                                   kgen::q4d_gdn_core("q4d_gdn_core", gs, d.gate_sigmoid),
-                                   kgen::q4d_gemv("q4d_out_inj", I.out_inj_n, I.out_inj_k, kG1R, kG1NSG, d.hc)};
+                                   kgen::q4d_gdn_core("q4d_gdn_core", gs, d.gate_sigmoid)};
+    for (uint32_t k : inj_k) l5.push_back(kgen::q4d_gemv(inj_name(k), I.out_inj_n, k, kG1R, kG1NSG, d.hc));
     auto g_name = [](uint32_t n, uint32_t k) { return "q4d_g1_n" + std::to_string(n) + "_k" + std::to_string(k); };
     {
         std::vector<std::pair<uint32_t, uint32_t>> nk;
@@ -395,7 +398,7 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
 
         id<MTLLibrary> lib5 = compile_library(dev, L5, "decode");
         I.gdn_core = make_pipeline(dev, lib5, "q4d_gdn_core");
-        I.out_inj = make_pipeline(dev, lib5, "q4d_out_inj");
+        for (uint32_t k : inj_k) I.out_inj.emplace_back(k, make_pipeline(dev, lib5, inj_name(k)));
         for (Impl::LinSet& ls : I.lins) ls.g1 = make_pipeline(dev, lib5, g_name(ls.n, ls.k));
         if ([(id<MTLComputePipelineState>)I.gdn_core maxTotalThreadsPerThreadgroup] < 32u * kgen::Q4D_GDN_SG)
             throw std::runtime_error("qwen4: the GDN decode core needs " + std::to_string(32u * kgen::Q4D_GDN_SG) + " threads per threadgroup");
@@ -717,9 +720,11 @@ void Branches::encode_out(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, 
         encode_linear(enc, w, x, 0, y, 0, M);
         return;
     }
-    if (w.out != I.out_inj_n || w.in != I.out_inj_k || M != 1u)
-        throw std::runtime_error("qwen4: no fused output projection for this shape or row count");
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)I.out_inj];
+    id pso = nil;
+    for (const auto& [k, p] : I.out_inj)
+        if (k == w.in) pso = p;
+    if (pso == nil || w.out != I.out_inj_n || M != 1u) throw std::runtime_error("qwen4: no fused output projection for this shape or row count");
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
     bind_buffers(enc, {w.w, w.s, w.b, x, y, h, inject});
     [enc dispatchThreadgroups:MTLSizeMake(w.out / (kG1R * kG1NSG), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * kG1NSG, 1, 1)];
 }
@@ -1113,7 +1118,7 @@ struct Qwen4Model::Impl {
     // recorded and before its commit (the CPU-side inputs it reads may still be changed then).
     void run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify = false,
                    const std::function<void()>& before_commit = nullptr);
-    double enc_ms = 0.0;   // CPU time of the last run_chunk up to its first commit (MOMETAL_QWEN4_MTP_TRACE)
+    double enc_ms = 0.0;   // CPU time of the last run_chunk up to its last commit (MOMETAL_QWEN4_MTP_TRACE)
     void ensure_capacity(uint32_t tokens);
     // Two chunks of MA and MB tokens with the input projections on the ANE (see run_pair's comment).
     void run_pair(const int* tokens, uint32_t MA, uint32_t MB, bool last, double* gpu_ms);
@@ -1691,6 +1696,8 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
     [cb commit];
     if (dsplit) {
+        // Busy-wait: a sleep (waitUntilCompleted, or sleeping through most of the expected wait) wakes up late by about 0.5
+        // ms per step or more, so this core stays busy while the GPU runs the step.
         while (cb.status < MTLCommandBufferStatusCompleted) {}
     } else {
         [cb waitUntilCompleted];

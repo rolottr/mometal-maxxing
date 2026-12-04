@@ -92,7 +92,14 @@ uint64_t qwen4_ane_linear_pack_bytes(const std::string& model_dir, const std::st
 // ~/.cache/mometal/ane/<basename>-lin-<format>-r<rows>
 std::string default_ane_linear_dir(const std::string& model_dir, const std::string& format, int rows);
 
-// True when `dir` holds every pack of `opts` (out filled in), built from opts.model_dir with the same format and rows.
+// True when `dir` holds every pack of `opts` (out filled in), built from opts.model_dir with the same format and rows, and
+// every bundle passes ane_linear_bundle_check.
 bool verify_ane_linear_packs(const AneLinearBuildOptions& opts, const std::string& dir, std::string* out_reason = nullptr);
+
+// Integrity of one linear-pack bundle (<name>_<format>.mlmodelc): build_ane_linear_packs writes mometal.sum into it, a
+// 64-bit hash of model.mil and coremldata.bin and of the size and four 64 KB samples of weights/weight.bin.
+// ane_linear_bundle_check recomputes it, so a truncated or edited model.mil (which can crash CoreML's loader) or a bundle
+// without the file is rejected before CoreML opens it.
+bool ane_linear_bundle_check(const std::string& mlc, std::string* out_reason = nullptr);
 
 } // namespace mi

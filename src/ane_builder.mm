@@ -2858,6 +2858,72 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
 // ---------------------------------------------------------------------------
 namespace {
 
+// 64-bit hash for pack integrity (not cryptographic): 8 bytes per step, a multiply-xorshift mix.
+struct PackHash {
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    void add(const void* data, size_t n) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        auto mix = [&](uint64_t v) {
+            h ^= v * 0xBF58476D1CE4E5B9ull;
+            h = (h << 27 | h >> 37) * 0x94D049BB133111EBull;
+        };
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            uint64_t v;
+            std::memcpy(&v, p + i, 8);
+            mix(v);
+        }
+        uint64_t tail = 0;
+        std::memcpy(&tail, p + i, n - i);
+        mix(tail ^ (uint64_t(n) << 56));
+    }
+};
+
+// The hash of a bundle: model.mil and coremldata.bin in full, weights/weight.bin's size and four 64 KB samples (start,
+// one third, two thirds, end), as 16 hex digits.
+bool linear_bundle_sum(const std::string& mlc, std::string& out) {
+    PackHash ph;
+    for (const char* f : {"/model.mil", "/coremldata.bin"}) {
+        std::ifstream in(mlc + f, std::ios::binary);
+        if (!in) return false;
+        std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        ph.add(data.data(), data.size());
+    }
+    std::ifstream w(mlc + "/weights/weight.bin", std::ios::binary | std::ios::ate);
+    if (!w) return false;
+    const uint64_t size = static_cast<uint64_t>(w.tellg());
+    ph.add(&size, sizeof(size));
+    constexpr uint64_t kSample = 64 * 1024;
+    std::vector<char> buf(kSample);
+    for (int k = 0; k < 4; ++k) {
+        const uint64_t at = size <= kSample ? 0 : (k == 3 ? size - kSample : (size - kSample) / 3 * uint64_t(k));
+        const uint64_t n = std::min(size, kSample);
+        w.seekg(static_cast<std::streamoff>(at));
+        w.read(buf.data(), static_cast<std::streamsize>(n));
+        if (static_cast<uint64_t>(w.gcount()) != n) return false;
+        ph.add(buf.data(), n);
+    }
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(ph.h));
+    out = hex;
+    return true;
+}
+
+}  // namespace
+
+bool ane_linear_bundle_check(const std::string& mlc, std::string* out_reason) {
+    auto fail = [&](const std::string& r) { if (out_reason) *out_reason = r; return false; };
+    std::ifstream f(mlc + "/mometal.sum", std::ios::binary);
+    if (!f) return fail(mlc + ": no mometal.sum (built before integrity sums, or not by build_ane_linear_packs)");
+    std::string want((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::string got;
+    if (!linear_bundle_sum(mlc, got)) return fail(mlc + ": unreadable bundle");
+    if (got != want) return fail(mlc + ": contents do not match mometal.sum");
+    return true;
+}
+
+namespace {
+
 std::unordered_map<std::string, std::string> read_weight_map(const std::string& model_dir) {
     std::unordered_map<std::string, std::string> wmap;
     const std::string idx_path = model_dir + "/model.safetensors.index.json";
@@ -3017,8 +3083,10 @@ bool build_one_linear_pack(const ShardPool& pool, const std::unordered_map<std::
     fs::create_directories(tmp + "/weights", ec);
     if (ec) { err = "cannot create " + tmp; return false; }
     const std::string ms = mil.str();
+    std::string sum;
     if (!write_bytes_fd(tmp + "/coremldata.bin", cmd.data(), cmd.size()) || !write_bytes_fd(tmp + "/model.mil", ms.data(), ms.size()) ||
-        !ws.bw.write_to(tmp + "/weights/weight.bin")) {
+        !ws.bw.write_to(tmp + "/weights/weight.bin") || !linear_bundle_sum(tmp, sum) ||
+        !write_bytes_fd(tmp + "/mometal.sum", sum.data(), sum.size())) {
         fs::remove_all(tmp, ec);
         err = "cannot write " + tmp;
         return false;
@@ -3047,7 +3115,7 @@ bool linear_bundle_present(const std::string& dir, const AneLinearPack& p, const
     const uint64_t min_w = uint64_t(p.out) * p.in * (fmt == "f16" ? 2u : 1u);
     if (!fs::is_regular_file(mlc + "/model.mil", ec) || !fs::is_regular_file(mlc + "/coremldata.bin", ec)) return false;
     const auto sz = fs::file_size(mlc + "/weights/weight.bin", ec);
-    return !ec && sz >= min_w;
+    return !ec && sz >= min_w && ane_linear_bundle_check(mlc);
 }
 
 // Fills in each pack's `out` from the weight shapes and checks that its tensors share `in`.

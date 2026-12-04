@@ -7,6 +7,8 @@
 
 #include "qwen4_ane.hpp"
 
+#include "ane_builder.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -76,6 +78,16 @@ struct AneProj::Impl {
     static void raise(id<MTLSharedEvent> ev, uint64_t v) {
         if (ev.signaledValue < v) ev.signaledValue = v;
     }
+    // The planes' IOSurface references: each CVPixelBufferCreate holds one (released here), each no-copy MTLBuffer one
+    // more (released by its deallocator). Also runs when the AneProj constructor throws.
+    ~Impl() {
+        for (auto& P : planes) {
+            P.ma = nil;
+            P.buf = nil;
+            if (P.pb) CVPixelBufferRelease(P.pb);
+            P.pb = nullptr;
+        }
+    }
 };
 
 AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& fmt, const std::vector<bool>& is_attn,
@@ -85,6 +97,11 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
     Impl& I = *impl_;
     I.dev = dev;
     const int n_layers = static_cast<int>(is_attn.size());
+    // Every bundle must match the integrity sum written when it was built: a damaged model.mil can crash CoreML's loader.
+    for (int L = 0; L < n_layers; ++L) {
+        std::string why;
+        if (!mi::ane_linear_bundle_check(dir + "/L" + std::to_string(L) + "_in_" + fmt + ".mlmodelc", &why)) throw std::runtime_error(why);
+    }
     rows_ = pack_rows(dir + "/L0_in_" + fmt + ".mlmodelc");
     if (rows_ < 16 || rows_ > 1024) throw std::runtime_error("ANE pack " + dir + "/L0_in_" + fmt + ".mlmodelc: cannot read its rows");
     subs_ = std::max(1, (max_chunk + rows_ - 1) / rows_);
@@ -118,7 +135,10 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
                 CVPixelBufferRef keep = P.pb;
                 P.buf = [dev newBufferWithBytesNoCopy:base length:(alloc + page - 1) / page * page options:MTLResourceStorageModeShared
                                           deallocator:^(void*, NSUInteger) { CVPixelBufferRelease(keep); }];
-                if (P.buf == nil) throw std::runtime_error("ANE packs: no-copy MTLBuffer over the IOSurface failed");
+                if (P.buf == nil) {
+                    CVPixelBufferRelease(keep);
+                    throw std::runtime_error("ANE packs: no-copy MTLBuffer over the IOSurface failed");
+                }
                 P.ma = [[MLMultiArray alloc] initWithPixelBuffer:P.pb shape:@[@1, @(channels[p]), @1, @(rows_)]];
                 if (P.ma == nil) throw std::runtime_error("ANE packs: MLMultiArray over the IOSurface failed");
             }
@@ -192,14 +212,8 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
 
 AneProj::~AneProj() {
     Impl& I = *impl_;
-    // Wait for queued and running predictions (they touch the planes and events).
+    // Wait for queued and running predictions (they touch the planes and events); Impl's destructor releases the planes.
     for (int i = 0; i < 10000 && I.in_flight.load() > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    for (auto& P : I.planes) {
-        P.ma = nil;
-        P.buf = nil;
-        if (P.pb) CVPixelBufferRelease(P.pb);
-        P.pb = nullptr;
-    }
 }
 
 id AneProj::buffer(Plane p, int slot, int sub) const { return impl_->plane(p, slot, sub).buf; }
