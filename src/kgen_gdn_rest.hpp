@@ -32,10 +32,12 @@ std::string gdn_prework_prefill(const std::string& name, const GdnRestShape& s, 
 // The conv state after M rows (in place). Replaces qwen_gdn_conv_state_update.
 std::string gdn_conv_update(const std::string& name, const GdnRestShape& s);
 // The token-by-token recurrence, 4 value rows per simdgroup, BF16 state committed by stochastic rounding; FP16 or FP32
-// q/k/v/y. Replaces qwen_gdn_recurrence_unified (f16 / f32).
-std::string gdn_recurrence(const std::string& name, const GdnRestShape& s, bool f16);
-// out = RMSNorm(y) * w * SiLU(z) as FP16, y in FP16 (f16_in) or FP32. Replaces qwen_gdn_rmsnorm_gated_f16_unified.
-std::string gdn_gated_norm(const std::string& name, const GdnRestShape& s, bool f16_in);
+// q/k/v/y. Replaces qwen_gdn_recurrence_unified (f16 / f32). state_f32: the state buffers (5 and 8) hold FP32
+// [Hv, Dv, Dk] and are read and written as is (no rounding); the default is the BF16 form above.
+std::string gdn_recurrence(const std::string& name, const GdnRestShape& s, bool f16, bool state_f32 = false);
+// out = RMSNorm(y) * w * act(z) as FP16, y in FP16 (f16_in) or FP32, act SiLU ("silu", Qwen3.8) or the logistic sigmoid
+// ("sigmoid", Qwen4's output_gate_type). Replaces qwen_gdn_rmsnorm_gated_f16_unified (silu).
+std::string gdn_gated_norm(const std::string& name, const GdnRestShape& s, bool f16_in, const std::string& gate = "silu");
 // Chunkwise extended-WY prefill, 64-token chunks: the factors of each chunk, then the recurrence over chunks.
 // Replace qwen_gdn_wy_chunk_factor and qwen_gdn_wy_chunk_recurrence.
 std::string gdn_wy_factor(const std::string& name, const GdnRestShape& s);

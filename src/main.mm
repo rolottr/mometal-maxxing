@@ -6,6 +6,7 @@
 #include "metal_ctx.hpp"
 #include "prefix_cache.hpp"
 #include "qwen38.hpp"
+#include "qwen4.hpp"
 #include "safetensors.hpp"
 #include "sampler.hpp"
 #include "server.hpp"
@@ -112,6 +113,27 @@ static std::unique_ptr<Model> load_model(
         return std::make_unique<Qwen38Model>(ctx, dir, max_seq, mtp_dir, q_depth, enable_pld, ane_models_dir, ane_tag,
                                              kv_bits, ane_share_layers, sparse_kv_budget, dflash_dir, ane_rows,
                                              ane_conv4d, ane_share_explicit);
+    }
+    if (mtype == "qwen4_moe" || mtype == "qwen4_moe_text") {
+        // Qwen4-35B-A3B runs on the GPU only, with a 16-bit KV cache and no speculative decoding: report the options
+        // given for other models and go on without them.
+        std::vector<std::string> ignored;
+        if (!mtp_dir.empty() && mtp_dir != "auto" && mtp_dir != "off" && mtp_dir != "none") ignored.push_back("--mtp");
+        if (mtp_depth > 0) ignored.push_back("--mtp-depth");
+        if (dflash_explicit && !dflash_dir.empty() && dflash_dir != "auto" && dflash_dir != "off" && dflash_dir != "none")
+            ignored.push_back("--dflash");
+        if (kv_bits_explicit && kv_bits != 16) ignored.push_back("--kv-bits");
+        if (ane_share_explicit && ane_share_layers > 0) ignored.push_back("--ane-share");
+        if (ane_models_dir != "auto" && ane_models_dir != "off" && ane_models_dir != "none") ignored.push_back("--ane-models");
+        if (sparse_kv_budget > 0) ignored.push_back("--sparse-kv-budget");
+        if (!ignored.empty()) {
+            std::fprintf(stderr, "[mometal] Warning: Qwen4 does not support these options and ignores them:");
+            for (const auto& f : ignored) std::fprintf(stderr, " %s", f.c_str());
+            std::fprintf(stderr, " (GPU only, 16-bit KV cache, no MTP or DFlash)\n");
+        }
+        if (max_seq > 2048)
+            std::fprintf(stderr, "[mometal] Note: Qwen4 context is limited to 2048 tokens in this build (no QSA indexer)\n");
+        return std::make_unique<Qwen4Model>(ctx, dir, max_seq);
     }
     if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
         std::vector<std::string> ignored;
@@ -582,6 +604,7 @@ int Cli::run_command() {
             Json cfg = parse_json(read_file_to_string(model_dir + "/config.json"));
             std::string mtype = cfg["model_type"].as_string();
             if (mtype == "qwen3_5" || mtype == "qwen3_5_text") pre_arch = "qwen38";
+            else if (mtype == "qwen4_moe" || mtype == "qwen4_moe_text") pre_arch = "qwen4";
             else if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") pre_arch = "inkling2";
         } catch (...) {}
         if (!pre_arch.empty()) {

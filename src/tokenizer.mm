@@ -3880,6 +3880,153 @@ static size_t compute_qwen_last_query_index(const std::vector<ChatMessage>& mess
     return last_query_index;
 }
 
+// Qwen4 chat format (chat_template.jinja of Qwen4-35B-A3B): a first system block "Reasoning effort is set to <e>." with
+// the tools, then every message in order (system and developer messages as blocks of their own; user, system and tool
+// text untrimmed; assistant reasoning and content trimmed, as "<think>reasoning</think>content" plus the tool calls),
+// a run of tool results reordered to the order of the assistant's calls when every tool_call_id resolves, and the
+// generation prompt "<|im_start|>assistant\n<think>", closed at once when the effort is off. The effort maps the
+// engine's levels onto the template's xhigh|high|low|off: none -> off, minimal and low -> low, medium and high -> high,
+// xhigh and max -> xhigh. Message text is encoded as ordinary text, so it cannot produce control tokens.
+static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vector<ChatMessage>& messages,
+                                          bool add_generation_prompt, const std::string& reasoning_effort,
+                                          const std::vector<std::string>& tools_json) {
+    std::string effort = "high";
+    if (reasoning_effort == "none" || reasoning_effort == "off") effort = "off";
+    else if (reasoning_effort == "low" || reasoning_effort == "minimal") effort = "low";
+    else if (reasoning_effort == "xhigh" || reasoning_effort == "max") effort = "xhigh";
+
+    std::vector<int> out;
+    std::string text;
+    auto flush = [&]() {
+        if (text.empty()) return;
+        const std::vector<int> ids = tok.encode(text, /*parse_special=*/false);
+        out.insert(out.end(), ids.begin(), ids.end());
+        text.clear();
+    };
+    auto special = [&](const char* tag) {
+        flush();
+        const std::vector<int> ids = tok.encode(tag, /*parse_special=*/true);
+        out.insert(out.end(), ids.begin(), ids.end());
+    };
+    auto content = [&](const ChatMessage& m, bool trim) {
+        if (m.parts.empty()) {
+            text += trim ? trim_ws(m.content) : m.content;
+            return;
+        }
+        const std::vector<ContentPart> parts = trim ? trimmed_message_parts(m) : m.parts;
+        for (const ContentPart& p : parts) {
+            if (p.is_image) {
+                special("<|vision_start|>");
+                for (int k = 0; k < std::max(1, p.image_tokens); ++k) special("<|image_pad|>");
+                special("<|vision_end|>");
+            } else {
+                text += p.text;
+            }
+        }
+    };
+
+    special("<|im_start|>");
+    text += "system\nReasoning effort is set to " + effort + ".";
+    if (!tools_json.empty()) {
+        text += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with "
+                "function signatures within <tools></tools> XML tags:\n<tools>\n";
+        for (const std::string& t : tools_json) text += t + "\n";
+        text += "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
+        special("<tool_call>");
+        text += "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n";
+        special("</tool_call>");
+    }
+    special("<|im_end|>");
+    text += "\n";
+
+    // Tool results: a run of tool messages is put in the order of the latest assistant message's call ids when each of
+    // them names one of those ids and has text content only; otherwise it keeps its order.
+    std::vector<const ChatMessage*> order;
+    order.reserve(messages.size());
+    std::vector<std::string> call_ids;
+    std::vector<std::pair<size_t, const ChatMessage*>> pending;
+    bool unresolved = false;
+    auto drain = [&]() {
+        if (!unresolved)
+            std::stable_sort(pending.begin(), pending.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& pm : pending) order.push_back(pm.second);
+        pending.clear();
+        unresolved = false;
+    };
+    for (const ChatMessage& m : messages) {
+        if (m.role != "tool") {
+            drain();
+            if (m.role == "assistant") {
+                call_ids.clear();
+                for (const ToolCall& tc : m.tool_calls)
+                    if (!tc.id.empty()) call_ids.push_back(tc.id);
+            }
+            order.push_back(&m);
+            continue;
+        }
+        for (const ContentPart& p : m.parts) unresolved = unresolved || p.is_image;
+        size_t pos = SIZE_MAX;
+        for (size_t j = 0; j < call_ids.size() && !m.tool_call_id.empty(); ++j)
+            if (call_ids[j] == m.tool_call_id) { pos = j; break; }
+        if (pos == SIZE_MAX) unresolved = true;
+        pending.emplace_back(pos, &m);
+    }
+    drain();
+
+    for (const ChatMessage* mp : order) {
+        const ChatMessage& m = *mp;
+        if (m.role == "system" || m.role == "developer" || m.role == "user") {
+            special("<|im_start|>");
+            text += (m.role == "user" ? "user\n" : "system\n");
+            content(m, /*trim=*/false);
+            special("<|im_end|>");
+            text += "\n";
+        } else if (m.role == "assistant") {
+            special("<|im_start|>");
+            text += "assistant\n";
+            special("<think>");
+            text += trim_ws(m.reasoning_content);
+            special("</think>");
+            content(m, /*trim=*/true);
+            for (const ToolCall& tc : m.tool_calls) {
+                special("<tool_call>");
+                text += "\n<function=" + tc.name + ">\n";
+                if (!tc.arguments_json.empty()) {
+                    try {
+                        const Json args = parse_json(tc.arguments_json);
+                        if (args.is_object()) {
+                            for (const auto& [k, v] : args.as_object()) {
+                                text += "<parameter=" + k + ">\n";
+                                text += v.is_string() ? v.as_string() : v.dump(/*sort_keys=*/false, /*spaced=*/true);
+                                text += "\n</parameter>\n";
+                            }
+                        }
+                    } catch (...) {}
+                }
+                text += "</function>\n";
+                special("</tool_call>");
+            }
+            special("<|im_end|>");
+            text += "\n";
+        } else if (m.role == "tool") {
+            special("<|im_start|>");
+            text += "tool\n";
+            content(m, /*trim=*/false);
+            text += "\n";
+            special("<|im_end|>");
+            text += "\n";
+        }
+    }
+    if (add_generation_prompt) {
+        special("<|im_start|>");
+        text += "assistant\n";
+        special("<think>");
+        if (effort == "off") special("</think>");
+    }
+    flush();
+    return out;
+}
+
 std::vector<int> Tokenizer::encode_chat_template(
     const std::vector<ChatMessage>& messages,
     bool add_generation_prompt,
@@ -3913,6 +4060,8 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
 ) const {
     if (out_system_prefix_len) *out_system_prefix_len = 0;
     if (out_cache_breakpoints) out_cache_breakpoints->clear();
+    // Qwen4 has its own format; it keeps no token cache (the model has no prefix-cache state to reuse).
+    if (arch_ == "qwen4") return encode_qwen4_chat(*this, messages, add_generation_prompt, reasoning_effort, tools_json);
 
     constexpr size_t kMaxCachedTokens = 262144u;
     const bool track_bps = (out_cache_breakpoints != nullptr);

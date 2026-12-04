@@ -260,8 +260,37 @@ std::string gdn_conv_update(const std::string& name, const GdnRestShape& s) {
              name, s.C());
 }
 
-std::string gdn_recurrence(const std::string& name, const GdnRestShape& s, bool f16) {
+std::string gdn_recurrence(const std::string& name, const GdnRestShape& s, bool f16, bool state_f32) {
     check_layer(s, "gdn_recurrence");
+    if (state_f32) {   // the BF16 form with its state loads and stores swapped for FP32 ones (and no rounding seed)
+        std::string code = gdn_recurrence(name, s, f16, false);
+        replace_once(code, "const device ushort* state_in [[buffer(5)]]", "const device float* state_in [[buffer(5)]]");
+        replace_once(code, "device ushort* state_out [[buffer(8)]]", "device float* state_out [[buffer(8)]]");
+        replace_once(code, R"K(    float4 s0 = gr_bf16x4(*((const device ushort4*)(state_in + st_base)));
+    float4 s1 = gr_bf16x4(*((const device ushort4*)(state_in + st_base + DK)));
+    float4 s2 = gr_bf16x4(*((const device ushort4*)(state_in + st_base + 2u * DK)));
+    float4 s3 = gr_bf16x4(*((const device ushort4*)(state_in + st_base + 3u * DK)));
+    uint sr_seed = 0u;
+)K",
+                     R"K(    float4 s0 = *((const device float4*)(state_in + st_base));
+    float4 s1 = *((const device float4*)(state_in + st_base + DK));
+    float4 s2 = *((const device float4*)(state_in + st_base + 2u * DK));
+    float4 s3 = *((const device float4*)(state_in + st_base + 3u * DK));
+)K");
+        replace_once(code, "        if (t + 1u == p.M) sr_seed = gr_sr_seed(g, beta, kv, vv);\n", "");
+        replace_once(code, R"K(    const uint row_seed = sr_seed ^ (((hv * 131u + dv0) * 257u + base_k) << 2u);
+    *((device ushort4*)(state_out + st_base))           = gr_bf16x4_sr(s0, row_seed ^ 0u);
+    *((device ushort4*)(state_out + st_base + DK))      = gr_bf16x4_sr(s1, row_seed ^ 1u);
+    *((device ushort4*)(state_out + st_base + 2u * DK)) = gr_bf16x4_sr(s2, row_seed ^ 2u);
+    *((device ushort4*)(state_out + st_base + 3u * DK)) = gr_bf16x4_sr(s3, row_seed ^ 3u);
+)K",
+                     R"K(    *((device float4*)(state_out + st_base))           = s0;
+    *((device float4*)(state_out + st_base + DK))      = s1;
+    *((device float4*)(state_out + st_base + 2u * DK)) = s2;
+    *((device float4*)(state_out + st_base + 3u * DK)) = s3;
+)K");
+        return code;
+    }
     const std::string it = f16 ? "half" : "float";
     // FP16: v is [M, Hv, Dv]. FP32: v is the V part of qkv_conv [M, C], and bit 31 of p.C selects state-only replay.
     const std::string cdim = f16 ? std::string() : F(", C = $u", s.C());
@@ -312,8 +341,14 @@ std::string gdn_recurrence(const std::string& name, const GdnRestShape& s, bool 
              name, it, it, it, it, s.Hk, s.Hv, s.Dk, s.Dv, s.Hv / s.Hk, cdim, pre, ldk, ldv, f16 ? "" : "if (!skip_y) ", ldq, sty);
 }
 
-std::string gdn_gated_norm(const std::string& name, const GdnRestShape& s, bool f16_in) {
+std::string gdn_gated_norm(const std::string& name, const GdnRestShape& s, bool f16_in, const std::string& gate) {
     check_layer(s, "gdn_gated_norm");
+    check(gate == "silu" || gate == "sigmoid", "gdn_gated_norm (gate silu or sigmoid)");
+    if (gate == "sigmoid") {
+        std::string code = gdn_gated_norm(name, s, f16_in, "silu");
+        replace_once(code, "* silu(z_in[off + idx])", "* sigmoid(z_in[off + idx])");
+        return code;
+    }
     return F(R"K(kernel void $(const device $* y_in [[buffer(0)]], const device float* z_in [[buffer(1)]],
     const device ushort* weight [[buffer(2)]], device half* out [[buffer(3)]], constant GdnNormRt& p [[buffer(4)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {

@@ -1,0 +1,257 @@
+// Qwen4 sparse MoE block (layers.py SparseMoeBlock): q4m::load_moe and q4m::Moe. Kernels come from src/kgen_moe.cpp.
+//
+// encode() records, with a buffer barrier (memoryBarrierWithScope: buffers) between dependent dispatches and none before
+// the first or after the last, so it works in serial and concurrent encoders alike:
+//   M <= 8 (decode):      router GEMV -> top-k -> gate/up GEMV per (token, expert) slot -> down per token, summed in
+//                         slot order (4 dispatches)
+//   8 < M <= 96 (GEMV):   router GEMM -> top-k -> bucket sort by expert (items of <= 8 rows) -> gate/up GEMV per item
+//                         -> down GEMV per item -> reduce of each token's K + 1 slot outputs in slot order (6 dispatches)
+//   M > 96 (tiled):       as above with items of <= 32 rows and simdgroup-matrix GEMMs for gate/up and down
+// The shared expert is slot K of each token (expert index E in the kernels). Scratch buffers are owned by the Moe and
+// sized for Dims::max_rows (about 43 MB at 512 rows); one Moe serves every layer as long as its encodes are ordered.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "kgen_moe.hpp"
+#include "qwen4_parts.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+
+namespace q4m {
+
+namespace {
+
+void expect(bool ok, const std::string& what) {
+    if (!ok) throw std::runtime_error("qwen4 moe: " + what);
+}
+
+bool is_bf16(const mi::TensorView& t) { return t.dtype == mi::DType::BF16; }
+
+void check_q4(const Q4W& q, const std::string& name, uint32_t experts, uint32_t out, uint32_t in) {
+    expect(q.w.dtype == mi::DType::U32 && is_bf16(q.s) && is_bf16(q.b), name + ": expected U32 weight and bf16 scales/biases");
+    expect(q.experts == experts && q.out == out && q.in == in,
+           name + ": shape [" + std::to_string(q.experts) + ", " + std::to_string(q.out) + ", " + std::to_string(q.in) + "], expected [" +
+               std::to_string(experts) + ", " + std::to_string(out) + ", " + std::to_string(in) + "]");
+    const size_t groups = static_cast<size_t>(experts ? experts : 1) * out * (in / 64);
+    expect(q.s.nbytes == groups * 2 && q.b.nbytes == groups * 2, name + ": scales/biases size");
+}
+
+}  // namespace
+
+MoeWeights load_moe(const mi::SafetensorsStore& st, const std::string& prefix) {
+    MoeWeights w;
+    w.router = st.get(prefix + ".gate.weight");
+    w.gate = load_q4w(st, prefix + ".switch_mlp.gate_proj");
+    w.up = load_q4w(st, prefix + ".switch_mlp.up_proj");
+    w.down = load_q4w(st, prefix + ".switch_mlp.down_proj");
+    w.sh_gate = load_q4w(st, prefix + ".shared_expert.gate_proj");
+    w.sh_up = load_q4w(st, prefix + ".shared_expert.up_proj");
+    w.sh_down = load_q4w(st, prefix + ".shared_expert.down_proj");
+    w.sh_router = load_q4w(st, prefix + ".shared_expert_gate");
+    expect(is_bf16(w.router) && w.router.shape.size() == 2, prefix + ".gate.weight: expected bf16 [E, D] (not quantized)");
+    const uint32_t E = static_cast<uint32_t>(w.router.shape[0]), D = static_cast<uint32_t>(w.router.shape[1]);
+    const uint32_t I = w.gate.out, SI = w.sh_gate.out;
+    check_q4(w.gate, prefix + ".switch_mlp.gate_proj", E, I, D);
+    check_q4(w.up, prefix + ".switch_mlp.up_proj", E, I, D);
+    check_q4(w.down, prefix + ".switch_mlp.down_proj", E, D, I);
+    check_q4(w.sh_gate, prefix + ".shared_expert.gate_proj", 0, SI, D);
+    check_q4(w.sh_up, prefix + ".shared_expert.up_proj", 0, SI, D);
+    check_q4(w.sh_down, prefix + ".shared_expert.down_proj", 0, D, SI);
+    check_q4(w.sh_router, prefix + ".shared_expert_gate", 0, 1, D);
+    return w;
+}
+
+namespace moe_detail {
+
+// The whole block; Moe::Impl holds one. Public so tests can read the intermediate buffers.
+struct Core {
+    id<MTLDevice> dev = nil;
+    Dims d;
+    kgen::MoeShape shape;
+    id<MTLComputePipelineState> pso[kgen::MOE_COUNT] = {};
+    // Scratch (shared storage, sized for d.max_rows rows).
+    id<MTLBuffer> logits = nil;   // float [M, E]
+    id<MTLBuffer> idx = nil;      // uint [M, K], ascending expert id per token
+    id<MTLBuffer> wt = nil;       // float [M, K], softmax of the selected logits, in idx order
+    id<MTLBuffer> sg = nil;       // float [M], sigmoid(shared_expert_gate x)
+    id<MTLBuffer> sorted = nil;   // uint [M * (K + 1)] slot ids bucketed by expert (prefill)
+    id<MTLBuffer> items = nil;    // uint4 [max_items] (expert, first sorted position, rows, 0) (prefill)
+    id<MTLBuffer> nitems = nil;   // uint [1]
+    id<MTLBuffer> counts = nil;   // uint [2 * (E + 1)] rows and first sorted position per expert, shared last (prefill)
+    id<MTLBuffer> mid = nil;      // half [M * (K + 1), I] SwiGLU outputs (decode: slot order; prefill: sorted order)
+    id<MTLBuffer> slots = nil;    // float [M * (K + 1), D] raw expert outputs per slot (prefill)
+    uint32_t max_items = 0;
+    int force_path = 0;           // 0: by M; 1: decode path (M <= 8); 2: tiled prefill path; 3: grouped GEMV path
+    int stop_after = 0;           // > 0: record only the first stop_after dispatches (stage timing in tests)
+
+    void init(id<MTLDevice> device, const Dims& dims) {
+        dev = device;
+        d = dims;
+        shape = kgen::MoeShape{d.D, d.E, d.K, d.I, d.SI, d.max_rows};
+        const kgen::Library lib = kgen::moe_library(shape);
+        MTLCompileOptions* opts = [MTLCompileOptions new];
+        if (std::getenv("MOMETAL_STRICT_MATH") != nullptr) {
+            opts.mathMode = MTLMathModeSafe;
+        } else {
+            opts.mathMode = MTLMathModeRelaxed;
+            opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+        }
+        opts.languageVersion = MTLLanguageVersion3_0;
+        NSError* err = nil;
+        id<MTLLibrary> ml = [dev newLibraryWithSource:[NSString stringWithUTF8String:lib.source.c_str()] options:opts error:&err];
+        if (ml == nil) throw std::runtime_error(std::string("qwen4 moe: kernel compile: ") + [[err localizedDescription] UTF8String]);
+        for (int r = 0; r < kgen::MOE_COUNT; ++r) {
+            id<MTLFunction> fn = [ml newFunctionWithName:[NSString stringWithUTF8String:lib.kernels[r].c_str()]];
+            expect(fn != nil, "no kernel " + lib.kernels[r]);
+            pso[r] = [dev newComputePipelineStateWithFunction:fn error:&err];
+            expect(pso[r] != nil, "pipeline " + lib.kernels[r]);
+            const NSUInteger need = (r == kgen::MOE_SORT || r == kgen::MOE_SORT8) ? kgen::MOE_SORT_TG : (r == kgen::MOE_REDUCE ? kgen::MOE_RED_TG : 128);
+            expect(pso[r].maxTotalThreadsPerThreadgroup >= need, "pipeline " + lib.kernels[r] + " allows fewer than " + std::to_string(need) + " threads");
+        }
+        const size_t R = d.max_rows, K = d.K, slots_n = R * (K + 1);
+        max_items = std::max(kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BM), kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BMV));
+        auto buf = [&](size_t bytes) {
+            id<MTLBuffer> b = [dev newBufferWithLength:(bytes < 16 ? 16 : bytes) options:MTLResourceStorageModeShared];
+            expect(b != nil, "buffer allocation (" + std::to_string(bytes) + " bytes)");
+            return b;
+        };
+        logits = buf(R * d.E * 4);
+        idx = buf(R * K * 4);
+        wt = buf(R * K * 4);
+        sg = buf(R * 4);
+        sorted = buf(slots_n * 4);
+        items = buf(static_cast<size_t>(max_items) * 16);
+        nitems = buf(16);
+        counts = buf(2 * (d.E + 1) * 4);
+        mid = buf(slots_n * d.I * 2);
+        slots = buf(slots_n * d.D * 4);
+    }
+
+    // Byte offsets of the weight words a kernel reads with 16-byte loads; true when all are 16-byte aligned.
+    static bool a16(std::initializer_list<const mi::TensorView*> ts) {
+        for (const mi::TensorView* t : ts)
+            if (t->offset % 16 != 0) return false;
+        return true;
+    }
+
+    void check_weights(const MoeWeights& w) const {
+        expect(w.router.valid() && is_bf16(w.router) && w.router.shape.size() == 2 && w.router.shape[0] == d.E && w.router.shape[1] == d.D,
+               "router shape does not match Dims");
+        expect(w.gate.experts == d.E && w.gate.out == d.I && w.gate.in == d.D && w.up.experts == d.E && w.up.out == d.I && w.up.in == d.D &&
+                   w.down.experts == d.E && w.down.out == d.D && w.down.in == d.I,
+               "expert shapes do not match Dims");
+        expect(w.sh_gate.out == d.SI && w.sh_gate.in == d.D && w.sh_up.out == d.SI && w.sh_up.in == d.D && w.sh_down.out == d.D &&
+                   w.sh_down.in == d.SI && w.sh_router.out == 1 && w.sh_router.in == d.D,
+               "shared expert shapes do not match Dims");
+    }
+
+    void encode(id<MTLComputeCommandEncoder> enc, const MoeWeights& w, id x, id y, uint32_t M) {
+        if (M == 0) return;
+        expect(M <= d.max_rows, "M = " + std::to_string(M) + " exceeds max_rows = " + std::to_string(d.max_rows));
+        check_weights(w);
+        const int path = force_path != 0 ? force_path
+                                         : (M <= kgen::MOE_DECODE_MAX_ROWS ? 1 : (M <= kgen::MOE_GEMV_MAX_ROWS ? 3 : 2));
+        const bool decode = (path == 1);
+        expect(!decode || M <= kgen::MOE_DECODE_MAX_ROWS, "decode path takes at most 8 rows");
+        const uint32_t rt = M, K = d.K;
+        int n_disp = 0;
+        auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+        auto done = [&]() { return stop_after > 0 && ++n_disp >= stop_after; };
+        auto tv = [&](const mi::TensorView& t, NSUInteger i) { [enc setBuffer:(id<MTLBuffer>)t.buffer offset:t.offset atIndex:i]; };
+        auto q4 = [&](const Q4W& q, NSUInteger i) { tv(q.w, i); tv(q.s, i + 1); tv(q.b, i + 2); };
+        auto b = [&](id<MTLBuffer> buf, NSUInteger i) { [enc setBuffer:buf offset:0 atIndex:i]; };
+        auto pick = [&](int a16_role, bool aligned) { [enc setComputePipelineState:pso[aligned ? a16_role : a16_role + 1]]; };
+        const MTLSize t128 = MTLSizeMake(128, 1, 1);
+
+        // Router logits.
+        const bool r_al = a16({&w.router});
+        if (decode) {
+            pick(kgen::MOE_ROUTER1_A16, r_al);
+            tv(w.router, 0); [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:1]; b(logits, 2);
+            [enc setBytes:&rt length:4 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(d.E / kgen::MOE_R1_ROWS, 1, 1) threadsPerThreadgroup:t128];
+            if (done()) return;
+        } else {
+            pick(kgen::MOE_ROUTERT_A16, r_al);
+            tv(w.router, 0); [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:1]; b(logits, 2);
+            [enc setBytes:&rt length:4 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(d.E / kgen::MOE_RT_BN, (M + kgen::MOE_RT_BM - 1) / kgen::MOE_RT_BM, 1) threadsPerThreadgroup:t128];
+            if (done()) return;
+        }
+        barrier();
+        // Top-K, softmax weights, shared gate.
+        pick(kgen::MOE_TOPK_A16, a16({&w.sh_router.w}));
+        b(logits, 0); [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:1]; q4(w.sh_router, 2); b(idx, 5); b(wt, 6); b(sg, 7);
+        [enc setBytes:&rt length:4 atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake((M + kgen::MOE_TOPK_ROWS - 1) / kgen::MOE_TOPK_ROWS, 1, 1) threadsPerThreadgroup:t128];
+        if (done()) return;
+        barrier();
+
+        const bool gu_al = a16({&w.gate.w, &w.up.w, &w.sh_gate.w, &w.sh_up.w});
+        const bool dn_al = a16({&w.down.w, &w.sh_down.w});
+        if (decode) {
+            pick(kgen::MOE_GU1_A16, gu_al);
+            q4(w.gate, 0); q4(w.up, 3); q4(w.sh_gate, 6); q4(w.sh_up, 9);
+            [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:12]; b(idx, 13); b(mid, 14);
+            [enc setBytes:&rt length:4 atIndex:15];
+            [enc dispatchThreadgroups:MTLSizeMake(d.I / (4 * kgen::MOE_GU1_R), M * (K + 1), 1) threadsPerThreadgroup:t128];
+            if (done()) return;
+            barrier();
+            pick(kgen::MOE_DN1_A16, dn_al);
+            q4(w.down, 0); q4(w.sh_down, 3);
+            b(mid, 6); b(idx, 7); b(wt, 8); b(sg, 9); [enc setBuffer:(id<MTLBuffer>)y offset:0 atIndex:10];
+            [enc setBytes:&rt length:4 atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(d.D / (4 * kgen::MOE_DN1_R), M, 1) threadsPerThreadgroup:t128];
+            return;
+        }
+        // Bucket the slots by expert (work items of up to 32 rows for the tiled path, 8 for the grouped GEMV path).
+        const bool gv = (path == 3);
+        [enc setComputePipelineState:pso[gv ? kgen::MOE_SORT8 : kgen::MOE_SORT]];
+        b(idx, 0); b(sorted, 1); b(items, 2); b(nitems, 3); b(counts, 4);
+        [enc setBytes:&rt length:4 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kgen::MOE_SORT_TG, 1, 1)];
+        if (done()) return;
+        barrier();
+        // Grid bound on the work items; threadgroups past the sort's count return at once.
+        const uint32_t n_items = kgen::moe_max_items(shape, M, gv ? kgen::MOE_BMV : kgen::MOE_BM);
+        pick(gv ? kgen::MOE_GUV_A16 : kgen::MOE_GUT_A16, gu_al);
+        q4(w.gate, 0); q4(w.up, 3); q4(w.sh_gate, 6); q4(w.sh_up, 9);
+        [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:12]; b(sorted, 13); b(items, 14); b(nitems, 15); b(mid, 16);
+        [enc setBytes:&rt length:4 atIndex:17];
+        [enc dispatchThreadgroups:MTLSizeMake(gv ? d.I / (4 * kgen::MOE_GUV_R) : d.I / kgen::MOE_GU_BN, n_items, 1) threadsPerThreadgroup:t128];
+        if (done()) return;
+        barrier();
+        pick(gv ? kgen::MOE_DNV_A16 : kgen::MOE_DNT_A16, dn_al);
+        q4(w.down, 0); q4(w.sh_down, 3);
+        b(mid, 6); b(sorted, 7); b(items, 8); b(nitems, 9); b(slots, 10);
+        [enc setBytes:&rt length:4 atIndex:11];
+        [enc dispatchThreadgroups:MTLSizeMake(gv ? d.D / (4 * kgen::MOE_DNV_R) : d.D / kgen::MOE_DN_BN, n_items, 1) threadsPerThreadgroup:t128];
+        if (done()) return;
+        barrier();
+        [enc setComputePipelineState:pso[kgen::MOE_REDUCE]];
+        b(slots, 0); b(wt, 1); b(sg, 2); [enc setBuffer:(id<MTLBuffer>)y offset:0 atIndex:3];
+        [enc setBytes:&rt length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((d.D / 4 + kgen::MOE_RED_TG - 1) / kgen::MOE_RED_TG, M, 1)
+            threadsPerThreadgroup:MTLSizeMake(kgen::MOE_RED_TG, 1, 1)];
+    }
+};
+
+}  // namespace moe_detail
+
+struct Moe::Impl {
+    moe_detail::Core core;
+};
+
+Moe::Moe() : impl_(std::make_unique<Impl>()) {}
+Moe::~Moe() = default;
+
+void Moe::init(id<MTLDevice> dev, const Dims& d) { impl_->core.init(dev, d); }
+
+void Moe::encode(id<MTLComputeCommandEncoder> enc, const MoeWeights& w, id x, id y, uint32_t M) {
+    impl_->core.encode(enc, w, x, y, M);
+}
+
+}  // namespace q4m

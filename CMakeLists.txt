@@ -34,7 +34,16 @@ add_library(mometal_core STATIC
     src/kgen_dflash.cpp
     src/kgen_gdn.cpp
     src/kgen_gdn_rest.cpp
+    src/kgen_attn_kv.cpp
+    src/kgen_norm.cpp
+    src/kgen_hc.cpp
+    src/kgen_moe.cpp
+    src/kgen_ple.cpp
     src/qwen38.mm
+    src/qwen4.mm
+    src/qwen4_hc.mm
+    src/qwen4_moe.mm
+    src/qwen4_ple.mm
     src/inkling2.mm
     src/server.cpp
 )
@@ -229,6 +238,33 @@ if(BUILD_TESTING)
         target_compile_options(${_test} PRIVATE -Werror)
         add_test(NAME ${_test} COMMAND ${_test} "${CMAKE_SOURCE_DIR}/shaders")
     endforeach()
+
+    # Qwen4-35B-A3B parts against mlx-lm reference activations (single layers of the real model). They run only when
+    # MOMETAL_QWEN4_REF names a directory holding refdump_f32/ and refdump/; otherwise they pass with a message. See
+    # tests/qwen4_ref_test.sh for the variables.
+    foreach(_test IN ITEMS test_qwen4_hc test_qwen4_ple test_qwen4_layers)
+        add_executable(${_test} tests/${_test}.mm)
+        target_link_libraries(${_test} PRIVATE mometal_core)
+        mometal_target_defaults(${_test})
+        target_compile_options(${_test} PRIVATE -Werror)
+    endforeach()
+    target_compile_definitions(test_qwen4_layers PRIVATE QWEN4_TEST_LINK_PARTS)
+    # The MoE test compiles src/qwen4_moe.mm into itself to read the block's intermediate buffers.
+    add_executable(test_qwen4_moe tests/test_qwen4_moe.mm src/kgen_moe.cpp src/kgen.cpp src/safetensors.mm)
+    target_include_directories(test_qwen4_moe PRIVATE src)
+    target_link_libraries(test_qwen4_moe PRIVATE "-framework Metal" "-framework Foundation")
+    mometal_target_defaults(test_qwen4_moe)
+    target_compile_options(test_qwen4_moe PRIVATE -Werror)
+    foreach(_test IN ITEMS test_qwen4_hc test_qwen4_moe test_qwen4_ple test_qwen4_layers)
+        add_test(NAME ${_test}
+                 COMMAND sh "${CMAKE_SOURCE_DIR}/tests/qwen4_ref_test.sh" ${_test} $<TARGET_FILE:${_test}> "${CMAKE_SOURCE_DIR}")
+    endforeach()
+
+    # Qwen4 end-to-end harness (not a test): prefill logits, teacher-forced and greedy decode, and perplexity on the full
+    # model, written to files for comparison with mlx-lm. See the header of tests/qwen4_e2e.mm.
+    add_executable(qwen4_e2e tests/qwen4_e2e.mm)
+    target_link_libraries(qwen4_e2e PRIVATE mometal_core)
+    mometal_target_defaults(qwen4_e2e)
 
     # End-to-end test: a small synthetic model through load, prefill, decode, the tokenizer and the HTTP server.
     add_executable(test_e2e_synthetic tests/test_e2e_synthetic.mm)
