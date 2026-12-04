@@ -939,10 +939,11 @@ int Cli::eval_ppl() {
                 model->reset();
                 const float* lg = model->forward(ids.data(), eval_prefix_len);
                 score_logits(lg, ids[eval_prefix_len]);
-                for (size_t pos = static_cast<size_t>(eval_prefix_len); pos + 1 < ids.size(); ++pos) {
-                    int cur = ids[pos];
-                    lg = model->forward(&cur, 1);
-                    score_logits(lg, ids[pos + 1]);
+                const char* ch_env = std::getenv("MOMETAL_EVAL_CHUNK");
+                const size_t chunk = ch_env ? static_cast<size_t>(std::max(1, std::atoi(ch_env))) : 1u;
+                for (size_t pos = static_cast<size_t>(eval_prefix_len); pos + chunk < ids.size(); pos += chunk) {
+                    lg = model->forward(ids.data() + pos, static_cast<int>(chunk));
+                    score_logits(lg, ids[pos + chunk]);
                 }
                 std::fprintf(stderr, "[eval-ppl] passage %zu/%zu done | running ppl=%.4f\n",
                              pi + 1, passages.size(), std::exp(total_nll / std::max<int64_t>(1, total_scored)));
@@ -963,7 +964,7 @@ int Cli::eval_ppl() {
             total_nll / std::max<int64_t>(1, total_scored), ppl, dt);
         if (!kl_vals.empty()) {
             std::printf(
-                ",\"mean_kl\":%.6f,\"median_kl\":%.6f,\"top1_agree_pct\":%.2f,\"ref_top1_in_top5_pct\":%.2f,\"argmax_in_ref_top5_pct\":%.2f",
+                ",\"mean_kl\":%.3e,\"median_kl\":%.3e,\"top1_agree_pct\":%.2f,\"ref_top1_in_top5_pct\":%.2f,\"argmax_in_ref_top5_pct\":%.2f",
                 mean_kl, med_kl,
                 100.0 * top1_match / total_scored,
                 100.0 * top5_match / total_scored,

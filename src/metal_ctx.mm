@@ -590,7 +590,8 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
 
         // Load the precompiled .metallib of this tree if it is present and not older than its sources.
         if (has_lib) {
-            bool lib_fresh = true;
+            // Experiment: MOMETAL_STRICT_MATH skips precompiled libraries so every shader compiles from source with safe math.
+            bool lib_fresh = (std::getenv("MOMETAL_STRICT_MATH") == nullptr) && (std::getenv("MOMETAL_RUNTIME_SHADERS") == nullptr);
             if (has_src) {
                 std::error_code ec_tl;
                 auto lib_mtime = fs::last_write_time(tree.lib_path, ec_tl);
@@ -639,7 +640,10 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
                 }
                 MTLCompileOptions* opts = [MTLCompileOptions new];
                 const char* math_salt = "fast";
-                if (@available(macOS 15.0, *)) {
+                if (std::getenv("MOMETAL_STRICT_MATH") != nullptr) {
+                    opts.mathMode = MTLMathModeSafe;
+                    math_salt = "safe";
+                } else if (@available(macOS 15.0, *)) {
                     // Relaxed mode honors infinity, NaN and isfinite() and still allows FMA and fast fp32 math.
                     opts.mathMode = MTLMathModeRelaxed;
                     opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;

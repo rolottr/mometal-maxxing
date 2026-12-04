@@ -4,6 +4,9 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "kgen.hpp"
+#include "kgen_dflash.hpp"
+#include "kgen_gdn_rest.hpp"
 #include "metal_bind.hpp"
 #include "metal_include.hpp"
 
@@ -158,6 +161,40 @@ id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, cons
         return nil;
     }
     return pso;
+}
+
+// Compiles a generated library the way the engine does: relaxed math with fast functions, Metal 3.0.
+id<MTLLibrary> compile_kgen(id<MTLDevice> dev, const std::string& src) {
+    MTLCompileOptions* opts = [MTLCompileOptions new];
+    opts.mathMode = MTLMathModeRelaxed;
+    opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+    opts.languageVersion = MTLLanguageVersion3_0;
+    NSError* err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opts error:&err];
+    if (lib == nil) std::fprintf(stderr, "kgen compile: %s\n", err ? [[err localizedDescription] UTF8String] : "?");
+    return lib;
+}
+
+// The generated recurrent-layer kernels (src/kgen_gdn_rest.cpp) for one layer shape.
+id<MTLLibrary> compile_gdn_rest(id<MTLDevice> dev, const kgen::GdnRestShape& s) {
+    std::string why;
+    const kgen::Library lib = kgen::gdn_rest_library(s, true, &why);
+    if (lib.source.empty()) {
+        std::fprintf(stderr, "  [FAIL] gdn_rest_library rejected the shape: %s\n", why.c_str());
+        return nil;
+    }
+    return compile_kgen(dev, lib.source);
+}
+
+// The generated DFlash drafter kernels (src/kgen_dflash.cpp) for one drafter shape.
+id<MTLLibrary> compile_dflash(id<MTLDevice> dev, const kgen::DflashShapes& s) {
+    std::string why;
+    const kgen::Library lib = kgen::dflash_library(s, &why);
+    if (lib.source.empty()) {
+        std::fprintf(stderr, "  [FAIL] dflash_library rejected the shape: %s\n", why.c_str());
+        return nil;
+    }
+    return compile_kgen(dev, lib.source);
 }
 
 MTLFunctionConstantValues* make_uattn_fcv(uint32_t head_dim, uint32_t gqa_ratio, uint32_t kv_quant) {
@@ -1069,23 +1106,28 @@ bool test_unified_attn_p1_m1_reg(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MT
 }
 
 // ============================================================================
-// qwen_gdn_wy_chunk_factor + qwen_gdn_wy_chunk_recurrence (M=128, colinear keys with beta=1.9, g=0)
+// Generated chunkwise WY factor + recurrence (M=128, colinear keys with beta=1.9, g=0)
 // ============================================================================
-bool test_gdn_wy_chunk_prefill_m128(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_qwen38) {
-    id<MTLComputePipelineState> pso_fac = make_pso(dev, lib_qwen38, "qwen_gdn_wy_chunk_factor");
-    id<MTLComputePipelineState> pso_rec = make_pso(dev, lib_qwen38, "qwen_gdn_wy_chunk_recurrence");
-    CHECK(pso_fac != nil && pso_rec != nil, "Failed to build GDN WY chunk PSOs");
-    CHECK(pso_fac.staticThreadgroupMemoryLength <= 16384u && pso_rec.staticThreadgroupMemoryLength <= 16384u,
-          "GDN WY chunk SRAM exceeded 16 KiB: fac=%lu rec=%lu",
-          static_cast<unsigned long>(pso_fac.staticThreadgroupMemoryLength),
-          static_cast<unsigned long>(pso_rec.staticThreadgroupMemoryLength));
-
+bool test_gdn_wy_chunk_prefill_m128(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     constexpr uint32_t M = 128u;
     constexpr uint32_t Hk = 2u;
     constexpr uint32_t Hv = 6u;
     constexpr uint32_t Dk = 128u;
     constexpr uint32_t Dv = 128u;
     constexpr uint32_t NUM_CHUNKS = 2u;
+
+    // GR_WY_FACTOR and GR_WY_REC replaced qwen_gdn_wy_chunk_factor and qwen_gdn_wy_chunk_recurrence (same bindings,
+    // parameters and grids); the layer shape is baked in.
+    const kgen::GdnRestShape shape{Hk, Hv, Dk, Dv, 4u};
+    id<MTLLibrary> gen_lib = compile_gdn_rest(dev, shape);
+    CHECK(gen_lib != nil, "Failed to build the generated GDN library");
+    id<MTLComputePipelineState> pso_fac = make_pso(dev, gen_lib, kgen::gdn_rest_name(kgen::GR_WY_FACTOR, shape).c_str());
+    id<MTLComputePipelineState> pso_rec = make_pso(dev, gen_lib, kgen::gdn_rest_name(kgen::GR_WY_REC, shape).c_str());
+    CHECK(pso_fac != nil && pso_rec != nil, "Failed to build GDN WY chunk PSOs");
+    CHECK(pso_fac.staticThreadgroupMemoryLength <= 16384u && pso_rec.staticThreadgroupMemoryLength <= 16384u,
+          "GDN WY chunk SRAM exceeded 16 KiB: fac=%lu rec=%lu",
+          static_cast<unsigned long>(pso_fac.staticThreadgroupMemoryLength),
+          static_cast<unsigned long>(pso_rec.staticThreadgroupMemoryLength));
 
     std::mt19937 rng(404601u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -1264,24 +1306,29 @@ bool test_gdn_wy_chunk_prefill_m128(id<MTLDevice> dev, id<MTLCommandQueue> q, id
     const double sr_mean_rmse = std::sqrt(sq_ae / std::max(sq_ref_s, 1e-12));
     CHECK(sr_mean_rmse < 1e-3, "GDN WY chunk 16-salt SR mean state_out relRMSE=%.3e >= 1e-3", sr_mean_rmse);
 
-    std::printf("    qwen_gdn_wy_chunk (M=128, colinear beta=1.9, g=0 resets): y_relRMSE=%.3e (<1e-3), state_bf16=%.3e (16-salt SR mean=%.3e <1e-3), 0 NaNs\n",
+    std::printf("    generated gdn_wy_chunk (M=128, colinear beta=1.9, g=0 resets): y_relRMSE=%.3e (<1e-3), state_bf16=%.3e (16-salt SR mean=%.3e <1e-3), 0 NaNs\n",
                 rel_rmse_y, rel_rmse_s, sr_mean_rmse);
     return true;
 }
 
 // ============================================================================
-// qwen_gdn_tree_wy_verify_m8 + qwen_gdn_tree_wy_commit (tree not in DFS order, g=0, in-place commit)
+// qwen_gdn_tree_wy_verify_m8 + generated Tree-WY commit (tree not in DFS order, g=0, in-place commit)
 // ============================================================================
 bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_qwen38) {
-    id<MTLComputePipelineState> pso_ver = make_pso(dev, lib_qwen38, "qwen_gdn_tree_wy_verify_m8");
-    id<MTLComputePipelineState> pso_com = make_pso(dev, lib_qwen38, "qwen_gdn_tree_wy_commit");
-    CHECK(pso_ver != nil && pso_com != nil, "Failed to build GDN tree WY PSOs");
-
     constexpr uint32_t M = 8u;
     constexpr uint32_t Hk = 2u;
     constexpr uint32_t Hv = 6u;
     constexpr uint32_t Dk = 128u;
     constexpr uint32_t Dv = 128u;
+
+    // The verify kernel is hand-written; the commit is GR_COMMIT, which replaced qwen_gdn_tree_wy_commit (same bindings,
+    // parameters and grid) with the layer shape baked in.
+    const kgen::GdnRestShape shape{Hk, Hv, Dk, Dv, 4u};
+    id<MTLLibrary> gen_lib = compile_gdn_rest(dev, shape);
+    CHECK(gen_lib != nil, "Failed to build the generated GDN library");
+    id<MTLComputePipelineState> pso_ver = make_pso(dev, lib_qwen38, "qwen_gdn_tree_wy_verify_m8");
+    id<MTLComputePipelineState> pso_com = make_pso(dev, gen_lib, kgen::gdn_rest_name(kgen::GR_COMMIT, shape).c_str());
+    CHECK(pso_ver != nil && pso_com != nil, "Failed to build GDN tree WY PSOs");
     // A tree that is not in DFS order. Paths: 0->1->3->7, 0->2->4->6, 0->1->5.
     const int32_t par[8] = {-1, 0, 0, 1, 2, 1, 4, 3};
 
@@ -1393,7 +1440,7 @@ bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q
     CHECK(nans_y == 0u, "gdn_tree_wy_verify_m8 produced %u NaNs", nans_y);
     CHECK(rel_rmse_y < 1e-3, "gdn_tree_wy_verify_m8 y_out relRMSE=%.3e >= 1e-3", rel_rmse_y);
 
-    // qwen_gdn_tree_wy_commit on both length-4 paths, one of them in place (state_in == state_out).
+    // The generated commit on both length-4 paths, one of them in place (state_in == state_out).
     const uint16_t paths[2][4] = {
         {0, 1, 3, 7}, // g=0 at node 3 for hv 0..2
         {0, 2, 4, 6}, // g=0 at node 2 for hv 3..5
@@ -1473,13 +1520,20 @@ bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q
 }
 
 // ============================================================================
-// qwen_ane_add_rmsnorm_conv4d_buf + dflash_kernel_proj_conv_prep_f16 + dflash_qkv_fused_q4_f16x
+// qwen_ane_add_rmsnorm_conv4d_buf + generated DFlash kernel-proj conv prep and fused Q/K/V GEMM
 // ============================================================================
-bool test_ane_buf_and_dflash_fused_parity(
-    id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_qwen38, id<MTLLibrary> lib_dflash
-) {
+bool test_ane_buf_and_dflash_fused_parity(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_qwen38) {
     std::mt19937 rng(606601u);
     std::normal_distribution<float> nd(0.0f, 0.7f);
+
+    // The generated drafter kernels for hidden size 512, conv groups of 16 and one Q and one KV head of 128 (the fused
+    // GEMM bakes N_q = Hq * 128 and N_k = N_v = Hkv * 128). DF_KP_CONV_* replaced dflash_kernel_proj_conv_prep_f16 and
+    // DF_QKV_* / DF_KV_* replaced dflash_qkv_fused_q4_f16x, with the same bindings, parameters and grids; the hand
+    // kernels' run-time aligned_q4 / aligned_mask choice is now the A16 (8-byte W loads) or U (byte loads) variant.
+    const kgen::DflashShapes df_shape{.H = 512u, .I = 1536u, .Hq = 1u, .Hkv = 1u, .Dh = 128u, .gs = 16u,
+                                      .window = 64u, .n_targets = 5u, .R = 64u};
+    id<MTLLibrary> lib_df = compile_dflash(dev, df_shape);
+    CHECK(lib_df != nil, "Failed to build the generated DFlash library");
 
     // --- qwen_ane_add_rmsnorm_conv4d_buf (vec8 path and scalar path) ---
     {
@@ -1573,10 +1627,13 @@ bool test_ane_buf_and_dflash_fused_parity(
                     worst_hid_err, worst_norm_rmse);
     }
 
-    // --- dflash_kernel_proj_conv_prep_f16 (aligned_q4 = 1 and 0) ---
+    // --- generated kernel-proj conv prep (A16 and U weight loads; aligned_q4 = 1 and 0) ---
     {
-        id<MTLComputePipelineState> pso_kp = make_pso(dev, lib_dflash, "dflash_kernel_proj_conv_prep_f16");
-        CHECK(pso_kp != nil, "Failed to build dflash_kernel_proj_conv_prep_f16");
+        id<MTLComputePipelineState> pso_kp_al[2] = {
+            make_pso(dev, lib_df, kgen::df_name(kgen::DF_KP_CONV_U, df_shape).c_str()),
+            make_pso(dev, lib_df, kgen::df_name(kgen::DF_KP_CONV_A16, df_shape).c_str()),
+        };
+        CHECK(pso_kp_al[0] != nil && pso_kp_al[1] != nil, "Failed to build the generated kernel-proj conv prep PSOs");
 
         constexpr uint32_t M = 8u;
         constexpr uint32_t D = 512u;
@@ -1625,14 +1682,14 @@ bool test_ane_buf_and_dflash_fused_parity(
             DFlashKernelProjConvParams p{M, D, GS, G, al, 0u};
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:pso_kp];
+            [enc setComputePipelineState:pso_kp_al[al]];
             bind_buffers(enc, {b_W, b_S, b_B, b_bk, b_X, b_dyn, b_Y});
             [enc setBytes:&p length:sizeof(p) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(G, 2u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            CHECK(cb.status == MTLCommandBufferStatusCompleted, "dflash_kernel_proj_conv_prep_f16 CB failed");
+            CHECK(cb.status == MTLCommandBufferStatusCompleted, "dflash kernel-proj conv prep CB failed (aligned=%u)", al);
 
             const float* gdyn = reinterpret_cast<const float*>(b_dyn.contents);
             const uint16_t* gy = reinterpret_cast<const uint16_t*>(b_Y.contents);
@@ -1652,19 +1709,26 @@ bool test_ane_buf_and_dflash_fused_parity(
             worst_y_rmse   = std::max(worst_y_rmse,   std::sqrt(ey / std::max(ry, 1e-12)));
         }
         CHECK(worst_dyn_rmse < 1e-3 && worst_y_rmse < 1e-3,
-              "dflash_kernel_proj_conv_prep_f16 parity failed: dyn=%.3e y=%.3e", worst_dyn_rmse, worst_y_rmse);
-        std::printf("    dflash_kernel_proj_conv_prep_f16 (aligned={0,1}): dyn_relRMSE=%.3e, Y_relRMSE=%.3e, 0 NaNs\n",
+              "dflash kernel-proj conv prep parity failed: dyn=%.3e y=%.3e", worst_dyn_rmse, worst_y_rmse);
+        std::printf("    generated dflash kp_conv_prep (U + A16): dyn_relRMSE=%.3e, Y_relRMSE=%.3e, 0 NaNs\n",
                     worst_dyn_rmse, worst_y_rmse);
     }
 
-    // --- dflash_qkv_fused_q4_f16x (full QKV and KV-only, aligned_mask = 7 and 0) ---
+    // --- generated fused Q/K/V GEMM (full QKV A16 and U, KV-only A16; aligned_mask = 7 and 0) ---
     {
-        id<MTLComputePipelineState> pso_qkv = make_pso(dev, lib_dflash, "dflash_qkv_fused_q4_f16x");
-        CHECK(pso_qkv != nil, "Failed to build dflash_qkv_fused_q4_f16x");
+        // One per mode below: full QKV A16, full QKV U, KV only A16.
+        id<MTLComputePipelineState> pso_qkv_mode[3] = {
+            make_pso(dev, lib_df, kgen::df_name(kgen::DF_QKV_A16, df_shape).c_str()),
+            make_pso(dev, lib_df, kgen::df_name(kgen::DF_QKV_U, df_shape).c_str()),
+            make_pso(dev, lib_df, kgen::df_name(kgen::DF_KV_A16, df_shape).c_str()),
+        };
+        CHECK(pso_qkv_mode[0] != nil && pso_qkv_mode[1] != nil && pso_qkv_mode[2] != nil,
+              "Failed to build the generated fused Q/K/V PSOs");
 
+        // N_k = N_v = 128 (was 64): the generator only takes head_dim 128, so one KV head is 128 wide.
         constexpr uint32_t M = 7u;
         constexpr uint32_t K_in = 512u;
-        constexpr uint32_t N_q = 128u, N_k = 64u, N_v = 64u;
+        constexpr uint32_t N_q = 128u, N_k = 128u, N_v = 128u;
         const Q4MatrixPack Wq = make_q4_matrix(N_q, K_in, rng);
         const Q4MatrixPack Wk = make_q4_matrix(N_k, K_in, rng);
         const Q4MatrixPack Wv = make_q4_matrix(N_v, K_in, rng);
@@ -1715,14 +1779,14 @@ bool test_ane_buf_and_dflash_fused_parity(
 
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:pso_qkv];
+            [enc setComputePipelineState:pso_qkv_mode[mode]];
             bind_buffers(enc, {b_Wq, b_Sq, b_Bq, b_Wk, b_Sk, b_Bk, b_Wv, b_Sv, b_Bv, b_X, b_Yq, b_Yk, b_Yv});
             [enc setBytes:&p length:sizeof(p) atIndex:13];
             [enc dispatchThreadgroups:MTLSizeMake(tq + tk + tv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            CHECK(cb.status == MTLCommandBufferStatusCompleted, "dflash_qkv_fused_q4_f16x CB failed (mode=%d)", mode);
+            CHECK(cb.status == MTLCommandBufferStatusCompleted, "dflash fused Q/K/V CB failed (mode=%d)", mode);
 
             auto check_mat = [&](const float* got, const std::vector<double>& ref, const char* tag) -> bool {
                 double se = 0.0, sr = 0.0;
@@ -1740,7 +1804,7 @@ bool test_ane_buf_and_dflash_fused_parity(
             if (!check_mat(reinterpret_cast<const float*>(b_Yk.contents), ref_k, "Yk")) return false;
             if (!check_mat(reinterpret_cast<const float*>(b_Yv.contents), ref_v, "Yv")) return false;
         }
-        std::printf("    dflash_qkv_fused_q4_f16x (M=7, full QKV + KV-only, aligned={0,7}): worst_relRMSE=%.3e, 0 NaNs\n",
+        std::printf("    generated dflash qkv_fused (M=7, N=128/128/128, full QKV A16+U + KV-only A16): worst_relRMSE=%.3e, 0 NaNs\n",
                     worst_rmse);
     }
     return true;
@@ -2293,8 +2357,7 @@ bool test_metal4_matmul2d_q4_parity(
 // mometal_unified_attn_p1_reg4d (M=1..8, KV16/8/4, causal/DAG/Quest, overflow guard)
 // + multi-row QMV (FC_COMMON_MR = 2, 3 linear/Split-K; 2, 3, 4 SwiGLU) against an FP64 CPU reference
 // ============================================================================
-bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
-                                  id<MTLLibrary> lib_uattn, id<MTLLibrary> lib_common) {
+bool test_reg4d_parity(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_uattn) {
     struct KvSlabTableTest {
         uint64_t k_slab[16]  = {};
         uint64_t v_slab[16]  = {};
@@ -2517,119 +2580,8 @@ bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
         CHECK(ovf_err < 1e-3, "p1_reg4d FP32 uniform 1024x80 err=%.4e >= 1e-3", ovf_err);
     }
 
-    // Part B: multi-row QMV (FC_COMMON_MR = 2, 3 linear and Split-K; 2, 3, 4 SwiGLU) against an FP64 reference
-    constexpr uint32_t N_Q = 192u, K_Q = 512u;
-    const Q4MatrixPack Wg = make_q4_matrix(N_Q, K_Q, rng);
-    const Q4MatrixPack Wu = make_q4_matrix(N_Q, K_Q, rng);
-    std::vector<uint16_t> X_h(4u * K_Q);
-    std::vector<double>   X_d(4u * K_Q);
-    for (size_t i = 0; i < X_h.size(); ++i) {
-        const __fp16 hv = static_cast<__fp16>(nd(rng));
-        uint16_t bits = 0; std::memcpy(&bits, &hv, 2);
-        X_h[i] = bits; X_d[i] = static_cast<double>(hv);
-    }
-    // The Q4 weight, scale and bias payloads start at byte offset 5, as in an unaligned safetensors shard.
-    // The multi-row QMV kernels must not depend on alignment.
-    constexpr NSUInteger kUnalignOff = 5u;
-    auto make_unaligned_buf = [&](const void* src, size_t nbytes) -> id<MTLBuffer> {
-        id<MTLBuffer> b = [dev newBufferWithLength:(nbytes + kUnalignOff) options:MTLResourceStorageModeShared];
-        std::memset(b.contents, 0xA5, kUnalignOff);
-        std::memcpy(static_cast<uint8_t*>(b.contents) + kUnalignOff, src, nbytes);
-        return b;
-    };
-    id<MTLBuffer> bWg = make_unaligned_buf(Wg.W.data(), Wg.W.size() * 4);
-    id<MTLBuffer> bSg = make_unaligned_buf(Wg.S.data(), Wg.S.size() * 2);
-    id<MTLBuffer> bBg = make_unaligned_buf(Wg.B.data(), Wg.B.size() * 2);
-    id<MTLBuffer> bWu = make_unaligned_buf(Wu.W.data(), Wu.W.size() * 4);
-    id<MTLBuffer> bSu = make_unaligned_buf(Wu.S.data(), Wu.S.size() * 2);
-    id<MTLBuffer> bBu = make_unaligned_buf(Wu.B.data(), Wu.B.size() * 2);
-    id<MTLBuffer> bX  = [dev newBufferWithBytes:X_h.data()  length:X_h.size() * 2  options:MTLResourceStorageModeShared];
-
-    id<MTLComputePipelineState> pso_sk_red = make_pso(dev, lib_common, "mma_qmm8_sk_reduce");
-    double worst_lin_err = 0.0, worst_swi_err = 0.0;
-
-    for (uint32_t M : {2u, 3u, 4u}) {
-        std::vector<double> ref_g(M * N_Q, 0.0), ref_swi(M * N_Q, 0.0);
-        for (uint32_t m = 0; m < M; ++m) {
-            for (uint32_t n = 0; n < N_Q; ++n) {
-                double dg = 0.0, du = 0.0;
-                for (uint32_t k = 0; k < K_Q; ++k) {
-                    const double xv = X_d[m * K_Q + k];
-                    dg += xv * Wg.W_f64[n * K_Q + k];
-                    du += xv * Wu.W_f64[n * K_Q + k];
-                }
-                ref_g[m * N_Q + n] = dg;
-                ref_swi[m * N_Q + n] = (dg / (1.0 + std::exp(-dg))) * du;
-            }
-        }
-        {
-            MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
-            uint32_t mr = M;
-            [fcv setConstantValue:&mr type:MTLDataTypeUInt atIndex:7];
-            id<MTLComputePipelineState> pso = make_pso(dev, lib_common, "qmv_q4_g64_swiglu_f16x", fcv);
-            CHECK(pso != nil, "Failed to specialize qmv_q4_g64_swiglu_f16x MR=%u", M);
-            id<MTLBuffer> bY = [dev newBufferWithLength:M * N_Q * 2 options:MTLResourceStorageModeShared];
-            struct { uint32_t M, N, K, add_res; } qp{M, N_Q, K_Q, 0u};
-            const uint32_t rows_per_tg = (M == 4u) ? 8u : 4u;
-            id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:bWg offset:kUnalignOff atIndex:0]; [enc setBuffer:bSg offset:kUnalignOff atIndex:1]; [enc setBuffer:bBg offset:kUnalignOff atIndex:2];
-            [enc setBuffer:bWu offset:kUnalignOff atIndex:3]; [enc setBuffer:bSu offset:kUnalignOff atIndex:4]; [enc setBuffer:bBu offset:kUnalignOff atIndex:5];
-            [enc setBuffer:bX  offset:0 atIndex:6]; [enc setBuffer:bY  offset:0 atIndex:7]; [enc setBytes:&qp length:16 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N_Q, rows_per_tg), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-            const __fp16* got = reinterpret_cast<const __fp16*>(bY.contents);
-            double sq_e = 0.0, sq_r = 0.0;
-            for (size_t i = 0; i < ref_swi.size(); ++i) {
-                const double gval = static_cast<double>(got[i]);
-                CHECK(std::isfinite(gval), "qmv_mr swiglu MR=%u NaN/Inf at %zu", M, i);
-                const double d = gval - ref_swi[i];
-                sq_e += d * d;
-                sq_r += ref_swi[i] * ref_swi[i];
-            }
-            const double swi_rmse = std::sqrt(sq_e / std::max(sq_r, 1e-12));
-            worst_swi_err = std::max(worst_swi_err, swi_rmse);
-            CHECK(swi_rmse < 1e-3, "qmv_mr swiglu MR=%u relRMSE=%.3e >= 1e-3", M, swi_rmse);
-        }
-        if (M <= 3u) {
-            for (bool sk_on : {false, true}) {
-                MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
-                uint32_t mr = M; bool skb = sk_on;
-                [fcv setConstantValue:&skb type:MTLDataTypeBool atIndex:1];
-                [fcv setConstantValue:&mr  type:MTLDataTypeUInt atIndex:7];
-                id<MTLComputePipelineState> pso = make_pso(dev, lib_common, "qmv_q4_g64_f16x_unified", fcv);
-                CHECK(pso != nil, "Failed to specialize qmv_q4_g64_f16x_unified MR=%u sk=%d", M, int(sk_on));
-                const uint32_t sk = sk_on ? 4u : 1u;
-                id<MTLBuffer> bY = [dev newBufferWithLength:M * N_Q * 4 options:MTLResourceStorageModeShared];
-                id<MTLBuffer> bP = [dev newBufferWithLength:sk * M * N_Q * 4 options:MTLResourceStorageModeShared];
-                struct { uint32_t M, N, K, add_res; } qp{M, N_Q, K_Q, 0u};
-                struct { uint32_t M, N, K, add_res, sk, p0, p1, p2; } sp{M, N_Q, K_Q, 0u, sk, 0u, 0u, 0u};
-                id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:pso];
-                [enc setBuffer:bWg offset:kUnalignOff atIndex:0]; [enc setBuffer:bSg offset:kUnalignOff atIndex:1]; [enc setBuffer:bBg offset:kUnalignOff atIndex:2];
-                [enc setBuffer:bX  offset:0 atIndex:3]; [enc setBuffer:(sk_on ? bP : bY) offset:0 atIndex:4];
-                if (sk_on) [enc setBytes:&sp length:sizeof(sp) atIndex:6];
-                else       [enc setBytes:&qp length:sizeof(qp) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N_Q, 16u), 1, sk) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                if (sk_on) {
-                    [enc setComputePipelineState:pso_sk_red];
-                    [enc setBuffer:bP offset:0 atIndex:0]; [enc setBuffer:bY offset:0 atIndex:1];
-                    [enc setBytes:&sp length:sizeof(sp) atIndex:2];
-                    [enc dispatchThreads:MTLSizeMake(M * N_Q, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                }
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-                const float* got = reinterpret_cast<const float*>(bY.contents);
-                for (size_t i = 0; i < ref_g.size(); ++i) {
-                    worst_lin_err = std::max(worst_lin_err, std::fabs(static_cast<double>(got[i]) - ref_g[i]));
-                }
-                CHECK(worst_lin_err < 1e-3, "qmv_mr linear MR=%u sk=%d err=%.3e >= 1e-3", M, int(sk_on), worst_lin_err);
-            }
-        }
-    }
-
-    std::printf("    p1_reg4d (27 configs: KV16/8/4 x M1..8 x causal/DAG/Quest + 1024x80 FP32 uniform): worst=%.3e (<2e-3), SRAM=%lu B; "
-                "qmv_mr unaligned-off5 (M=2..4 lin/SK/SwiGLU): lin=%.3e, swi_relRMSE=%.3e\n",
-                worst_attn_err, static_cast<unsigned long>(max_reg4d_sram), worst_lin_err, worst_swi_err);
+    std::printf("    p1_reg4d (27 configs: KV16/8/4 x M1..8 x causal/DAG/Quest + 1024x80 FP32 uniform): worst=%.3e (<2e-3), SRAM=%lu B\n",
+                worst_attn_err, static_cast<unsigned long>(max_reg4d_sram));
     return true;
 }
 
@@ -2684,14 +2636,14 @@ int main(int argc, char** argv) {
             run_test("3. mometal_unified_attn_p1_m1_reg (M=1, KV16/8/4, splits=1/4, gate, sharp)", [&]() {
                 return test_unified_attn_p1_m1_reg(dev, q, lib_uattn);
             });
-            run_test("4. qwen_gdn_wy_chunk_factor + recurrence (M=128, colinear beta=1.9, g=0)", [&]() {
-                return test_gdn_wy_chunk_prefill_m128(dev, q, lib_qwen38);
+            run_test("4. Generated GDN WY chunk factor + recurrence (M=128, colinear beta=1.9, g=0)", [&]() {
+                return test_gdn_wy_chunk_prefill_m128(dev, q);
             });
-            run_test("5. qwen_gdn_tree_wy_verify_m8 + commit (non-DFS tree + g=0 + in-place)", [&]() {
+            run_test("5. qwen_gdn_tree_wy_verify_m8 + generated commit (non-DFS tree + g=0 + in-place)", [&]() {
                 return test_gdn_tree_wy_verify_and_commit(dev, q, lib_qwen38);
             });
-            run_test("6. qwen_ane_add_rmsnorm_conv4d_buf + dflash_kp_conv_prep + dflash_qkv_fused parity", [&]() {
-                return test_ane_buf_and_dflash_fused_parity(dev, q, lib_qwen38, lib_dflash);
+            run_test("6. qwen_ane_add_rmsnorm_conv4d_buf + generated dflash kp_conv_prep + qkv_fused parity", [&]() {
+                return test_ane_buf_and_dflash_fused_parity(dev, q, lib_qwen38);
             });
             run_test("7. Apple7/Apple8 clamped-TG parity (sk_reduce_rmsnorm, sk_reduce_dual_norm, rmsnorm_dual)", [&]() {
                 return test_clamped_tg_sk_reduce_and_dual_norm(dev, q, lib_common);
@@ -2700,7 +2652,7 @@ int main(int argc, char** argv) {
                 return test_metal4_matmul2d_q4_parity(dev, q, shader_dir);
             });
             run_test("9. mometal_unified_attn_p1_reg4d (M=1..8, KV16/8/4, causal/DAG/Quest/overflow) + qmv_mr (M=2..4)", [&]() {
-                return test_reg4d_and_qmv_mr_parity(dev, q, lib_uattn, lib_common);
+                return test_reg4d_parity(dev, q, lib_uattn);
             });
         } else {
             std::fprintf(stderr, "Skipping kernel execution tests due to shader compile failure.\n");

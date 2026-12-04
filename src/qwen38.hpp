@@ -1,5 +1,9 @@
 #pragma once
 
+#include "kgen.hpp"
+#include "kgen_attn_rest.hpp"
+#include "kgen_dflash.hpp"
+
 #include "ane_mlp.hpp"
 #include "ane_share.hpp"
 #include "dflash.hpp"
@@ -522,12 +526,6 @@ private:
 
     // Cached pipelines
     id pso_embed_ = nil;
-    id pso_qmm_q4_ = nil;
-    id pso_mma_qmm8_ = nil;
-    id pso_mma_qmm8_f16x_ = nil;
-    id pso_mma_qmm8_f16x_a16_ = nil;
-    id pso_mma_qmm8_f16x_sk_ = nil;
-    id pso_mma_qmm8_f16x_sk_a16_ = nil;
     id pso_mma_sk_reduce_ = nil;
     id pso_mma_sk_reduce_norm_f16_ = nil;
     id pso_mma_sk_reduce_dual_norm_f16_ = nil;
@@ -540,37 +538,23 @@ private:
     id pso_qmv_q4_f16x_max_ = nil;
     id pso_qmv_q4_f16x_max_a16_ = nil;
     id pso_qmv_q4_f16x_indexed_max_ = nil;
-    id pso_mma_qmm8_swiglu_f16_ = nil;
-    id pso_mma_qmm8_swiglu_f16_a16_ = nil;
-    id pso_mma_qmm16_ = nil;
-    id pso_mma_qmm16_f16x_ = nil;
-    id pso_mma_qmm16_f16x_a16_ = nil;
-    id pso_mma_qmm24_f16x_ = nil;
-    id pso_mma_qmm24_f16x_a16_ = nil;
-    id pso_mma_qmm16_swiglu_f16_ = nil;
-    id pso_mma_qmm16_swiglu_f16_a16_ = nil;
-    id pso_mma_qmm24_swiglu_f16_ = nil;
-    id pso_mma_qmm24_swiglu_f16_a16_ = nil;
-    id pso_qmm_q4_tiled_ = nil;
-    id pso_qmm_q4_tiled_f16x_ = nil;
-    id pso_qmm_q4_tiled_f16x_a16_ = nil;
+    // Generated MLP kernels (init_kgen_mlp, src/kgen.cpp). 8 rows: 0 gate/up/SwiGLU, 1 split-K down,
+    // 2 reduce + residual + sum of squares, 3 RMSNorm apply.
+    id pso_gen_mlp_[6] = {nil, nil, nil, nil, nil, nil};  // 4, 5: gate/up and down for unaligned weights
+    uint32_t gen_mlp_sk_ = 0;
+    uint64_t gen_mlp_uses_ = 0;
+    // 64-row tiles on Metal 4 matmul2d (m4_matmul.metal), used when metal4_nax_active_.
+    id pso_qmm_q4_tiled_f16x_m4_ = nil;
+    id pso_qmm_q4_tiled_f16x_m4_a16_ = nil;
     id pso_qmm_q4_tiled_lmhead_max_f16x_ = nil;
     id pso_qmm_q4_tiled_lmhead_max_f16x_a16_ = nil;
-    id pso_qmm_q4_swiglu_f16x_ = nil;
-    id pso_qmm_q4_swiglu_f16x_a16_ = nil;
+    // Prefill gate/up + SwiGLU on Metal 4 matmul2d (m4_matmul.metal), used for 64-row tiles when metal4_nax_active_.
+    id pso_qmm_q4_swiglu_f16x_m4_ = nil;
+    id pso_qmm_q4_swiglu_f16x_m4_a16_ = nil;
     id pso_qmm_q4_smalln_f16x_ = nil;
     id pso_qmm_q4_in_proj_ab16_f16x_ = nil;
     id pso_mma_in_proj_ab_f16x_ = nil;
-    id pso_qmv_q4_f16x_ = nil;
-    id pso_qmv_q4_f16x_a16_ = nil;
-    id pso_qmv_q4_f16x_sk_ = nil;
-    id pso_qmv_q4_f16x_sk_a16_ = nil;
-    id pso_qmv_q4_swiglu_f16x_ = nil;
-    id pso_qmv_q4_swiglu_f16x_a16_ = nil;
     // Multi-row QMV pipelines (FC_COMMON_MR): 2 or 3 rows for linear and Split-K, 2 to 4 rows for SwiGLU.
-    id pso_qmv_q4_f16x_mr_[2] = {};        // [0]=M2, [1]=M3; reads weights at any byte alignment
-    id pso_qmv_q4_f16x_sk_mr_[2] = {};     // [0]=M2, [1]=M3
-    id pso_qmv_q4_swiglu_f16x_mr_[3] = {}; // [0]=M2, [1]=M3, [2]=M4
     id pso_mtp_embed_concat_f16_ = nil;
     id pso_rmsnorm_ = nil;
     id pso_rmsnorm_f16_ = nil;
@@ -722,10 +706,6 @@ private:
     // Pipeline factories of the constructor phases. Each returns one function-constant variant of a kernel in the
     // "common" or "qwen38" shader file, so load_base_pipelines loads both files before the first call.
     id pso_q4_a16(const std::string& fn, bool is_swiglu = false);   // "common" kernel fn for 16-byte-aligned weights
-    id make_mma_q4(uint32_t nb, bool f16x, bool sk, bool a16);      // mma_qmm_q4_g64_unified, 8 * nb rows
-    id make_mma_swiglu(uint32_t nb, bool a16);                      // mma_qmm_q4_g64_swiglu_f16_unified, 8 * nb rows
-    id make_qmv_f16x(bool sk, bool a16, uint32_t mr = 1u);          // qmv_q4_g64_f16x_unified, mr rows
-    id make_qmv_swiglu_mr(uint32_t mr);                             // qmv_q4_g64_swiglu_f16x, mr rows
     id make_lmh_max(const std::string& fn, bool indexed, bool a16); // lm_head max kernel fn of "common"
     id make_q_prep(bool hier, uint32_t pos_mode);                   // qwen_full_attn_q_prep_unified
     id make_kv_prep(uint32_t bits, uint32_t pos_mode, bool paged);  // qwen_full_attn_kv_prep_unified
@@ -820,6 +800,96 @@ private:
                                      uint32_t M, const TensorView& next_norm, id normed_buf);
     void encode_qmm_q4_f16x_and_dual_norm(id enc, const Q4Weight& w, id x_buf, size_t x_off, id y_buf, size_t y_off,
                                           uint32_t M, const TensorView& next_norm, id out_f32_buf, id out_f16_buf);
+    void init_kgen_mlp();
+    // Generated gate/up + SwiGLU kernels (kgen::SwigluRole order), one set per (N, K) the loaded weights use: target,
+    // MTP head and DFlash drafter. encode_swiglu dispatches them for any row count.
+    struct GenSwiglu { uint32_t n = 0, k = 0; id pso[12] = {}; };
+    GenSwiglu gen_sw_[4];
+    // Generated Q4 linear sets (kgen::LinearRole order), one per (N, K, alignment) of the loaded weights except the
+    // vocabulary head. encode_qmm_q4_f16x and its norm variants dispatch them; gen_linear() finds the set for a weight.
+    struct GenLinear { uint32_t n = 0, k = 0; bool a16 = false; id pso[kgen::LIN_COUNT] = {}; };
+    static constexpr int kGenLinMax = 24;
+    GenLinear gen_lin_[kGenLinMax];
+    int gen_lin_count_ = 0;
+    const GenLinear* gen_linear(const Q4Weight& w) const;
+    // The generated kernel for this weight and role.
+    id lin_pso(const Q4Weight& w, int role) const;   // throws when the load generated no kernel for this role
+    void encode_qmm_partials(id enc, const Q4Weight& w, id x_buf, size_t x_off, uint32_t M, uint32_t sk);
+    // The linear roles encode_qmm_q4_f16x and its norm variants can pick for this weight (store or residual add).
+    uint32_t qmm_roles(const Q4Weight& w, bool residual) const;
+    int gen_sw_count_ = 0;
+    uint64_t gen_sw_uses_[12] = {};
+    // rows8: 2..8 rows take the 8-row kernel (the DFlash drafter and the ANE tail), otherwise 2..4 rows take the GEMV.
+    void encode_swiglu(id enc, const Q4Weight& g, const Q4Weight& u, id x_buf, size_t x_off, id y_buf, uint32_t M, bool rows8 = false);
+    // Experiment: per-stage GPU time of the 8-row verify (MOMETAL_STAGE_PROF=1). Each stage runs in its own encoder with
+    // start and end timestamps; a fence keeps the stages in order.
+    bool prof_on_ = false;
+    id prof_cb_ = nil;
+    id prof_cur_enc_ = nil;
+    id prof_fence_ = nil;
+    id prof_samples_ = nil;
+    uint32_t prof_n_ = 0;
+    std::vector<std::string> prof_names_;
+    std::vector<std::pair<std::string, double>> prof_acc_;   // stage name, total ms over the profiled rounds
+    int prof_rounds_ = 0;
+    double prof_cb_ms_ = 0.0, prof_sum_ms_ = 0.0;
+    void init_stage_prof();
+    // Experiment: generated recurrent layer for the 8-row tree verify (MOMETAL_GEN_GDN=<gen_gdn.metal>).
+    // 0 qkv+z, 1 a/b, 2 tree prework, 3 Tree-WY verify, 4 gated norm, 5 out_proj split-K, 6 reduce + residual, 7 norm.
+    id pso_gen_gdn_[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
+    uint64_t gen_gdn_uses_ = 0;
+    void init_gen_gdn();
+    // Experiment: generated attention layers and vocabulary projection (MOMETAL_GEN_ATTN=<dir> with gen_attn.metal and
+    // gen_attn_core.metal). 0 q/k/v, 1 vocabulary projection + max, 2 argmax pass 2, 3/4 Q prep seq/tree, 5/6 KV prep seq/tree,
+    // 7 attention (BQ 24), 8 split combine.
+    id pso_gen_attn_[9] = {nil, nil, nil, nil, nil, nil, nil, nil, nil};
+    bool gen_fa_active_ = false;
+    uint64_t gen_attn_uses_ = 0, gen_head_uses_ = 0;
+    void init_gen_attn();
+    // Generated prefill (hierarchical Q prep, hierarchical pass, 48-row tiles) and 2..7-row (16/24-row tiles) attention.
+    id pso_gen_ar_[kgen::AR_COUNT] = {};
+    uint64_t gen_ar_uses_[kgen::AR_COUNT] = {};
+    void init_gen_attn_rest();
+    bool need_gdn_wy_ = false;
+    void init_gen_gdn_rest();
+    // Generated DFlash drafter kernels (kgen::DflashRole order); pso_df_kv_fused_gen_ is the K+V-only form of the fused QKV.
+    id pso_gen_df_[kgen::DF_COUNT] = {};
+    id pso_df_kv_fused_gen_ = nil;
+    void init_gen_dflash();
+    // Generated MLP kernels for 1..4 rows.
+    // 0/1 one-row gate+up and split-K down, 2 one-row reduce + norm; 3..5 gate+up for 2, 3, 4 rows; 6/7 split-K down for 2, 3
+    // rows; 8/9 reduce + sum of squares for 2, 3 rows; 10 reduce + sum of squares for the 8-row layout; 11 norm apply;
+    // 12 split-K down on 8-row tiles (used at 4 rows).
+    id pso_gen_gemv_[13] = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
+    uint64_t gen_gemv_uses_[5] = {0, 0, 0, 0, 0};
+    // Generated 64-row tiled MLP kernels for prefill: 0 gate+up+SwiGLU,
+    // 1 down with residual add.
+    id pso_gen_tiled_[2] = {nil, nil};
+    uint64_t gen_tiled_uses_[2] = {0, 0};
+    // Generated 16/24-row MLP kernels: 0/1 gate+up+SwiGLU for 16/24-row tiles,
+    // 2/3/4 down with residual add for 8/16/24-row tiles.
+    id pso_gen_nb_[5] = {nil, nil, nil, nil, nil};
+    uint64_t gen_nb_uses_ = 0;
+    // Experiment: generated prefill projections (MOMETAL_GEN_PROJ=<dir with gen_proj.metal + gen_proj.txt>): per
+    // (N, K, residual, aligned) the 64-row tiled and 8/16/24-row kernels, swapped in at the engine's own tile choice.
+    int gen_proj_count_ = 0;
+    id pso_gen_ab16_ = nil;
+    void init_gen_proj();
+    // Experiment: generated kernels for a 1-row decode step outside the MLP (MOMETAL_GEN_D1=<gen_d1.metal>):
+    // 0..3 stores for qkv/z/q/kv, 4 a/b, 5 split-K output projection, 6 one-row reduce + norm, 7 vocabulary + max,
+    // 8 argmax pass 2, 9 prework, 10 recurrence, 11 gated norm, 12 attention (one 8-row query tile).
+    id pso_gen_d1_[13] = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
+    uint64_t gen_d1_uses_[3] = {0, 0, 0};
+    uint32_t gen_d1_mask_ = 0xFu;   // MOMETAL_GEN_D1_MASK: 1 recurrent layer, 2 attention projections, 4 vocabulary, 8 attention core
+    void init_gen_d1();
+    void encode_gen_d1_outproj(id enc, const Q4Weight& w, id x_buf, const TensorView& norm);
+    bool encode_gen_down_big(id enc, const LayerWeights& lw, uint32_t M, size_t hid_off);
+    bool encode_gen_mlp_small(id enc, const LayerWeights& lw, uint32_t M, const TensorView& next_norm, size_t hid_off);
+    id prof_begin(id cb, const char* name);
+    id prof_new_enc(const char* name);
+    id prof_mark(id enc, const char* name);
+    void prof_finish_round(double cb_ms);
+    void encode_gen_mlp(id enc, const LayerWeights& lw, uint32_t M, const TensorView& next_norm, size_t hid_off);
     void encode_mlp_q4(id enc, const LayerWeights& lw, uint32_t M, const TensorView* next_norm = nullptr,
                        id dual_out_f32 = nil, size_t hid_off = 0);
     void encode_layer_attn_only(id enc, int layer_idx, id hid_buf, uint32_t M, int start_pos, bool record_gdn = false, bool skip_input_norm = false);

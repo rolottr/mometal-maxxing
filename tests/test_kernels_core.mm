@@ -4,6 +4,9 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "kgen.hpp"
+#include "kgen_dflash.hpp"
+#include "kgen_gdn_rest.hpp"
 #include "metal_bind.hpp"
 #include "metal_include.hpp"
 
@@ -199,6 +202,40 @@ struct GpuCtx {
     std::string shader_dir;
 };
 
+// Compiles a generated library the way the engine does: relaxed math with fast functions, Metal 3.0.
+id<MTLLibrary> compile_kgen(id<MTLDevice> dev, const std::string& src) {
+    MTLCompileOptions* opts = [MTLCompileOptions new];
+    opts.mathMode = MTLMathModeRelaxed;
+    opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+    opts.languageVersion = MTLLanguageVersion3_0;
+    NSError* err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opts error:&err];
+    if (lib == nil) std::fprintf(stderr, "kgen compile: %s\n", err ? [[err localizedDescription] UTF8String] : "?");
+    return lib;
+}
+
+// The generated recurrent-layer kernels (src/kgen_gdn_rest.cpp) for one layer shape.
+id<MTLLibrary> compile_gdn_rest(id<MTLDevice> dev, const kgen::GdnRestShape& s) {
+    std::string why;
+    const kgen::Library lib = kgen::gdn_rest_library(s, true, &why);
+    if (lib.source.empty()) {
+        std::fprintf(stderr, "  [FAIL] gdn_rest_library rejected the shape: %s\n", why.c_str());
+        return nil;
+    }
+    return compile_kgen(dev, lib.source);
+}
+
+// The generated DFlash drafter kernels (src/kgen_dflash.cpp) for one drafter shape.
+id<MTLLibrary> compile_dflash(id<MTLDevice> dev, const kgen::DflashShapes& s) {
+    std::string why;
+    const kgen::Library lib = kgen::dflash_library(s, &why);
+    if (lib.source.empty()) {
+        std::fprintf(stderr, "  [FAIL] dflash_library rejected the shape: %s\n", why.c_str());
+        return nil;
+    }
+    return compile_kgen(dev, lib.source);
+}
+
 // A synthetic Q4_AFFINE_G64 matrix [N, K] with small scales (0.002) and large ones (80.0). 1024 * 80 = 81920
 // exceeds the FP16 maximum of 65504, so a kernel that folds -1024 * scale into the bias overflows.
 struct Q4HostMat {
@@ -363,8 +400,13 @@ bool test_q4_bias_fix_fp64(GpuCtx& g) {
     const uint32_t n_tiles = ceil_div(N, 64u);
     id<MTLBuffer> bParts = mk_buf(nullptr, M * n_tiles * sizeof(ArgmaxOut));
 
-    id<MTLComputePipelineState> pso_tiled = make_pso(g.dev, g.lib_common, "qmm_q4_g64_tiled_f16x");
-    id<MTLComputePipelineState> pso_swiglu = make_pso(g.dev, g.lib_common, "qmm_q4_g64_swiglu_f16x");
+    // SwiGLU and the linear 64-row tiles: the generated kernels for this shape (src/kgen.cpp), compiled as the engine does.
+    bool mlp_ok = false;
+    std::string why;
+    const kgen::Library sw_lib = kgen::engine_library({{N, K}}, {{N, K, true}}, 0u, 0u, &mlp_ok, &why);
+    id<MTLLibrary> gen_lib = compile_kgen(g.dev, sw_lib.source);
+    id<MTLComputePipelineState> pso_swiglu = make_pso(g.dev, gen_lib, kgen::swiglu_name(kgen::SWT_A16, N, K).c_str());
+    id<MTLComputePipelineState> pso_tiled = make_pso(g.dev, gen_lib, kgen::linear_name(kgen::LINT_ST, N, K, true).c_str());
     id<MTLComputePipelineState> pso_lmmax = make_pso(g.dev, g.lib_common, "qmm_q4_g64_tiled_lmhead_max_f16x");
     CHECK(pso_tiled && pso_swiglu && pso_lmmax, "failed to create Q4 PSOs");
 
@@ -372,14 +414,14 @@ bool test_q4_bias_fix_fp64(GpuCtx& g) {
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-    // (a) qmm_q4_g64_tiled_f16x
+    // (a) generated linear layer, 64-row tiles
     [enc setComputePipelineState:pso_tiled];
     bind_buffers(enc, {bW1, bS1, bB1, bX, bY_tiled});
     [enc setBytes:&qp length:sizeof(qp) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, 64u), ceil_div(M, 64u), 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-    // (b) qmm_q4_g64_swiglu_f16x
+    // (b) generated SwiGLU, 64-row tiles
     [enc setComputePipelineState:pso_swiglu];
     bind_buffers(enc, {bW1, bS1, bB1, bW2, bS2, bB2, bX, bY_swiglu});
     [enc setBytes:&qp length:sizeof(qp) atIndex:8];
@@ -446,10 +488,282 @@ bool test_q4_bias_fix_fp64(GpuCtx& g) {
     const double rmse_lm = std::sqrt(lm_err / std::max(lm_ref, 1e-18));
     std::printf("    Q4 relRMSE vs FP64 (incl. sc=80 -> 1024*sc>65504): tiled=%.3e, swiglu=%.3e, lmhead_max=%.3e (idx %u/%u)\n",
                 rmse_tiled, rmse_swiglu, rmse_lm, idx_matches, M * n_tiles);
-    CHECK(rmse_tiled < 1e-3, "qmm_q4_g64_tiled_f16x relRMSE=%.3e >= 1e-3", rmse_tiled);
-    CHECK(rmse_swiglu < 1e-3, "qmm_q4_g64_swiglu_f16x relRMSE=%.3e >= 1e-3", rmse_swiglu);
+    CHECK(rmse_tiled < 1e-3, "generated linear (64-row tiles) relRMSE=%.3e >= 1e-3", rmse_tiled);
+    CHECK(rmse_swiglu < 1e-3, "generated SwiGLU (64-row tiles) relRMSE=%.3e >= 1e-3", rmse_swiglu);
     CHECK(rmse_lm < 1e-3, "qmm_q4_g64_tiled_lmhead_max_f16x relRMSE=%.3e >= 1e-3", rmse_lm);
     CHECK(idx_matches == M * n_tiles, "lmhead_max argmax mismatch (%u/%u)", idx_matches, M * n_tiles);
+    return true;
+}
+
+// ============================================================================
+// Generated gate/up + SwiGLU (src/kgen.cpp) at every row count against FP64, for both weight layouts
+// ============================================================================
+
+// Each row count takes the kernel and geometry the engine's encode_swiglu picks. Rows < M are checked against an FP64
+// reference (scales up to 80, where 1024 * scale overflows FP16); rows >= M must keep the sentinel the output started
+// with. Byte-wise kernels (U) read weights bound at an odd offset (5 bytes), so no load may assume alignment.
+bool test_kgen_swiglu_fp64(GpuCtx& g) {
+    struct Shape { uint32_t N, K; };
+    const Shape shapes[3] = {{128u, 256u}, {96u, 192u}, {512u, 1024u}};
+    constexpr uint32_t MMAX = 100u;
+    constexpr uint16_t SENTINEL = 0x7BFEu;   // a finite half (65472) no kernel output here can equal
+    struct Case { uint32_t M; bool rows8; bool a16; };
+    const Case cases[] = {{1, false, true}, {2, false, true}, {3, false, true}, {4, false, true}, {2, true, true}, {4, true, false},
+                          {5, false, true}, {8, false, false}, {7, false, false}, {12, false, true}, {30, false, false},
+                          {20, false, true}, {40, false, false}, {64, false, true}, {100, false, false}};
+    double worst[kgen::SW_COUNT] = {};
+    for (const Shape& sh : shapes) {
+        const uint32_t N = sh.N, K = sh.K;
+        std::mt19937_64 rng(77u + N + K);
+        std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+        std::vector<uint16_t> X_h(static_cast<size_t>(MMAX) * K);
+        std::vector<double> X_f64(X_h.size());
+        for (uint32_t m = 0; m < MMAX; ++m)
+            for (uint32_t k = 0; k < K; ++k) {
+                const uint16_t xh = f32_to_f16(xdist(rng) * ((k >= K - 64u) ? 0.0015f : 0.25f));
+                X_h[static_cast<size_t>(m) * K + k] = xh;
+                X_f64[static_cast<size_t>(m) * K + k] = static_cast<double>(f16_to_f32(xh));
+            }
+        const Q4HostMat Wg = make_q4_mat(N, K, 300u + N, /*include_huge_scales=*/true);
+        const Q4HostMat Wu = make_q4_mat(N, K, 400u + K, /*include_huge_scales=*/true);
+        std::vector<double> ref(static_cast<size_t>(MMAX) * N);
+        for (uint32_t m = 0; m < MMAX; ++m)
+            for (uint32_t n = 0; n < N; ++n) {
+                double a = 0.0, b = 0.0;
+                for (uint32_t k = 0; k < K; ++k) {
+                    const double x = X_f64[static_cast<size_t>(m) * K + k];
+                    a += x * Wg.W_f64[static_cast<size_t>(n) * K + k];
+                    b += x * Wu.W_f64[static_cast<size_t>(n) * K + k];
+                }
+                ref[static_cast<size_t>(m) * N + n] = a / (1.0 + std::exp(-a)) * b;
+            }
+        // Each weight array at offset 0 (aligned) and at offset 5 of a second buffer (byte-wise loads).
+        auto put = [&](const void* data, size_t bytes, size_t off) {
+            id<MTLBuffer> b = [g.dev newBufferWithLength:bytes + 16u options:MTLResourceStorageModeShared];
+            std::memset([b contents], 0, bytes + 16u);
+            std::memcpy(static_cast<uint8_t*>([b contents]) + off, data, bytes);
+            return b;
+        };
+        struct WB { id<MTLBuffer> w, s, b; };
+        auto weights = [&](const Q4HostMat& q, size_t off) {
+            return WB{put(q.W.data(), q.W.size() * 4u, off), put(q.S.data(), q.S.size() * 2u, off), put(q.B.data(), q.B.size() * 2u, off)};
+        };
+        const WB ga = weights(Wg, 0), ua = weights(Wu, 0), gu = weights(Wg, 5), uu = weights(Wu, 5);
+        id<MTLBuffer> bX = put(X_h.data(), X_h.size() * 2u, 0);
+
+        bool mlp_ok = false;
+        std::string why;
+        const kgen::Library lib_src = kgen::engine_library({{N, K}}, 0u, 0u, &mlp_ok, &why);
+        id<MTLLibrary> lib = compile_kgen(g.dev, lib_src.source);
+        CHECK(lib != nil, "generated SwiGLU library failed to compile for N=%u K=%u", N, K);
+
+        for (const Case& c : cases) {
+            const uint32_t M = c.M;
+            int role;
+            MTLSize grid, tg;
+            if (M == 1u) { role = kgen::SW1; grid = MTLSizeMake(ceil_div(N, 8u), 1, 1); tg = MTLSizeMake(32, 4, 1); }
+            else if (M <= 3u && !c.rows8) { role = kgen::SW1 + static_cast<int>(M) - 1; grid = MTLSizeMake(ceil_div(N, 4u), 1, 1); tg = MTLSizeMake(128, 1, 1); }
+            else if (M == 4u && !c.rows8) { role = kgen::SW4; grid = MTLSizeMake(ceil_div(N, 8u), 1, 1); tg = MTLSizeMake(128, 1, 1); }
+            else if (M <= 8u) { role = c.a16 ? kgen::SW8_A16 : kgen::SW8_U; grid = MTLSizeMake(ceil_div(N, 16u), 1, 1); tg = MTLSizeMake(256, 1, 1); }
+            else if (M <= 16u || (M >= 25u && M <= 32u)) {
+                role = c.a16 ? kgen::SW16_A16 : kgen::SW16_U; grid = MTLSizeMake(ceil_div(N, 8u), ceil_div(M, 16u), 1); tg = MTLSizeMake(256, 1, 1);
+            } else if (M <= 48u) {
+                role = c.a16 ? kgen::SW24_A16 : kgen::SW24_U; grid = MTLSizeMake(ceil_div(N, 8u), ceil_div(M, 24u), 1); tg = MTLSizeMake(256, 1, 1);
+            } else {
+                role = c.a16 ? kgen::SWT_A16 : kgen::SWT_U; grid = MTLSizeMake(ceil_div(N, 32u), ceil_div(M, 64u), 1); tg = MTLSizeMake(128, 1, 1);
+            }
+            const bool aligned_w = (role == kgen::SW8_A16 || role == kgen::SW16_A16 || role == kgen::SW24_A16 || role == kgen::SWT_A16);
+            const size_t woff = aligned_w ? 0u : 5u;
+            const WB& G = aligned_w ? ga : gu;
+            const WB& U = aligned_w ? ua : uu;
+            id<MTLComputePipelineState> pso = make_pso(g.dev, lib, kgen::swiglu_name(role, N, K).c_str());
+            CHECK(pso != nil, "no pipeline for %s", kgen::swiglu_name(role, N, K).c_str());
+            std::vector<uint16_t> init(static_cast<size_t>(MMAX) * N, SENTINEL);
+            id<MTLBuffer> bY = put(init.data(), init.size() * 2u, 0);
+            const QmmParams qp{M, N, K, 0u};
+            id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            bind_buffers(enc, {{G.w, woff}, {G.s, woff}, {G.b, woff}, {U.w, woff}, {U.s, woff}, {U.b, woff}, bX, bY});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:8];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            CHECK(!cb.error, "SwiGLU CB error: %s", [[cb.error localizedDescription] UTF8String]);
+            const uint16_t* y = static_cast<const uint16_t*>([bY contents]);
+            double se = 0.0, sr = 0.0;
+            uint32_t touched = 0u;
+            for (uint32_t m = 0; m < MMAX; ++m)
+                for (uint32_t n = 0; n < N; ++n) {
+                    const size_t i = static_cast<size_t>(m) * N + n;
+                    if (m >= M) { touched += (y[i] != SENTINEL); continue; }
+                    const double v = static_cast<double>(f16_to_f32(y[i]));
+                    CHECK(std::isfinite(v), "%s: NaN/Inf at row %u col %u", kgen::swiglu_name(role, N, K).c_str(), m, n);
+                    se += (v - ref[i]) * (v - ref[i]);
+                    sr += ref[i] * ref[i];
+                }
+            const double rel = std::sqrt(se / std::max(sr, 1e-18));
+            worst[role] = std::max(worst[role], rel);
+            CHECK(rel < 1e-3, "%s M=%u: relRMSE=%.3e >= 1e-3", kgen::swiglu_name(role, N, K).c_str(), M, rel);
+            CHECK(touched == 0u, "%s M=%u wrote %u values in rows >= M", kgen::swiglu_name(role, N, K).c_str(), M, touched);
+        }
+    }
+    std::printf("    worst relRMSE vs FP64 per kernel (3 shapes, sc=80 included):");
+    const char* tag[kgen::SW_COUNT] = {"1", "2", "3", "4", "8a", "8u", "16a", "16u", "24a", "24u", "ta", "tu"};
+    for (int r = 0; r < kgen::SW_COUNT; ++r) std::printf(" %s=%.1e", tag[r], worst[r]);
+    std::printf("\n");
+    return true;
+}
+
+// ============================================================================
+// Generated Q4 linear layer (src/kgen.cpp) at every row count against FP64: store, residual add, split-K + reduce
+// ============================================================================
+
+// Each case takes the kernel and geometry the engine's encode_qmm_q4_f16x picks. Rows < M are checked against FP64
+// (scales up to 80); rows >= M must keep their initial values. Split-K cases run the partial kernel and its reducer,
+// with and without the residual add. Block and tile kernels run once with aligned weights and once with weights at an
+// odd byte offset.
+bool test_kgen_linear_fp64(GpuCtx& g) {
+    struct Shape { uint32_t N, K; };
+    const Shape shapes[4] = {{128u, 256u}, {192u, 192u}, {256u, 6144u}, {128u, 12288u}};
+    constexpr uint32_t MMAX = 100u;
+    double worst[kgen::LIN_COUNT] = {};
+    uint32_t ran = 0u;
+    for (const Shape& sh : shapes) {
+        const uint32_t N = sh.N, K = sh.K;
+        std::mt19937_64 rng(91u + N + K);
+        std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+        const uint32_t mmax = (K >= 6144u) ? 8u : MMAX;   // the long-K shapes exercise the split-K paths (M <= 8)
+        std::vector<uint16_t> X_h(static_cast<size_t>(mmax) * K);
+        std::vector<double> X_f64(X_h.size());
+        for (uint32_t m = 0; m < mmax; ++m)
+            for (uint32_t k = 0; k < K; ++k) {
+                const uint16_t xh = f32_to_f16(xdist(rng) * ((k >= K - 64u) ? 0.0015f : 0.25f));
+                X_h[static_cast<size_t>(m) * K + k] = xh;
+                X_f64[static_cast<size_t>(m) * K + k] = static_cast<double>(f16_to_f32(xh));
+            }
+        const Q4HostMat W = make_q4_mat(N, K, 500u + N + K, /*include_huge_scales=*/true);
+        std::vector<double> ref(static_cast<size_t>(mmax) * N);
+        for (uint32_t m = 0; m < mmax; ++m)
+            for (uint32_t n = 0; n < N; ++n) {
+                double a = 0.0;
+                for (uint32_t k = 0; k < K; ++k) a += X_f64[static_cast<size_t>(m) * K + k] * W.W_f64[static_cast<size_t>(n) * K + k];
+                ref[static_cast<size_t>(m) * N + n] = a;
+            }
+        std::vector<float> y0(static_cast<size_t>(mmax) * N);
+        for (auto& v : y0) v = xdist(rng) * 4.0f;
+        auto put = [&](const void* data, size_t bytes, size_t off) {
+            id<MTLBuffer> b = [g.dev newBufferWithLength:bytes + 16u options:MTLResourceStorageModeShared];
+            std::memset([b contents], 0, bytes + 16u);
+            if (data) std::memcpy(static_cast<uint8_t*>([b contents]) + off, data, bytes);
+            return b;
+        };
+        struct WB { id<MTLBuffer> w, s, b; };
+        auto weights = [&](size_t off) {
+            return WB{put(W.W.data(), W.W.size() * 4u, off), put(W.S.data(), W.S.size() * 2u, off), put(W.B.data(), W.B.size() * 2u, off)};
+        };
+        const WB wa = weights(0), wu = weights(5);
+        id<MTLBuffer> bX = put(X_h.data(), X_h.size() * 2u, 0);
+        id<MTLBuffer> bPart = put(nullptr, static_cast<size_t>(8u) * mmax * N * 4u, 0);
+        const uint32_t sk = kgen::linear_sk(K);
+
+        for (bool a16 : {true, false}) {
+            bool mlp_ok = false;
+            std::string why;
+            const kgen::Library src = kgen::engine_library({}, {{N, K, a16}}, 0u, 0u, &mlp_ok, &why);
+            id<MTLLibrary> lib = compile_kgen(g.dev, src.source);
+            CHECK(lib != nil, "linear library failed to compile for N=%u K=%u", N, K);
+            const WB& Wb = a16 ? wa : wu;   // the second pass also runs the GEMV kernels on odd-offset weights
+            const size_t woff = a16 ? 0u : 5u;
+            struct Case { uint32_t M; int role; bool res; };
+            std::vector<Case> cases;
+            for (bool res : {false, true}) {
+                if (K < 6144u) {
+                    cases.push_back({1, res ? kgen::LIN1_RES : kgen::LIN1_ST, res});
+                    cases.push_back({2, res ? kgen::LIN2_RES : kgen::LIN2_ST, res});
+                    cases.push_back({3, res ? kgen::LIN3_RES : kgen::LIN3_ST, res});
+                    for (uint32_t M : {2u, 5u, 8u}) cases.push_back({M, res ? kgen::LIN8_RES : kgen::LIN8_ST, res});
+                    for (uint32_t M : {12u, 30u}) cases.push_back({M, res ? kgen::LIN16_RES : kgen::LIN16_ST, res});
+                    for (uint32_t M : {20u, 40u}) cases.push_back({M, res ? kgen::LIN24_RES : kgen::LIN24_ST, res});
+                    for (uint32_t M : {64u, 100u}) cases.push_back({M, res ? kgen::LINT_RES : kgen::LINT_ST, res});
+                }
+                cases.push_back({1, kgen::LIN1_P, res});
+                cases.push_back({2, kgen::LIN2_P, res});
+                cases.push_back({3, kgen::LIN3_P, res});
+                for (uint32_t M : {4u, 6u, 8u}) cases.push_back({M, kgen::LIN8_P, res});
+                for (uint32_t M : {3u, 8u}) cases.push_back({M, kgen::LIN8_P8, res});
+            }
+            for (const Case& c : cases) {
+                const uint32_t M = c.M;
+                const bool split = (c.role == kgen::LIN1_P || c.role == kgen::LIN2_P || c.role == kgen::LIN3_P || c.role == kgen::LIN8_P ||
+                                    c.role == kgen::LIN8_P8);
+                MTLSize grid, tg;
+                switch (c.role) {
+                    case kgen::LIN1_ST: case kgen::LIN1_RES: grid = MTLSizeMake(ceil_div(N, 8u), 1, 1); tg = MTLSizeMake(32, 4, 1); break;
+                    case kgen::LIN1_P: grid = MTLSizeMake(ceil_div(N, 8u), 1, 2); tg = MTLSizeMake(32, 4, 1); break;
+                    case kgen::LIN2_ST: case kgen::LIN2_RES: case kgen::LIN3_ST: case kgen::LIN3_RES:
+                        grid = MTLSizeMake(ceil_div(N, 16u), 1, 1); tg = MTLSizeMake(128, 1, 1); break;
+                    case kgen::LIN2_P: case kgen::LIN3_P: grid = MTLSizeMake(ceil_div(N, 16u), 1, sk); tg = MTLSizeMake(128, 1, 1); break;
+                    case kgen::LIN8_ST: case kgen::LIN8_RES: grid = MTLSizeMake(ceil_div(N, 32u), 1, 1); tg = MTLSizeMake(256, 1, 1); break;
+                    case kgen::LIN8_P: grid = MTLSizeMake(ceil_div(N, 32u), 1, sk); tg = MTLSizeMake(256, 1, 1); break;
+                    case kgen::LIN8_P8: grid = MTLSizeMake(ceil_div(N, 32u), 1, 8); tg = MTLSizeMake(256, 1, 1); break;
+                    case kgen::LIN16_ST: case kgen::LIN16_RES: grid = MTLSizeMake(ceil_div(N, 32u), ceil_div(M, 16u), 1); tg = MTLSizeMake(256, 1, 1); break;
+                    case kgen::LIN24_ST: case kgen::LIN24_RES: grid = MTLSizeMake(ceil_div(N, 16u), ceil_div(M, 24u), 1); tg = MTLSizeMake(256, 1, 1); break;
+                    default: grid = MTLSizeMake(ceil_div(N, 64u), ceil_div(M, 64u), 1); tg = MTLSizeMake(128, 1, 1); break;
+                }
+                const std::string kname = kgen::linear_name(c.role, N, K, a16);
+                id<MTLComputePipelineState> pso = make_pso(g.dev, lib, kname.c_str());
+                CHECK(pso != nil, "no pipeline for %s", kname.c_str());
+                id<MTLBuffer> bY = put(y0.data(), y0.size() * 4u, 0);
+                const uint32_t ssk = (c.role == kgen::LIN1_P) ? 2u : (c.role == kgen::LIN8_P8 ? 8u : sk);
+                const QmmParams qp{M, N, K, c.res ? 1u : 0u};
+                const struct { uint32_t M, N, K, add_residual, sk; } sp{M, N, K, c.res ? 1u : 0u, ssk};
+                id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pso];
+                bind_buffers(enc, {{Wb.w, woff}, {Wb.s, woff}, {Wb.b, woff}, bX, split ? bPart : bY});
+                if (split) [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+                else [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+                [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+                if (split) {
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    const std::string rname = kgen::linear_name(ssk == 2u ? kgen::LIN_RED1 : (ssk == 8u ? kgen::LIN_RED8 : kgen::LIN_RED), N, K, a16);
+                    id<MTLComputePipelineState> rp = make_pso(g.dev, lib, rname.c_str());
+                    CHECK(rp != nil, "no pipeline for %s", rname.c_str());
+                    [enc setComputePipelineState:rp];
+                    bind_buffers(enc, {bPart, bY});
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(M * N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                CHECK(!cb.error, "%s CB error: %s", kname.c_str(), [[cb.error localizedDescription] UTF8String]);
+                const float* y = static_cast<const float*>([bY contents]);
+                double se = 0.0, sr = 0.0;
+                uint32_t touched = 0u;
+                for (uint32_t m = 0; m < mmax; ++m)
+                    for (uint32_t n = 0; n < N; ++n) {
+                        const size_t i = static_cast<size_t>(m) * N + n;
+                        if (m >= M) { touched += (y[i] != y0[i]); continue; }
+                        const double want = ref[i] + (c.res ? static_cast<double>(y0[i]) : 0.0);
+                        CHECK(std::isfinite(y[i]), "%s: NaN/Inf at row %u col %u", kname.c_str(), m, n);
+                        se += (y[i] - want) * (y[i] - want);
+                        sr += want * want;
+                    }
+                const double rel = std::sqrt(se / std::max(sr, 1e-18));
+                worst[c.role] = std::max(worst[c.role], rel);
+                CHECK(rel < 1e-3, "%s M=%u res=%d: relRMSE=%.3e >= 1e-3", kname.c_str(), M, c.res ? 1 : 0, rel);
+                CHECK(touched == 0u, "%s M=%u wrote %u values in rows >= M", kname.c_str(), M, touched);
+                ++ran;
+            }
+        }
+    }
+    std::printf("    %u cases; worst relRMSE vs FP64 per kernel:", ran);
+    const char* tag[kgen::LIN_COUNT] = {"1s", "1r", "1p", "2s", "2r", "2p", "3s", "3r", "3p", "8s", "8r", "8p", "16s", "16r", "24s", "24r", "ts", "tr", "red1", "red", "8p8", "red8"};
+    for (int r = 0; r < kgen::LIN_COUNT; ++r) if (r != kgen::LIN_RED1 && r != kgen::LIN_RED && r != kgen::LIN_RED8) std::printf(" %s=%.1e", tag[r], worst[r]);
+    std::printf("\n");
     return true;
 }
 
@@ -638,11 +952,14 @@ bool test_bf16_stochastic_rounding_decay(GpuCtx& g) {
     constexpr float G_DECAY = 0.9995f;
     const double exact_decay = std::pow(static_cast<double>(G_DECAY), static_cast<double>(N_STEPS));
 
-    MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
-    bool is_f16 = false;
-    [fcv setConstantValue:&is_f16 type:MTLDataTypeBool atIndex:5];
-    id<MTLComputePipelineState> pso = make_pso(g.dev, g.lib_qwen38, "qwen_gdn_recurrence_unified", fcv);
-    CHECK(pso != nil, "failed to create qwen_gdn_recurrence_unified PSO");
+    // The generated FP32 recurrence for this layer shape (GR_REC_F32; it replaced qwen_gdn_recurrence_unified with FC 5 =
+    // false and takes the same bindings, parameters and grid).
+    const kgen::GdnRestShape shape{Hk, Hv, Dk, Dv, 4u};
+    id<MTLLibrary> gen_lib = compile_gdn_rest(g.dev, shape);
+    CHECK(gen_lib != nil, "failed to build the generated GDN library");
+    const std::string rec_name = kgen::gdn_rest_name(kgen::GR_REC_F32, shape);
+    id<MTLComputePipelineState> pso = make_pso(g.dev, gen_lib, rec_name.c_str());
+    CHECK(pso != nil, "failed to create %s PSO", rec_name.c_str());
 
     const size_t st_elems = static_cast<size_t>(Hv) * Dv * Dk; // 65,536 BF16 elements
     std::vector<uint16_t> init_st(st_elems, f32_to_bf16(1.0f));
@@ -715,7 +1032,7 @@ bool test_bf16_stochastic_rounding_decay(GpuCtx& g) {
 }
 
 // ============================================================================
-// `bitscreen_select_cands` (R == 1, and an overflowing top bin) and `dflash_capture_hidden`
+// `bitscreen_select_cands` (R == 1, and an overflowing top bin) and the generated DFlash capture kernel
 // ============================================================================
 
 bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
@@ -843,14 +1160,21 @@ bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
                     cnt, cds[0]);
     }
 
-    // `dflash_capture_hidden` clamps to the FP16 range: values beyond +/-65504 become +/-65504 and NaN becomes 0.0.
+    // The generated capture kernel (DF_CAPTURE; it replaced `dflash_capture_hidden`) clamps to the FP16 range: values
+    // beyond +/-65504 become +/-65504 and NaN becomes 0.0.
     {
-        id<MTLComputePipelineState> pso_cap = make_pso(g.dev, g.lib_dflash, "dflash_capture_hidden");
-        CHECK(pso_cap != nil, "failed to create dflash_capture_hidden PSO");
-
-        // D = 256 takes the float4 path and D = 258 the scalar path.
-        for (uint32_t D : {256u, 258u}) {
+        // D and the target count are baked in, so each D gets its own library. The generator needs D to be a multiple
+        // of 64, so the hand kernel's scalar-tail case D = 258 became D = 320.
+        for (uint32_t D : {256u, 320u}) {
             constexpr uint32_t M = 4u, num_targets = 5u, slot_idx = 2u;
+            const kgen::DflashShapes shape{.H = D, .I = 4u * D, .Hq = 2u, .Hkv = 1u, .Dh = 128u, .gs = 16u,
+                                           .window = 64u, .n_targets = num_targets, .R = 64u};
+            id<MTLLibrary> gen_lib = compile_dflash(g.dev, shape);
+            CHECK(gen_lib != nil, "failed to build the generated DFlash library (D=%u)", D);
+            const std::string cap_name = kgen::df_name(kgen::DF_CAPTURE, shape);
+            id<MTLComputePipelineState> pso_cap = make_pso(g.dev, gen_lib, cap_name.c_str());
+            CHECK(pso_cap != nil, "failed to create %s PSO", cap_name.c_str());
+
             std::vector<float> src(M * D, 1.5f);
             for (uint32_t r = 0; r < M; ++r) {
                 src[r * D + 0u] =  120000.0f;                              // > +65504 -> +65504
@@ -878,14 +1202,14 @@ bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            CHECK(!cb.error, "dflash_capture_hidden CB error: %s", [[cb.error localizedDescription] UTF8String]);
+            CHECK(!cb.error, "dflash capture CB error: %s", [[cb.error localizedDescription] UTF8String]);
 
             const uint16_t* dst = static_cast<const uint16_t*>([bDst contents]);
             for (uint32_t r = 0; r < M; ++r) {
                 const size_t base = static_cast<size_t>(r) * num_targets * D + static_cast<size_t>(slot_idx) * D;
                 for (uint32_t c = 0; c < D; ++c) {
                     float vf = f16_to_f32(dst[base + c]);
-                    CHECK(std::isfinite(vf), "dflash_capture_hidden D=%u emitted NaN/Inf at (%u,%u)", D, r, c);
+                    CHECK(std::isfinite(vf), "dflash capture D=%u emitted NaN/Inf at (%u,%u)", D, r, c);
                 }
                 CHECK(f16_to_f32(dst[base + 0u]) ==  65504.0f, "D=%u +spike=%f != 65504", D, f16_to_f32(dst[base + 0u]));
                 CHECK(f16_to_f32(dst[base + 1u]) == -65504.0f, "D=%u -spike=%f != -65504", D, f16_to_f32(dst[base + 1u]));
@@ -896,7 +1220,7 @@ bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
                 CHECK(f16_to_f32(dst[base + D - 1u]) == 65504.0f, "D=%u tail spike=%f != 65504", D, f16_to_f32(dst[base + D - 1u]));
             }
         }
-        std::printf("    dflash_capture_hidden (D=256 vec4 & D=258 scalar): +/-spikes & +/-INF -> +/-65504, NaN -> 0.0, 0 NaN/Inf\n");
+        std::printf("    generated dflash capture (D=256 & D=320): +/-spikes & +/-INF -> +/-65504, NaN -> 0.0, 0 NaN/Inf\n");
     }
     return true;
 }
@@ -933,10 +1257,12 @@ int main(int argc, char** argv) {
         run("1. Runtime compile of every .metal shader (MTLMathModeRelaxed)", test_compile_all_shaders);
         if (g.lib_common && g.lib_qwen38 && g.lib_dflash) {
             run("2. Q4 -1024.0h*sc_h bias fix vs FP64 (tiled + swiglu + lmhead_max)", test_q4_bias_fix_fp64);
+            run("2b. Generated SwiGLU at every row count vs FP64 (3 shapes, both weight layouts)", test_kgen_swiglu_fp64);
+            run("2c. Generated Q4 linear layer at every row count vs FP64 (store, residual, split-K)", test_kgen_linear_fp64);
             run("3. qwen_quest_select_topk c==0.0 needle vs 400 ties + -INF/NaN", test_quest_select_topk_needle);
             run("4. qwen_gqa_prefill_flash_hier extreme Q·K (0 NaN/Inf)", test_prefill_flash_hier_extreme_qk);
             run("5. BF16 stochastic rounding decay (1,200 steps @ g=0.9995)", test_bf16_stochastic_rounding_decay);
-            run("6. bitscreen_select_cands (R==1 & bin-63) + dflash_capture_hidden clamp", test_bitscreen_and_dflash_capture);
+            run("6. bitscreen_select_cands (R==1 & bin-63) + generated dflash capture clamp", test_bitscreen_and_dflash_capture);
         } else {
             std::fprintf(stderr, "[FATAL] Skipping kernel dispatch tests due to shader compile failure\n");
             ++g_failed;

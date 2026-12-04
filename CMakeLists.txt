@@ -27,6 +27,13 @@ add_library(mometal_core STATIC
     src/vision.mm
     src/tokenizer.mm
     src/sampler.cpp
+    src/kgen.cpp
+    src/kgen_attn.cpp
+    src/kgen_attn_rest.cpp
+    src/kgen_d1.cpp
+    src/kgen_dflash.cpp
+    src/kgen_gdn.cpp
+    src/kgen_gdn_rest.cpp
     src/qwen38.mm
     src/inkling2.mm
     src/server.cpp
@@ -206,9 +213,16 @@ if(BUILD_TESTING)
         add_test(NAME ${_test} COMMAND ${_test})
     endforeach()
 
+    # Kernel generator: library assembly and shape checks (no GPU). With --dump it writes the generated sources.
+    add_executable(test_kgen tests/test_kgen.cpp src/kgen.cpp)
+    target_include_directories(test_kgen PRIVATE src)
+    mometal_target_defaults(test_kgen)
+    target_compile_options(test_kgen PRIVATE -Werror)
+    add_test(NAME test_kgen COMMAND test_kgen)
+
     # Kernel tests: compile the shaders from source and compare kernels with CPU references. No model weights.
     foreach(_test IN ITEMS test_kernels_core test_kernels_parity)
-        add_executable(${_test} tests/${_test}.mm)
+        add_executable(${_test} tests/${_test}.mm src/kgen.cpp src/kgen_dflash.cpp src/kgen_gdn_rest.cpp)
         target_include_directories(${_test} PRIVATE src shaders)
         target_link_libraries(${_test} PRIVATE "-framework Metal" "-framework Foundation")
         mometal_target_defaults(${_test})
