@@ -1,5 +1,6 @@
 #!/bin/sh
-# CTest wrapper for the Qwen4-35B-A3B reference tests (test_qwen4_{hc,moe,ple,layers,ane}).
+# CTest wrapper for the Qwen4-35B-A3B reference tests (test_qwen4_{hc,moe,ple,layers,ane}) and the whole-model checks
+# (test_qwen4_model_{turns,pairs,mtphead,abort}).
 #
 # The tests compare single layers with mlx-lm reference activations and need the model weights, so they run only when
 # MOMETAL_QWEN4_REF is set; otherwise this script prints a message and passes.
@@ -7,7 +8,10 @@
 #                        manifest.json and p_chat/<key>.f32 raw files (written by mlx-lm on the same weights)
 #   MOMETAL_QWEN4_MODEL  model directory (default: "model_dir" in $MOMETAL_QWEN4_REF/refdump_f32/manifest.json)
 #   MOMETAL_QWEN4_MOE_ISO  optional directory of mlx-lm bf16 single-block MoE outputs for test_qwen4_moe's third column
-# Each test loads the weights of one or a few layers only.
+#   MOMETAL_QWEN4_QSA_REF  optional: test_qwen4_model_mtphead takes n4096_tokens.i32 and n8192_tokens.i32 from there
+#   MOMETAL_QWEN4_MTP, MOMETAL_QWEN4_ANE  the MTP head and ANE pack directory of test_qwen4_model (default: --mtp auto's
+#                        search and the default pack cache directory)
+# The single-layer tests load the weights of one or a few layers only; test_qwen4_model_* load the whole model.
 #
 # usage: qwen4_ref_test.sh NAME EXECUTABLE SOURCE_DIR
 set -eu
@@ -51,6 +55,9 @@ case "$name" in
         "$exe" --refdir "$f32" --model "$model" --iso "$iso" --time 0 --out "$out" || rc=$?
         rm -rf "$out"
         exit $rc
+        ;;
+    test_qwen4_model_*)
+        exec "$exe" "${name#test_qwen4_model_}" "$model" "$f32" "${MOMETAL_QWEN4_QSA_REF:-}"
         ;;
     test_qwen4_ple)
         exec "$exe" --hash "$src/tests/data/qwen4_ple_hash.txt" --model "$model" --ref "$f32" --ref-bf16 "$bf16" \

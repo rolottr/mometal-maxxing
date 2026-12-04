@@ -231,6 +231,16 @@ void AneProj::release_waits() {
     for (int s = 0; s < kSlots; ++s) Impl::raise(impl_->ane_ev[s], ane_val_[s]);
 }
 
+void AneProj::abandon() {
+    Impl& I = *impl_;
+    for (int s = 0; s < kSlots; ++s) Impl::raise(I.gpu_ev[s], gpu_val_[s]);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (I.in_flight.load() > 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (I.in_flight.load() > 0) std::fprintf(stderr, "[qwen4] ANE: %d pack runs still in flight after a failed prefill\n", I.in_flight.load());
+    release_waits();
+    take_error();
+}
+
 void AneProj::submit(int layer, int slot, int n_subs, uint64_t wait, uint64_t signal) {
     Impl* I = impl_.get();
     if (layer < 0 || size_t(layer) >= I->packs.size() || slot < 0 || slot >= kSlots || n_subs < 1 || n_subs > subs_)

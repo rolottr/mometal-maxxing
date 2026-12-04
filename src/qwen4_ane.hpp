@@ -55,6 +55,10 @@ public:
     std::string take_error();
     // Releases every GPU wait on the ane events (after a failure, so command buffers can finish).
     void release_waits();
+    // After a prefill call stopped part-way (its command buffers ended or waited for): raises the gpu events to the last
+    // values handed out, so the packs queued for command buffers that were never committed run now instead of during a
+    // later call, waits until no pack is running (up to 30 s), releases the GPU waits and clears the error.
+    void abandon();
 
 private:
     struct Impl;

@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <stdexcept>
@@ -1138,6 +1139,8 @@ struct Qwen4Model::Impl {
     void mtp_after(bool last, bool verify);   // after a call's last command buffer: the next round's first draft
     double run_mtp_step(uint32_t pos0, int token, bool from_pend, bool wait = true);
     double wait_mtp_step();   // waits for chain_cb; returns its GPU ms
+    void reset_state();       // reset() past the wait for a draft step
+    void fail_reset();        // after a call failed part-way: reset(), ignoring a failed draft step
     double run_mtp_rows(uint32_t h_row0, uint32_t rows, const int* next_tokens);
     // The last draft's probability under the softmax over its rescored BitScreen candidates (1 with the Q4 head).
     float draft_conf() const {
@@ -1157,6 +1160,28 @@ namespace {
 
 int64_t cfg_int(const Json& tc, const char* key, int64_t def) { return tc.contains(key) ? tc[key].as_int(def) : def; }
 inline uint32_t ceil_div_u(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
+
+// Runs f when the scope is left by an exception (not on a normal exit).
+class OnUnwind {
+public:
+    explicit OnUnwind(std::function<void()> f) : f_(std::move(f)), n_(std::uncaught_exceptions()) {}
+    ~OnUnwind() {
+        if (std::uncaught_exceptions() > n_) f_();
+    }
+    OnUnwind(const OnUnwind&) = delete;
+    OnUnwind& operator=(const OnUnwind&) = delete;
+
+private:
+    std::function<void()> f_;
+    int n_;
+};
+
+// MOMETAL_QWEN4_TEST_THROW=<layer> (tests only): run_chunk and run_pair throw while encoding that layer, with an encoder
+// open and earlier command buffers committed. -1 when unset.
+int test_throw_layer() {
+    const char* e = std::getenv("MOMETAL_QWEN4_TEST_THROW");
+    return (e != nullptr && *e != 0) ? std::atoi(e) : -1;
+}
 
 }  // namespace
 
@@ -1490,13 +1515,27 @@ int Qwen4Model::position() const { return impl_->pos; }
 void Qwen4Model::reset() {
     Impl& I = *impl_;
     I.wait_mtp_step();   // a draft step still on the GPU (none outside mtp_round)
-    for (const q4m::GdnState& s : I.gdn) q4m::Branches::zero(s);
-    for (auto& p : I.ples) p->reset();
-    I.pos = 0;
-    I.mtp.pend = 0;
-    I.mtp.commit = false;
-    I.mtp.n_seen = I.mtp.n_high = 0;
-    I.dump.seq = 0;
+    I.reset_state();
+}
+
+void Qwen4Model::Impl::reset_state() {
+    for (const q4m::GdnState& s : gdn) q4m::Branches::zero(s);
+    for (auto& p : ples) p->reset();
+    pos = 0;
+    mtp.pend = 0;
+    mtp.commit = false;
+    mtp.n_seen = mtp.n_high = 0;
+    dump.seq = 0;
+}
+
+// A call that throws after it started changing the state leaves it part-way: the GPU work it committed is done (run_chunk
+// and run_pair wait for it as they unwind), so the model starts over from an empty sequence.
+void Qwen4Model::Impl::fail_reset() {
+    try {
+        wait_mtp_step();
+    } catch (...) {
+    }
+    reset_state();
 }
 
 // One forward call of M rows at position pos. verify (speculative verify, M <= kVerifyRows): the recurrent layers keep
@@ -1540,9 +1579,16 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     auto new_cb = [&]() {
         return (id<MTLCommandBuffer>)(dsplit ? ctx.new_unretained_command_buffer() : ctx.new_command_buffer());
     };
-    id<MTLCommandBuffer> cb = new_cb();
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-    std::vector<id<MTLCommandBuffer>> committed;   // earlier command buffers of this chunk, in commit order
+    // enc: the open encoder (nil once ended); committed: this chunk's command buffers committed so far, in order. If
+    // anything below throws, the open encoder is ended and the committed command buffers are waited for (the caller
+    // then resets the model: the state is part-way through the call).
+    id<MTLCommandBuffer> cb = nil;
+    id<MTLComputeCommandEncoder> enc = nil;
+    std::vector<id<MTLCommandBuffer>> committed;
+    auto end_enc = [&]() {
+        [enc endEncoding];
+        enc = nil;
+    };
     bool first_commit = true;
     auto pre_commit = [&]() {   // before the first commit: the caller's last CPU-side inputs
         if (!first_commit) return;
@@ -1550,7 +1596,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         if (before_commit) before_commit();
     };
     auto flush = [&]() {   // commit what is encoded and continue in a new command buffer
-        [enc endEncoding];
+        end_enc();
         pre_commit();
         [cb commit];
         committed.push_back(cb);
@@ -1561,7 +1607,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     // prof_ms[k] (printed by forward()).
     auto cut = [&](int k) {
         if (!profiling) return;
-        [enc endEncoding];
+        end_enc();
         pre_commit();
         [cb commit];
         [cb waitUntilCompleted];
@@ -1572,6 +1618,13 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         cb = new_cb();
         enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     };
+    OnUnwind unwind([&]() {
+        if (enc != nil) end_enc();
+        for (id<MTLCommandBuffer> c : committed) [c waitUntilCompleted];
+    });
+    const int throw_at = test_throw_layer();
+    cb = new_cb();
+    enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     // Copies activation `kind` of layer li (M rows, as 32-bit words) into the dump buffer, then a barrier.
     auto dump_act = [&](size_t li, int kind, id src) {
         const int s = dumping ? dump.slot[li] : -1;
@@ -1615,6 +1668,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         q4m::barrier(enc);
         cut(kProfMix);
         dump_act(li, 1, x);
+        if (static_cast<int>(li) == throw_at) throw std::runtime_error("qwen4: test failure at layer " + std::to_string(li));
         const bool one = M == 1u;
         if (L.attn)
             br.encode_attn(enc, L.at, kv[static_cast<size_t>(L.state)], x, y, M, static_cast<uint32_t>(pos), one ? h : nil,
@@ -1694,10 +1748,11 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         q4m::barrier(enc);
         encode_mtp_sync(enc, tokens, M, static_cast<uint32_t>(pos), last, verify, h);
     }
-    [enc endEncoding];
+    end_enc();
     pre_commit();
     enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
     [cb commit];
+    committed.push_back(cb);
     if (dsplit) {
         // Busy-wait: a sleep (waitUntilCompleted, or sleeping through most of the expected wait) wakes up late by about 0.5
         // ms per step or more, so this core stays busy while the GPU runs the step.
@@ -1706,13 +1761,11 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         [cb waitUntilCompleted];
     }
     for (id<MTLCommandBuffer> c : committed) MetalContext::check_command_buffer(c, "qwen4 forward");
-    MetalContext::check_command_buffer(cb, "qwen4 forward");
     if (gpu_ms != nullptr) {
         if (dsplit) {   // decode: the span from the first start to the last end
-            *gpu_ms += (cb.GPUEndTime - (committed.empty() ? cb : committed.front()).GPUStartTime) * 1000.0;
+            *gpu_ms += (cb.GPUEndTime - committed.front().GPUStartTime) * 1000.0;
         } else {        // prefill: the sum of the command buffers' GPU times
             for (id<MTLCommandBuffer> c : committed) *gpu_ms += (c.GPUEndTime - c.GPUStartTime) * 1000.0;
-            *gpu_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         }
     }
     if (profiling) prof_ms[kProfHead] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
@@ -1800,6 +1853,32 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
         if (cbs.size() <= release) return;
         for (; committed < cbs.size(); ++committed) [cbs[committed] commit];
     };
+    // The open encoder (nil once ended). If anything below throws, it is ended, the committed command buffers are waited
+    // for (they only wait on ANE work whose input an earlier committed one signals), and the ANE work queued by the
+    // uncommitted ones is released and run out (AneProj::abandon), so nothing of this call is left in flight; the caller
+    // then resets the model.
+    id<MTLComputeCommandEncoder> open = nil;
+    auto new_enc = [&](id<MTLCommandBuffer> cb) {
+        open = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        return open;
+    };
+    auto end_enc = [&]() {
+        [open endEncoding];
+        open = nil;
+    };
+    OnUnwind unwind([&]() {
+        if (open != nil) end_enc();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+        for (size_t i = 0; i < committed; ++i) {
+            while (cbs[i].status != MTLCommandBufferStatusCompleted && cbs[i].status != MTLCommandBufferStatusError &&
+                   std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            if (cbs[i].status != MTLCommandBufferStatusCompleted && cbs[i].status != MTLCommandBufferStatusError) A.release_waits();
+            [cbs[i] waitUntilCompleted];
+        }
+        A.abandon();
+    });
+    const int throw_at = test_throw_layer();
     // Chunk c's x (half [M, D]) -> its input plane, [channel][token] in sub-blocks of R tokens; then the ANE pack of
     // layer L runs once the command buffer gets there.
     auto to_ane = [&](id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc, int c, int L) {
@@ -1808,7 +1887,7 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
             br.encode_transpose(enc, false, xs[c], size_t(m0) * D * 2u, D, A.buffer(q4m::AneProj::IN_X, c, b), 0,
                                 A.stride(q4m::AneProj::IN_X), rows, D);
         }
-        [enc endEncoding];
+        end_enc();
         const uint64_t g = A.next_gpu_value(c), a = A.next_ane_value(c);
         [cb encodeSignalEvent:(id<MTLSharedEvent>)A.gpu_event(c) value:g];
         A.submit(L, c, nsub[c], g, a);
@@ -1822,7 +1901,6 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
                                 rows);
         }
     };
-    auto new_enc = [&](id<MTLCommandBuffer> cb) { return [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; };
     // Layer li's PLE (if any) and attention mixer for chunk c: x = its input projections' input. pending: the previous
     // layer's MoE output (ys[c]) is not yet in h; it goes in with the mixer's norm pass (or before the PLE).
     auto mix = [&](id<MTLComputeCommandEncoder> enc, int c, size_t li, bool pending) {
@@ -1846,6 +1924,10 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
         for (int c = 0; c < 2; ++c) {
             id<MTLComputeCommandEncoder> enc = new_enc(cb);
+            if (c == 0 && mtp.commit) {   // the last verify call's kept rows, before anything reads the recurrent or PLE state
+                encode_commit(enc);
+                q4m::barrier(enc);
+            }
             hc.encode_tile(enc, es[c], hs[c], Mc[c]);
             q4m::barrier(enc);
             mix(enc, c, 0, false);
@@ -1859,6 +1941,7 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
             id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
             [cb encodeWaitForEvent:(id<MTLSharedEvent>)A.ane_event(c) value:ane_wait[c]];
             id<MTLComputeCommandEncoder> enc = new_enc(cb);
+            if (c == 1 && static_cast<int>(li) == throw_at) throw std::runtime_error("qwen4: test failure at layer " + std::to_string(li));
             if (L.attn) {
                 from_plane(enc, c, q4m::AneProj::OUT_ATTN, 0, 2u * QD, br.proj_buf(true, 0));
                 from_plane(enc, c, q4m::AneProj::OUT_ATTN, 2u * QD, KVD, br.proj_buf(true, 1));
@@ -1882,7 +1965,7 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
                 to_ane(cb, enc, c, static_cast<int>(li) + 1);
             } else {
                 hc.encode_inject(enc, hs[c], ys[c], injs[c], Mc[c]);
-                [enc endEncoding];
+                end_enc();
             }
             commit(cb);
         }
@@ -1912,7 +1995,7 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
             q4m::barrier(enc);
             br.encode_head_argmax(enc, lm_head, x, 0, logits, argmax);
         }
-        [enc endEncoding];
+        end_enc();
         commit(cb);
     }
     // Wait with a deadline: a lost ANE completion would otherwise stall the GPU queue forever.
@@ -1939,7 +2022,7 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = new_enc(cb);
         encode_mtp_sync(enc, tk[c], Mc[c], pc[c], c == 1 && last, false, hs[c]);
-        [enc endEncoding];
+        end_enc();
         [cb commit];
         [cb waitUntilCompleted];
         MetalContext::check_command_buffer(cb, "qwen4 MTP prefill");
@@ -2312,6 +2395,7 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
     int chunk = static_cast<int>(I.dims.max_rows);
     if (const char* c = std::getenv("MOMETAL_QWEN4_CHUNK"); c != nullptr && std::atoi(c) > 0) chunk = std::min(chunk, std::atoi(c));
     double gpu_ms = 0.0;
+    OnUnwind on_fail([&]() { I.fail_reset(); });
     I.ensure_capacity(static_cast<uint32_t>(I.pos + n_tokens));
     I.prof_on = std::getenv("MOMETAL_QWEN4_PROFILE") != nullptr;
     std::fill(std::begin(I.prof_ms), std::end(I.prof_ms), 0.0);
@@ -2390,6 +2474,7 @@ std::string Qwen4Model::find_mtp(const std::string& model_dir) {
 bool Qwen4Model::has_mtp() const { return impl_->mtp.on; }
 int Qwen4Model::mtp_depth() const { return impl_->mtp.on ? impl_->mtp.depth : 0; }
 void Qwen4Model::set_max_spec_tokens(int max_tokens) { impl_->mtp.max_spec = max_tokens; }
+bool Qwen4Model::ane_prefill() const { return impl_->ane != nullptr; }
 
 // One round: k draft tokens (the first from the last call's MTP pass when it ran with this anchor, else from one MTP
 // step on the pending row; the rest one MTP row each, chained on the previous step's output streams; drafting stops
@@ -2420,6 +2505,7 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
     };
     if (anchor_token < 0 || anchor_token >= V)
         throw std::invalid_argument("qwen4: token id " + std::to_string(anchor_token) + " outside the vocabulary");
+    OnUnwind on_fail([&]() { I.fail_reset(); });
     int k = T.on ? T.depth : 0;
     if (T.max_spec > 0) k = std::min(k, T.max_spec - 1);
     k = std::min<int>(k, static_cast<int>(q4m::Branches::kVerifyRows) - 1);

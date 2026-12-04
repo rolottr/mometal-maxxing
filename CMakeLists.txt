@@ -249,7 +249,7 @@ if(BUILD_TESTING)
     # Qwen4-35B-A3B parts against mlx-lm reference activations (single layers of the real model). They run only when
     # MOMETAL_QWEN4_REF names a directory holding refdump_f32/ and refdump/; otherwise they pass with a message. See
     # tests/qwen4_ref_test.sh for the variables.
-    foreach(_test IN ITEMS test_qwen4_hc test_qwen4_ple test_qwen4_layers test_qwen4_ane)
+    foreach(_test IN ITEMS test_qwen4_hc test_qwen4_ple test_qwen4_layers test_qwen4_ane test_qwen4_model)
         add_executable(${_test} tests/${_test}.mm)
         target_link_libraries(${_test} PRIVATE mometal_core)
         mometal_target_defaults(${_test})
@@ -265,6 +265,13 @@ if(BUILD_TESTING)
     foreach(_test IN ITEMS test_qwen4_hc test_qwen4_moe test_qwen4_ple test_qwen4_layers test_qwen4_ane)
         add_test(NAME ${_test}
                  COMMAND sh "${CMAKE_SOURCE_DIR}/tests/qwen4_ref_test.sh" ${_test} $<TARGET_FILE:${_test}> "${CMAKE_SOURCE_DIR}")
+    endforeach()
+    # The whole model in the default setup (ANE prefill and MTP) against the GPU-only model: follow-up turns after MTP
+    # rounds, ANE pair splits, the MTP head's effect on prefill, and failed calls (see tests/test_qwen4_model.mm).
+    foreach(_mode IN ITEMS turns pairs mtphead abort)
+        add_test(NAME test_qwen4_model_${_mode}
+                 COMMAND sh "${CMAKE_SOURCE_DIR}/tests/qwen4_ref_test.sh" test_qwen4_model_${_mode} $<TARGET_FILE:test_qwen4_model>
+                         "${CMAKE_SOURCE_DIR}")
     endforeach()
 
     # Qwen4 QSA indexer and sparse attention: the kernels against a CPU reference on random data (no model weights), and

@@ -195,7 +195,9 @@ public:
     void reset() override;
     int position() const override;
     // Prefill in chunks of at most 2048 tokens; returns the logits of the last token (shared buffer, valid until the
-    // next call) and its argmax. Throws when the context would pass the limit or a token id is outside the vocabulary.
+    // next call) and its argmax. Throws when the context would pass the limit or a token id is outside the vocabulary
+    // (the state unchanged). A call (this or an MTP round) that fails after it started changing the state waits for its
+    // GPU and ANE work, then resets the model (position() 0) before the exception leaves it.
     const float* forward(const int* tokens, int n_tokens, int* out_argmax = nullptr, StepStats* stats = nullptr) override;
     int forward_greedy(int token, StepStats* stats = nullptr) override;
     // MTP speculative decoding (greedy): drafts from the MTP head, verified in one main-model call of up to kVerifyRows
@@ -209,6 +211,7 @@ public:
     bool supports_mtp_sampled() const override;
     void forward_mtp_sampled(int anchor_token, Sampler& sampler, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
     void set_max_spec_tokens(int max_tokens) override;
+    bool ane_prefill() const;   // the ANE packs loaded (prefill calls of Qwen4AneConfig::min_tokens or more use them)
 
     // Where --mtp auto looks for the MTP head of the model in model_dir, in this order (the first that exists):
     //   model_dir/model-mtp.safetensors
