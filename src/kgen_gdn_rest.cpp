@@ -371,31 +371,44 @@ std::string gdn_gated_norm(const std::string& name, const GdnRestShape& s, bool 
 // ------------------------------------------------------------------------------------------------ chunkwise WY prefill
 std::string gdn_wy_factor(const std::string& name, const GdnRestShape& s, bool f32) {
     check_layer(s, "gdn_wy_factor");
-    if (f32) {   // the FP16 form with FP32 operands: q, k and v loads, the K K^T and Q K^T tiles and their multiplies
+    if (f32) {   // the FP16 form with FP32 operands: q, k and v loads, the K K^T and Q K^T tiles and their multiplies; the
+                 // tiles take 16 of Dk per step (instead of 32) so the FP32 staging fits the FP16 form's threadgroup memory
         std::string code = gdn_wy_factor(name, s, false);
         replace_once(code, "kernel void " + name + "(const device half* q_in [[buffer(0)]], const device half* k_in [[buffer(1)]],\n    const device half* v_in [[buffer(2)]]",
                      "kernel void " + name + "(const device float* q_in [[buffer(0)]], const device float* k_in [[buffer(1)]],\n    const device float* v_in [[buffer(2)]]");
         replace_once(code, "const ulong xoff = ((ulong)(t_base + st_row) * HV + hv) * DV + d0 + st_c0;",
                      F("const ulong xoff = (ulong)(t_base + st_row) * $u + hv * DV + d0 + st_c0;", s.C()));
-        replace_once(code, "threadgroup float sBuf[3584];", "threadgroup float sBuf[4608];");
         replace_once(code, R"K(        threadgroup half* sK = (threadgroup half*)(sBuf);
-        threadgroup half* sQ = sK + 64u * 36u;)K",
+        threadgroup half* sQ = sK + 64u * 36u;
+        for (uint dk0 = 0u; dk0 < DK; dk0 += 32u) {
+            threadgroup uint4* sk4 = (threadgroup uint4*)(sK + ld_row * 36u + ld_h16);
+            threadgroup uint4* sq4 = (threadgroup uint4*)(sQ + ld_row * 36u + ld_h16);
+            if (ld_row < L) {
+                const ulong row_off = ((ulong)(t_base + ld_row) * HK + hk) * DK + dk0 + ld_h16;)K",
                      R"K(        threadgroup float* sK = sBuf;
-        threadgroup float* sQ = sK + 64u * 36u;)K");
-        replace_once(code, R"K(                sk4[0] = k4[0]; sk4[1] = k4[1];
-                sq4[0] = q4[0]; sq4[1] = q4[1];
-            } else {
-                sk4[0] = uint4(0u); sk4[1] = uint4(0u);
-                sq4[0] = uint4(0u); sq4[1] = uint4(0u);
-            })K",
-                     R"K(                sk4[0] = k4[0]; sk4[1] = k4[1]; sk4[2] = k4[2]; sk4[3] = k4[3];
-                sq4[0] = q4[0]; sq4[1] = q4[1]; sq4[2] = q4[2]; sq4[3] = q4[3];
-            } else {
-                sk4[0] = uint4(0u); sk4[1] = uint4(0u); sk4[2] = uint4(0u); sk4[3] = uint4(0u);
-                sq4[0] = uint4(0u); sq4[1] = uint4(0u); sq4[2] = uint4(0u); sq4[3] = uint4(0u);
-            })K");
-        replace_once(code, "simdgroup_half8x8 ka0, ka1, qa0, qa1;", "simdgroup_float8x8 ka0, ka1, qa0, qa1;");
-        replace_once(code, "simdgroup_half8x8 kb;", "simdgroup_float8x8 kb;");
+        threadgroup float* sQ = sK + 64u * 20u;
+        const uint ld_h8 = (tid & 1u) * 8u;
+        for (uint dk0 = 0u; dk0 < DK; dk0 += 16u) {
+            threadgroup uint4* sk4 = (threadgroup uint4*)(sK + ld_row * 20u + ld_h8);
+            threadgroup uint4* sq4 = (threadgroup uint4*)(sQ + ld_row * 20u + ld_h8);
+            if (ld_row < L) {
+                const ulong row_off = ((ulong)(t_base + ld_row) * HK + hk) * DK + dk0 + ld_h8;)K");
+        replace_once(code, R"K(            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_half8x8 ka0, ka1, qa0, qa1;
+                simdgroup_load(ka0, sK + (sg * 16u + 0u) * 36u + kk, 36u);
+                simdgroup_load(ka1, sK + (sg * 16u + 8u) * 36u + kk, 36u);
+                simdgroup_load(qa0, sQ + (sg * 16u + 0u) * 36u + kk, 36u);
+                simdgroup_load(qa1, sQ + (sg * 16u + 8u) * 36u + kk, 36u);)K",
+                     R"K(            for (uint kk = 0u; kk < 16u; kk += 8u) {
+                simdgroup_float8x8 ka0, ka1, qa0, qa1;
+                simdgroup_load(ka0, sK + (sg * 16u + 0u) * 20u + kk, 20u);
+                simdgroup_load(ka1, sK + (sg * 16u + 8u) * 20u + kk, 20u);
+                simdgroup_load(qa0, sQ + (sg * 16u + 0u) * 20u + kk, 20u);
+                simdgroup_load(qa1, sQ + (sg * 16u + 8u) * 20u + kk, 20u);)K");
+        replace_once(code, R"K(                        simdgroup_half8x8 kb;
+                        simdgroup_load(kb, sK + (c8 * 8u) * 36u + kk, 36u, ulong2(0, 0), true);)K",
+                     R"K(                        simdgroup_float8x8 kb;
+                        simdgroup_load(kb, sK + (c8 * 8u) * 20u + kk, 20u, ulong2(0, 0), true);)K");
         return code;
     }
     // One 64 x 16 strip of T diag(scale) X per step: X rows scaled into sStrip, times the lower block row of T.
