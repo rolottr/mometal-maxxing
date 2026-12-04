@@ -158,6 +158,9 @@ public:
     void mark();
     void keep(uint32_t n);
     void encode_keep(id<MTLComputeCommandEncoder> enc);
+    // After mark() and the prepare() of M tokens (encoded or not, the GPU not yet run): the same M tokens with a new
+    // last one. Recomputes the history and rewrites that row's n-gram embeddings in the prepared slot.
+    void refill_last(const int* tokens, uint32_t M);
 
 private:
     struct Impl;   // defined in the part's .mm; the header stays fixed

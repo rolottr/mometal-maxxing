@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <stdexcept>
 
 namespace q4m {
@@ -786,6 +787,12 @@ struct Qwen4Model::Impl {
         // fifth of a one-token step here (verify rows pick different experts), so unlikely drafts do not pay.
         // MOMETAL_QWEN4_MTP_TAU overrides (0: always draft `depth` tokens).
         float tau = 0.4f;
+        // Depth 2: the second draft is made only when the first one's probability is at least tau2, and then always
+        // verified. Its MTP step then runs on the GPU while the CPU records the verify call, whose last token (the
+        // draft's embedding, its PLE n-gram rows, its dtok entry) is filled in once the step is done, just before the
+        // commit. MOMETAL_QWEN4_MTP_TAU2 overrides (0 with tau 0).
+        float tau2 = 0.7f;
+        id chain_cb = nil;        // a draft step committed without waiting (run_mtp_step, wait = false)
         SafetensorsStore store, estore;   // the MTP tensors; model.embed_tokens (GPU embedding gather)
         q4m::Q4W fc_e, fc_h, emb;
         TensorView w_e, w_h;      // pre_fc_norm_embedding [D], pre_fc_norm_hidden [HC D] (bf16, 1 + w)
@@ -836,7 +843,10 @@ struct Qwen4Model::Impl {
         id p_quant = nil, p_score = nil, p_select = nil, p_rescore = nil, p_argmax = nil;
     } mtp;
 
-    void run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify = false);
+    // before_commit: called after the command buffer is recorded and before its commit (the CPU-side inputs it reads
+    // may still be changed then).
+    void run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify = false,
+                   const std::function<void()>& before_commit = nullptr);
     double enc_ms = 0.0;   // CPU time of the last run_chunk up to its commit (MOMETAL_QWEN4_MTP_TRACE)
     void dump_files(const int* tokens, uint32_t M);
     void load_mtp(const std::string& model_dir, const std::string& mtp_dir, int depth);
@@ -845,7 +855,8 @@ struct Qwen4Model::Impl {
     void encode_embed_gpu(id<MTLComputeCommandEncoder> enc, id ids, uint32_t rows, size_t e_row0);
     void encode_draft_head(id<MTLComputeCommandEncoder> enc);   // final mixer on hlast, then the head -> mtp.argmax[0]
     void encode_mtp_sync(id<MTLComputeCommandEncoder> enc, const int* tokens, uint32_t M, uint32_t pos_before, bool last, bool verify);
-    double run_mtp_step(uint32_t pos0, int token, bool from_pend);
+    double run_mtp_step(uint32_t pos0, int token, bool from_pend, bool wait = true);
+    double wait_mtp_step();   // waits for chain_cb; returns its GPU ms
     double run_mtp_rows(uint32_t h_row0, uint32_t rows, const int* next_tokens);
     // The last draft's probability under the softmax over its rescored BitScreen candidates (1 with the Q4 head).
     float draft_conf() const {
@@ -1156,6 +1167,7 @@ int Qwen4Model::position() const { return impl_->pos; }
 
 void Qwen4Model::reset() {
     Impl& I = *impl_;
+    I.wait_mtp_step();   // a draft step still on the GPU (none outside mtp_round)
     for (const q4m::GdnState& s : I.gdn) q4m::Branches::zero(s);
     for (auto& p : I.ples) p->reset();
     I.pos = 0;
@@ -1169,7 +1181,8 @@ void Qwen4Model::reset() {
 // their state for the commit (Mtp::gv), the PLE marks its state, and the final mixer and LM head run on every row into
 // mtp.vlogits / mtp.vargmax; no MTP sync. Otherwise, with the MTP head loaded, the MTP layer catches up on the rows
 // whose next token this call made known (encode_mtp_sync).
-void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify) {
+void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify,
+                                 const std::function<void()>& before_commit) {
     const auto tc0 = std::chrono::steady_clock::now();
     const uint32_t D = dims.D, HC = dims.HC;
     const bool dumping = !dump.dir.empty() && !verify;
@@ -1270,6 +1283,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     }
     [enc endEncoding];
     enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+    if (before_commit) before_commit();
     [cb commit];
     [cb waitUntilCompleted];
     MetalContext::check_command_buffer(cb, "qwen4 forward");
@@ -1328,6 +1342,8 @@ void Qwen4Model::Impl::load_mtp(const std::string& model_dir, const std::string&
     if (T.emb.in != D) throw std::runtime_error("qwen4: model.embed_tokens is not [vocab, hidden_size] (4-bit g64)");
     T.depth = depth > 0 ? depth : 2;
     if (const char* e = std::getenv("MOMETAL_QWEN4_MTP_TAU")) T.tau = std::strtof(e, nullptr);
+    if (T.tau <= 0.0f) T.tau2 = 0.0f;
+    if (const char* e = std::getenv("MOMETAL_QWEN4_MTP_TAU2")) T.tau2 = std::strtof(e, nullptr);
     T.on = true;
     std::fprintf(stderr, "[qwen4] MTP head loaded from %s: %d draft tokens per round\n", dir.c_str(), T.depth);
 }
@@ -1492,7 +1508,7 @@ void Qwen4Model::Impl::encode_mtp_sync(id<MTLComputeCommandEncoder> enc, const i
 // One draft step in its own command buffer: the MTP layer on one row at pos0 with `token`, whose hidden state is hpend
 // (the main model's, the pending row) or hlast (the previous draft step's output streams); its streams to hlast, then
 // the draft head (mtp.argmax). Returns GPU ms.
-double Qwen4Model::Impl::run_mtp_step(uint32_t pos0, int token, bool from_pend) {
+double Qwen4Model::Impl::run_mtp_step(uint32_t pos0, int token, bool from_pend, bool wait) {
     Mtp& T = mtp;
     const uint32_t row = dims.HC * dims.D;
     embed.gather_f32(&token, 1, static_cast<float*>([(id<MTLBuffer>)T.e contents]));
@@ -1511,6 +1527,19 @@ double Qwen4Model::Impl::run_mtp_step(uint32_t pos0, int token, bool from_pend) 
     encode_draft_head(enc);
     [enc endEncoding];
     [cb commit];
+    if (!wait) {
+        T.chain_cb = cb;
+        return 0.0;
+    }
+    [cb waitUntilCompleted];
+    MetalContext::check_command_buffer(cb, "qwen4 MTP draft");
+    return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+}
+
+double Qwen4Model::Impl::wait_mtp_step() {
+    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)mtp.chain_cb;
+    mtp.chain_cb = nil;
+    if (cb == nil) return 0.0;
     [cb waitUntilCompleted];
     MetalContext::check_command_buffer(cb, "qwen4 MTP draft");
     return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
@@ -1715,7 +1744,10 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
         }
         return;
     }
-    for (int j = 2; j <= k; ++j) {
+    // Depth 2 (Mtp::tau2): the second draft's step overlaps the recording of the verify call.
+    const bool overlap = (k == 2) && !(T.bs && p_all < T.tau2);
+    if (k == 2 && !overlap) k = 1;
+    for (int j = 2; j <= k && !overlap; ++j) {
         ms += I.run_mtp_step(static_cast<uint32_t>(I.pos - 2 + j), vt.back(), /*from_pend=*/false);
         const float c = I.draft_conf();
         if (T.bs && p_all * c < T.tau) break;   // the chain step's MTP KV row is rewritten before it is read
@@ -1723,13 +1755,27 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
         vt.push_back(draft());
         conf.push_back(c);
     }
+    std::function<void()> fill_last;
+    uint32_t* dt = static_cast<uint32_t*>([(id<MTLBuffer>)T.dtok contents]);
+    if (overlap) {
+        I.run_mtp_step(static_cast<uint32_t>(I.pos), vt.back(), /*from_pend=*/false, /*wait=*/false);
+        vt.push_back(vt.back());   // a stand-in for the second draft until its step is done
+        fill_last = [&]() {
+            ms += I.wait_mtp_step();
+            const int d2 = draft();
+            conf.push_back(I.draft_conf());
+            vt[2] = d2;
+            dt[1] = static_cast<uint32_t>(d2);
+            I.embed.gather_f32(&d2, 1, static_cast<float*>([(id<MTLBuffer>)I.e contents]) + size_t(2) * I.dims.D);
+            for (auto& p : I.ples) p->refill_last(vt.data(), 3u);
+        };
+    }
     k = static_cast<int>(vt.size()) - 1;
     const uint32_t M = static_cast<uint32_t>(k + 1);
-    uint32_t* dt = static_cast<uint32_t*>([(id<MTLBuffer>)T.dtok contents]);
     for (int j = 0; j < k; ++j) dt[j] = static_cast<uint32_t>(vt[static_cast<size_t>(j) + 1]);
     const double draft_gpu = ms;
     const auto w1 = std::chrono::steady_clock::now();
-    I.run_chunk(vt.data(), M, true, &ms, /*verify=*/true);
+    I.run_chunk(vt.data(), M, true, &ms, /*verify=*/true, fill_last);
     const uint32_t* a = static_cast<const uint32_t*>([(id<MTLBuffer>)T.vargmax contents]);
     const uint32_t n_gpu = *static_cast<const uint32_t*>([(id<MTLBuffer>)T.nacc contents]);   // the greedy count
     int n = 0;

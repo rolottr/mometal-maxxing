@@ -476,6 +476,25 @@ void Ple::keep(uint32_t n) {
     I.keep_n = n;
 }
 
+void Ple::refill_last(const int* tokens, uint32_t M) {
+    Impl& I = *impl_;
+    if (!I.marked || M == 0 || I.last_tokens.size() != M || !std::equal(tokens, tokens + M - 1, I.last_tokens.begin()))
+        throw std::logic_error("Ple::refill_last: needs mark() and a prepare() of the same tokens but the last");
+    std::vector<int64_t> h = I.mark_hist;
+    std::vector<uint32_t> rows(static_cast<size_t>(I.heads) * M);
+    I.hash->rows(tokens, M, h, rows.data());   // validates the tokens
+    I.hist = std::move(h);
+    I.last_tokens.assign(tokens, tokens + M);
+    __fp16* dst = static_cast<__fp16*>([I.emb[I.slot] contents]) + static_cast<size_t>(M - 1) * I.E;
+    float tmp[kMaxRowDim];
+    for (uint32_t hd = 0; hd < I.heads; ++hd) {
+        const int r = static_cast<int>(rows[static_cast<size_t>(hd) * M + (M - 1)]);
+        I.table_ptrs[hd]->gather_f32(&r, 1, tmp);
+        __fp16* o = dst + static_cast<size_t>(hd) * I.row_dim;
+        for (uint32_t j = 0; j < I.row_dim; ++j) o[j] = static_cast<__fp16>(tmp[j]);
+    }
+}
+
 void Ple::encode_keep(id<MTLComputeCommandEncoder> enc) {
     Impl& I = *impl_;
     if (I.keep_n == 0) return;
