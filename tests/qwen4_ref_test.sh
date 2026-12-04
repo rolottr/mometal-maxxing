@@ -49,6 +49,9 @@ case "$name" in
         rm -rf "$out"
         exit $rc
         ;;
+    test_qwen4_rowinv)
+        exec "$exe" "$model"
+        ;;
     test_qwen4_ple)
         exec "$exe" --hash "$src/tests/data/qwen4_ple_hash.txt" --model "$model" --ref "$f32" --ref-bf16 "$bf16" \
             --no-net --no-timing

@@ -185,6 +185,7 @@ constexpr uint32_t kSlots = 2;          // staging buffers for the gathered rows
 constexpr uint32_t kGatherRows = 32;    // rows per CPU task of the gather
 constexpr uint32_t kMaxRowDim = 256;    // floats per table row the gather's stack scratch holds
 constexpr uint32_t kAdviseHereRows = 4; // up to this many rows, prepare issues the read-ahead itself before the gather
+constexpr uint32_t kRowInvMax = 8;      // up to this many rows (decode, speculative verify) the projections are row-invariant
 
 }  // namespace
 
@@ -210,6 +211,13 @@ struct Ple::Impl {
     uint32_t st_cur = 0;
     bool state_valid = false;       // false: the conv state reads as zeros (a new sequence)
     bool ready = false;             // init completed
+    // Speculative verify (mark / encode_keep): the history and conv-state validity before the call, and its tokens.
+    std::vector<int64_t> mark_hist;
+    bool mark_valid = false, marked = false;
+    std::vector<int> last_tokens;   // tokens of the last prepare
+    uint32_t last_M = 0;            // rows of the last encode
+    uint32_t keep_n = 0;            // keep(n) waiting for encode_keep (0: none)
+    id<MTLBuffer> keep_h = nil;     // scratch the state-only conv writes its (unused) h rows to
 };
 
 Ple::Ple() : impl_(std::make_unique<Impl>()) {}
@@ -320,6 +328,8 @@ void Ple::reset() {
     I.prepared = false;
     I.prepared_M = 0;
     I.state_valid = false;
+    I.marked = false;
+    I.keep_n = 0;
 }
 
 void Ple::prepare(const int* tokens, uint32_t M) {
@@ -330,6 +340,7 @@ void Ple::prepare(const int* tokens, uint32_t M) {
     if (I.prepared) throw std::logic_error("Ple::prepare: the previous prepare was not encoded");
     I.rows.resize(static_cast<size_t>(I.heads) * M);
     I.hash->rows(tokens, M, I.hist, I.rows.data());   // validates the tokens before it advances the history
+    I.last_tokens.assign(tokens, tokens + M);
 
     const uint32_t slot = I.next_slot;
     __fp16* dst = static_cast<__fp16*>([I.emb[slot] contents]);
@@ -390,12 +401,22 @@ void Ple::encode(id<MTLComputeCommandEncoder> enc, id h, uint32_t M) {
     if (!I.ready) throw std::logic_error("Ple::encode before init");
     if (M == 0) return;
     if (!I.prepared || I.prepared_M != M) throw std::logic_error("Ple::encode: call prepare for the same M tokens first");
+    if (I.keep_n != 0) throw std::logic_error("Ple::encode: encode_keep the pending keep first");
     id<MTLBuffer> x = I.emb[I.slot];
     const PleRtHost rt{M, I.d.eps, I.state_valid ? 1u : 0u, 0u};
 
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];   // h may have been written just before
     auto proj = [&](const Q4W& w, int role1, int role_t, id<MTLBuffer> y, uint32_t N) {
-        if (M <= 4) {
+        if (M <= kRowInvMax) {   // row-invariant: chunks of PLE_ROWS_MR rows on one binary (decode, speculative verify)
+            const int role = (role1 == kgen::PL_KEY1) ? kgen::PL_KEYR : kgen::PL_VALR;
+            for (uint32_t m0 = 0; m0 < M; m0 += kgen::PLE_ROWS_MR) {
+                const QmmParamsHost qp{std::min<uint32_t>(kgen::PLE_ROWS_MR, M - m0), N, w.in, 0u};
+                [enc setComputePipelineState:I.pso[role]];
+                bind_buffers(enc, {w.w, w.s, w.b, {x, size_t(m0) * w.in * 2u}, {y, size_t(m0) * N * 4u}});
+                [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(N / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            }
+        } else if (M <= 4) {
             [enc setComputePipelineState:I.pso[role1 + static_cast<int>(M) - 1]];
             bind_buffers(enc, {w.w, w.s, w.b, x, y});
             [enc dispatchThreadgroups:MTLSizeMake(N / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -428,6 +449,49 @@ void Ple::encode(id<MTLComputeCommandEncoder> enc, id h, uint32_t M) {
     I.st_cur ^= 1u;
     I.state_valid = true;
     I.prepared = false;
+    I.last_M = M;
+}
+
+void Ple::mark() {
+    Impl& I = *impl_;
+    I.mark_hist = I.hist;
+    I.mark_valid = I.state_valid;
+    I.marked = true;
+}
+
+void Ple::keep(uint32_t n) {
+    Impl& I = *impl_;
+    if (!I.marked || n == 0 || n > I.last_M || I.last_tokens.size() != I.last_M)
+        throw std::logic_error("Ple::keep: needs mark(), then prepare() and encode() of one call of at least n rows");
+    I.marked = false;
+    if (n == I.last_M) return;
+    // History: the marked one advanced by the first n tokens (as PleHash::rows advances it).
+    std::vector<int64_t> h = I.mark_hist;
+    for (uint32_t i = 0; i < n; ++i) {
+        h.erase(h.begin());
+        h.push_back(static_cast<int64_t>(I.last_tokens[i]));
+    }
+    I.hist = h;
+    I.keep_n = n;
+}
+
+void Ple::encode_keep(id<MTLComputeCommandEncoder> enc) {
+    Impl& I = *impl_;
+    if (I.keep_n == 0) return;
+    // Conv state: the conv kernel on the first n rows, from the state before the call (the other buffer) into the
+    // current one; its h rows go to a scratch buffer. The conv inputs (key buffer), gate and value rows are the call's.
+    if (I.keep_h == nil) {
+        I.keep_h = [[enc device] newBufferWithLength:size_t(I.d.max_rows) * I.C * sizeof(float) options:MTLResourceStorageModePrivate];
+        if (I.keep_h == nil) throw std::runtime_error("Ple: buffer allocation failed");
+    }
+    const uint32_t n = I.keep_n;
+    const PleRtHost rt{n, I.d.eps, I.mark_valid ? 1u : 0u, 0u};
+    [enc setComputePipelineState:I.pso[kgen::PL_CONV]];
+    bind_buffers(enc, {I.keep_h, I.key_buf, I.val_buf, I.sig_buf, I.cw, I.state[I.st_cur ^ 1u], I.state[I.st_cur]});
+    [enc setBytes:&rt length:sizeof(rt) atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(I.C / kgen::PLE_CONV_TG, n + I.NS, 1) threadsPerThreadgroup:MTLSizeMake(kgen::PLE_CONV_TG, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    I.keep_n = 0;
 }
 
 }  // namespace q4m

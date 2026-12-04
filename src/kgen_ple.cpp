@@ -1,5 +1,6 @@
 // Kernel generator templates and host hash of the Qwen4 n-gram per-layer embedding. See kgen_ple.hpp.
 #include "kgen_ple.hpp"
+#include "kgen_rows.hpp"
 #include "kgen_util.hpp"
 
 #include <cmath>
@@ -206,6 +207,8 @@ std::string ple_name(int role, const PleShape& s) {
         case PL_VALT: return F("ple_val_t64_$x$_$", NV, s.E, s.val_a16 ? "a16" : "u");
         case PL_GATE: return F("ple_gate_$x$", s.HC, s.D);
         case PL_CONV: return F("ple_conv_$x$_k$d$", s.HC, s.D, s.taps, s.dil);
+        case PL_KEYR: return F("ple_key_rows$_$x$", PLE_ROWS_MR, NK, s.E);
+        case PL_VALR: return F("ple_val_rows$_$x$", PLE_ROWS_MR, NV, s.E);
         default: throw std::invalid_argument("ple_name: bad role");
     }
 }
@@ -238,6 +241,8 @@ Library ple_library(const PleShape& s, std::string* why_not) {
     put(PL_VALT, tiled_q4(ple_name(PL_VALT, s), NV, K, 64, 1, "store", s.val_a16));
     put(PL_GATE, ple_gate(ple_name(PL_GATE, s), s.D, s.HC));
     put(PL_CONV, ple_conv(ple_name(PL_CONV, s), s.D, s.HC, s.taps, s.dil));
+    put(PL_KEYR, gemv_rows(ple_name(PL_KEYR, s), NK, K, PLE_ROWS_MR, "store"));
+    put(PL_VALR, gemv_rows(ple_name(PL_VALR, s), NV, K, PLE_ROWS_MR, "store"));
     Library out;
     std::vector<std::string> parts{prelude(), gemv_helpers(), tiled_helpers(), ple_helpers()};
     for (auto& [role, code] : ks) {

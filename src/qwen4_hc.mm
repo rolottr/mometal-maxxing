@@ -4,6 +4,8 @@
 // encode_mix / encode_final pick a path by M:
 //   M <= small_max (default 4): per chunk of up to 4 rows, DOWNV (norm folded into the down GEMV; writes a, inject and
 //     rinv) then UPV (up GEMV, sigmoid, combine). 2 dispatches per chunk.
+//   row-invariant mode (set_row_invariant, speculative verify), 2..8 rows: the one-row DOWNV and UPV once per row (rows
+//     side by side, one barrier between the two waves); each row gets the bits of a one-row call.
 //   M > small_max: NORM (rinv, n half, inject), DOWN_MM (split-K for small grids, then REDUCE), UP_MM. 3 or 4
 //     dispatches; 16-row tiles up to HcTune::mm_small_max rows.
 // Scratch (owned here, reused by every call): a [max_rows, R] f32, rinv [max_rows, HC] f32, n [max_rows, HC * D] half,
@@ -68,6 +70,8 @@ struct HyperConn::Impl {
     kgen::HcShape shape;
     kgen::HcTune tune;
     uint32_t small_max = kgen::HC_MAX_MR;
+    bool row_inv = false;
+    static constexpr uint32_t kRowInvMax = 8;
     id<MTLDevice> dev = nil;
     id<MTLComputePipelineState> pso[2][kgen::HC_COUNT] = {};   // [aligned]
     id<MTLBuffer> a = nil, rinv = nil, n = nil, part = nil, inj_dummy = nil;
@@ -99,6 +103,34 @@ struct HyperConn::Impl {
         const uint32_t K = d.HC * d.D;
         const bool al_d = aligned(w.down), al_u = aligned(w.up);
         id<MTLBuffer> inj = combine ? inject : inj_dummy;
+        if (row_inv && M >= 2u && M <= kRowInvMax) {
+            const int down = combine ? kgen::HC_DOWNV_C1 : kgen::HC_DOWNV_F1;
+            for (uint32_t m = 0; m < M; ++m) {
+                [enc setBuffer:w.down.w.buffer offset:w.down.w.offset atIndex:0];
+                [enc setBuffer:w.down.s.buffer offset:w.down.s.offset atIndex:1];
+                [enc setBuffer:w.down.b.buffer offset:w.down.b.offset atIndex:2];
+                [enc setBuffer:h offset:static_cast<NSUInteger>(m) * K * 4u atIndex:3];
+                [enc setBuffer:w.norm.buffer offset:w.norm.offset atIndex:4];
+                [enc setBuffer:a offset:static_cast<NSUInteger>(m) * d.R * 4u atIndex:5];
+                [enc setBuffer:rinv offset:static_cast<NSUInteger>(m) * d.HC * 4u atIndex:6];
+                [enc setBuffer:inj offset:combine ? static_cast<NSUInteger>(m) * d.HC * 4u : 0u atIndex:7];
+                [enc setBytes:&d.eps length:sizeof(float) atIndex:8];
+                dispatch(enc, down, al_d, 1u);
+            }
+            barrier(enc);
+            for (uint32_t m = 0; m < M; ++m) {
+                [enc setBuffer:w.up.w.buffer offset:w.up.w.offset atIndex:0];
+                [enc setBuffer:w.up.s.buffer offset:w.up.s.offset atIndex:1];
+                [enc setBuffer:w.up.b.buffer offset:w.up.b.offset atIndex:2];
+                [enc setBuffer:a offset:static_cast<NSUInteger>(m) * d.R * 4u atIndex:3];
+                [enc setBuffer:h offset:static_cast<NSUInteger>(m) * K * 4u atIndex:4];
+                [enc setBuffer:w.norm.buffer offset:w.norm.offset atIndex:5];
+                [enc setBuffer:rinv offset:static_cast<NSUInteger>(m) * d.HC * 4u atIndex:6];
+                [enc setBuffer:x offset:static_cast<NSUInteger>(m) * d.D * 2u atIndex:7];
+                dispatch(enc, kgen::HC_UPV1, al_u, 1u);
+            }
+            return;
+        }
         if (M <= small_max) {
             for (uint32_t m0 = 0; m0 < M; m0 += kgen::HC_MAX_MR) {
                 const uint32_t mr = std::min<uint32_t>(kgen::HC_MAX_MR, M - m0);
@@ -235,5 +267,7 @@ void HyperConn::encode_inject(id<MTLComputeCommandEncoder> enc, id h, id y, id i
 void HyperConn::encode_final(id<MTLComputeCommandEncoder> enc, const HcWeights& w, id h, id x, uint32_t M) {
     impl_->mix(enc, w, (id<MTLBuffer>)h, (id<MTLBuffer>)x, nil, M, false);
 }
+
+void HyperConn::set_row_invariant(bool on) { impl_->row_inv = on; }
 
 }  // namespace q4m

@@ -89,6 +89,9 @@ public:
     void encode_inject(id<MTLComputeCommandEncoder> enc, id h, id y, id inject, uint32_t M);
     // The final mixer (no combine): x as in encode_mix; it is the LM head input (there is no final norm).
     void encode_final(id<MTLComputeCommandEncoder> enc, const HcWeights& w, id h, id x, uint32_t M);
+    // Row-invariant mode (speculative verify): while on, encode_mix / encode_final of 2..8 rows run the one-row kernels
+    // once per row, so every row gets the bits of a one-row call.
+    void set_row_invariant(bool on);
 
 private:
     struct Impl;   // defined in the part's .mm; the header stays fixed
@@ -148,6 +151,13 @@ public:
     // GPU: h += ple(h) for the M prepared tokens (query from h, key and value from the n-gram rows, gated, plus the
     // dilated short conv over the gated result); advances the conv state.
     void encode(id<MTLComputeCommandEncoder> enc, id h, uint32_t M);
+    // Speculative verify. mark() before the prepare() of a verify call; after that call's encode, keep(n) and then
+    // encode_keep(enc) leave the layer as if only the first n of its rows had been run: keep (CPU, before the next
+    // prepare) resets the token history to the marked one advanced by those n tokens; encode_keep (before the next
+    // encode) records the conv state's recomputation from the state before the call and those rows (no write to h).
+    void mark();
+    void keep(uint32_t n);
+    void encode_keep(id<MTLComputeCommandEncoder> enc);
 
 private:
     struct Impl;   // defined in the part's .mm; the header stays fixed

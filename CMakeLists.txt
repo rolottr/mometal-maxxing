@@ -39,6 +39,8 @@ add_library(mometal_core STATIC
     src/kgen_hc.cpp
     src/kgen_moe.cpp
     src/kgen_ple.cpp
+    src/kgen_rows.cpp
+    src/kgen_head.cpp
     src/qwen38.mm
     src/qwen4.mm
     src/qwen4_hc.mm
@@ -255,7 +257,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_qwen4_moe PRIVATE "-framework Metal" "-framework Foundation")
     mometal_target_defaults(test_qwen4_moe)
     target_compile_options(test_qwen4_moe PRIVATE -Werror)
-    foreach(_test IN ITEMS test_qwen4_hc test_qwen4_moe test_qwen4_ple test_qwen4_layers)
+    add_executable(test_qwen4_rowinv tests/test_qwen4_rowinv.mm)
+    target_link_libraries(test_qwen4_rowinv PRIVATE mometal_core)
+    mometal_target_defaults(test_qwen4_rowinv)
+    target_compile_options(test_qwen4_rowinv PRIVATE -Werror)
+    foreach(_test IN ITEMS test_qwen4_hc test_qwen4_moe test_qwen4_ple test_qwen4_layers test_qwen4_rowinv)
         add_test(NAME ${_test}
                  COMMAND sh "${CMAKE_SOURCE_DIR}/tests/qwen4_ref_test.sh" ${_test} $<TARGET_FILE:${_test}> "${CMAKE_SOURCE_DIR}")
     endforeach()
@@ -265,6 +271,10 @@ if(BUILD_TESTING)
     add_executable(qwen4_e2e tests/qwen4_e2e.mm)
     target_link_libraries(qwen4_e2e PRIVATE mometal_core)
     mometal_target_defaults(qwen4_e2e)
+    # Qwen4 MTP speculative decoding harness (not a test): greedy ids with and without the MTP head. See its header.
+    add_executable(qwen4_mtp_e2e tests/qwen4_mtp_e2e.mm)
+    target_link_libraries(qwen4_mtp_e2e PRIVATE mometal_core)
+    mometal_target_defaults(qwen4_mtp_e2e)
 
     # End-to-end test: a small synthetic model through load, prefill, decode, the tokenizer and the HTTP server.
     add_executable(test_e2e_synthetic tests/test_e2e_synthetic.mm)
