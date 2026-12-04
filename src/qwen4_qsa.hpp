@@ -26,6 +26,9 @@ struct QsaDims {
     uint32_t rotary_dim = 64;                            // head_dim * partial_rotary_factor (the indexer uses the same)
     float rope_theta = 1e7f, eps = 1e-6f;
     uint32_t max_rows = 512;                             // the largest M of any encode call
+    // Calls of at most 8 rows split the top-k in two stages (slices of the row, then their candidates) from this many
+    // complete blocks on; topk2_slice is the slice length in blocks (0: about sqrt(blocks x topk), at least 2 topk).
+    uint32_t topk2_min_blocks = 16384, topk2_slice = 0;
 };
 
 // "model.layers.<i>.self_attn.indexer": index_qk_proj [(IH + 1) ID, D] (IH query heads, then the key), and its rows

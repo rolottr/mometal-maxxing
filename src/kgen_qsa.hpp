@@ -12,6 +12,8 @@
 //   qsa_score   float32 scores [M, stride] on 8x8 float simdgroup matrices                     grid (ceil(nb / 32), ceil(M / TQ)), 128
 //   qsa_topk    per row, the top `topk` block ids in ascending order (radix select on the float bits, ties to the lower
 //               id) and the own partial block; a row with at most `topk` complete blocks takes all of them  grid (M), 1024
+//               Few rows over many blocks split it in two stages: the top `topk` of each slice of the row (grid
+//               (slices, M)), then the top `topk` of those candidates (grid (M)); the result is the same list.
 //   qsa_attn    attention of each token over its listed blocks: the GQA query heads of one KV head as the 8 rows of the
 //               simdgroup matrices, 16 keys (4 blocks) per step, FP32 scores and P V accumulators, online softmax in
 //               base 2, gated half output or split partials for attn_combine            grid (M, Hkv, splits), 128
@@ -37,11 +39,12 @@ std::string qsa_structs();
 std::string qsa_prep(const std::string& name, const QsaShape& s);
 // TQ tokens per threadgroup: 2 (one 8-row fragment, decode) or 8 (four fragments, prefill).
 std::string qsa_score(const std::string& name, const QsaShape& s, uint32_t TQ);
-std::string qsa_topk(const std::string& name, const QsaShape& s);
+enum class TopkStage { Whole, Part, Merge };
+std::string qsa_topk(const std::string& name, const QsaShape& s, TopkStage stage);
 std::string qsa_attn(const std::string& name, const QsaShape& s);
 
 // prelude, attn_structs, qsa_structs and the kernels, in this order: qsa_prep, qsa_score (TQ 2), qsa_score (TQ 8),
-// qsa_topk, qsa_attn. Empty source when a shape constraint does not hold.
+// qsa_topk (whole), qsa_attn, qsa_topk (part), qsa_topk (merge). Empty source when a shape constraint does not hold.
 Library qsa_library(const QsaShape& s, std::string* why_not = nullptr);
 
 }  // namespace kgen

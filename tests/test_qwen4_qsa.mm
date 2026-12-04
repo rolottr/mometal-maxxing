@@ -1,12 +1,17 @@
 // Qwen4 QSA indexer and sparse attention checks.
 //
 //   test_qwen4_qsa --synthetic
-//     Kernel check on random data (no model weights): a 4600-token sequence in uneven chunks (512-row prefill chunks,
-//     single tokens, 8-row and odd-sized rounds) through the indexer prep, selection and sparse attention, against a
-//     CPU reference in double precision: every block key (relative L2 below 1e-4), the selected block set of every row
-//     that selects (a difference is allowed only between blocks whose scores agree to 1e-4 relative), and
-//     the attention output over the GPU's selection (relative L2 below 4e-3: Q and P are half in the pass), single-split
-//     and split (partials combined on the CPU).
+//     Kernel check on random data (no model weights), twice: as configured, then with the two-stage top-k of few-row calls
+//     from 520 blocks on in slices of 513 blocks (the model uses it from 16384 blocks on). A 4124-token sequence in uneven
+//     chunks (512-row prefill chunks, single tokens, 8-row and odd-sized rounds) through the indexer prep, selection and
+//     sparse attention, against a CPU reference in double precision: every block key (relative L2 below 1e-4), the
+//     selected block set of every row that selects (a difference is allowed only between blocks whose scores agree to
+//     1e-4 relative), and the attention output over the GPU's selection (relative L2 below 4e-3: Q and P are half in the
+//     pass), single-split and split (partials combined on the CPU).
+//
+//   test_qwen4_qsa --time N
+//     GPU times of the QSA steps at context N on random data, and the selection of 1 and 8 rows with the two-stage top-k
+//     against the one-stage top-k (must be identical).
 //
 //   test_qwen4_qsa --model MODEL_DIR --ref REF_DIR --n N --layer L
 //     One attention layer of the real model fed mlx-lm's float32 attention input of every prompt position, in 512-token
@@ -95,11 +100,15 @@ void norm_rope(std::vector<double>& v, const std::vector<float>& w, double eps, 
     }
 }
 
-int synthetic() {
+int synthetic(bool two_stage) {
     mi::MetalContext ctx;
     id<MTLDevice> dev = (id<MTLDevice>)ctx.device();
     id<MTLCommandQueue> queue = (id<MTLCommandQueue>)ctx.queue();
     QsaDims d;   // Qwen4-35B-A3B: 4 x 128 indexer heads, compress 4, top 512 blocks, 16 / 2 heads of 256, rotary 64
+    if (two_stage) {
+        d.topk2_min_blocks = 520;
+        d.topk2_slice = 513;
+    }
     Qsa qsa;
     qsa.init(dev, d);
     const uint32_t IH = d.IH, ID = d.ID, CR = d.compress, PW = (IH + 1) * ID, Hq = d.Hq, Hkv = d.Hkv, Dh = d.Dh, G = Hq / Hkv;
@@ -321,7 +330,8 @@ int synthetic() {
         }
         pos += M;
     }
-    std::printf("synthetic: %u tokens in %zu chunks; block keys: worst rel L2 %.2e (%zu blocks)\n", T, chunks.size(), worst_bk, bk_ref.size());
+    std::printf("synthetic (%s top-k of few-row calls from %u blocks): %u tokens in %zu chunks; block keys: worst rel L2 %.2e (%zu blocks)\n",
+                two_stage ? "two-stage" : "default", d.topk2_min_blocks, T, chunks.size(), worst_bk, bk_ref.size());
     std::printf("selection: %zu rows checked, %zu identical to the CPU top-k, %zu blocks swapped at near-ties\n", rows_checked,
                 rows_equal, tie_swaps);
     std::printf("attention over the selection: worst rel L2 %.2e\n", worst_attn);
@@ -469,9 +479,11 @@ int timing(uint32_t N) {
     mi::MetalContext ctx;
     id<MTLDevice> dev = (id<MTLDevice>)ctx.device();
     id<MTLCommandQueue> queue = (id<MTLCommandQueue>)ctx.queue();
-    QsaDims d;
-    Qsa qsa;
+    QsaDims d, d1;
+    d1.topk2_min_blocks = 0xFFFFFFFFu;   // one-stage top-k at every size
+    Qsa qsa, qsa1;
     qsa.init(dev, d);
+    qsa1.init(dev, d1);
     const uint32_t ID = d.ID, Hq = d.Hq, Hkv = d.Hkv, Dh = d.Dh, R = d.max_rows;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -514,6 +526,7 @@ int timing(uint32_t N) {
         std::sort(t.begin(), t.end());
         return t[t.size() / 2];
     };
+    std::memcpy([(id<MTLBuffer>)qsa1.proj() contents], [(id<MTLBuffer>)qsa.proj() contents], size_t(R) * (d.IH + 1) * ID * 4);
     for (int k = 0; k < 20; ++k)   // warm-up: bring the GPU clock up
         time_ms(2, [&](id<MTLComputeCommandEncoder> e) { qsa.encode_select(e, st, R, N); });
     std::printf("QSA step GPU times at context %u (random data), ms per call:\n", N);
@@ -523,7 +536,13 @@ int timing(uint32_t N) {
         const double sel = time_ms(reps, [&](id<MTLComputeCommandEncoder> e) { qsa.encode_select(e, st, M, N); });
         const double sc = time_ms(reps, [&](id<MTLComputeCommandEncoder> e) { qsa.encode_select(e, st, M, N, 1); });
         const double tk = time_ms(reps, [&](id<MTLComputeCommandEncoder> e) { qsa.encode_select(e, st, M, N, 2); });
-        std::printf("  M=%u: prep %.4f, select %.4f (scores %.4f, top-k %.4f), attention", M, prep, sel, sc, tk);
+        run_cb(queue, [&](id<MTLComputeCommandEncoder> e) {   // qsa1's queries and scores, for its top-k alone
+            qsa1.encode_prep(e, w, st, M, N, true);
+            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            qsa1.encode_select(e, st, M, N, 1);
+        });
+        const double tk1 = time_ms(reps, [&](id<MTLComputeCommandEncoder> e) { qsa1.encode_select(e, st, M, N, 2); });
+        std::printf("  M=%u: prep %.4f, select %.4f (scores %.4f, top-k %.4f; one-stage top-k %.4f), attention", M, prep, sel, sc, tk, tk1);
         for (uint32_t sp : {1u, 4u, 8u, 16u, 32u}) {
             if (M * Hq * sp > 32768) continue;
             const double at = time_ms(reps, [&](id<MTLComputeCommandEncoder> e) { qsa.encode_attn(e, qb, kc, vc, gb, ob, plb, M, N, sp); });
@@ -531,7 +550,38 @@ int timing(uint32_t N) {
         }
         std::printf("\n");
     }
-    return 0;
+    // The two-stage top-k against the one-stage one on the same queries and block keys: random keys, then every key equal
+    // (all scores tie: the lowest blocks win).
+    int fails = 0;
+    for (int dup = 0; dup < 2; ++dup) {
+        if (dup == 1) {
+            float* bk = static_cast<float*>([(id<MTLBuffer>)st.bkeys contents]);
+            for (size_t b = 1; b < st.blocks; ++b) std::memcpy(bk + b * ID, bk, ID * 4);
+        }
+        for (uint32_t M : {1u, 8u}) {
+            std::vector<uint32_t> lists[2];
+            for (int k = 0; k < 2; ++k) {
+                Qsa& qq = k == 0 ? qsa : qsa1;
+                run_cb(queue, [&](id<MTLComputeCommandEncoder> e) {
+                    qq.encode_prep(e, w, st, M, N, true);
+                    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    qq.encode_select(e, st, M, N);
+                });
+                const uint32_t* sel = static_cast<const uint32_t*>([(id<MTLBuffer>)qq.sel() contents]);
+                const uint32_t* cnt = static_cast<const uint32_t*>([(id<MTLBuffer>)qq.cnt() contents]);
+                for (uint32_t m = 0; m < M; ++m) {
+                    lists[k].push_back(cnt[m]);
+                    lists[k].insert(lists[k].end(), sel + size_t(m) * qq.sel_stride(), sel + size_t(m) * qq.sel_stride() + cnt[m]);
+                }
+            }
+            const bool same = lists[0] == lists[1];
+            std::printf("  %s keys, M=%u: two-stage selection %s the one-stage one\n", dup ? "equal" : "random", M,
+                        same ? "identical to" : "DIFFERS from");
+            fails += same ? 0 : 1;
+        }
+    }
+    std::printf(fails == 0 ? "PASS\n" : "FAIL\n");
+    return fails == 0 ? 0 : 1;
 }
 
 }  // namespace
@@ -540,7 +590,7 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         try {
             std::vector<std::string> a(argv + 1, argv + argc);
-            if (a.size() == 1 && a[0] == "--synthetic") return synthetic();
+            if (a.size() == 1 && a[0] == "--synthetic") return synthetic(false) | synthetic(true);
             if (a.size() == 2 && a[0] == "--time") return timing(static_cast<uint32_t>(std::stoul(a[1])));
             std::string model, ref;
             uint32_t n = 0;

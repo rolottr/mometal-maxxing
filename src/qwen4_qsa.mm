@@ -2,9 +2,11 @@
 //
 // Per chunk of M tokens at pos, after the caller's index_qk_proj projection:
 //   prep    one dispatch: q RMSNorm + RoPE (sparse chunks only), raw keys into the ring, keys of the completed blocks
-//   select  scores [rows, blocks] then the top-k per row, in passes of as many rows as the score buffer holds (32 MB)
+//   select  scores [rows, blocks] then the top-k per row, in passes of as many rows as the score buffer holds (32 MB);
+//           at most 8 rows over many blocks take the top-k in two stages (per slice of the row, then over the candidates)
 //   attn    one dispatch over (M, Hkv, splits)
-// Scratch: the projection (max_rows x 640 float), the indexer queries, the selection (max_rows x 520 uint32), the scores.
+// Scratch: the projection (max_rows x 640 float), the indexer queries, the selection (max_rows x 520 uint32), the scores,
+// the two-stage top-k candidates (8 rows x 64 slices x topk, score and block).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -27,12 +29,13 @@ namespace {
 struct QsaParams {
     uint32_t M, pos, row0, n_blocks, stride, ring_mask, topk, sel_stride, num_splits, proj_stride, k_off, do_q, rotary_dim;
     float rope_theta, eps, score_div, scale_log2;
-    uint32_t pad0, pad1, pad2;
+    uint32_t slice, cand_stride, pad2;
 };
 static_assert(sizeof(QsaParams) == 80, "QsaParams layout");
 
 constexpr uint32_t kRing = 1024;                       // raw-key rows per layer (>= max_rows + compress - 1)
 constexpr size_t kScoreBytes = size_t(32) << 20;       // score scratch; prefill passes cover as many rows as fit
+constexpr uint32_t kMaxParts = 64;                     // slices of a two-stage top-k
 
 inline uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
 inline void barrier(id<MTLComputeCommandEncoder> enc) { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
@@ -94,8 +97,8 @@ QsaWeights load_qsa(const mi::SafetensorsStore& st, const std::string& prefix, c
 struct Qsa::Impl {
     QsaDims d;
     id<MTLDevice> dev = nil;
-    id<MTLComputePipelineState> prep = nil, score2 = nil, score8 = nil, topk = nil, attn = nil;
-    id<MTLBuffer> proj = nil, q = nil, sel = nil, cnt = nil, scores = nil;
+    id<MTLComputePipelineState> prep = nil, score2 = nil, score8 = nil, topk = nil, attn = nil, topk_part = nil, topk_merge = nil;
+    id<MTLBuffer> proj = nil, q = nil, sel = nil, cnt = nil, scores = nil, cand_s = nil, cand_i = nil;
     uint32_t sel_stride = 0;
 
     id<MTLBuffer> buffer(size_t bytes, bool zero = true) {
@@ -150,14 +153,20 @@ void Qsa::init(id<MTLDevice> dev, const QsaDims& d) {
         I.score8 = qsa_pipeline(dev, lib, L.kernels[2]);
         I.topk = qsa_pipeline(dev, lib, L.kernels[3]);
         I.attn = qsa_pipeline(dev, lib, L.kernels[4]);
+        I.topk_part = qsa_pipeline(dev, lib, L.kernels[5]);
+        I.topk_merge = qsa_pipeline(dev, lib, L.kernels[6]);
     }
-    if ([I.topk maxTotalThreadsPerThreadgroup] < 1024u) throw std::runtime_error("qwen4 QSA: the top-k kernel needs 1024 threads");
+    for (id<MTLComputePipelineState> ps : {I.topk, I.topk_part, I.topk_merge})
+        if ([ps maxTotalThreadsPerThreadgroup] < 1024u) throw std::runtime_error("qwen4 QSA: the top-k kernels need 1024 threads");
+    if (d.topk2_slice != 0u && d.topk2_slice <= d.topk) throw std::runtime_error("qwen4 QSA: topk2_slice must exceed topk");
     I.sel_stride = (d.topk + 1u + 7u) & ~7u;
     const size_t R = d.max_rows;
     I.proj = I.buffer(R * (d.IH + 1u) * d.ID * 4u);
     I.q = I.buffer((R + 8u) * d.IH * d.ID * 4u);
     I.sel = I.buffer(R * I.sel_stride * 4u);
     I.cnt = I.buffer(R * 4u);
+    I.cand_s = I.buffer(size_t(8) * kMaxParts * d.topk * 4u);
+    I.cand_i = I.buffer(size_t(8) * kMaxParts * d.topk * 4u);
 }
 
 size_t Qsa::state_bytes(const QsaDims& d, uint32_t tokens) {
@@ -216,12 +225,26 @@ void Qsa::encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uin
     if (rows == 0) throw std::runtime_error("qwen4 QSA: score buffer too small for one row group");
     const bool small = M <= 8u;
     const uint32_t TQ = small ? 2u : 8u;
+    // Few rows over many blocks: one threadgroup per row would run the whole top-k on one core; split each row into
+    // slices of about sqrt(blocks x topk) blocks (the two stages then read about as many values each).
+    uint32_t slice = 0, parts = 0;
+    if (small && nb >= I.d.topk2_min_blocks && nb > I.d.topk) {
+        slice = I.d.topk2_slice;
+        if (slice == 0u) {
+            slice = 2u * I.d.topk;
+            while (uint64_t(slice) * slice < uint64_t(nb) * I.d.topk) slice *= 2u;
+        }
+        slice = std::max(slice, ceil_div(nb, kMaxParts));
+        parts = ceil_div(nb, slice);
+    }
     for (uint32_t row0 = 0; row0 < M; row0 += rows) {
         const uint32_t mp = std::min(rows, M - row0);
         QsaParams p = I.params(mp, pos);
         p.row0 = row0;
         p.n_blocks = nb;
         p.stride = stride;
+        p.slice = slice;
+        p.cand_stride = parts * I.d.topk;
         if (row0 > 0) barrier(enc);
         if (steps & 1) {
             [enc setComputePipelineState:(small ? I.score2 : I.score8)];
@@ -231,7 +254,17 @@ void Qsa::encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uin
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
         if (steps == 3) barrier(enc);
-        if (steps & 2) {
+        if ((steps & 2) && parts > 0u) {
+            [enc setComputePipelineState:I.topk_part];
+            bind_buffers(enc, {I.scores, I.cand_s, I.cand_i});
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(parts, mp, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+            barrier(enc);
+            [enc setComputePipelineState:I.topk_merge];
+            bind_buffers(enc, {I.cand_s, I.cand_i, I.sel, I.cnt});
+            [enc setBytes:&p length:sizeof(p) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(mp, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        } else if (steps & 2) {
             [enc setComputePipelineState:I.topk];
             bind_buffers(enc, {I.scores, I.sel, I.cnt});
             [enc setBytes:&p length:sizeof(p) atIndex:3];

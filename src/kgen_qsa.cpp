@@ -20,7 +20,7 @@ bool qsa_supported(const QsaShape& s, std::string* why_not) {
 std::string qsa_structs() {
     return R"K(struct QsaParams { uint M; uint pos; uint row0; uint n_blocks; uint stride; uint ring_mask; uint topk; uint sel_stride;
                    uint num_splits; uint proj_stride; uint k_off; uint do_q; uint rotary_dim; float rope_theta; float eps;
-                   float score_div; float scale_log2; uint pad0; uint pad1; uint pad2; };
+                   float score_div; float scale_log2; uint slice; uint cand_stride; uint pad2; };
 // Radix key of a score: scores are sums of relu values, so the float bits of a positive score order like the values;
 // zero, -0 and NaN map to 0.
 inline uint qsa_key(float s) { return s > 0.0f ? as_type<uint>(s) : 0u; }
@@ -35,8 +35,83 @@ inline uint qsa_excl_scan(uint v, threadgroup uint* sW, uint lane, uint sg) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return r;
 }
+// Of the n > K values v[0..n): the radix key T of the K-th largest and how many values with key T the top K keep
+// (radix select on the key bits: 12, 10, 10). Every thread of the 1024-thread threadgroup calls it.
+inline uint2 qsa_threshold(const device float* v, uint n, uint K, threadgroup atomic_uint* hist, threadgroup uint* sW,
+                           threadgroup uint* sD, uint tid, uint lane, uint sg) {
+    constexpr uint NT = 1024u;
+    uint prefix = 0u, pmask = 0u, remaining = K;
+    for (uint pass = 0u; pass < 3u; ++pass) {
+        const uint shift = pass == 0u ? 20u : (pass == 1u ? 10u : 0u);
+        const uint nbins = pass == 0u ? 4096u : 1024u;
+        const uint per = nbins / NT;
+        for (uint i = tid; i < nbins; i += NT) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = tid; j < n; j += NT) {
+            const uint key = qsa_key(v[j]);
+            if ((key & pmask) == prefix) atomic_fetch_add_explicit(&hist[(key >> shift) & (nbins - 1u)], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint c[4];
+        uint tot = 0u;
+        for (uint k = 0u; k < per; ++k) {
+            c[k] = atomic_load_explicit(&hist[nbins - 1u - (tid * per + k)], memory_order_relaxed);
+            tot += c[k];
+        }
+        uint run = qsa_excl_scan(tot, sW, lane, sg);
+        for (uint k = 0u; k < per; ++k) {
+            if (run < remaining && remaining <= run + c[k]) {
+                sD[0] = nbins - 1u - (tid * per + k);
+                sD[1] = run;
+            }
+            run += c[k];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix |= sD[0] << shift;
+        pmask |= (nbins - 1u) << shift;
+        remaining -= sD[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    return uint2(prefix, remaining);
+}
 )K";
 }
+
+namespace {
+
+// The compaction after qsa_threshold (thr) over v = sc[0..n): in ascending j, the values above the threshold key and
+// the first thr.y equal to it, K slots in all. `write` stores entry j into output slot o.
+std::string qsa_compact(const std::string& write) {
+    return F(R"K(    const uint T = thr.x, need_eq = thr.y;
+    const uint chunk = (n + NT - 1u) / NT;
+    const uint j0 = min(n, tid * chunk), j1 = min(n, j0 + chunk);
+    uint gt = 0u, eq = 0u;
+    for (uint j = j0; j < j1; ++j) {
+        const uint key = qsa_key(sc[j]);
+        gt += key > T ? 1u : 0u;
+        eq += key == T ? 1u : 0u;
+    }
+    uint gt_b = qsa_excl_scan(gt, sW, lane, sg);
+    uint eq_b = qsa_excl_scan(eq, sW, lane, sg);
+    for (uint j = j0; j < j1; ++j) {
+        const uint key = qsa_key(sc[j]);
+        if (key > T) {
+            const uint o = gt_b + min(eq_b, need_eq);
+            $
+            ++gt_b;
+        } else if (key == T) {
+            if (eq_b < need_eq) {
+                const uint o = gt_b + eq_b;
+                $
+            }
+            ++eq_b;
+        }
+    }
+)K",
+             write, write);
+}
+
+}  // namespace
 
 std::string qsa_prep(const std::string& name, const QsaShape& s) {
     check(qsa_supported(s), "qsa_prep");
@@ -163,27 +238,16 @@ kernel void $(const device float* q [[buffer(0)]], const device float* bkeys [[b
              name, s.IH, s.compress, TQ, NQ8, TPF);
 }
 
-std::string qsa_topk(const std::string& name, const QsaShape& s) {
+std::string qsa_topk(const std::string& name, const QsaShape& s, TopkStage stage) {
     check(qsa_supported(s), "qsa_topk");
-    return F(R"K(// Block selection of rows row0 .. row0 + M - 1 (local row m reads scores row m): the top `topk` of the row's complete
-// blocks by score, in ascending block order, then its own partial block when that holds positions up to the token; the
-// list length into cnt. A row with at most `topk` complete blocks takes all of them (causal attention). Radix select on
-// the score bits (12, 10, 10 bits), then a compaction that takes ties at the threshold in ascending block order.
-// Grid (M), 1024 threads.
-kernel void $(const device float* scores [[buffer(0)]], device uint* sel [[buffer(1)]], device uint* cnt [[buffer(2)]],
-    constant QsaParams& p [[buffer(3)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr uint CR = $u, NT = 1024u;
-    threadgroup atomic_uint hist[4096];
-    threadgroup uint sW[32];
-    threadgroup uint s_digit, s_before;
-    if (tg >= p.M) return;
+    // The row's list: the top `topk` blocks in ascending block order (ties at the threshold to the lower block), then the
+    // own partial block when it holds positions up to the token; a row with at most `topk` complete blocks takes all.
+    const std::string row_head = R"K(    if (tg >= p.M) return;
     const uint row = p.row0 + tg;
     const uint tok = p.pos + row;
     const uint nc = (tok + 1u) / CR;
     const uint own = ((tok + 1u) % CR) != 0u ? 1u : 0u;
     device uint* out = sel + (ulong)row * p.sel_stride;
-    const device float* sc = scores + (ulong)tg * p.stride;
     const uint K = p.topk;
     if (nc <= K) {
         for (uint j = tid; j < nc; j += NT) out[j] = j;
@@ -193,65 +257,66 @@ kernel void $(const device float* scores [[buffer(0)]], device uint* sel [[buffe
         }
         return;
     }
-    uint prefix = 0u, pmask = 0u, remaining = K;
-    for (uint pass = 0u; pass < 3u; ++pass) {
-        const uint shift = pass == 0u ? 20u : (pass == 1u ? 10u : 0u);
-        const uint nbins = pass == 0u ? 4096u : 1024u;
-        const uint per = nbins / NT;
-        for (uint i = tid; i < nbins; i += NT) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = tid; j < nc; j += NT) {
-            const uint key = qsa_key(sc[j]);
-            if ((key & pmask) == prefix) atomic_fetch_add_explicit(&hist[(key >> shift) & (nbins - 1u)], 1u, memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint c[4];
-        uint tot = 0u;
-        for (uint k = 0u; k < per; ++k) {
-            c[k] = atomic_load_explicit(&hist[nbins - 1u - (tid * per + k)], memory_order_relaxed);
-            tot += c[k];
-        }
-        uint run = qsa_excl_scan(tot, sW, lane, sg);
-        for (uint k = 0u; k < per; ++k) {
-            if (run < remaining && remaining <= run + c[k]) {
-                s_digit = nbins - 1u - (tid * per + k);
-                s_before = run;
-            }
-            run += c[k];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        prefix |= s_digit << shift;
-        pmask |= (nbins - 1u) << shift;
-        remaining -= s_before;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    const uint T = prefix, need_eq = remaining;
-    const uint chunk = (nc + NT - 1u) / NT;
-    const uint j0 = min(nc, tid * chunk), j1 = min(nc, j0 + chunk);
-    uint gt = 0u, eq = 0u;
-    for (uint j = j0; j < j1; ++j) {
-        const uint key = qsa_key(sc[j]);
-        gt += key > T ? 1u : 0u;
-        eq += key == T ? 1u : 0u;
-    }
-    uint gt_b = qsa_excl_scan(gt, sW, lane, sg);
-    uint eq_b = qsa_excl_scan(eq, sW, lane, sg);
-    for (uint j = j0; j < j1; ++j) {
-        const uint key = qsa_key(sc[j]);
-        if (key > T) {
-            out[gt_b + min(eq_b, need_eq)] = j;
-            ++gt_b;
-        } else if (key == T) {
-            if (eq_b < need_eq) out[gt_b + eq_b] = j;
-            ++eq_b;
-        }
-    }
-    if (tid == 0u) {
+)K";
+    const std::string row_tail = R"K(    if (tid == 0u) {
         if (own != 0u) out[K] = nc;
         cnt[row] = K + own;
     }
-})K",
-             name, s.compress);
+})K";
+    const std::string locals = R"K(    threadgroup atomic_uint hist[4096];
+    threadgroup uint sW[32], sD[2];
+)K";
+    const std::string ids = "uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n";
+    if (stage == TopkStage::Whole)
+        return F(R"K(// Block selection of rows row0 .. row0 + M - 1 (local row m reads scores row m), the list length into cnt.
+// Grid (M), 1024 threads.
+kernel void $(const device float* scores [[buffer(0)]], device uint* sel [[buffer(1)]], device uint* cnt [[buffer(2)]],
+    constant QsaParams& p [[buffer(3)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    $    constexpr uint CR = $u, NT = 1024u;
+$$    const device float* sc = scores + (ulong)tg * p.stride;
+    const uint n = nc;
+    const uint2 thr = qsa_threshold(sc, n, K, hist, sW, sD, tid, lane, sg);
+$$)K",
+                 name, ids, s.compress, locals, row_head, qsa_compact("out[o] = j;"), row_tail);
+    if (stage == TopkStage::Part)
+        return F(R"K(// First stage of the selection of few rows over many blocks: the top `topk` of the slice part * slice .. + slice of local
+// row m's complete blocks (all of them when the slice is shorter), ascending, as (score, block) pairs into cand_s /
+// cand_i [m, cand_stride] at part * topk. Grid (parts, M), 1024 threads.
+kernel void $(const device float* scores [[buffer(0)]], device float* cand_s [[buffer(1)]], device uint* cand_i [[buffer(2)]],
+    constant QsaParams& p [[buffer(3)]], uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    $    constexpr uint CR = $u, NT = 1024u;
+$    const uint part = tgp.x, tg = tgp.y;
+    if (tg >= p.M) return;
+    const uint nc = (p.pos + p.row0 + tg + 1u) / CR;
+    const uint lo = part * p.slice;
+    if (lo >= nc) return;
+    const uint n = min(nc - lo, p.slice), K = p.topk;
+    const device float* sc = scores + (ulong)tg * p.stride + lo;
+    device float* os = cand_s + (ulong)tg * p.cand_stride + part * K;
+    device uint* oi = cand_i + (ulong)tg * p.cand_stride + part * K;
+    if (n <= K) {
+        for (uint j = tid; j < n; j += NT) {
+            os[j] = sc[j];
+            oi[j] = lo + j;
+        }
+        return;
+    }
+    const uint2 thr = qsa_threshold(sc, n, K, hist, sW, sD, tid, lane, sg);
+$})K",
+                 name, ids, s.compress, locals, qsa_compact("os[o] = sc[j]; oi[o] = lo + j;"));
+    return F(R"K(// Second stage: the row's list from its slices' candidates (every complete slice gave topk, the last one the rest of its
+// blocks up to topk), which hold the row's top `topk` blocks; the candidates run in ascending block order, so ties at the
+// threshold go to the lower block as in one stage. Grid (M), 1024 threads.
+kernel void $(const device float* cand_s [[buffer(0)]], const device uint* cand_i [[buffer(1)]], device uint* sel [[buffer(2)]],
+    device uint* cnt [[buffer(3)]], constant QsaParams& p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], $    constexpr uint CR = $u, NT = 1024u;
+$$    const uint last = (nc - 1u) / p.slice;
+    const uint n = last * K + min(K, nc - last * p.slice);
+    const device float* sc = cand_s + (ulong)tg * p.cand_stride;
+    const device uint* ci = cand_i + (ulong)tg * p.cand_stride;
+    const uint2 thr = qsa_threshold(sc, n, K, hist, sW, sD, tid, lane, sg);
+$$)K",
+             name, ids, s.compress, locals, row_head, qsa_compact("out[o] = ci[j];"), row_tail);
 }
 
 std::string qsa_attn(const std::string& name, const QsaShape& s) {
@@ -473,9 +538,10 @@ kernel void $(const device float* Q [[buffer(0)]], const device uchar* K_cache [
 Library qsa_library(const QsaShape& s, std::string* why_not) {
     if (!qsa_supported(s, why_not)) return {};
     Library out;
-    out.kernels = {"q4_qsa_prep", "q4_qsa_score2", "q4_qsa_score8", "q4_qsa_topk", "q4_qsa_attn"};
+    out.kernels = {"q4_qsa_prep", "q4_qsa_score2", "q4_qsa_score8", "q4_qsa_topk", "q4_qsa_attn", "q4_qsa_topk_part", "q4_qsa_topk_merge"};
     out.source = join({prelude(), attn_structs(), qsa_structs(), qsa_prep(out.kernels[0], s), qsa_score(out.kernels[1], s, 2),
-                       qsa_score(out.kernels[2], s, 8), qsa_topk(out.kernels[3], s), qsa_attn(out.kernels[4], s)},
+                       qsa_score(out.kernels[2], s, 8), qsa_topk(out.kernels[3], s, TopkStage::Whole), qsa_attn(out.kernels[4], s),
+                       qsa_topk(out.kernels[5], s, TopkStage::Part), qsa_topk(out.kernels[6], s, TopkStage::Merge)},
                       "\n\n") +
                  "\n";
     return out;
