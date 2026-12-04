@@ -1,0 +1,51 @@
+// Kernel generator, Qwen4 decode (1..8 rows): fused kernels that remove dispatches and barriers from the per-token chain.
+//
+//   MoE   router + shared-expert gate in one dispatch; top-k folded into the gate/up kernel (each threadgroup ranks the
+//         token's router logits itself); the down kernel adds its output into the hyper-connection residual
+//         (h[m, s, :] += inject[m, s] * y[m, :], the HyperConn inject) as its epilogue.
+//   GEMV  a 1-row Q4 linear layer with the same inject epilogue (the GDN and attention output projections).
+//   GDN   one dispatch for the recurrent core of 1..8 tokens: conv1d + SiLU, q/k normalize, g and beta, the FP32
+//         delta-rule step and the gated RMSNorm per token, one threadgroup per value head; the conv taps go to a second
+//         state buffer.
+// Each kernel does the arithmetic of the kernels it replaces in the same order (kgen_moe router1/topk/gu1/dn1,
+// kgen.cpp gemv1, kgen_gdn_rest prework/recurrence/gated norm, kgen_hc inject), so its results match them bit for bit.
+// Weight words, scales and biases are read byte-wise (any offset).
+#pragma once
+
+#include "kgen.hpp"
+#include "kgen_gdn_rest.hpp"
+#include "kgen_moe.hpp"
+
+#include <cstdint>
+#include <string>
+
+namespace kgen {
+
+// Buffer bindings:
+//   ROUTER: 0 router bf16 [E, D], 1 x half [M, D], 2 logits float [M, E], 3..5 shared_expert_gate w/s/b,
+//           6 sg float [M], 7 MoeRt, 8..13 shared expert gate and up (w/s/b each), 14 mid half [M * (K + 1), I].
+//           Grid E / MOE_R1_ROWS + 1 + M * SI / 4 threadgroups of 128: the router rows, the shared gate, then the
+//           shared expert's gate/up + SwiGLU (mid row M * K + m), which needs no routing.
+//   GU:     0..5 gate, up (w/s/b each), 6 x, 7 logits, 8 idx uint [M, K] (written), 9 wt float [M, K] (written),
+//           10 mid, 11 MoeRt. Grid (I / (NSG * R), M * K): the routed slots.
+//   DN:     0..5 down, shared down, 6 mid, 7 idx, 8 wt, 9 sg, 10 y float [M, D], 11 MoeRt, 12 h float [M, HC, D],
+//           13 inject float [M, HC]. Grid (D / (4 * MOE_DN1_R), M).
+//   GEMV_INJ: 0..2 w/s/b, 3 x half [K], 4 y float [N], 5 h float [HC, N], 6 inject float [HC]. Grid N / 8, 128 threads.
+//   GDN_CORE: 0 qkv float [M, C], 1 conv_w bf16 [C, 4], 2 conv state in float [3, C], 3 conv state out, 4 a float
+//           [M, Hv], 5 b float [M, Hv], 6 A_log bf16, 7 dt_bias bf16, 8 state float [Hv, Dv, Dk] (in place), 9 z float
+//           [M, Hv Dv], 10 norm weight bf16 [Dv], 11 out half [M, Hv Dv], 12 Q4GdnCoreRt (M tokens, run one after another).
+//           Grid Hv threadgroups of 32 * Q4D_GDN_SG.
+std::string q4d_moe_router(const std::string& name, const MoeShape& s);
+// R rows per simdgroup, NSG simdgroups per threadgroup: GU grid (I / (NSG * R), M * (K + 1)); DN grid (D / (NSG * R), M).
+std::string q4d_moe_gu(const std::string& name, const MoeShape& s, uint32_t R, uint32_t NSG);
+std::string q4d_moe_dn(const std::string& name, const MoeShape& s, uint32_t HC, uint32_t R, uint32_t NSG);
+// 1-row Q4 GEMV y = x W^T with R rows per simdgroup and NSG simdgroups per threadgroup (grid N / (R * NSG)); the
+// per-row arithmetic of kgen gemv1. HC > 0 adds the inject epilogue (buffers 5 h [HC, N] and 6 inject [HC]).
+std::string q4d_gemv(const std::string& name, uint32_t N, uint32_t K, uint32_t R, uint32_t NSG, uint32_t HC);
+constexpr uint32_t Q4D_GDN_SG = 32;   // simdgroups per GDN core threadgroup (4 value rows each)
+std::string q4d_gdn_core(const std::string& name, const GdnRestShape& s, bool gate_sigmoid);
+
+// Q4GdnCoreRt and the helpers. Needs prelude() and gemv_helpers() before it.
+std::string q4d_helpers();
+
+}  // namespace kgen

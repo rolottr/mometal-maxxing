@@ -39,6 +39,7 @@ add_library(mometal_core STATIC
     src/kgen_hc.cpp
     src/kgen_moe.cpp
     src/kgen_ple.cpp
+    src/kgen_q4dec.cpp
     src/kgen_qsa.cpp
     src/qwen38.mm
     src/qwen4.mm
@@ -252,7 +253,7 @@ if(BUILD_TESTING)
     endforeach()
     target_compile_definitions(test_qwen4_layers PRIVATE QWEN4_TEST_LINK_PARTS)
     # The MoE test compiles src/qwen4_moe.mm into itself to read the block's intermediate buffers.
-    add_executable(test_qwen4_moe tests/test_qwen4_moe.mm src/kgen_moe.cpp src/kgen.cpp src/safetensors.mm)
+    add_executable(test_qwen4_moe tests/test_qwen4_moe.mm src/kgen_moe.cpp src/kgen_q4dec.cpp src/kgen.cpp src/safetensors.mm)
     target_include_directories(test_qwen4_moe PRIVATE src)
     target_link_libraries(test_qwen4_moe PRIVATE "-framework Metal" "-framework Foundation")
     mometal_target_defaults(test_qwen4_moe)
