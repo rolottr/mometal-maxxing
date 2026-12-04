@@ -33,7 +33,13 @@ struct QsaParams {
 };
 static_assert(sizeof(QsaParams) == 80, "QsaParams layout");
 
-constexpr uint32_t kRing = 1024;                       // raw-key rows per layer (>= max_rows + compress - 1)
+// Raw-key rows per layer: a power of two of at least 1024 and of more than max_rows + compress - 1, so the rows a prep
+// dispatch reads (the partial block before pos) and writes (pos..pos+M-1) never meet.
+uint32_t ring_rows(const QsaDims& d) {
+    uint32_t r = 1024u;
+    while (r < d.max_rows + d.compress) r *= 2u;
+    return r;
+}
 constexpr size_t kScoreBytes = size_t(32) << 20;       // score scratch; prefill passes cover as many rows as fit
 constexpr uint32_t kMaxParts = 64;                     // slices of a two-stage top-k
 
@@ -111,7 +117,7 @@ struct Qsa::Impl {
         QsaParams p{};
         p.M = M;
         p.pos = pos;
-        p.ring_mask = kRing - 1u;
+        p.ring_mask = ring_rows(d) - 1u;
         p.topk = d.topk;
         p.sel_stride = sel_stride;
         p.num_splits = 1u;
@@ -139,7 +145,6 @@ void Qsa::init(id<MTLDevice> dev, const QsaDims& d) {
     Impl& I = *impl_;
     I.dev = dev;
     I.d = d;
-    if (d.max_rows + d.compress > kRing) throw std::runtime_error("qwen4 QSA: max_rows too large for the raw-key ring");
     if (d.rotary_dim % 64u != 0u || d.rotary_dim > d.ID) throw std::runtime_error("qwen4 QSA: rotary_dim must be a multiple of 64, at most 128");
     if (d.topk == 0u) throw std::runtime_error("qwen4 QSA: indexer_budget must be at least indexer_compress_ratio");
     const kgen::QsaShape s{d.IH, d.ID, d.compress, d.Hq, d.Hkv, d.Dh};
@@ -170,13 +175,13 @@ void Qsa::init(id<MTLDevice> dev, const QsaDims& d) {
 }
 
 size_t Qsa::state_bytes(const QsaDims& d, uint32_t tokens) {
-    return size_t(kRing) * d.ID * 4u + (size_t(tokens / d.compress) + 64u) * d.ID * 4u;
+    return size_t(ring_rows(d)) * d.ID * 4u + (size_t(tokens / d.compress) + 64u) * d.ID * 4u;
 }
 
 QsaState Qsa::new_state(uint32_t tokens) {
     Impl& I = *impl_;
     QsaState s;
-    s.ring = I.buffer(size_t(kRing) * I.d.ID * 4u);
+    s.ring = I.buffer(size_t(ring_rows(I.d)) * I.d.ID * 4u);
     s.blocks = tokens / I.d.compress + 64u;   // the score tiles read up to 32 blocks past the last one
     s.bkeys = I.buffer(size_t(s.blocks) * I.d.ID * 4u);
     return s;

@@ -316,8 +316,8 @@ int main(int argc, char** argv) {
             const std::vector<int> r31 = iota_rows(31, 31), r37 = iota_rows(37, NROW), r512 = iota_rows(512, NROW);
             const double tol = 2e-3;
             Out o37;
-            for (int path : {2, 3}) {   // tiled (simdgroup-matrix) and grouped GEMV prefill paths
-                const std::string pn = path == 2 ? "tiled prefill path" : "grouped GEMV prefill path";
+            for (int path : {2, 4, 3}) {   // tiled (simdgroup-matrix; 32- and 64-row work items) and grouped GEMV prefill paths
+                const std::string pn = path == 2 ? "tiled prefill path" : (path == 4 ? "tiled prefill path, 64-row items" : "grouped GEMV prefill path");
                 {
                     Report rep;
                     const Out o = run(c, w, half_rows(c, f32.in, r31), 31, path);
@@ -337,7 +337,7 @@ int main(int argc, char** argv) {
                     std::printf("    determinism: rerun bitwise equal %s; repeated rows 33..36 equal rows 0..3 %s\n", same ? "yes" : "NO", dup ? "yes" : "NO");
                     if (!same || !dup) ++g_fail;
                     if (path == 2) o37 = o;
-                    write_f32(outdir + "/L" + std::to_string(L) + (path == 2 ? "_tiled37_out.f32" : "_gemv37_out.f32"), o.y);
+                    write_f32(outdir + "/L" + std::to_string(L) + (path == 2 ? "_tiled37_out.f32" : (path == 4 ? "_tiled64_37_out.f32" : "_gemv37_out.f32")), o.y);
                 }
                 {
                     Report rep;

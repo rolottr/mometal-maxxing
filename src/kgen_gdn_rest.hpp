@@ -39,9 +39,11 @@ std::string gdn_recurrence(const std::string& name, const GdnRestShape& s, bool 
 // ("sigmoid", Qwen4's output_gate_type). Replaces qwen_gdn_rmsnorm_gated_f16_unified (silu).
 std::string gdn_gated_norm(const std::string& name, const GdnRestShape& s, bool f16_in, const std::string& gate = "silu");
 // Chunkwise extended-WY prefill, 64-token chunks: the factors of each chunk, then the recurrence over chunks.
-// Replace qwen_gdn_wy_chunk_factor and qwen_gdn_wy_chunk_recurrence.
-std::string gdn_wy_factor(const std::string& name, const GdnRestShape& s);
-std::string gdn_wy_recurrence(const std::string& name, const GdnRestShape& s);
+// Replace qwen_gdn_wy_chunk_factor and qwen_gdn_wy_chunk_recurrence. f32: q and k FP32 [M, Hk, Dk], v the FP32 conv
+// output [M, C] (bound at its V channels, row stride C), every product in FP32, y FP32 [M, Hv, Dv], and the state FP32
+// [Hv, Dv, Dk] read and written as is (no rounding); the default is FP16 q, k, v and y with the BF16 state.
+std::string gdn_wy_factor(const std::string& name, const GdnRestShape& s, bool f32 = false);
+std::string gdn_wy_recurrence(const std::string& name, const GdnRestShape& s, bool f32 = false);
 
 // ---- after a Tree-WY verify round (1..8 rows): the rank-L state commit along the winning path, and the conv state
 // shifted along the same path. Replace qwen_gdn_tree_wy_commit and qwen_gdn_prework_replay_unified (narrow) when it

@@ -369,8 +369,48 @@ std::string gdn_gated_norm(const std::string& name, const GdnRestShape& s, bool 
 }
 
 // ------------------------------------------------------------------------------------------------ chunkwise WY prefill
-std::string gdn_wy_factor(const std::string& name, const GdnRestShape& s) {
+std::string gdn_wy_factor(const std::string& name, const GdnRestShape& s, bool f32) {
     check_layer(s, "gdn_wy_factor");
+    if (f32) {   // the FP16 form with FP32 operands: q, k and v loads, the K K^T and Q K^T tiles and their multiplies; the
+                 // tiles take 16 of Dk per step (instead of 32) so the FP32 staging fits the FP16 form's threadgroup memory
+        std::string code = gdn_wy_factor(name, s, false);
+        replace_once(code, "kernel void " + name + "(const device half* q_in [[buffer(0)]], const device half* k_in [[buffer(1)]],\n    const device half* v_in [[buffer(2)]]",
+                     "kernel void " + name + "(const device float* q_in [[buffer(0)]], const device float* k_in [[buffer(1)]],\n    const device float* v_in [[buffer(2)]]");
+        replace_once(code, "const ulong xoff = ((ulong)(t_base + st_row) * HV + hv) * DV + d0 + st_c0;",
+                     F("const ulong xoff = (ulong)(t_base + st_row) * $u + hv * DV + d0 + st_c0;", s.C()));
+        replace_once(code, R"K(        threadgroup half* sK = (threadgroup half*)(sBuf);
+        threadgroup half* sQ = sK + 64u * 36u;
+        for (uint dk0 = 0u; dk0 < DK; dk0 += 32u) {
+            threadgroup uint4* sk4 = (threadgroup uint4*)(sK + ld_row * 36u + ld_h16);
+            threadgroup uint4* sq4 = (threadgroup uint4*)(sQ + ld_row * 36u + ld_h16);
+            if (ld_row < L) {
+                const ulong row_off = ((ulong)(t_base + ld_row) * HK + hk) * DK + dk0 + ld_h16;)K",
+                     R"K(        threadgroup float* sK = sBuf;
+        threadgroup float* sQ = sK + 64u * 20u;
+        const uint ld_h8 = (tid & 1u) * 8u;
+        for (uint dk0 = 0u; dk0 < DK; dk0 += 16u) {
+            threadgroup uint4* sk4 = (threadgroup uint4*)(sK + ld_row * 20u + ld_h8);
+            threadgroup uint4* sq4 = (threadgroup uint4*)(sQ + ld_row * 20u + ld_h8);
+            if (ld_row < L) {
+                const ulong row_off = ((ulong)(t_base + ld_row) * HK + hk) * DK + dk0 + ld_h8;)K");
+        replace_once(code, R"K(            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_half8x8 ka0, ka1, qa0, qa1;
+                simdgroup_load(ka0, sK + (sg * 16u + 0u) * 36u + kk, 36u);
+                simdgroup_load(ka1, sK + (sg * 16u + 8u) * 36u + kk, 36u);
+                simdgroup_load(qa0, sQ + (sg * 16u + 0u) * 36u + kk, 36u);
+                simdgroup_load(qa1, sQ + (sg * 16u + 8u) * 36u + kk, 36u);)K",
+                     R"K(            for (uint kk = 0u; kk < 16u; kk += 8u) {
+                simdgroup_float8x8 ka0, ka1, qa0, qa1;
+                simdgroup_load(ka0, sK + (sg * 16u + 0u) * 20u + kk, 20u);
+                simdgroup_load(ka1, sK + (sg * 16u + 8u) * 20u + kk, 20u);
+                simdgroup_load(qa0, sQ + (sg * 16u + 0u) * 20u + kk, 20u);
+                simdgroup_load(qa1, sQ + (sg * 16u + 8u) * 20u + kk, 20u);)K");
+        replace_once(code, R"K(                        simdgroup_half8x8 kb;
+                        simdgroup_load(kb, sK + (c8 * 8u) * 36u + kk, 36u, ulong2(0, 0), true);)K",
+                     R"K(                        simdgroup_float8x8 kb;
+                        simdgroup_load(kb, sK + (c8 * 8u) * 20u + kk, 20u, ulong2(0, 0), true);)K");
+        return code;
+    }
     // One 64 x 16 strip of T diag(scale) X per step: X rows scaled into sStrip, times the lower block row of T.
     auto strip = [](const char* out, const char* dim, const char* sc, const char* src) {
         return F(R"K(    device float* $_base = $_out + chunk_hv * (64ul * $);
@@ -552,8 +592,43 @@ $
              strip("U", "DV", "sBeta[st_row]", "v_in"));                         // Utilde = T diag(beta) V
 }
 
-std::string gdn_wy_recurrence(const std::string& name, const GdnRestShape& s) {
+std::string gdn_wy_recurrence(const std::string& name, const GdnRestShape& s, bool f32) {
     check_layer(s, "gdn_wy_recurrence");
+    if (f32) {   // the FP16 form with FP32 q, k and y and the FP32 state read and written as is
+        std::string code = gdn_wy_recurrence(name, s, false);
+        replace_once(code, "kernel void " + name + "(const device half* q_in [[buffer(0)]], const device half* k_in [[buffer(1)]],",
+                     "kernel void " + name + "(const device float* q_in [[buffer(0)]], const device float* k_in [[buffer(1)]],");
+        replace_once(code, "const device ushort* state_in [[buffer(6)]], device half* y_out [[buffer(7)]],\n    device ushort* state_out [[buffer(8)]]",
+                     "const device float* state_in [[buffer(6)]], device float* y_out [[buffer(7)]],\n    device float* state_out [[buffer(8)]]");
+        replace_once(code, R"K(        const ushort2 b2 = *(const device ushort2*)(state_in + st_row + j * 8u + fn);
+        S_reg[j].thread_elements()[0] = bf16f(b2.x);
+        S_reg[j].thread_elements()[1] = bf16f(b2.y);)K",
+                     R"K(        const float2 f2 = *(const device float2*)(state_in + st_row + j * 8u + fn);
+        S_reg[j].thread_elements()[0] = f2.x;
+        S_reg[j].thread_elements()[1] = f2.y;)K");
+        replace_once(code, R"K(                    const device half4* q4 = (const device half4*)(q_in + ((ulong)(t_base + ld_row) * HK + hk) * DK + sl * 32u + ld_c16);
+                    gr_tr16(tr_dst, float4(q4[0]), float4(q4[1]), float4(q4[2]), float4(q4[3]));)K",
+                     R"K(                    const device float4* q4 = (const device float4*)(q_in + ((ulong)(t_base + ld_row) * HK + hk) * DK + sl * 32u + ld_c16);
+                    gr_tr16(tr_dst, q4[0], q4[1], q4[2], q4[3]);)K");
+        replace_once(code, R"K(                device half4* yp = (device half4*)(y_out + ((ulong)(t_base + ld_row) * HV + hv) * DV + dv_tg + ld_c16);
+                #pragma clang loop unroll(full)
+                for (uint q = 0u; q < 4u; ++q) {
+                    const float4 fv = sp[q];
+                    yp[q] = half4(clamp_h(fv.x), clamp_h(fv.y), clamp_h(fv.z), clamp_h(fv.w));
+                })K",
+                     R"K(                device float4* yp = (device float4*)(y_out + ((ulong)(t_base + ld_row) * HV + hv) * DV + dv_tg + ld_c16);
+                #pragma clang loop unroll(full)
+                for (uint q = 0u; q < 4u; ++q) yp[q] = sp[q];)K");
+        replace_once(code, "const device half4* k4 = (const device half4*)(k_in + ((ulong)(t_base + ld_row) * HK + hk) * DK + sl * 32u + ld_c16);",
+                     "const device float4* k4 = (const device float4*)(k_in + ((ulong)(t_base + ld_row) * HK + hk) * DK + sl * 32u + ld_c16);");
+        const size_t c0 = code.find("    // Commit S to BF16 with stochastic rounding.");
+        const size_t c1 = code.rfind("\n}");
+        if (c0 == std::string::npos || c1 == std::string::npos || c1 < c0) throw std::logic_error("kgen: gdn_wy_recurrence commit block");
+        code.replace(c0, c1 - c0, R"K(    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < NJ; ++j)
+        *(device float2*)(state_out + st_row + j * 8u + fn) = float2(S_reg[j].thread_elements()[0], S_reg[j].thread_elements()[1]);)K");
+        return code;
+    }
     return F(R"K(kernel void $(const device half* q_in [[buffer(0)]], const device half* k_in [[buffer(1)]],
     const device float* W_in [[buffer(2)]], const device float* U_in [[buffer(3)]], const device float* M_in [[buffer(4)]],
     const device float* decay_in [[buffer(5)]], const device ushort* state_in [[buffer(6)]], device half* y_out [[buffer(7)]],

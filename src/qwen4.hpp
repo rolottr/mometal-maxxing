@@ -146,7 +146,7 @@ public:
     const ModelInfo& info() const override;
     void reset() override;
     int position() const override;
-    // Prefill in chunks of at most 512 tokens; returns the logits of the last token (shared buffer, valid until the
+    // Prefill in chunks of at most 2048 tokens; returns the logits of the last token (shared buffer, valid until the
     // next call) and its argmax. Throws when the context would pass the limit or a token id is outside the vocabulary.
     const float* forward(const int* tokens, int n_tokens, int* out_argmax = nullptr, StepStats* stats = nullptr) override;
     int forward_greedy(int token, StepStats* stats = nullptr) override;
