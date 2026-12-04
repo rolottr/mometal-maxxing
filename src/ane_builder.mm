@@ -3024,6 +3024,11 @@ std::string linear_meta_string(const std::string& canon_model_dir, const std::st
         h = fnv1a_update(h, p.name.data(), p.name.size());
         for (const auto& t : p.tensors) h = fnv1a_update(h, t.data(), t.size());
         h = fnv1a_update(h, &p.in, sizeof(p.in));
+        if (p.kind != AnePackKind::Linear) {
+            const uint8_t k = static_cast<uint8_t>(p.kind);
+            h = fnv1a_update(h, &k, sizeof(k));
+            h = fnv1a_update(h, &p.mid, sizeof(p.mid));
+        }
     }
     char hb[24];
     std::snprintf(hb, sizeof(hb), "%016llx", static_cast<unsigned long long>(h));
@@ -3033,23 +3038,19 @@ std::string linear_meta_string(const std::string& canon_model_dir, const std::st
     return oss.str();
 }
 
-// Writes one pack bundle: model.mil, weights/weight.bin and coremldata.bin, installed by an atomic rename.
-bool build_one_linear_pack(const ShardPool& pool, const std::unordered_map<std::string, std::string>& wmap,
-                           const AneLinearPack& pk, const std::string& out_dir, const std::string& fmt, int rows,
-                           WorkerScratch& ws, std::string& err) {
-    const uint32_t K = pk.in, O = pk.out;
-    const bool is_f16 = (fmt == "f16");
-    std::vector<RawWeightRef> refs(pk.tensors.size());
-    for (size_t t = 0; t < pk.tensors.size(); ++t) {
+// Encodes one or more stacked weight matrices of shape [O, K] into f16 or per-row i8 (+ f16 scales) blobs.
+bool encode_linear_blobs(const ShardPool& pool, const std::unordered_map<std::string, std::string>& wmap,
+                         const std::vector<std::string>& tensors, uint32_t O, uint32_t K, bool is_f16,
+                         WorkerScratch& ws, BlobWriter& bw, uint64_t& d_off, uint64_t& s_off, std::string& err) {
+    std::vector<RawWeightRef> refs(tensors.size());
+    for (size_t t = 0; t < tensors.size(); ++t) {
         uint32_t o = 0, k = 0;
-        if (!weight_shape(pool, wmap, pk.tensors[t], o, k) || k != K ||
-            !resolve_weight_ref(pool, wmap, pk.tensors[t], o, k, refs[t])) {
-            err = "cannot read " + pk.tensors[t] + " as a [*, " + std::to_string(K) + "] weight";
+        if (!weight_shape(pool, wmap, tensors[t], o, k) || k != K ||
+            !resolve_weight_ref(pool, wmap, tensors[t], o, k, refs[t])) {
+            err = "cannot read " + tensors[t] + " as a [*, " + std::to_string(K) + "] weight";
             return false;
         }
     }
-    // f16: the dequantized weights rounded to FP16 (relative error at most 2^-11).
-    // i8: int8 per output row, scale = max|w| / 127 (FP16), q = round(w / scale).
     std::vector<uint8_t> data(is_f16 ? size_t(O) * K * 2u : size_t(O) * K);
     std::vector<uint16_t> scale(is_f16 ? 0u : O);
     ws.row_f32.resize(K);
@@ -3073,21 +3074,39 @@ bool build_one_linear_pack(const ShardPool& pool, const std::unordered_map<std::
         }
     }
     if (r_out != O) {
-        err = "pack " + pk.name + ": row count mismatch";
+        err = "row count mismatch";
         return false;
     }
-
     constexpr uint32_t kDTypeInt8 = 4u;   // MIL blob storage type
-    ws.bw.reset();
-    const uint64_t d_off = ws.bw.add_blob(is_f16 ? BlobWriter::kDTypeFP16 : kDTypeInt8, data.data(), data.size());
-    const uint64_t s_off = is_f16 ? 0u : ws.bw.add_blob(BlobWriter::kDTypeFP16, scale.data(), scale.size() * 2u);
+    d_off = bw.add_blob(is_f16 ? BlobWriter::kDTypeFP16 : kDTypeInt8, data.data(), data.size());
+    s_off = is_f16 ? 0u : bw.add_blob(BlobWriter::kDTypeFP16, scale.data(), scale.size() * 2u);
+    return true;
+}
+
+// Writes one pack bundle: model.mil, weights/weight.bin and coremldata.bin, installed by an atomic rename.
+bool build_one_linear_pack(const ShardPool& pool, const std::unordered_map<std::string, std::string>& wmap,
+                           const AneLinearPack& pk, const std::string& out_dir, const std::string& fmt, int rows,
+                           WorkerScratch& ws, std::string& err) {
+    const uint32_t K = pk.in, O = pk.out;
+    const bool is_f16 = (fmt == "f16");
     auto sh4 = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
         return "[" + std::to_string(a) + ", " + std::to_string(b) + ", " + std::to_string(c) + ", " + std::to_string(d) + "]";
     };
     auto blob = [](uint64_t off) {
         return "BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" + std::to_string(off) + "))";
     };
-    const std::string ws_sh = sh4(O, K, 1, 1), ps_sh = sh4(O, 1, 1, 1);
+    auto emit_w = [&](std::ostringstream& mil, const std::string& var, uint32_t rows_o, uint32_t cols_k, uint64_t doff, uint64_t soff) {
+        const std::string ws_sh = sh4(rows_o, cols_k, 1, 1), ps_sh = sh4(rows_o, 1, 1, 1);
+        if (is_f16) {
+            mil << "            tensor<fp16, " << ws_sh << "> " << var << " = const()[name = string(\"" << var << "\"), val = tensor<fp16, " << ws_sh
+                << ">(" << blob(doff) << ")];\n";
+        } else {
+            mil << "            tensor<fp16, " << ws_sh << "> " << var << " = constexpr_blockwise_shift_scale(data = tensor<int8, " << ws_sh
+                << ">(" << blob(doff) << "), scale = tensor<fp16, " << ps_sh << ">(" << blob(soff) << "))[name = string(\"" << var << "\")];\n";
+        }
+    };
+
+    ws.bw.reset();
     std::ostringstream mil;
     mil << "program(1.3)\n"
         << "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3600.16.1\"}, {\"coremlc-version\", \"3600.25.2\"}})]\n"
@@ -3098,17 +3117,42 @@ bool build_one_linear_pack(const ShardPool& pool, const std::unordered_map<std::
         << "            tensor<int32, [4]> conv_pad = const()[name = string(\"conv_pad\"), val = tensor<int32, [4]>([0, 0, 0, 0])];\n"
         << "            string conv_pad_type = const()[name = string(\"conv_pad_type\"), val = string(\"valid\")];\n"
         << "            int32 conv_groups = const()[name = string(\"conv_groups\"), val = int32(1)];\n";
-    if (is_f16) {
-        mil << "            tensor<fp16, " << ws_sh << "> linear_0_weight = const()[name = string(\"linear_0_weight\"), val = tensor<fp16, " << ws_sh
-            << ">(" << blob(d_off) << ")];\n";
+
+    if (pk.kind == AnePackKind::SwigluMlp) {
+        const uint32_t M = pk.mid;
+        uint64_t gd = 0, gs = 0, ud = 0, us = 0, dd = 0, ds = 0;
+        if (!encode_linear_blobs(pool, wmap, {pk.tensors[0]}, M, K, is_f16, ws, ws.bw, gd, gs, err) ||
+            !encode_linear_blobs(pool, wmap, {pk.tensors[1]}, M, K, is_f16, ws, ws.bw, ud, us, err) ||
+            !encode_linear_blobs(pool, wmap, {pk.tensors[2]}, O, M, is_f16, ws, ws.bw, dd, ds, err)) {
+            err = "pack " + pk.name + ": " + err;
+            return false;
+        }
+        emit_w(mil, "w_gate", M, K, gd, gs);
+        emit_w(mil, "w_up", M, K, ud, us);
+        emit_w(mil, "w_down", O, M, dd, ds);
+        const std::string m_sh = sh4(1, M, 1, uint32_t(rows));
+        mil << "            tensor<fp16, " << m_sh << "> g = conv(dilations = conv_dilations, groups = conv_groups, pad = conv_pad, "
+            << "pad_type = conv_pad_type, strides = conv_strides, weight = w_gate, x = x)[name = string(\"g\")];\n"
+            << "            tensor<fp16, " << m_sh << "> u = conv(dilations = conv_dilations, groups = conv_groups, pad = conv_pad, "
+            << "pad_type = conv_pad_type, strides = conv_strides, weight = w_up, x = x)[name = string(\"u\")];\n"
+            << "            tensor<fp16, " << m_sh << "> s = silu(x = g)[name = string(\"s\")];\n"
+            << "            tensor<fp16, " << m_sh << "> act = mul(x = s, y = u)[name = string(\"act\")];\n"
+            << "            tensor<fp16, " << sh4(1, O, 1, uint32_t(rows)) << "> y = conv(dilations = conv_dilations, groups = conv_groups, "
+            << "pad = conv_pad, pad_type = conv_pad_type, strides = conv_strides, weight = w_down, x = act)[name = string(\"y\")];\n"
+            << "        } -> (y);\n"
+            << "}\n";
     } else {
-        mil << "            tensor<fp16, " << ws_sh << "> linear_0_weight = constexpr_blockwise_shift_scale(data = tensor<int8, " << ws_sh
-            << ">(" << blob(d_off) << "), scale = tensor<fp16, " << ps_sh << ">(" << blob(s_off) << "))[name = string(\"linear_0_weight\")];\n";
+        uint64_t d_off = 0, s_off = 0;
+        if (!encode_linear_blobs(pool, wmap, pk.tensors, O, K, is_f16, ws, ws.bw, d_off, s_off, err)) {
+            err = "pack " + pk.name + ": " + err;
+            return false;
+        }
+        emit_w(mil, "linear_0_weight", O, K, d_off, s_off);
+        mil << "            tensor<fp16, " << sh4(1, O, 1, uint32_t(rows)) << "> y = conv(dilations = conv_dilations, groups = conv_groups, "
+            << "pad = conv_pad, pad_type = conv_pad_type, strides = conv_strides, weight = linear_0_weight, x = x)[name = string(\"y\")];\n"
+            << "        } -> (y);\n"
+            << "}\n";
     }
-    mil << "            tensor<fp16, " << sh4(1, O, 1, uint32_t(rows)) << "> y = conv(dilations = conv_dilations, groups = conv_groups, "
-        << "pad = conv_pad, pad_type = conv_pad_type, strides = conv_strides, weight = linear_0_weight, x = x)[name = string(\"y\")];\n"
-        << "        } -> (y);\n"
-        << "}\n";
 
     // coremldata.bin: input x [1, K, 1, rows], output y [1, O, 1, rows].
     std::vector<uint8_t> proto;
@@ -3165,7 +3209,10 @@ bool build_one_linear_pack(const ShardPool& pool, const std::unordered_map<std::
 bool linear_bundle_present(const std::string& dir, const AneLinearPack& p, const std::string& fmt, std::string* why = nullptr) {
     const std::string mlc = dir + "/" + p.name + "_" + fmt + ".mlmodelc";
     std::error_code ec;
-    const uint64_t min_w = uint64_t(p.out) * p.in * (fmt == "f16" ? 2u : 1u);
+    const uint64_t bpe = (fmt == "f16" ? 2u : 1u);
+    const uint64_t min_w = (p.kind == AnePackKind::SwigluMlp)
+                               ? (2ull * p.mid * p.in + uint64_t(p.out) * p.mid) * bpe
+                               : uint64_t(p.out) * p.in * bpe;
     auto no = [&](const std::string& r) {
         if (why) *why = r;
         return false;
@@ -3177,13 +3224,30 @@ bool linear_bundle_present(const std::string& dir, const AneLinearPack& p, const
     return ane_linear_bundle_check(mlc, why);
 }
 
-// Fills in each pack's `out` from the weight shapes and checks that its tensors share `in`.
+// Fills in each pack's `out` (and `mid` for SwigluMlp) from the weight shapes.
 bool resolve_pack_shapes(const std::string& model_dir, std::vector<AneLinearPack>& packs, ShardPool& pool,
                          const std::unordered_map<std::string, std::string>& wmap, std::string& err) {
     std::vector<std::string> all;
     for (const auto& p : packs) all.insert(all.end(), p.tensors.begin(), p.tensors.end());
     if (!pool.load_tensors(model_dir, wmap, all)) { err = "cannot open the safetensors shards"; return false; }
     for (auto& p : packs) {
+        if (p.kind == AnePackKind::SwigluMlp) {
+            if (p.tensors.size() != 3) { err = "pack " + p.name + ": SwigluMlp needs 3 tensors"; return false; }
+            uint32_t go = 0, gk = 0, uo = 0, uk = 0, do_ = 0, dk = 0;
+            if (!weight_shape(pool, wmap, p.tensors[0], go, gk) || !weight_shape(pool, wmap, p.tensors[1], uo, uk) ||
+                !weight_shape(pool, wmap, p.tensors[2], do_, dk)) {
+                err = "pack " + p.name + ": missing SwigluMlp weight";
+                return false;
+            }
+            if (gk != uk || go != uo || dk != go || gk % 64u != 0u || go % 64u != 0u || do_ == 0) {
+                err = "pack " + p.name + ": unsupported SwigluMlp shape";
+                return false;
+            }
+            p.in = gk;
+            p.mid = go;
+            p.out = do_;
+            continue;
+        }
         p.out = 0;
         for (const auto& t : p.tensors) {
             uint32_t o = 0, k = 0;
@@ -3206,6 +3270,7 @@ std::vector<AneLinearPack> qwen4_ane_linear_packs(const std::string& model_dir) 
     Json cfg = parse_json(read_file_to_string(model_dir + "/config.json"));
     const std::string mt = cfg["model_type"].is_string() ? cfg["model_type"].as_string() : "";
     if (mt != "qwen4_moe" && mt != "qwen4_moe_text") return packs;
+    const auto wmap = read_weight_map(model_dir);
     const Json& tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
     const int n = static_cast<int>(tc["num_hidden_layers"].as_int(0));
     const Json::Array& lt = tc["layer_types"].as_array();
@@ -3219,9 +3284,23 @@ std::vector<AneLinearPack> qwen4_ane_linear_packs(const std::string& model_dir) 
         const std::string p = "model.layers." + std::to_string(i);
         AneLinearPack in;
         in.name = "L" + std::to_string(i) + "_in";
-        if (attn) in.tensors = {p + ".self_attn.q_proj", p + ".self_attn.k_proj", p + ".self_attn.v_proj"};
-        else      in.tensors = {p + ".linear_attn.in_proj_qkv", p + ".linear_attn.in_proj_z"};
+        if (attn) {
+            in.tensors = {p + ".self_attn.q_proj", p + ".self_attn.k_proj", p + ".self_attn.v_proj"};
+            const std::string idx_t = p + ".self_attn.indexer.index_qk_proj";
+            if (wmap.count(idx_t + ".weight")) in.tensors.push_back(idx_t);
+        } else {
+            in.tensors = {p + ".linear_attn.in_proj_qkv", p + ".linear_attn.in_proj_z"};
+        }
         packs.push_back(std::move(in));
+
+        const std::string sh_g = p + ".mlp.shared_expert.gate_proj";
+        if (wmap.count(sh_g + ".weight")) {
+            AneLinearPack sh;
+            sh.name = "L" + std::to_string(i) + "_sh";
+            sh.kind = AnePackKind::SwigluMlp;
+            sh.tensors = {sh_g, p + ".mlp.shared_expert.up_proj", p + ".mlp.shared_expert.down_proj"};
+            packs.push_back(std::move(sh));
+        }
     }
     return packs;
 }
@@ -3235,7 +3314,15 @@ uint64_t qwen4_ane_linear_pack_bytes(const std::string& model_dir, const std::st
         std::string err;
         if (!resolve_pack_shapes(model_dir, packs, pool, wmap, err)) return 0;
         uint64_t n = 0;
-        for (const auto& p : packs) n += uint64_t(p.out) * p.in * (format == "f16" ? 2u : 1u) + (format == "f16" ? 0u : uint64_t(p.out) * 2u);
+        const bool is_f16 = (format == "f16");
+        for (const auto& p : packs) {
+            if (p.kind == AnePackKind::SwigluMlp) {
+                n += (2ull * p.mid * p.in + uint64_t(p.out) * p.mid) * (is_f16 ? 2u : 1u)
+                   + (is_f16 ? 0u : (2ull * p.mid + p.out) * 2u);
+            } else {
+                n += uint64_t(p.out) * p.in * (is_f16 ? 2u : 1u) + (is_f16 ? 0u : uint64_t(p.out) * 2u);
+            }
+        }
         return n;
     } catch (const std::exception&) {
         return 0;
@@ -3270,8 +3357,29 @@ bool verify_ane_linear_packs(const AneLinearBuildOptions& opts, const std::strin
         const std::string want = linear_meta_string(ec_c ? opts.model_dir : canon.string(), compute_model_fingerprint(opts.model_dir, wmap),
                                                     opts.format, opts.rows, packs);
         if (ss.str() != want) return fail("build metadata does not match the model, format or rows");
-        for (const auto& p : packs)
-            if (std::string why; !linear_bundle_present(dir, p, opts.format, &why)) return fail(why);
+        const size_t np = packs.size();
+        const size_t nw = std::max<size_t>(1, std::min<size_t>(8, np));
+        std::atomic<size_t> next{0};
+        std::atomic<bool> ok{true};
+        std::mutex err_mtx;
+        std::string first_why;
+        std::vector<std::thread> th;
+        th.reserve(nw);
+        for (size_t w = 0; w < nw; ++w) {
+            th.emplace_back([&]() {
+                for (size_t i; ok.load(std::memory_order_relaxed) && (i = next.fetch_add(1)) < np;) {
+                    std::string why;
+                    if (!linear_bundle_present(dir, packs[i], opts.format, &why)) {
+                        ok.store(false, std::memory_order_relaxed);
+                        std::lock_guard<std::mutex> lk(err_mtx);
+                        if (first_why.empty()) first_why = std::move(why);
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& t : th) t.join();
+        if (!ok.load()) return fail(first_why);
         return true;
     } catch (const std::exception& e) {
         return fail(e.what());

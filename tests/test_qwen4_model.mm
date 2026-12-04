@@ -588,14 +588,33 @@ int main(int argc, char** argv) {
         const char* mtp = std::getenv("MOMETAL_QWEN4_MTP");
         E.mtp = mtp != nullptr ? mtp : mi::Qwen4Model::find_mtp(E.model);
         const char* ane = std::getenv("MOMETAL_QWEN4_ANE");
-        E.ane = ane != nullptr ? ane : mi::default_ane_linear_dir(E.model, "f16", 256);
         mi::AneLinearBuildOptions lo;
         lo.model_dir = E.model;
         lo.format = "f16";
-        lo.rows = 256;
         lo.packs = mi::qwen4_ane_linear_packs(E.model);
         std::string why;
-        if (!mi::verify_ane_linear_packs(lo, E.ane, &why)) throw std::runtime_error("ANE packs in " + E.ane + " not usable: " + why);
+        if (ane != nullptr) {
+            E.ane = ane;
+            lo.rows = 512;
+            if (!mi::verify_ane_linear_packs(lo, E.ane, &why)) {
+                lo.rows = 256;
+                if (!mi::verify_ane_linear_packs(lo, E.ane, &why))
+                    throw std::runtime_error("ANE packs in " + E.ane + " not usable: " + why);
+            }
+        } else {
+            E.ane = mi::default_ane_linear_dir(E.model, "f16", 512);
+            lo.rows = 512;
+            if (!mi::verify_ane_linear_packs(lo, E.ane, &why)) {
+                const std::string dir256 = mi::default_ane_linear_dir(E.model, "f16", 256);
+                lo.rows = 256;
+                std::string why256;
+                if (mi::verify_ane_linear_packs(lo, dir256, &why256)) {
+                    E.ane = dir256;
+                } else {
+                    throw std::runtime_error("ANE packs in " + E.ane + " not usable: " + why);
+                }
+            }
+        }
         if (E.mtp.empty()) throw std::runtime_error("no MTP head (set MOMETAL_QWEN4_MTP)");
         E.tmp = fs::temp_directory_path().string() + "/mometal_test_qwen4_model." + std::to_string(::getpid());
         fs::create_directories(E.tmp);

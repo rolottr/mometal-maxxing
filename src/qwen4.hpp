@@ -127,7 +127,7 @@ public:
     // after them. Both leave the output projection's input, half [M, Hv Dv] or [M, Hq Dh], in core_out().
     void encode_gdn_core(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, uint32_t M, bool z_ready);
     void encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, uint32_t M, uint32_t pos,
-                          bool proj_barrier = false);
+                          bool proj_barrier = false, bool idx_ready = false);
     id proj_buf(bool attn, int i) const;
     id core_out() const;
     // dst[c * ds + r] = src[r * ss + c] for r < R, c < C (byte offsets src_off, dst_off); src half, dst half or float32.
@@ -175,6 +175,7 @@ struct Qwen4AneConfig {
     std::string dir;              // pack directory; empty: GPU only
     std::string format;           // pack format (bundle suffix: f16 or i8); empty: the first of these found in dir
     int min_tokens = 640;         // forward calls run on the ANE while at least this many of their tokens remain
+    bool verified = false;        // true when caller already verified bundles via verify_ane_linear_packs
 };
 
 class Qwen4Model : public Model {

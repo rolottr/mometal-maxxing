@@ -146,8 +146,9 @@ Out run(Ctx& c, const q4m::MoeWeights& w, id<MTLBuffer> x, uint32_t M, int path)
     cp(c.core.sg, M, o.sg);
     const bool prefill = (path >= 2) || (path == 0 && M > kgen::MOE_DECODE_MAX_ROWS);
     if (prefill) {
-        const float* s = static_cast<const float*>([c.core.slots contents]) + static_cast<size_t>(M) * K * D;
-        o.shared.assign(s, s + static_cast<size_t>(M) * D);
+        const _Float16* s = static_cast<const _Float16*>([c.core.slots contents]) + static_cast<size_t>(M) * K * D;
+        o.shared.resize(static_cast<size_t>(M) * D);
+        for (size_t i = 0; i < o.shared.size(); ++i) o.shared[i] = static_cast<float>(s[i]);
     }
     return o;
 }

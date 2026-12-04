@@ -66,19 +66,12 @@ inline uint4 hc_w16(const device uchar* p) { return *(const device uint4*)p; }
     else
         s += R"K(inline uint hc_w4(const device uchar* p) { return hc_ld32u(p); }
 inline uint2 hc_w8(const device uchar* p) { return uint2(hc_ld32u(p), hc_ld32u(p + 4)); }
-// 8 bytes at any address: the two aligned 8-byte blocks that hold them, shifted by the address's offset in the first.
-inline uint2 hc_w8t(const device uchar* p) {
-    const ulong a = reinterpret_cast<ulong>(p);
-    const device uint2* q = reinterpret_cast<const device uint2*>(a & ~7ul);
-    const uint o = uint(a) & 7u;
+inline uint2 hc_w8_pre(const device uint2* q, uint o, bool w1, uint bs, uint cs) {
     const uint2 l0 = q[0];
     if (o == 0u) return l0;
     const uint2 l1 = q[1];
-    const bool w1 = (o & 4u) != 0u;
     const uint s0 = w1 ? l0.y : l0.x, s1 = w1 ? l1.x : l0.y, s2 = w1 ? l1.y : l1.x;
-    const uint bs = (o & 3u) * 8u;
     if (bs == 0u) return uint2(s0, s1);
-    const uint cs = 32u - bs;
     return uint2((s0 >> bs) | (s1 << cs), (s1 >> bs) | (s2 << cs));
 }
 inline uint4 hc_w16(const device uchar* p) { return uint4(hc_ld32u(p), hc_ld32u(p + 4), hc_ld32u(p + 8), hc_ld32u(p + 12)); }
@@ -624,7 +617,7 @@ std::string k_reduce(const std::string& name, const HcShape& s) {
 // 32-wide K steps with one barrier each, the next step's global loads issued before this step's multiplies; thread t
 // loads row t / 2 of the A and B tiles, 16 K values per step. `brow` names the weight row of tile row lr. Leaves the
 // tile in acc[4][4] (simdgroup sg: rows sg_m.., columns sg_n..).
-std::string t64_core(const std::string& brow, uint32_t KA) {
+std::string t64_core(const std::string& brow, uint32_t KA, bool aligned) {
     auto store = [](const char* b) {
         return F(R"K(        {
             const half2 sc2 = half2(half(sc)), bi2 = half2(half(bi));
@@ -644,6 +637,28 @@ std::string t64_core(const std::string& brow, uint32_t KA) {
         })K",
                  b, b);
     };
+    auto compute = [](const char* b) {
+        return F(R"K(        HC_UNROLL for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 a[4], bm[4];
+            HC_UNROLL for (uint j = 0u; j < 4u; ++j)
+                simdgroup_load(bm[j], sB + ($ * 64u + sg_n + 8u * j) * 32u + kk, 32u, ulong2(0, 0), true);
+            HC_UNROLL for (uint i = 0u; i < 4u; ++i)
+                simdgroup_load(a[i], sA + ($ * 64u + sg_m + 8u * i) * 32u + kk, 32u);
+            HC_UNROLL for (uint i = 0u; i < 4u; ++i)
+                HC_UNROLL for (uint j = 0u; j < 4u; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+        })K",
+                 b, b);
+    };
+    const std::string ld8_init = aligned
+        ? "    const device uint2* wqb = (const device uint2*)wp;\n"
+        : "    const ulong wpa = reinterpret_cast<ulong>(wp);\n"
+          "    const device uint2* wqb = reinterpret_cast<const device uint2*>(wpa & ~7ul);\n"
+          "    const uint wo = uint(wpa) & 7u, wbs = (wo & 3u) * 8u, wcs = 32u - wbs;\n"
+          "    const bool ww1 = (wo & 4u) != 0u;\n";
+    auto ld8_at = [&](const std::string& off_u2) {
+        if (aligned) return F("wqb[$]", off_u2);
+        return F("hc_w8_pre(wqb + ($), wo, ww1, wbs, wcs)", off_u2);
+    };
     return F(R"K(    constexpr uint KA = $u;
     threadgroup half smem[4u * 64u * 32u];   // sA[2][64][32], sB[2][64][32]; the epilogue may reuse it as float[64][64]
     threadgroup half* sA = smem;
@@ -656,57 +671,48 @@ std::string t64_core(const std::string& brow, uint32_t KA) {
     const device uchar* wp = W + wrow * (KA / 2u) + (kb + lc) / 2u;
     const device uchar* sp = S + wrow * (KA / 64u) * 2u;
     const device uchar* bp = B + wrow * (KA / 64u) * 2u;
-    simdgroup_float8x8 acc[4][4];
+$    simdgroup_float8x8 acc[4][4];
     HC_UNROLL for (uint i = 0u; i < 4u; i++)
         HC_UNROLL for (uint j = 0u; j < 4u; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    uint2 wq = hc_w8t(wp);
+    uint2 wq = $;
     float sc = hc_bf(sp + (kb / 64u) * 2u), bi = hc_bf(bp + (kb / 64u) * 2u);
     uint4 xa0 = uint4(0u), xa1 = uint4(0u);
     if (aok) { const device uint4* xp = (const device uint4*)ap; xa0 = xp[0]; xa1 = xp[1]; }
 $
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint ns = (ke - kb) / 32u;
-    for (uint ks = 0u; ks < ns; ++ks) {
-        const uint b = ks & 1u;
-        const bool nxt = ks + 1u < ns;
-        if (nxt) {
-            const uint k1 = (ks + 1u) * 32u;
-            wq = hc_w8t(wp + k1 / 2u);
-            if (((kb + k1) & 63u) == 0u) { sc = hc_bf(sp + ((kb + k1) / 64u) * 2u); bi = hc_bf(bp + ((kb + k1) / 64u) * 2u); }
+    const uint span = ke - kb;
+    for (uint k0 = 0u; k0 < span; k0 += 64u) {
+        {
+            const uint k1 = k0 + 32u;
+            wq = $;
             if (aok) { const device uint4* xp = (const device uint4*)(ap + k1); xa0 = xp[0]; xa1 = xp[1]; }
         }
-        {
-            simdgroup_half8x8 a[4], bm[4];
-            HC_UNROLL for (uint j = 0u; j < 4u; ++j) simdgroup_load(bm[j], sB + (b * 64u + sg_n + 8u * j) * 32u, 32u, ulong2(0, 0), true);
-            HC_UNROLL for (uint i = 0u; i < 4u; ++i) simdgroup_load(a[i], sA + (b * 64u + sg_m + 8u * i) * 32u, 32u);
-            HC_UNROLL for (uint kk = 0u; kk < 32u; kk += 8u) {
-                simdgroup_half8x8 an[4], bn[4];
-                if (kk + 8u < 32u) {
-                    HC_UNROLL for (uint j = 0u; j < 4u; ++j)
-                        simdgroup_load(bn[j], sB + (b * 64u + sg_n + 8u * j) * 32u + kk + 8u, 32u, ulong2(0, 0), true);
-                    HC_UNROLL for (uint i = 0u; i < 4u; ++i) simdgroup_load(an[i], sA + (b * 64u + sg_m + 8u * i) * 32u + kk + 8u, 32u);
-                }
-                HC_UNROLL for (uint i = 0u; i < 4u; ++i)
-                    HC_UNROLL for (uint j = 0u; j < 4u; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
-                if (kk + 8u < 32u) {
-                    HC_UNROLL for (uint i = 0u; i < 4u; ++i) { a[i] = an[i]; bm[i] = bn[i]; }
-                }
-            }
-        }
-        if (nxt) {
-            const uint b2 = b ^ 1u;
 $
-        }
+$
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint k2 = k0 + 64u;
+        const bool nxt = k2 < span;
+        if (nxt) {
+            wq = $;
+            sc = hc_bf(sp + ((kb + k2) / 64u) * 2u);
+            bi = hc_bf(bp + ((kb + k2) / 64u) * 2u);
+            if (aok) { const device uint4* xp = (const device uint4*)(ap + k2); xa0 = xp[0]; xa1 = xp[1]; }
+        }
+$
+        if (nxt) {
+$
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
     const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
 )K",
-             KA, brow, store("0u"), store("b2"));
+             KA, brow, ld8_init, ld8_at("0u"), store("0u"), ld8_at("k1 >> 4"), compute("0u"), store("1u"),
+             ld8_at("k2 >> 4"), compute("1u"), store("0u"));
 }
 
 // a = silu(n W_down[:R]^T / HC) as half on 64 x 64 tiles; with n_tg.z > 1 splits of K, float partials P[z, m, :] for
 // REDUCE instead.
-std::string k_down_t(const std::string& name, const HcShape& s) {
+std::string k_down_t(const std::string& name, const HcShape& s, bool aligned) {
     return F(R"K(kernel void $(const device uchar* W [[buffer(0)]], const device uchar* S [[buffer(1)]], const device uchar* B [[buffer(2)]],
     const device half* A [[buffer(3)]], device half* OUT [[buffer(4)]], constant uint& M [[buffer(5)]], device float* P [[buffer(6)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint3 n_tg [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]],
@@ -724,12 +730,12 @@ $    HC_UNROLL for (uint i = 0u; i < 4u; ++i) {
         }
     }
 })K",
-             name, s.HC, s.R, s.HC * s.D, s.HC * s.D, t64_core("n0 + lr", s.HC * s.D));
+             name, s.HC, s.R, s.HC * s.D, s.HC * s.D, t64_core("n0 + lr", s.HC * s.D, aligned));
 }
 
 // x = mean over s of sigmoid(a W_up^T)[s] * h_s * rinv_s * w_s as half, on 64 rows x (HC streams x 64 / HC columns)
 // tiles: the tile's weight rows are s * D + d0 + c for c < 64 / HC.
-std::string k_up_t(const std::string& name, const HcShape& s) {
+std::string k_up_t(const std::string& name, const HcShape& s, bool aligned) {
     const uint32_t BD = 64u / s.HC;
     return F(R"K(kernel void $(const device uchar* W [[buffer(0)]], const device uchar* S [[buffer(1)]], const device uchar* B [[buffer(2)]],
     const device half* A [[buffer(3)]], const device float* H [[buffer(4)]], const device uchar* WN [[buffer(5)]],
@@ -738,7 +744,8 @@ std::string k_up_t(const std::string& name, const HcShape& s) {
     uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr uint D = $u, HC = $u, BD = $u, KH = HC * D;
     const uint d0 = tgid.x * BD, m0 = tgid.y * 64u, kb = 0u, ke = $u;
-$    threadgroup float* sC = (threadgroup float*)smem;   // [64][64]: the K loop's last barrier ended every read of smem
+$    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* sC = (threadgroup float*)smem;   // [64][64]: reuse smem after all reads of sA/sB finish
     HC_UNROLL for (uint i = 0u; i < 4u; ++i)
         HC_UNROLL for (uint j = 0u; j < 4u; ++j) simdgroup_store(acc[i][j], sC + (sg_m + 8u * i) * 64u + sg_n + 8u * j, 64u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -754,7 +761,7 @@ $    threadgroup float* sC = (threadgroup float*)smem;   // [64][64]: the K loop
         X[(ulong)gm * D + d0 + dd] = half(acc_x / float(HC));
     }
 })K",
-             name, s.D, s.HC, BD, s.R, t64_core(F("(lr / $u) * D + d0 + lr % $u", BD, BD), s.R));
+             name, s.D, s.HC, BD, s.R, t64_core(F("(lr / $u) * D + d0 + lr % $u", BD, BD), s.R, aligned));
 }
 
 std::string k_up_mm(const std::string& name, const HcShape& s, uint32_t BM, uint32_t BD) {
@@ -894,8 +901,8 @@ Library hc_library(const HcShape& s, bool aligned, const HcTune& t, std::string*
         else if (role == HC_UP_MM_S) code = k_up_mm(name, s, t.mm_up_bm_s, t.mm_up_bd_s);
         else if (role == HC_UP_MM_L) code = k_up_mm(name, s, t.mm_up_bm, t.mm_up_bd);
         else if (role == HC_NORM_CI) code = k_norm(name, s, true, true);
-        else if (role == HC_DOWN_T) code = k_down_t(name, s);
-        else if (role == HC_UP_T) code = k_up_t(name, s);
+        else if (role == HC_DOWN_T) code = k_down_t(name, s, aligned);
+        else if (role == HC_UP_T) code = k_up_t(name, s, aligned);
         parts.push_back(code);
         out.kernels.push_back(name);
     }

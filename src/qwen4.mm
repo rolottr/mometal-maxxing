@@ -991,7 +991,7 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
 // proj_barrier: the caller recorded the q/k/v projections without a barrier after them (this records the indexer projection
 // next to them, then the barrier); else it put a barrier after them (the indexer projection gets its own).
 void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, uint32_t M, uint32_t pos,
-                                bool proj_barrier) {
+                                bool proj_barrier, bool idx_ready) {
     Impl& I = *impl_;
     const BranchDims& d = I.d;
     if (M == 0 || M > d.max_rows) throw std::runtime_error("qwen4: encode_attn row count " + std::to_string(M) + " outside 1.." +
@@ -1003,8 +1003,8 @@ void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeig
     const uint32_t kv_len = pos + M;
     // QSA: the full index_qk_proj when this chunk selects, else only its key rows (the block keys are kept from the start).
     const bool qsa = I.has_qsa && w.idx.proj.out != 0, sparse = qsa && I.qsa.sparse(pos, M);
-    if (qsa) encode_linear(enc, sparse ? w.idx.proj : w.idx.proj_k, x, 0, I.qsa.proj(), 0, M);
-    if (proj_barrier || qsa) barrier(enc);
+    if (qsa && !idx_ready) encode_linear(enc, sparse ? w.idx.proj : w.idx.proj_k, x, 0, I.qsa.proj(), 0, M);
+    if (proj_barrier || (qsa && !idx_ready)) barrier(enc);
 
     if (M <= kDecodeRows) {
         const struct {
@@ -1409,7 +1409,7 @@ struct Qwen4Model::Impl {
                    const std::function<void()>& before_commit = nullptr, bool write_vlogits = true);
     double enc_ms = 0.0;   // CPU time of the last run_chunk up to its last commit (MOMETAL_QWEN4_MTP_TRACE)
     void ensure_capacity(uint32_t tokens);
-    // Two chunks of MA and MB tokens with the input projections on the ANE (see run_pair's comment).
+    // Two chunks of MA and MB tokens with input and shared-expert projections on the ANE (see run_pair's comment).
     void run_pair(const int* tokens, uint32_t MA, uint32_t MB, bool last, double* gpu_ms);
     void dump_files(const int* tokens, uint32_t M);
     void dump_alloc(uint32_t rows);
@@ -1551,6 +1551,36 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     int32_t text_eos = 248044;
     if (tc["eos_token_id"].is_array() && !tc["eos_token_id"].as_array().empty()) text_eos = static_cast<int32_t>(tc["eos_token_id"][0].as_int(text_eos));
     else if (tc["eos_token_id"].is_number()) text_eos = static_cast<int32_t>(tc["eos_token_id"].as_int(text_eos));
+
+    // Start ANE pack loading concurrently with weight mmap, Metal kgen compilation, PLE and MTP setup.
+    std::string ane_fmt_bg, ane_err_bg;
+    std::unique_ptr<q4m::AneProj> ane_bg;
+    std::thread ane_thread;
+    OnUnwind join_ane([&]() {
+        if (ane_thread.joinable()) ane_thread.join();
+    });
+    if (!ane_cfg.dir.empty()) {
+        const uint32_t ch_bg[q4m::AneProj::PLANES] = {
+            dm.D, bd.C() + bd.Hv * bd.Dv, 2u * bd.Hq * bd.Dh + 2u * bd.Hkv * bd.Dh, dm.D};
+        const int max_chunk_bg = static_cast<int>(dm.max_rows);
+        ane_thread = std::thread([dev, ane_cfg, is_attn, ch_bg, max_chunk_bg, &ane_bg, &ane_fmt_bg, &ane_err_bg]() {
+            @autoreleasepool {
+                try {
+                    std::string fmt = ane_cfg.format;
+                    for (const char* f : {"f16", "i8"}) {
+                        NSString* p = [NSString stringWithUTF8String:(ane_cfg.dir + "/L0_in_" + f + ".mlmodelc").c_str()];
+                        if (fmt.empty() && [[NSFileManager defaultManager] fileExistsAtPath:p]) fmt = f;
+                    }
+                    if (fmt.empty()) throw std::runtime_error("no L0_in_<format>.mlmodelc in " + ane_cfg.dir);
+                    ane_fmt_bg = fmt;
+                    ane_bg = std::make_unique<q4m::AneProj>(dev, ane_cfg.dir, fmt, is_attn, ch_bg, max_chunk_bg, ane_cfg.verified);
+                } catch (const std::exception& e) {
+                    ane_err_bg = e.what();
+                    ane_bg.reset();
+                }
+            }
+        });
+    }
 
     // ---- weights
     std::vector<std::string> skip = {"model.vision_tower.", "model.visual.", "vision_tower.", "visual.", "mtp.", "model.mtp.",
@@ -1740,29 +1770,23 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         }
     }
 
-    // ---- ANE prefill
+    // ---- ANE prefill (launched concurrently above)
     if (!ane_cfg.dir.empty()) {
-        try {
-            const uint32_t ch[q4m::AneProj::PLANES] = {dm.D, bd.C() + bd.Hv * bd.Dv, 2u * bd.Hq * bd.Dh + 2u * bd.Hkv * bd.Dh};
-            std::vector<bool> attn;
-            for (const auto& L : I.layers) attn.push_back(L.attn);
-            std::string fmt = ane_cfg.format;
-            for (const char* f : {"f16", "i8"}) {
-                NSString* p = [NSString stringWithUTF8String:(ane_cfg.dir + "/L0_in_" + f + ".mlmodelc").c_str()];
-                if (fmt.empty() && [[NSFileManager defaultManager] fileExistsAtPath:p]) fmt = f;
-            }
-            if (fmt.empty()) throw std::runtime_error("no L0_in_<format>.mlmodelc in " + ane_cfg.dir);
-            I.ane = std::make_unique<q4m::AneProj>(dev, ane_cfg.dir, fmt, attn, ch, static_cast<int>(dm.max_rows));
+        if (ane_thread.joinable()) ane_thread.join();
+        if (ane_bg) {
+            I.ane = std::move(ane_bg);
             I.ane_min = std::max(2, ane_cfg.min_tokens);
             I.e1 = buf(R * dm.D * 4, true);
             I.h1 = buf(R * dm.HC * dm.D * 4, false);
             I.x1 = buf(R * dm.D * 2, false);
             I.y1 = buf(R * dm.D * 4, false);
             I.inject1 = buf(R * dm.HC * 4, false);
-            std::fprintf(stderr, "[qwen4] ANE prefill: %zu input-projection packs (%s, %d rows per dispatch) from %s, loaded in %.0f ms\n",
-                         I.layers.size(), fmt.c_str(), I.ane->rows(), ane_cfg.dir.c_str(), I.ane->load_ms());
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "[qwen4] ANE prefill unavailable (%s); running on the GPU only\n", e.what());
+            const size_t n_packs = I.layers.size() * (I.ane->has_sh() ? 2u : 1u);
+            std::fprintf(stderr, "[qwen4] ANE prefill: %zu packs (%s, %d rows%s) from %s, loaded in %.0f ms\n",
+                         n_packs, ane_fmt_bg.c_str(), I.ane->rows(), I.ane->has_sh() ? ", sh" : "",
+                         ane_cfg.dir.c_str(), I.ane->load_ms());
+        } else {
+            std::fprintf(stderr, "[qwen4] ANE prefill unavailable (%s); running on the GPU only\n", ane_err_bg.c_str());
             I.ane.reset();
         }
     }
@@ -1776,6 +1800,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         for (const q4m::GdnState& s : I.gdn) I.register_resident({s.conv, s.ssm, s.conv_next});
         for (const q4m::KvCache& c : I.kv) I.register_resident({c.k, c.v, c.idx.ring, c.idx.bkeys});
         I.register_resident({I.e, I.h, I.x, I.y, I.inject, I.h_last, I.logits, I.argmax, I.e1, I.h1, I.x1, I.y1, I.inject1});
+        if (I.ane) add_vec(I.ane->all_buffers());
         if (I.mtp.on) {
             add_vec(I.mtp.store.mtl_buffers());
             add_vec(I.mtp.estore.mtl_buffers());
@@ -2166,12 +2191,8 @@ void Qwen4Model::Impl::dump_alloc(uint32_t M) {
 }
 
 // Two chunks in flight, A (tokens[0, MA)) and B (tokens[MA, MA + MB)), each in its own slot of the ANE planes and its own
-// activations. The ANE runs every layer's input projections; the GPU runs the rest, one command buffer per chunk and
-// layer (stage G: projections in -> recurrent or attention core -> output projection -> MoE -> next layer's PLE and
-// mixer -> its input projections' plane). B's stages follow A's at every layer, so its recurrent state and KV cache see
-// A's tokens first, and the ANE works on one chunk while the GPU works on the other:
-//   GPU  G(A)   G(B)   G'(A)   G'(B)  ...
-//   ANE  in(B)  in'(A) in'(B)  in''(A)
+// activations. The ANE runs every layer's input projections (including QSA index_qk_proj on attention layers) and fused
+// shared_expert MLP (overlapping GPU routed-only MoE); the GPU runs the rest, one command buffer per chunk and layer.
 void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, bool last, double* gpu_ms) {
     q4m::AneProj& A = *ane;
     const uint32_t D = dims.D, HC = dims.HC;
@@ -2190,9 +2211,9 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
 
     uint64_t ane_wait[2] = {0, 0};
     std::vector<id<MTLCommandBuffer>> cbs;
-    // Command buffers are committed as they are encoded (cbs[0] the setup, cbs[1 + 2 l + c] chunk c's stage of layer l),
-    // except that the first commit waits until the CPU work of the PLE layers (Ple::prepare, which gathers n-gram table
-    // rows; layer l's runs while encoding stage l - 1) is done for both chunks, as run_chunk does it before its commit.
+    const bool has_sh = A.has_sh();
+    const uint32_t idx_dim = (bd.qsa_dims.IH + 1u) * bd.qsa_dims.ID;
+    const bool has_idx = bd.qsa && A.plane_channels(q4m::AneProj::OUT_ATTN) == 2u * QD + 2u * KVD + idx_dim;
     size_t committed = 0, release = 0;
     for (size_t li = 0; li < layers.size(); ++li)
         if (layers[li].ple >= 0) release = std::max(release, 2 * li);
@@ -2227,18 +2248,18 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
         A.abandon();
     });
     const int throw_at = test_throw_layer();
-    // Chunk c's x (half [M, D]) -> its input plane, [channel][token] in sub-blocks of R tokens; then the ANE pack of
-    // layer L runs once the command buffer gets there.
-    auto to_ane = [&](id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc, int c, int L) {
+    // Chunk c's half [M, ch] -> plane [ch][token] in sub-blocks of R tokens; then the ANE pack runs once GPU signals.
+    auto to_ane = [&](id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc, int c, id src, uint32_t ch,
+                      q4m::AneProj::Plane plane, int L, q4m::AneProj::PackKind kind) {
         for (int b = 0; b < nsub[c]; ++b) {
             const uint32_t m0 = uint32_t(b) * R, rows = std::min(R, Mc[c] - m0);
-            br.encode_transpose(enc, false, xs[c], size_t(m0) * D * 2u, D, A.buffer(q4m::AneProj::IN_X, c, b), 0,
-                                A.stride(q4m::AneProj::IN_X), rows, D);
+            br.encode_transpose(enc, false, src, size_t(m0) * ch * 2u, ch, A.buffer(plane, c, b), 0,
+                                A.stride(plane), rows, ch);
         }
         end_enc();
         const uint64_t g = A.next_gpu_value(c), a = A.next_ane_value(c);
         [cb encodeSignalEvent:(id<MTLSharedEvent>)A.gpu_event(c) value:g];
-        A.submit(L, c, nsub[c], g, a);
+        A.submit(L, c, nsub[c], g, a, kind);
         ane_wait[c] = a;
     };
     // Channels [ch0, ch0 + n) of chunk c's output plane -> float32 rows [M, n].
@@ -2247,6 +2268,15 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
             const uint32_t m0 = uint32_t(b) * R, rows = std::min(R, Mc[c] - m0);
             br.encode_transpose(enc, true, A.buffer(p, c, b), size_t(ch0) * A.stride(p) * 2u, A.stride(p), dst, size_t(m0) * n * 4u, n, n,
                                 rows);
+        }
+    };
+    // Channels [ch0, ch0 + n) of chunk c's output plane -> half rows [M, n] at dst_off.
+    auto from_plane_h = [&](id<MTLComputeCommandEncoder> enc, int c, q4m::AneProj::Plane p, uint32_t ch0, uint32_t n, id dst,
+                            size_t dst_off) {
+        for (int b = 0; b < nsub[c]; ++b) {
+            const uint32_t m0 = uint32_t(b) * R, rows = std::min(R, Mc[c] - m0);
+            br.encode_transpose(enc, false, A.buffer(p, c, b), size_t(ch0) * A.stride(p) * 2u, A.stride(p), dst,
+                                dst_off + size_t(m0) * n * 2u, n, n, rows);
         }
     };
     // Layer li's PLE (if any) and attention mixer for chunk c: x = its input projections' input. pending: the previous
@@ -2267,6 +2297,27 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
         else         hc.encode_mix(enc, L.attn_hc, hs[c], xs[c], injs[c], Mc[c]);
         q4m::barrier(enc);
     };
+    auto encode_branch_core = [&](id<MTLComputeCommandEncoder> enc, int c, const Layer& L) {
+        if (L.attn) {
+            from_plane(enc, c, q4m::AneProj::OUT_ATTN, 0, 2u * QD, br.proj_buf(true, 0));
+            from_plane(enc, c, q4m::AneProj::OUT_ATTN, 2u * QD, KVD, br.proj_buf(true, 1));
+            from_plane(enc, c, q4m::AneProj::OUT_ATTN, 2u * QD + KVD, KVD, br.proj_buf(true, 2));
+            const bool idx_ready = has_idx && L.at.idx.proj.out != 0;
+            if (idx_ready) {
+                const bool sp = br.qsa().sparse(pc[c], Mc[c]);
+                if (sp) from_plane(enc, c, q4m::AneProj::OUT_ATTN, 2u * QD + 2u * KVD, idx_dim, br.qsa().proj());
+                else    from_plane(enc, c, q4m::AneProj::OUT_ATTN, 2u * QD + 2u * KVD + bd.qsa_dims.IH * bd.qsa_dims.ID,
+                                   bd.qsa_dims.ID, br.qsa().proj());
+            }
+            q4m::barrier(enc);
+            br.encode_attn_core(enc, L.at, kv[static_cast<size_t>(L.state)], xs[c], Mc[c], pc[c], false, idx_ready);
+        } else {
+            from_plane(enc, c, q4m::AneProj::OUT_GDN, 0, C, br.proj_buf(false, 0));
+            from_plane(enc, c, q4m::AneProj::OUT_GDN, C, VD, br.proj_buf(false, 1));
+            q4m::barrier(enc);
+            br.encode_gdn_core(enc, L.gdn, gdn[static_cast<size_t>(L.state)], xs[c], Mc[c], /*z_ready=*/true);
+        }
+    };
 
     {
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
@@ -2279,7 +2330,7 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
             hc.encode_tile(enc, es[c], hs[c], Mc[c]);
             q4m::barrier(enc);
             mix(enc, c, 0, false);
-            to_ane(cb, enc, c, 0);
+            to_ane(cb, enc, c, xs[c], D, q4m::AneProj::IN_X, 0, q4m::AneProj::PACK_IN);
         }
         commit(cb);
     }
@@ -2289,28 +2340,31 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
             id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
             [cb encodeWaitForEvent:(id<MTLSharedEvent>)A.ane_event(c) value:ane_wait[c]];
             id<MTLComputeCommandEncoder> enc = new_enc(cb);
-            if (c == 1 && static_cast<int>(li) == throw_at) throw std::runtime_error("qwen4: test failure at layer " + std::to_string(li));
-            if (L.attn) {
-                from_plane(enc, c, q4m::AneProj::OUT_ATTN, 0, 2u * QD, br.proj_buf(true, 0));
-                from_plane(enc, c, q4m::AneProj::OUT_ATTN, 2u * QD, KVD, br.proj_buf(true, 1));
-                from_plane(enc, c, q4m::AneProj::OUT_ATTN, 2u * QD + KVD, KVD, br.proj_buf(true, 2));
-                q4m::barrier(enc);
-                br.encode_attn_core(enc, L.at, kv[static_cast<size_t>(L.state)], xs[c], Mc[c], pc[c]);
-            } else {
-                from_plane(enc, c, q4m::AneProj::OUT_GDN, 0, C, br.proj_buf(false, 0));
-                from_plane(enc, c, q4m::AneProj::OUT_GDN, C, VD, br.proj_buf(false, 1));
-                q4m::barrier(enc);
-                br.encode_gdn_core(enc, L.gdn, gdn[static_cast<size_t>(L.state)], xs[c], Mc[c], /*z_ready=*/true);
-            }
+            if (c == 1 && static_cast<int>(li) == throw_at)
+                throw std::runtime_error("qwen4: test failure at layer " + std::to_string(li));
+            encode_branch_core(enc, c, L);
             br.encode_linear(enc, L.attn ? L.at.o : L.gdn.out, br.core_out(), 0, ys[c], 0, Mc[c]);
             q4m::barrier(enc);
             hc.encode_inject_mix(enc, L.mlp_hc, hs[c], ys[c], xs[c], injs[c], Mc[c]);   // h += inject y, then the mixer
             q4m::barrier(enc);
-            moe.encode(enc, L.moe, xs[c], ys[c], Mc[c]);
-            q4m::barrier(enc);
+            if (has_sh && Mc[c] >= q4m::Moe::kRoutedMinRows) {
+                to_ane(cb, enc, c, xs[c], D, q4m::AneProj::IN_X, static_cast<int>(li), q4m::AneProj::PACK_SH);
+                enc = new_enc(cb);
+                moe.encode_routed(enc, L.moe, xs[c], Mc[c]);
+                end_enc();
+                [cb encodeWaitForEvent:(id<MTLSharedEvent>)A.ane_event(c) value:ane_wait[c]];
+                enc = new_enc(cb);
+                from_plane_h(enc, c, q4m::AneProj::OUT_D, 0, D, moe.shared_slot_buf(), moe.shared_slot_offset(Mc[c]));
+                q4m::barrier(enc);
+                moe.encode_reduce(enc, ys[c], Mc[c]);
+                q4m::barrier(enc);
+            } else {
+                moe.encode(enc, L.moe, xs[c], ys[c], Mc[c]);
+                q4m::barrier(enc);
+            }
             if (li + 1 < layers.size()) {
                 mix(enc, c, li + 1, /*pending=*/true);
-                to_ane(cb, enc, c, static_cast<int>(li) + 1);
+                to_ane(cb, enc, c, xs[c], D, q4m::AneProj::IN_X, static_cast<int>(li) + 1, q4m::AneProj::PACK_IN);
             } else {
                 hc.encode_inject(enc, hs[c], ys[c], injs[c], Mc[c]);
                 end_enc();
@@ -2362,7 +2416,18 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
         MetalContext::check_command_buffer(b, "qwen4 ANE prefill");
     }
     // The command buffers wait on the ANE: count the span from the first start to the last end.
-    if (gpu_ms != nullptr) *gpu_ms += (cbs.back().GPUEndTime - cbs.front().GPUStartTime) * 1000.0;
+    const double wall_ms = (cbs.back().GPUEndTime - cbs.front().GPUStartTime) * 1000.0;
+    if (gpu_ms != nullptr) *gpu_ms += wall_ms;
+    static const bool prof = std::getenv("MOMETAL_QWEN4_ANE_PROFILE") != nullptr;
+    if (prof) {
+        double active = 0.0, gap_sum = 0.0;
+        for (size_t i = 0; i < cbs.size(); ++i) {
+            active += (cbs[i].GPUEndTime - cbs[i].GPUStartTime) * 1000.0;
+            if (i > 0) gap_sum += std::max(0.0, (cbs[i].GPUStartTime - cbs[i - 1].GPUEndTime) * 1000.0);
+        }
+        std::fprintf(stderr, "[qwen4 ane profile] %u+%u tok: span %.1f ms | gpu_active %.1f ms | pos_gaps %.1f ms\n",
+                     MA, MB, wall_ms, active, gap_sum);
+    }
     if (const std::string err = A.take_error(); !err.empty()) throw std::runtime_error("qwen4: ANE prefill failed: " + err);
     // The MTP layer on each chunk's rows, on the GPU only, one command buffer per chunk (each reads embeddings the CPU
     // gathers while recording it).
@@ -2893,13 +2958,18 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
             const SuffixBranch& sb = sr.b[0];
             const bool greedy = (sampler == nullptr);
             const bool agrees = (sb.cont[0] == vt[1]);
+            const bool long_ctx = (I.token_history.size() >= 4096u && I.suffix_cursor < 0);
             const bool hybrid_hit =
                 agrees &&
-                (greedy ? (sb.match_len >= 4 || (sb.match_len >= 3 && sb.count >= 2))
+                (greedy ? (long_ctx ? (sb.match_len >= 5 || (sb.match_len >= 4 && p_all >= 0.80f))
+                                    : (sb.match_len >= 4 || (sb.match_len >= 3 && sb.count >= 2)))
                         : ((sb.match_len >= 4 && p_all >= 0.70f) || (sb.from_session && sb.match_len >= 5)));
             const bool strong_override =
                 !agrees &&
-                (greedy ? (sb.cont_len >= 3 && (sb.match_len >= 5 || (sb.match_len >= 4 && sb.count >= 2)))
+                (greedy ? (sb.cont_len >= 3 &&
+                           ((p_all < 0.85f || I.suffix_streak > 0)
+                                ? (long_ctx ? (sb.match_len >= 6) : (sb.match_len >= 5 || (sb.match_len >= 4 && sb.count >= 2)))
+                                : (sb.match_len >= 8)))
                         : (sb.cont_len >= 4 && sb.from_session && sb.match_len >= 6));
             if (hybrid_hit || strong_override) {
                 int cap = (sampler == nullptr)

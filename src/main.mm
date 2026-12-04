@@ -110,7 +110,7 @@ static std::unique_ptr<Model> load_model(
     const std::string& ane_models_dir, const std::string& ane_tag, int kv_bits, bool kv_bits_explicit,
     int ane_share_layers, bool ane_share_explicit, int sparse_kv_budget = 0,
     const std::string& dflash_dir = "", bool dflash_explicit = false, int ane_rows = 256,
-    bool ane_conv4d = true
+    bool ane_conv4d = true, bool ane_rows_explicit = false
 ) {
     Json cfg = parse_json(read_file_to_string(dir + "/config.json"));
     std::string mtype = cfg["model_type"].as_string();
@@ -146,10 +146,11 @@ static std::unique_ptr<Model> load_model(
                                  "(its own copy of the input projections, works with SIP on)%s\n",
                          models_off ? ", which --ane-models off turns off" : "");
         if (!models_off) {
+            const int q4_ane_rows = ane_rows_explicit ? ane_rows : 512;
             AneLinearBuildOptions lo;
             lo.model_dir = dir;
             lo.format = (ane_tag == "auto" || ane_tag.empty()) ? "f16" : ane_tag;
-            lo.rows = ane_rows;
+            lo.rows = q4_ane_rows;
             lo.packs = qwen4_ane_linear_packs(dir);
             const bool auto_dir = (ane_models_dir == "auto");
             bool want = !auto_dir || ane_share_explicit;
@@ -168,7 +169,7 @@ static std::unique_ptr<Model> load_model(
                                  weights / 1e9, packs / 1e9, ram / 1e9);
             }
             if (want) {
-                const std::string pdir = auto_dir ? default_ane_linear_dir(dir, lo.format, ane_rows) : ane_models_dir;
+                const std::string pdir = auto_dir ? default_ane_linear_dir(dir, lo.format, q4_ane_rows) : ane_models_dir;
                 std::string why;
                 bool ok = verify_ane_linear_packs(lo, pdir, &why);
                 if (!ok && auto_dir) {
@@ -180,6 +181,7 @@ static std::unique_ptr<Model> load_model(
                 if (ok) {
                     acfg.dir = pdir;
                     acfg.format = lo.format;
+                    acfg.verified = true;
                 } else {
                     std::fprintf(stderr, "[mometal] Warning: Qwen4 ANE packs in %s are not usable (%s); prefill runs on the GPU only\n",
                                  pdir.c_str(), why.c_str());
@@ -274,6 +276,7 @@ struct Cli {
     std::string ane_layers_spec = "all";
     float ane_alpha = 0.85f;
     int ane_rows = 256;
+    bool ane_rows_explicit = false;
     bool ane_conv4d = true;
     bool ane_conv4d_explicit = false;
     int ane_workers = 0; // 0 = auto: hardware_concurrency clamped to 4..12, at most 4 for large layers
@@ -390,7 +393,7 @@ bool Cli::parse_args(int argc, char** argv) {
             else if (a == "--no-pld") enable_pld = false;
             else if (a == "--ane-models") ane_models_dir = next();
             else if (a == "--ane-tag") ane_tag = next();
-            else if (a == "--ane-rows") ane_rows = parse_strict_int(next(), a);
+            else if (a == "--ane-rows") { ane_rows = parse_strict_int(next(), a); ane_rows_explicit = true; }
             else if (a == "--ane-layout") {
                 std::string lay = next();
                 if (lay == "conv4d" || lay == "4d") { ane_conv4d = true; ane_conv4d_explicit = true; }
@@ -534,7 +537,7 @@ int Cli::build_ane() {
                 lo.model_dir = model_dir;
                 lo.out_dir = ane_out_dir;
                 lo.format = (ane_format == "auto" || ane_format.empty()) ? "f16" : ane_format;
-                lo.rows = ane_rows;
+                lo.rows = ane_rows_explicit ? ane_rows : 512;
                 lo.workers = ane_workers;
                 lo.packs = std::move(lp);
                 AneBuildResult r = build_ane_linear_packs(lo);
@@ -700,7 +703,7 @@ int Cli::run_command() {
         ctx_ptr = std::make_unique<MetalContext>();
         model = load_model(*ctx_ptr, model_dir, max_seq, exact_nvfp4_act, mtp_dir, mtp_depth, enable_pld,
                            ane_models_dir, ane_tag, kv_bits, kv_bits_explicit, ane_share_layers, ane_share_explicit,
-                           sparse_kv_budget, dflash_dir, dflash_explicit, ane_rows, ane_conv4d);
+                           sparse_kv_budget, dflash_dir, dflash_explicit, ane_rows, ane_conv4d, ane_rows_explicit);
     }
     malloc_zone_pressure_relief(nullptr, 0);
     MetalContext& ctx = *ctx_ptr;

@@ -58,11 +58,15 @@ bool verify_ane_pack_matches_model(const std::string& model_dir,
 // ---- Linear packs: one CoreML conv1x1 bundle per group of weights that share an input.
 // A pack computes y [1, sum(out), 1, rows] = W x for x [1, in, 1, rows], both FP16, with the rows of its weights stacked in
 // order. It is written as <out_dir>/<name>_<format>.mlmodelc (input "x", output "y"), targeting iOS18 (macOS 15+).
+enum class AnePackKind : uint8_t { Linear = 0, SwigluMlp = 1 };
+
 struct AneLinearPack {
-    std::string name;                  // bundle stem, e.g. "L0_in"
-    std::vector<std::string> tensors;  // weight prefixes (<p>.weight, .scales, .biases), stacked along the output rows
+    std::string name;                  // bundle stem, e.g. "L0_in", "L0_out", "L0_sh"
+    std::vector<std::string> tensors;  // Linear: stacked output rows; SwigluMlp: {gate, up, down}
     uint32_t in = 0;                   // input features, shared by every tensor of the pack
-    uint32_t out = 0;                  // total output rows (filled in by the builder)
+    uint32_t out = 0;                  // output rows (filled in by the builder)
+    uint32_t mid = 0;                  // SwigluMlp intermediate channels (filled in by the builder)
+    AnePackKind kind = AnePackKind::Linear;
 };
 
 struct AneLinearBuildOptions {
@@ -82,8 +86,8 @@ bool is_ane_linear_format(const std::string& format);
 // res.total_layers counts packs.
 AneBuildResult build_ane_linear_packs(const AneLinearBuildOptions& opts);
 
-// The input projection packs of a Qwen4 (qwen4_moe) model, one per decoder layer i: "L<i>_in" (Gated DeltaNet in_proj_qkv
-// and in_proj_z, or attention q_proj, k_proj and v_proj). Empty for other models.
+// The prefill projection packs of a Qwen4 (qwen4_moe) model per decoder layer i: "L<i>_in" (GDN in_proj_qkv+z or
+// attention q+k+v[+index_qk_proj]) and "L<i>_sh" (fused SwiGLU shared_expert). Empty for other models.
 std::vector<AneLinearPack> qwen4_ane_linear_packs(const std::string& model_dir);
 
 // Bytes of the weights in qwen4_ane_linear_packs(model_dir) at `format` (0 when they cannot be read).

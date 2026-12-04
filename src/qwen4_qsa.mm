@@ -44,7 +44,9 @@ constexpr size_t kScoreBytes = size_t(32) << 20;       // score scratch; prefill
 constexpr uint32_t kMaxParts = 64;                     // slices of a two-stage top-k
 
 inline uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
-inline void barrier(id<MTLComputeCommandEncoder> enc) { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+inline void barrier(id<MTLComputeCommandEncoder> enc) {
+    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
 
 id<MTLLibrary> qsa_compile(id<MTLDevice> dev, const std::string& src) {
     MTLCompileOptions* opts = [MTLCompileOptions new];

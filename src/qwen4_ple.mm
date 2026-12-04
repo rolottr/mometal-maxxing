@@ -404,7 +404,8 @@ void Ple::encode(id<MTLComputeCommandEncoder> enc, id h, uint32_t M) {
     id<MTLBuffer> x = I.emb[I.slot];
     const PleRtHost rt{M, I.d.eps, I.state_valid ? 1u : 0u, 0u};
 
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];   // h may have been written just before
+    auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+    barrier();   // h may have been written just before
     auto proj = [&](const Q4W& w, int role1, int role_t, id<MTLBuffer> y, uint32_t N) {
         if (M <= 4) {
             [enc setComputePipelineState:I.pso[role1 + static_cast<int>(M) - 1]];
@@ -420,21 +421,21 @@ void Ple::encode(id<MTLComputeCommandEncoder> enc, id h, uint32_t M) {
     };
     proj(I.key, kgen::PL_KEY1, kgen::PL_KEYT, I.key_buf, I.C);
     proj(I.val, kgen::PL_VAL1, kgen::PL_VALT, I.val_buf, I.d.D);
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    barrier();
 
     [enc setComputePipelineState:I.pso[kgen::PL_GATE]];
     bind_buffers(enc, {I.key_buf, I.val_buf, h, I.wk, I.wq, I.wc, I.sig_buf});
     [enc setBytes:&rt length:sizeof(rt) atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(M) * I.d.HC, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(kgen::PLE_GATE_TG, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    barrier();
 
     [enc setComputePipelineState:I.pso[kgen::PL_CONV]];
     bind_buffers(enc, {h, I.key_buf, I.val_buf, I.sig_buf, I.cw, I.state[I.st_cur], I.state[I.st_cur ^ 1u]});
     [enc setBytes:&rt length:sizeof(rt) atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(I.C / kgen::PLE_CONV_TG, M + I.NS, 1)
         threadsPerThreadgroup:MTLSizeMake(kgen::PLE_CONV_TG, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];   // h and the new state, for whatever the caller records next
+    barrier();   // h and the new state, for whatever the caller records next
 
     I.st_cur ^= 1u;
     I.state_valid = true;

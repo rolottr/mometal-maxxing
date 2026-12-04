@@ -99,7 +99,7 @@ struct Core {
     id<MTLBuffer> nitems = nil;   // uint [2] item counts of the sort's lists (prefill)
     id<MTLBuffer> counts = nil;   // uint [2 * (E + 1)] rows and first sorted position per expert, shared last (prefill)
     id<MTLBuffer> mid = nil;      // half [M * (K + 1), I] SwiGLU outputs (decode: slot order; prefill: sorted order)
-    id<MTLBuffer> slots = nil;    // float [M * (K + 1), D] raw expert outputs per slot (prefill)
+    id<MTLBuffer> slots = nil;    // half [M * (K + 1), D] raw expert outputs per slot (prefill)
     // The 64-row path's shared-expert work items for every row count M in 1..max_rows, written once in init() and only
     // read after: sh_items uint4 at item sh_off[M] (ceil(M / 64) items: expert E, first slot M K + 64 j, rows), sh_nit
     // uint [max_rows + 1] their count.
@@ -185,7 +185,7 @@ struct Core {
         nitems = buf(16);
         counts = buf(2 * (d.E + 1) * 4);
         mid = buf(slots_n * d.I * 2);
-        slots = buf(slots_n * d.D * 4);
+        slots = buf(slots_n * d.D * 2);
         sh_off.assign(size_t(d.max_rows) + 2u, 0u);
         for (uint32_t m = 1; m <= d.max_rows; ++m) sh_off[m + 1] = sh_off[m] + (m + kgen::MOE_BM64 - 1) / kgen::MOE_BM64;
         sh_items = buf(size_t(sh_off[d.max_rows + 1]) * 16);
@@ -233,7 +233,7 @@ struct Core {
         expect(!decode || M <= kgen::MOE_DECODE_MAX_ROWS, "decode path takes at most 8 rows");
         const uint32_t rt = M, K = d.K;
         int n_disp = 0;
-        auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+        auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
         auto done = [&]() { return stop_after > 0 && ++n_disp >= stop_after; };
         auto tv = [&](const mi::TensorView& t, NSUInteger i) { [enc setBuffer:(id<MTLBuffer>)t.buffer offset:t.offset atIndex:i]; };
         auto q4 = [&](const Q4W& q, NSUInteger i) { tv(q.w, i); tv(q.s, i + 1); tv(q.b, i + 2); };
@@ -356,6 +356,80 @@ struct Core {
             threadsPerThreadgroup:MTLSizeMake(kgen::MOE_RED_TG, 1, 1)];
     }
 
+    void encode_routed(id<MTLComputeCommandEncoder> enc, const MoeWeights& w, id x, uint32_t M) {
+        if (M == 0) return;
+        expect(M >= kTiled64MinRows && M <= d.max_rows, "encode_routed M out of range");
+        check_weights(w);
+        const uint32_t rt = M;
+        auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+        auto tv = [&](const mi::TensorView& t, NSUInteger i) { [enc setBuffer:(id<MTLBuffer>)t.buffer offset:t.offset atIndex:i]; };
+        auto q4 = [&](const Q4W& q, NSUInteger i) { tv(q.w, i); tv(q.s, i + 1); tv(q.b, i + 2); };
+        auto b = [&](id<MTLBuffer> buf, NSUInteger i) { [enc setBuffer:buf offset:0 atIndex:i]; };
+        auto pick = [&](int a16_role, bool aligned) { [enc setComputePipelineState:pso[aligned ? a16_role : a16_role + 1]]; };
+        const MTLSize t128 = MTLSizeMake(128, 1, 1);
+        const bool gu_al = a16({&w.gate.w, &w.up.w, &w.sh_gate.w, &w.sh_up.w});
+        const bool dn_al = a16({&w.down.w, &w.sh_down.w});
+
+        // Router logits.
+        pick(kgen::MOE_ROUTERT_A16, a16({&w.router}));
+        tv(w.router, 0); [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:1]; b(logits, 2);
+        [enc setBytes:&rt length:4 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(d.E / kgen::MOE_RT_BN, (M + kgen::MOE_RT_BM - 1) / kgen::MOE_RT_BM, 1) threadsPerThreadgroup:t128];
+        barrier();
+
+        // Top-K, softmax weights, shared gate.
+        pick(kgen::MOE_TOPK_A16, a16({&w.sh_router.w}));
+        b(logits, 0); [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:1]; q4(w.sh_router, 2); b(idx, 5); b(wt, 6); b(sg, 7);
+        [enc setBytes:&rt length:4 atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake((M + kgen::MOE_TOPK_ROWS - 1) / kgen::MOE_TOPK_ROWS, 1, 1) threadsPerThreadgroup:t128];
+        barrier();
+
+        // Bucket sort (64-row items + 1..32-row small items; MOE_SORT64 excludes the shared expert).
+        [enc setComputePipelineState:pso[kgen::MOE_SORT64]];
+        b(idx, 0); b(sorted, 1); b(items, 2); b(nitems, 3); b(counts, 4);
+        [enc setBytes:&rt length:4 atIndex:5];
+        [enc setBuffer:items offset:small_items * 16 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kgen::MOE_SORT_TG, 1, 1)];
+        barrier();
+
+        // Routed gate/up (64-row + 32-row small list).
+        const uint32_t n_items = kgen::moe_max_items(shape, M, kgen::MOE_BM64);
+        pick(kgen::MOE_GUT64_A16, gu_al);
+        q4(w.gate, 0); q4(w.up, 3); q4(w.sh_gate, 6); q4(w.sh_up, 9);
+        [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:12]; b(sorted, 13); b(items, 14); b(nitems, 15); b(mid, 16);
+        [enc setBytes:&rt length:4 atIndex:17];
+        [enc dispatchThreadgroups:MTLSizeMake(d.I / 32, n_items, 1) threadsPerThreadgroup:t128];
+        pick(kgen::MOE_GUT_A16, gu_al);
+        [enc setBuffer:items offset:small_items * 16 atIndex:14];
+        [enc setBuffer:nitems offset:4 atIndex:15];
+        [enc dispatchThreadgroups:MTLSizeMake(d.I / kgen::MOE_GU_BN, d.E + 1, 1) threadsPerThreadgroup:t128];
+        barrier();
+
+        // Routed down (64-row + 32-row small list -> slots[0..M*K)).
+        pick(kgen::MOE_DNT64_A16, dn_al);
+        q4(w.down, 0); q4(w.sh_down, 3);
+        b(mid, 6); b(sorted, 7); b(items, 8); b(nitems, 9); b(slots, 10);
+        [enc setBytes:&rt length:4 atIndex:11];
+        [enc dispatchThreadgroups:MTLSizeMake(d.D / 64, n_items, 1) threadsPerThreadgroup:t128];
+        pick(kgen::MOE_DNT_A16, dn_al);
+        [enc setBuffer:items offset:small_items * 16 atIndex:8];
+        [enc setBuffer:nitems offset:4 atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(d.D / kgen::MOE_DN_BN, d.E + 1, 1) threadsPerThreadgroup:t128];
+    }
+
+    void encode_reduce(id<MTLComputeCommandEncoder> enc, id y, uint32_t M) {
+        if (M == 0) return;
+        const uint32_t rt = M;
+        [enc setComputePipelineState:pso[kgen::MOE_REDUCE]];
+        [enc setBuffer:slots offset:0 atIndex:0];
+        [enc setBuffer:wt offset:0 atIndex:1];
+        [enc setBuffer:sg offset:0 atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)y offset:0 atIndex:3];
+        [enc setBytes:&rt length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((d.D / 4 + kgen::MOE_RED_TG - 1) / kgen::MOE_RED_TG, M, 1)
+            threadsPerThreadgroup:MTLSizeMake(kgen::MOE_RED_TG, 1, 1)];
+    }
+
     // The decode path (M <= 8) in three dispatches: router logits, the shared-expert gate and the shared expert's
     // gate/up (which needs no routing); top-k and the routed gate/up; down, the weighted sum in slot order and
     // h += inject * y. Same results as encode()'s decode path followed by HyperConn::encode_inject.
@@ -423,6 +497,20 @@ void Moe::init(id<MTLDevice> dev, const Dims& d) { impl_->core.init(dev, d); }
 
 void Moe::encode(id<MTLComputeCommandEncoder> enc, const MoeWeights& w, id x, id y, uint32_t M) {
     impl_->core.encode(enc, w, x, y, M);
+}
+
+void Moe::encode_routed(id<MTLComputeCommandEncoder> enc, const MoeWeights& w, id x, uint32_t M) {
+    impl_->core.encode_routed(enc, w, x, M);
+}
+
+id Moe::shared_slot_buf() const { return impl_->core.slots; }
+
+size_t Moe::shared_slot_offset(uint32_t M) const {
+    return static_cast<size_t>(M) * impl_->core.d.K * impl_->core.d.D * 2u;
+}
+
+void Moe::encode_reduce(id<MTLComputeCommandEncoder> enc, id y, uint32_t M) {
+    impl_->core.encode_reduce(enc, y, M);
 }
 
 bool Moe::encode_inject(id<MTLComputeCommandEncoder> enc, const MoeWeights& w, id x, id y, id h, id inject, uint32_t M) {
