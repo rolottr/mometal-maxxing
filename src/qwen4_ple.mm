@@ -408,9 +408,10 @@ void Ple::encode(id<MTLComputeCommandEncoder> enc, id h, uint32_t M) {
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];   // h may have been written just before
     auto proj = [&](const Q4W& w, int role1, int role_t, id<MTLBuffer> y, uint32_t N) {
         if (M <= kRowInvMax) {   // row-invariant: chunks of PLE_ROWS_MR rows on one binary (decode, speculative verify)
-            const int role = (role1 == kgen::PL_KEY1) ? kgen::PL_KEYR : kgen::PL_VALR;
+            const bool key = (role1 == kgen::PL_KEY1);
             for (uint32_t m0 = 0; m0 < M; m0 += kgen::PLE_ROWS_MR) {
                 const QmmParamsHost qp{std::min<uint32_t>(kgen::PLE_ROWS_MR, M - m0), N, w.in, 0u};
+                const int role = (qp.M == 1u) ? (key ? kgen::PL_KEYR1 : kgen::PL_VALR1) : (key ? kgen::PL_KEYR : kgen::PL_VALR);
                 [enc setComputePipelineState:I.pso[role]];
                 bind_buffers(enc, {w.w, w.s, w.b, {x, size_t(m0) * w.in * 2u}, {y, size_t(m0) * N * 4u}});
                 [enc setBytes:&qp length:sizeof(qp) atIndex:5];

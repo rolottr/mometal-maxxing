@@ -195,10 +195,10 @@ struct Branches::Impl {
         uint32_t n = 0, k = 0;
         bool a16 = false;
         __strong id pso[kgen::LIN_COUNT] = {};
-        id rows = nil;   // gemv_rows (store) for 1..kRowsMax rows
+        id rows = nil, rows1 = nil;   // gemv_rows (store) for 1..kRowsMax rows; the same template for one row (MR = 1)
     };
     std::vector<LinSet> lins;
-    id ab8 = nil, ab16 = nil, head_rows = nil, argmax2 = nil, copy = nil;
+    id ab8 = nil, ab16 = nil, head_rows = nil, head_rows1 = nil, argmax2 = nil, copy = nil;
     uint32_t head_n = 0, head_k = 0;
     id gdn_prework = nil, gdn_conv = nil, gdn_rec = nil, gdn_norm = nil;
     id q_prep = nil, combine = nil, kv_prep = nil, attn_2d = nil;
@@ -207,19 +207,23 @@ struct Branches::Impl {
     id split_o = nil, split_lse = nil, parts = nil, dummy = nil;
 
     // LM head on M <= kRowsMax rows (gemv_rows with the argmax epilogue, then argmax2 per row): logits [M, V] and argmax [M].
+    // The per-threadgroup maxima go to parts rows [parts_row0, parts_row0 + M), so chunks of one call (parts_row0 = their
+    // first row) can be recorded back to back without a barrier between them.
     void head_rows_impl(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, size_t x_off, id logits, size_t logits_off,
-                        id argmax_out, size_t argmax_off, uint32_t M) const {
+                        id argmax_out, size_t argmax_off, uint32_t M, uint32_t parts_row0 = 0) const {
         if (head_rows == nil || head.out != head_n || head.in != head_k)
             throw std::runtime_error("qwen4: the LM head kernels were not generated for this weight");
+        if (parts_row0 + M > kVerifyRows) throw std::runtime_error("qwen4: LM head rows past the argmax scratch");
         const uint32_t n_tg = ceil_div(head.out, 8u);
+        const size_t parts_off = size_t(parts_row0) * n_tg * 8u;   // ArgmaxOut is 8 bytes
         const QmmParams qp{M, head.out, head.in, 0u};   // add_residual 0: the logits are written
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)head_rows];
-        bind_buffers(enc, {head.w, head.s, head.b, {x, x_off}, {logits, logits_off}, parts});
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)(M == 1u ? head_rows1 : head_rows)];
+        bind_buffers(enc, {head.w, head.s, head.b, {x, x_off}, {logits, logits_off}, {parts, parts_off}});
         [enc setBytes:&qp length:sizeof(qp) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         barrier(enc);
         [enc setComputePipelineState:(id<MTLComputePipelineState>)argmax2];
-        bind_buffers(enc, {parts, {argmax_out, argmax_off}});
+        bind_buffers(enc, {{parts, parts_off}, {argmax_out, argmax_off}});
         [enc setBytes:&n_tg length:sizeof(n_tg) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
@@ -276,19 +280,25 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     L1.source += "\n\n" + kgen::ab_proj8(ab8_name, d.Hv, d.D) + "\n\n" + kgen::ab_proj16(ab16_name, d.Hv, d.D) + "\n\n" +
                  kgen::argmax2("q4_argmax2") + "\n\n" + copy_f32_kernel("q4_copy_f32") + "\n";
     // Row-invariant GEMV for 1..kRowsMax rows (decode and speculative verify): one binary for every row count.
-    auto rows_name = [](uint32_t n, uint32_t k) { return "q4_rows" + std::to_string(kRowsMax) + "_n" + std::to_string(n) + "_k" + std::to_string(k); };
+    // The one-row instance (MR = 1) serves M = 1: per row it gives the bits of the kRowsMax instance (test_qwen4_rowinv)
+    // and keeps the one-row kernel's footprint, which decode overlaps better with the dispatches next to it.
+    auto rows_name = [](uint32_t mr, uint32_t n, uint32_t k) { return "q4_rows" + std::to_string(mr) + "_n" + std::to_string(n) + "_k" + std::to_string(k); };
     for (size_t i = 0; i < shapes.size(); ++i) {
         bool dup = false;
         for (size_t j = 0; j < i; ++j) dup = dup || (shapes[j].N == shapes[i].N && shapes[j].K == shapes[i].K);
-        if (!dup) L1.source += "\n\n" + kgen::gemv_rows(rows_name(shapes[i].N, shapes[i].K), shapes[i].N, shapes[i].K, kRowsMax, "store") + "\n";
+        if (dup) continue;
+        for (uint32_t mr : {kRowsMax, 1u})
+            L1.source += "\n\n" + kgen::gemv_rows(rows_name(mr, shapes[i].N, shapes[i].K), shapes[i].N, shapes[i].K, mr, "store") + "\n";
     }
-    std::string head_rows_name;
+    std::string head_rows_name, head_rows1_name;
     if (head != nullptr) {
         if (head->in != d.D || head->out % 8u != 0u) throw std::runtime_error("qwen4: lm_head must be [V, hidden] with V % 8 == 0");
         I.head_n = head->out;
         I.head_k = head->in;
         head_rows_name = "q4_head_rows" + std::to_string(kRowsMax) + "_n" + std::to_string(head->out) + "_k" + std::to_string(head->in);
-        L1.source += "\n\n" + kgen::gemv_rows(head_rows_name, head->out, head->in, kRowsMax, "argmax") + "\n";
+        head_rows1_name = "q4_head_rows1_n" + std::to_string(head->out) + "_k" + std::to_string(head->in);
+        L1.source += "\n\n" + kgen::gemv_rows(head_rows_name, head->out, head->in, kRowsMax, "argmax") + "\n\n" +
+                     kgen::gemv_rows(head_rows1_name, head->out, head->in, 1u, "argmax") + "\n";
     }
 
     // Library 2: recurrent layer.
@@ -321,14 +331,18 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
             set.a16 = s.a16;
             for (int r = 0; r < kgen::LIN_COUNT; ++r)
                 if ((s.roles >> r) & 1u) set.pso[r] = make_pipeline(dev, lib1, kgen::linear_name(r, s.N, s.K, s.a16));
-            set.rows = make_pipeline(dev, lib1, rows_name(s.N, s.K));
+            set.rows = make_pipeline(dev, lib1, rows_name(kRowsMax, s.N, s.K));
+            set.rows1 = make_pipeline(dev, lib1, rows_name(1u, s.N, s.K));
             I.lins.push_back(set);
         }
         I.ab8 = make_pipeline(dev, lib1, ab8_name);
         I.ab16 = make_pipeline(dev, lib1, ab16_name);
         I.argmax2 = make_pipeline(dev, lib1, "q4_argmax2");
         I.copy = make_pipeline(dev, lib1, "q4_copy_f32");
-        if (head != nullptr) I.head_rows = make_pipeline(dev, lib1, head_rows_name);
+        if (head != nullptr) {
+            I.head_rows = make_pipeline(dev, lib1, head_rows_name);
+            I.head_rows1 = make_pipeline(dev, lib1, head_rows1_name);
+        }
 
         id<MTLLibrary> lib2 = compile_library(dev, L2, "recurrent layer");
         I.gdn_prework = make_pipeline(dev, lib2, n_pre);
@@ -363,7 +377,7 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     I.gn = I.buffer(R * std::max(VD, QD) * 2);               // also the attention output [M, Hq Dh] (half)
     I.split_o = I.buffer(size_t(kMaxSplitSlots) * d.Dh * 2);
     I.split_lse = I.buffer(size_t(kMaxSplitSlots) * 4);
-    I.parts = I.buffer(size_t(kRowsMax) * std::max(1u, ceil_div(I.head_n, 8u)) * 8);
+    I.parts = I.buffer(size_t(kVerifyRows) * std::max(1u, ceil_div(I.head_n, 8u)) * 8);
     I.dummy = I.buffer(256);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "[qwen4] kgen: %zu linear shapes, recurrent and attention branches%s, generated and compiled in %.0f ms\n",
@@ -422,12 +436,12 @@ void Branches::encode_linear(id<MTLComputeCommandEncoder> enc, const Q4W& w, id 
     };
     if (M == 0) return;
     if (M <= 8u) {
-        // Decode-sized calls (decode, speculative verify): the row-invariant GEMV (gemv_rows) in chunks of kRowsMax rows.
-        // One binary serves every row count, so a row gets the same bits whether it is decoded alone or verified with
+        // Decode-sized calls (decode, speculative verify): the row-invariant GEMV (gemv_rows) in chunks of kRowsMax rows,
+        // its one-row instance for a single row. A row gets the same bits whether it is decoded alone or verified with
         // draft rows (gemv1 does not: its rows differ in the last bits); the weights are read once per chunk.
         for (uint32_t m0 = 0; m0 < M; m0 += kRowsMax) {
             const QmmParams p{std::min(kRowsMax, M - m0), N, K, 0u};
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)L.rows];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)(p.M == 1u ? L.rows1 : L.rows)];
             bind_buffers(enc, {w.w, w.s, w.b, {x, x_off + size_t(m0) * K * 2u}, {y, y_off + size_t(m0) * N * 4u}});
             [enc setBytes:&p length:sizeof(p) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, 8u), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
@@ -676,8 +690,11 @@ void Branches::encode_head_argmax_rows(id<MTLComputeCommandEncoder> enc, const Q
 
 void Branches::encode_head_argmax_rows_at(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, size_t x_off, id logits,
                                           size_t logits_off, id argmax_out, size_t argmax_off, uint32_t M) {
-    if (M == 0 || M > kRowsMax) throw std::runtime_error("qwen4: encode_head_argmax_rows takes 1.." + std::to_string(kRowsMax) + " rows");
-    impl_->head_rows_impl(enc, head, x, x_off, logits, logits_off, argmax_out, argmax_off, M);
+    if (M == 0 || M > kVerifyRows) throw std::runtime_error("qwen4: encode_head_argmax_rows takes 1.." + std::to_string(kVerifyRows) + " rows");
+    const size_t D = impl_->head_k, V = impl_->head_n;
+    for (uint32_t m0 = 0; m0 < M; m0 += kRowsMax)   // chunks of kRowsMax rows, each with its own argmax scratch rows
+        impl_->head_rows_impl(enc, head, x, x_off + size_t(m0) * D * 2u, logits, logits_off + size_t(m0) * V * 4u, argmax_out,
+                              argmax_off + size_t(m0) * 4u, std::min(kRowsMax, M - m0), m0);
 }
 
 void Branches::encode_copy_f32(id<MTLComputeCommandEncoder> enc, id src, size_t src_off, id dst, size_t dst_off, uint32_t n) {
@@ -788,7 +805,6 @@ struct Qwen4Model::Impl {
         // input token), 2 run with next token `guess`, which gave the draft `d1` and the chain streams in hlast.
         int pend = 0, guess = -1, d1 = -1;
         float c1 = 1.0f;          // draft_conf() of d1
-        int copy_row = -1;        // >= 0: main-model row of the last verify to copy to hpend first (sampled rounds)
         // A verify call waiting for its commit (recorded at the start of the next command buffer): keep of vM rows.
         bool commit = false;
         uint32_t keep = 0, vM = 0;
@@ -797,14 +813,31 @@ struct Qwen4Model::Impl {
         // Draft head on one row of x: BitScreen (kgen_head: sign bits of the first bs_vocab lm_head rows, a popcount
         // screen against 3 bitplanes of x, up to 256 candidates rescored with the Q4 weights, the argmax of those), or
         // the full Q4 LM head (MOMETAL_QWEN4_MTP_HEAD=q4). The draft is a proposal only: the verify decides.
+        // A second table over the first bs_small rows (98304 by default; MOMETAL_QWEN4_MTP_BS_VOCAB=n, n rounded down to
+        // 2048, n >= the vocabulary turns it off) screens 40% of the bytes. It serves while at most 1/64 of the token ids
+        // the model has been given since reset() (those below bs_vocab: the special tokens past it never count) are at
+        // or past bs_small, else the full table: code and English text stay in the small one, other scripts switch to the
+        // full one. A draft is a proposal only, so the choice changes speed, never the output.
         bool bs = false;
         uint32_t bs_vocab = 0, bs_extra = 0;   // screened rows (a multiple of 2048); extra candidate ids (EOS)
+        uint32_t bs_small = 0, bs_extra_small = 0;   // rows of the small table (0: none); its extra ids
+        uint64_t n_seen = 0, n_high = 0;   // context token ids below bs_vocab since reset(), and of those at or past bs_small
+        void note(const int* t, size_t n) {
+            for (size_t i = 0; i < n; ++i)
+                if (t[i] >= 0 && static_cast<uint32_t>(t[i]) < bs_vocab) {
+                    ++n_seen;
+                    n_high += static_cast<uint32_t>(t[i]) >= bs_small;
+                }
+        }
+        bool use_small() const { return bs_small != 0 && n_high * 64u <= n_seen; }
+        // bs_ex: the EOS ids past bs_small (or bs_vocab), largest first: the first bs_extra of them are past bs_vocab.
         id bs_w = nil, bs_meta = nil, bs_xbp = nil, bs_xpc = nil, bs_top2 = nil, bs_cands = nil, bs_cnt = nil, bs_ex = nil,
-           bs_y = nil, bs_parts = nil;
+           bs_y = nil, bs_parts = nil, bs_w_small = nil, bs_meta_small = nil;
         id p_quant = nil, p_score = nil, p_select = nil, p_rescore = nil, p_argmax = nil;
     } mtp;
 
     void run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify = false);
+    double enc_ms = 0.0;   // CPU time of the last run_chunk up to its commit (MOMETAL_QWEN4_MTP_TRACE)
     void dump_files(const int* tokens, uint32_t M);
     void load_mtp(const std::string& model_dir, const std::string& mtp_dir, int depth);
     void encode_commit(id<MTLComputeCommandEncoder> enc);
@@ -813,6 +846,7 @@ struct Qwen4Model::Impl {
     void encode_draft_head(id<MTLComputeCommandEncoder> enc);   // final mixer on hlast, then the head -> mtp.argmax[0]
     void encode_mtp_sync(id<MTLComputeCommandEncoder> enc, const int* tokens, uint32_t M, uint32_t pos_before, bool last, bool verify);
     double run_mtp_step(uint32_t pos0, int token, bool from_pend);
+    double run_mtp_rows(uint32_t h_row0, uint32_t rows, const int* next_tokens);
     // The last draft's probability under the softmax over its rescored BitScreen candidates (1 with the Q4 head).
     float draft_conf() const {
         if (!mtp.bs) return 1.0f;
@@ -1005,13 +1039,15 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         // RMSNorms of the input fusion (rows of D and of HC D, half out) and the fusion add, from the kgen templates.
         const std::string n_e = "q4_mtp_rms_d" + std::to_string(D), n_h = "q4_mtp_rms_d" + std::to_string(HCD),
                           n_f = "q4_mtp_fuse";
-        // BitScreen draft head over the first bs_vocab rows (default: all whole 2048-row blocks), the EOS ids past them
-        // as extra candidates. MOMETAL_QWEN4_MTP_BS_VOCAB=n screens the first n rows (rounded down to 2048).
+        // BitScreen draft head over the first bs_vocab rows (all whole 2048-row blocks) and the first bs_small rows, the
+        // EOS ids past them as extra candidates (see Mtp::bs_small).
         const char* head_env = std::getenv("MOMETAL_QWEN4_MTP_HEAD");
         T.bs = !(head_env != nullptr && std::string(head_env) == "q4") && vocab >= 4096 && dm.D % 64 == 0 && dm.D <= 8192;
         T.bs_vocab = static_cast<uint32_t>(vocab) / 2048u * 2048u;
+        T.bs_small = 98304u;
         if (const char* e = std::getenv("MOMETAL_QWEN4_MTP_BS_VOCAB"))
-            T.bs_vocab = std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) / 2048u * 2048u, 4096u, T.bs_vocab);
+            T.bs_small = std::max<uint32_t>(static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) / 2048u * 2048u, 4096u);
+        if (T.bs_small >= T.bs_vocab) T.bs_small = 0;
         const uint32_t KW = dm.D / 32u;
         std::vector<std::string> parts{kgen::prelude(), kgen::norm_helpers(), kgen::rmsnorm_rows(n_e, uint32_t(D), 256, "f16"),
                                        kgen::rmsnorm_rows(n_h, uint32_t(HCD), 256, "f16"), kgen::mtp_fuse(n_f, uint32_t(D), dm.HC),
@@ -1038,6 +1074,10 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 T.p_argmax = q4m::make_pipeline(dev, lib, "q4_bs_argmax2");
                 T.bs_w = buf(size_t(T.bs_vocab) * KW * 4, false);
                 T.bs_meta = buf(size_t(T.bs_vocab) * 8, false);
+                if (T.bs_small != 0) {
+                    T.bs_w_small = buf(size_t(T.bs_small) * KW * 4, false);
+                    T.bs_meta_small = buf(size_t(T.bs_small) * 8, false);
+                }
                 T.bs_xbp = buf(size_t(3) * KW * 4, false);
                 T.bs_xpc = buf(16, false);
                 T.bs_top2 = buf(size_t(4096) * 8, false);
@@ -1046,14 +1086,17 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 T.bs_ex = buf(size_t(128) * 4, true);
                 T.bs_y = buf(size_t(256) * 4, true);
                 T.bs_parts = buf(size_t(64) * 8, false);
-                // sign(W) bits and row statistics, once.
+                // sign(W) bits and row statistics of each table, once (the layout depends on the row count).
                 id<MTLComputePipelineState> build = (id<MTLComputePipelineState>)q4m::make_pipeline(dev, lib, "q4_bs_build");
                 id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 [enc setComputePipelineState:build];
-                bind_buffers(enc, {I.lm_head.w, I.lm_head.s, I.lm_head.b, T.bs_w, T.bs_meta});
-                [enc setBytes:&T.bs_vocab length:sizeof(uint32_t) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(q4m::ceil_div(T.bs_vocab, 4u), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                for (int t = 0; t < (T.bs_small != 0 ? 2 : 1); ++t) {
+                    const uint32_t rows = t == 0 ? T.bs_vocab : T.bs_small;
+                    bind_buffers(enc, {I.lm_head.w, I.lm_head.s, I.lm_head.b, t == 0 ? T.bs_w : T.bs_w_small, t == 0 ? T.bs_meta : T.bs_meta_small});
+                    [enc setBytes:&rows length:sizeof(uint32_t) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(q4m::ceil_div(rows, 4u), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                }
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
@@ -1082,12 +1125,22 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     if (I.mtp.on) {   // the EOS ids past the screened rows join every BitScreen candidate list
         Impl::Mtp& T = I.mtp;
         if (T.bs) {
-            uint32_t* ex = static_cast<uint32_t*>([(id<MTLBuffer>)T.bs_ex contents]);
+            const uint32_t lo = T.bs_small != 0 ? T.bs_small : T.bs_vocab;
+            std::vector<uint32_t> ids;
             for (int t : info.eos_token_ids)
-                if (t >= 0 && static_cast<uint32_t>(t) >= T.bs_vocab && t < vocab && T.bs_extra < 128u) ex[T.bs_extra++] = static_cast<uint32_t>(t);
+                if (t >= 0 && static_cast<uint32_t>(t) >= lo && t < vocab && std::find(ids.begin(), ids.end(), uint32_t(t)) == ids.end())
+                    ids.push_back(static_cast<uint32_t>(t));
+            std::sort(ids.rbegin(), ids.rend());   // largest first: the ids past bs_vocab are a prefix
+            if (ids.size() > 128u) ids.resize(128u);
+            std::memcpy([(id<MTLBuffer>)T.bs_ex contents], ids.data(), ids.size() * 4u);
+            T.bs_extra_small = static_cast<uint32_t>(ids.size());
+            T.bs_extra = static_cast<uint32_t>(std::count_if(ids.begin(), ids.end(), [&](uint32_t t) { return t >= T.bs_vocab; }));
         }
         std::fprintf(stderr, "[qwen4] MTP draft head: %s\n",
-                     T.bs ? ("BitScreen over " + std::to_string(T.bs_vocab) + " rows, " + std::to_string(T.bs_extra) + " extra ids").c_str()
+                     T.bs ? ("BitScreen over " + std::to_string(T.bs_vocab) + " rows (" + std::to_string(T.bs_extra) + " extra ids)" +
+                             (T.bs_small != 0 ? ", and over " + std::to_string(T.bs_small) + " rows (" + std::to_string(T.bs_extra_small) +
+                                                    " extra ids) while at most 1/64 of the token ids are past them" : std::string()))
+                                .c_str()
                           : "Q4 LM head");
     }
     info.mapped_weight_bytes = I.store.total_mapped_bytes();
@@ -1108,7 +1161,7 @@ void Qwen4Model::reset() {
     I.pos = 0;
     I.mtp.pend = 0;
     I.mtp.commit = false;
-    I.mtp.copy_row = -1;
+    I.mtp.n_seen = I.mtp.n_high = 0;
     I.dump.seq = 0;
 }
 
@@ -1117,6 +1170,7 @@ void Qwen4Model::reset() {
 // mtp.vlogits / mtp.vargmax; no MTP sync. Otherwise, with the MTP head loaded, the MTP layer catches up on the rows
 // whose next token this call made known (encode_mtp_sync).
 void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify) {
+    const auto tc0 = std::chrono::steady_clock::now();
     const uint32_t D = dims.D, HC = dims.HC;
     const bool dumping = !dump.dir.empty() && !verify;
     const size_t V = static_cast<size_t>(info.vocab_size), row_bytes = size_t(HC) * D * 4u;
@@ -1139,6 +1193,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         }
     }
     embed.gather_f32(tokens, static_cast<int>(M), static_cast<float*>([(id<MTLBuffer>)e contents]));
+    if (!verify) mtp.note(tokens, M);   // a verify's kept rows count after its acceptance (mtp_round)
     for (auto& p : ples) {
         if (verify) p->mark();
         p->prepare(tokens, M);
@@ -1200,11 +1255,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     if (verify) {   // every row: the final mixer and the LM head, each row with its one-row bits
         hc.encode_final(enc, final_hc, h, x, M);
         q4m::barrier(enc);
-        for (uint32_t m0 = 0; m0 < M; m0 += q4m::Branches::kRowsMax) {
-            const uint32_t n = std::min(q4m::Branches::kRowsMax, M - m0);
-            br.encode_head_argmax_rows_at(enc, lm_head, x, size_t(m0) * D * 2u, mtp.vlogits, size_t(m0) * V * 4u, mtp.vargmax,
-                                          size_t(m0) * 4u, n);
-        }
+        br.encode_head_argmax_rows(enc, lm_head, x, mtp.vlogits, mtp.vargmax, M);
     } else if (last) {   // the final mixer on the last row, then the LM head (no final norm)
         br.encode_copy_f32(enc, h, size_t(M - 1u) * HC * D * 4u, h_last, 0, HC * D);
         q4m::barrier(enc);
@@ -1218,6 +1269,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         encode_mtp_sync(enc, tokens, M, static_cast<uint32_t>(pos), last, verify);
     }
     [enc endEncoding];
+    enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
     [cb commit];
     [cb waitUntilCompleted];
     MetalContext::check_command_buffer(cb, "qwen4 forward");
@@ -1285,11 +1337,6 @@ void Qwen4Model::Impl::load_mtp(const std::string& model_dir, const std::string&
 void Qwen4Model::Impl::encode_commit(id<MTLComputeCommandEncoder> enc) {
     Mtp& T = mtp;
     if (!T.commit) return;
-    if (T.copy_row >= 0) {   // before anything writes h
-        const uint32_t row = dims.HC * dims.D;
-        br.encode_copy_f32(enc, h, size_t(T.copy_row) * row * 4u, T.hpend, 0, row);
-        T.copy_row = -1;
-    }
     for (size_t j = 0; j < gdn.size(); ++j) br.encode_gdn_commit(enc, gdn[j], T.gv[j], T.keep, T.vM);
     for (auto& p : ples) p->encode_keep(enc);
     if (T.keep == T.vM)
@@ -1358,9 +1405,11 @@ void Qwen4Model::Impl::encode_draft_head(id<MTLComputeCommandEncoder> enc) {
     [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake((KW + 31u) & ~31u, 1, 1)];
     q4m::barrier(enc);
     struct BitScreenParamsHost { uint32_t V, B, n_extra, R; };
-    const BitScreenParamsHost bp{T.bs_vocab, B, T.bs_extra, T.bs_vocab >> 11};
+    const bool small = T.use_small();
+    const uint32_t rows = small ? T.bs_small : T.bs_vocab;
+    const BitScreenParamsHost bp{rows, B, small ? T.bs_extra_small : T.bs_extra, rows >> 11};
     [enc setComputePipelineState:(id<MTLComputePipelineState>)T.p_score];   // per-simdgroup top 2 of the screen
-    bind_buffers(enc, {T.bs_w, T.bs_meta, T.bs_xbp, T.bs_xpc, T.bs_top2});
+    bind_buffers(enc, {small ? T.bs_w_small : T.bs_w, small ? T.bs_meta_small : T.bs_meta, T.bs_xbp, T.bs_xpc, T.bs_top2});
     [enc setBytes:&bp length:sizeof(bp) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     q4m::barrier(enc);
@@ -1464,6 +1513,31 @@ double Qwen4Model::Impl::run_mtp_step(uint32_t pos0, int token, bool from_pend) 
     [cb commit];
     [cb waitUntilCompleted];
     MetalContext::check_command_buffer(cb, "qwen4 MTP draft");
+    return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+}
+
+// After a sampled verify call at pos (before its advance): the MTP layer again on verify rows [h_row0, h_row0 + rows)
+// (main-model streams h, still the verify's), row j with its real next token next_tokens[j - h_row0], at RoPE positions
+// pos + h_row0..; it rewrites their MTP KV rows. The last row's streams to hpend and its MTP streams to hlast, then the
+// draft head (mtp.argmax). Before the verify's commit is recorded. Returns GPU ms.
+double Qwen4Model::Impl::run_mtp_rows(uint32_t h_row0, uint32_t rows, const int* next_tokens) {
+    Mtp& T = mtp;
+    const uint32_t row = dims.HC * dims.D;
+    embed.gather_f32(next_tokens, static_cast<int>(rows), static_cast<float*>([(id<MTLBuffer>)T.e contents]));
+    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    br.encode_copy_f32(enc, h, size_t(h_row0) * row * 4u, T.hin, 0, rows * row);
+    q4m::barrier(enc);
+    encode_mtp_layer(enc, rows, static_cast<uint32_t>(pos) + h_row0, 0);
+    q4m::barrier(enc);
+    br.encode_copy_f32(enc, T.h, size_t(rows - 1u) * row * 4u, T.hlast, 0, row);
+    br.encode_copy_f32(enc, h, size_t(h_row0 + rows - 1u) * row * 4u, T.hpend, 0, row);
+    q4m::barrier(enc);
+    encode_draft_head(enc);
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    MetalContext::check_command_buffer(cb, "qwen4 MTP rows");
     return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
 }
 
@@ -1659,6 +1733,7 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
     const uint32_t* a = static_cast<const uint32_t*>([(id<MTLBuffer>)T.vargmax contents]);
     const uint32_t n_gpu = *static_cast<const uint32_t*>([(id<MTLBuffer>)T.nacc contents]);   // the greedy count
     int n = 0;
+    uint32_t fix_rows = 0;   // sampled: MTP rows run again with their real next tokens (run_mtp_rows)
     if (sampler == nullptr) {
         while (n < k && vt[static_cast<size_t>(n) + 1] == static_cast<int>(a[n])) ++n;
         if (n_gpu != static_cast<uint32_t>(n)) throw std::logic_error("qwen4: the GPU and the CPU disagree on the accepted draft count");
@@ -1685,22 +1760,36 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
         }
         if (!stopped) out_tokens.push_back(sampler->sample(lg + size_t(k) * V, V));
         // out_tokens: n accepted drafts, then the token that follows row n (sampled, or an accepted EOS draft).
-        if (static_cast<uint32_t>(n) == n_gpu) {   // the MTP pass ran on row n with its argmax: its draft holds for that token
-            T.guess = static_cast<int>(a[n]);
-        } else {   // row n's streams to hpend at the start of the next command buffer; its MTP row has not run
-            T.copy_row = n;
-            T.pend = 1;
+        // The verify's MTP pass ran row j with the GPU argmax a[j] as its next token and drafted from row n_gpu. That
+        // holds when n == n_gpu and row n's token is a[n]. Otherwise the rows from min(n, n_gpu) to n ran with a token
+        // that is not the real one (an accepted draft that is not the argmax, a rejected argmax draft, a sampled row n):
+        // they run again with the real tokens, so the MTP KV rows of the kept positions match the emitted text.
+        const int t_next = out_tokens.back();
+        if (static_cast<uint32_t>(n) == n_gpu && t_next == static_cast<int>(a[n])) {
+            T.guess = t_next;
+        } else {
+            const uint32_t first = std::min(static_cast<uint32_t>(n), n_gpu), rows = static_cast<uint32_t>(n) + 1u - first;
+            std::vector<int> nx(vt.begin() + first + 1, vt.begin() + n + 1);
+            nx.push_back(t_next);
+            ms += I.run_mtp_rows(first, rows, nx.data());
+            fix_rows = rows;
+            T.pend = 2;
+            T.guess = t_next;
+            T.d1 = draft();
+            T.c1 = I.draft_conf();
         }
     }
     if (trace) {
         const auto w2 = std::chrono::steady_clock::now();
-        std::fprintf(stderr, "[mtp] pos %d k %d accepted %d | draft wall %.3f gpu %.3f | verify wall %.3f gpu %.3f ms | conf", I.pos, k, n,
-                     std::chrono::duration<double, std::milli>(w1 - w0).count(), draft_gpu,
-                     std::chrono::duration<double, std::milli>(w2 - w1).count(), ms - draft_gpu);
+        std::fprintf(stderr, "[mtp] pos %d k %d accepted %d | draft wall %.3f gpu %.3f | verify wall %.3f gpu %.3f enc %.3f ms | conf", I.pos, k,
+                     n, std::chrono::duration<double, std::milli>(w1 - w0).count(), draft_gpu,
+                     std::chrono::duration<double, std::milli>(w2 - w1).count(), ms - draft_gpu, I.enc_ms);
         for (float c : conf) std::fprintf(stderr, " %.4f", c);
+        if (sampler != nullptr) std::fprintf(stderr, " | gpu accepted %u, MTP rows run again %u", n_gpu, fix_rows);
         std::fprintf(stderr, "\n");
     }
     for (auto& p : I.ples) p->keep(static_cast<uint32_t>(n + 1));
+    T.note(vt.data(), static_cast<size_t>(n) + 1u);
     T.commit = true;
     T.keep = static_cast<uint32_t>(n + 1);
     T.vM = M;

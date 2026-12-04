@@ -315,15 +315,18 @@ int main(int argc, char** argv) {
                     C.run([&](id<MTLComputeCommandEncoder> e) { ple.encode(e, hl, 1); });
                     check("ple keep " + std::to_string(keep) + " of " + std::to_string(M) + ", next token", got.data(), [hl contents], row);
                 }
-                // ---- LM head: M rows against one row at a time
+                // ---- LM head: M rows in one encoder (as the verify call records them: chunks of kRowsMax rows back to
+                //      back) against one row at a time
                 {
-                    fill_half(x, size_t(M) * D, rng, 1.0f);
-                    for (uint32_t m0 = 0; m0 < M; m0 += q4m::Branches::kRowsMax) {
-                        const uint32_t n = std::min(q4m::Branches::kRowsMax, M - m0);
-                        C.run([&](id<MTLComputeCommandEncoder> e) {
-                            br.encode_head_argmax_rows_at(e, lm, x, size_t(m0) * D * 2, lg, size_t(m0) * V * 4, am, size_t(m0) * 4, n);
-                        });
+                    // Row m at scale 1 + m: a row reading another row's argmax scratch would get a different argmax.
+                    std::vector<float> rs(M);
+                    for (uint32_t m = 0; m < M; ++m) rs[m] = 1.0f + float(m);
+                    {
+                        std::normal_distribution<float> nd(0.0f, 1.0f);
+                        _Float16* p = static_cast<_Float16*>([x contents]);
+                        for (size_t i = 0; i < size_t(M) * D; ++i) p[i] = static_cast<_Float16>(nd(rng) * rs[i / D]);
                     }
+                    C.run([&](id<MTLComputeCommandEncoder> e) { br.encode_head_argmax_rows(e, lm, x, lg, am, M); });
                     for (uint32_t m = 0; m < M; ++m)
                         C.run([&](id<MTLComputeCommandEncoder> e) {
                             br.encode_head_argmax(e, lm, x, size_t(m) * D * 2, lg1, am1, size_t(m) * V * 4, size_t(m) * 4);

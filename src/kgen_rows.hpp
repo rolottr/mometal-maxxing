@@ -4,9 +4,10 @@
 // lanes (4 words per lane, 128-word stride), the same 32-value dot product (dot32), the same x sum and fma chain and the
 // same simd_sum, with one accumulator pair per row and rows at or past the run-time QmmParams.M skipped. One binary
 // serves every row count, so a row's result does not depend on how many rows share the call: decode steps and the
-// rows of a speculative verify call get the same bits (test_qwen4_rowinv checks it). It does not match gemv1 bit for
-// bit (the compiler schedules the two differently under relaxed math), so decode must use it too. Weights are read
-// once per call. Pure C++ (no Metal types).
+// rows of a speculative verify call get the same bits (test_qwen4_rowinv checks it). The MR = 1 instance gives each row
+// the same bits as the MR = 4 instance (measured; test_qwen4_rowinv covers it, since one-row calls use it) and is what
+// decode runs. It does not match gemv1 bit for bit (the compiler schedules the two differently under relaxed math), so
+// decode must use gemv_rows too. Weights are read once per call. Pure C++ (no Metal types).
 #pragma once
 
 #include "kgen.hpp"

@@ -209,6 +209,8 @@ std::string ple_name(int role, const PleShape& s) {
         case PL_CONV: return F("ple_conv_$x$_k$d$", s.HC, s.D, s.taps, s.dil);
         case PL_KEYR: return F("ple_key_rows$_$x$", PLE_ROWS_MR, NK, s.E);
         case PL_VALR: return F("ple_val_rows$_$x$", PLE_ROWS_MR, NV, s.E);
+        case PL_KEYR1: return F("ple_key_rows1_$x$", NK, s.E);
+        case PL_VALR1: return F("ple_val_rows1_$x$", NV, s.E);
         default: throw std::invalid_argument("ple_name: bad role");
     }
 }
@@ -243,6 +245,8 @@ Library ple_library(const PleShape& s, std::string* why_not) {
     put(PL_CONV, ple_conv(ple_name(PL_CONV, s), s.D, s.HC, s.taps, s.dil));
     put(PL_KEYR, gemv_rows(ple_name(PL_KEYR, s), NK, K, PLE_ROWS_MR, "store"));
     put(PL_VALR, gemv_rows(ple_name(PL_VALR, s), NV, K, PLE_ROWS_MR, "store"));
+    put(PL_KEYR1, gemv_rows(ple_name(PL_KEYR1, s), NK, K, 1, "store"));
+    put(PL_VALR1, gemv_rows(ple_name(PL_VALR1, s), NV, K, 1, "store"));
     Library out;
     std::vector<std::string> parts{prelude(), gemv_helpers(), tiled_helpers(), ple_helpers()};
     for (auto& [role, code] : ks) {

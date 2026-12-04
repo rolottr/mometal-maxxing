@@ -111,8 +111,9 @@ public:
     // at argmax_off).
     void encode_head_argmax(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, size_t x_off, id logits, id argmax_out,
                             size_t logits_off = 0, size_t argmax_off = 0);
-    // The same for M <= kRowsMax rows of x (half [M, D]): logits float32 [M, V], argmax uint32 [M]. Each row gets the bits
-    // encode_head_argmax gives it alone.
+    // The same for M <= kVerifyRows rows of x (half [M, D]): logits float32 [M, V], argmax uint32 [M]. Each row gets the
+    // bits encode_head_argmax gives it alone. Chunks of kRowsMax rows, each with its own argmax scratch (no barrier
+    // between the chunks).
     void encode_head_argmax_rows(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, id logits, id argmax_out, uint32_t M);
     void encode_head_argmax_rows_at(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, size_t x_off, id logits,
                                     size_t logits_off, id argmax_out, size_t argmax_off, uint32_t M);

@@ -82,12 +82,13 @@ std::string ple_conv(const std::string& name, uint32_t D, uint32_t HC, uint32_t 
 //   KEY1/VAL1: 1 row, grid N / 8 threadgroups of 128.   KEY2..4/VAL2..4: 2..4 rows, grid N / 8, 128 (TN = 2).
 //   KEYT/VALT: any M, grid (N / 64, ceil(M / 64)), 128.
 //   KEYR/VALR: 1..PLE_ROWS_MR rows, QmmParams (5) at run time, grid N / 8, (32, 4): gemv_rows (kgen_rows.hpp), one
-//   binary for every row count, so each row gets its one-row bits (decode and speculative verify).
+//   binary for every row count, so each row gets its one-row bits (decode and speculative verify). KEYR1/VALR1: the
+//   same template for one row (MR = 1; per row the same bits).
 constexpr uint32_t PLE_ROWS_MR = 4;
 enum PleRole : int {
     PL_KEY1 = 0, PL_KEY2, PL_KEY3, PL_KEY4, PL_KEYT,
     PL_VAL1, PL_VAL2, PL_VAL3, PL_VAL4, PL_VALT,
-    PL_GATE, PL_CONV, PL_KEYR, PL_VALR, PL_COUNT
+    PL_GATE, PL_CONV, PL_KEYR, PL_VALR, PL_KEYR1, PL_VALR1, PL_COUNT
 };
 std::string ple_name(int role, const PleShape& s);
 // D % (4 * PLE_GATE_TG) == 0, HC * D % PLE_CONV_TG == 0, E % 64 == 0, taps >= 1, dil >= 1.
