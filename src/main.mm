@@ -188,7 +188,7 @@ static std::unique_ptr<Model> load_model(
         }
         // Without --max-seq, Qwen4 takes its own default limit (its KV caches grow with the context).
         return std::make_unique<Qwen4Model>(ctx, dir, g_max_seq_explicit ? max_seq : Qwen4Model::kDefaultMaxContext, acfg, mtp_dir,
-                                            mtp_depth);
+                                            mtp_depth, enable_pld);
     }
     if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
         std::vector<std::string> ignored;

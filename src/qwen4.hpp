@@ -103,7 +103,7 @@ public:
     GdnVerify new_gdn_verify();
     static void zero(const GdnState& s);   // CPU memset; the GPU must not be using the buffers
     Qsa& qsa();
-    static constexpr uint32_t kVerifyRows = 8;   // rows of a speculative verify call (GdnVerify sizing)
+    static constexpr uint32_t kVerifyRows = 32;  // rows of a speculative verify call (GdnVerify sizing)
 
     // y (float32 [M, D]) = GatedDeltaNet(x), x half [M, D]; advances the conv and delta-rule state by M tokens.
     // With h and inject (M = 1 only), also h[s, :] += inject[s] * y (HyperConn::encode_inject) in the last dispatch.
@@ -139,11 +139,12 @@ public:
     // at argmax_off).
     void encode_head_argmax(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, size_t x_off, id logits, id argmax_out,
                             size_t logits_off = 0, size_t argmax_off = 0);
-    // The same for M <= kVerifyRows rows of x (half [M, D]): logits float32 [M, V], argmax uint32 [M] (gemv_rows, the
-    // weights read once per chunk of kRowsMax rows, each chunk with its own argmax scratch: no barrier between them).
-    void encode_head_argmax_rows(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, id logits, id argmax_out, uint32_t M);
+    // The same for M <= kVerifyRows rows of x (half [M, D]): logits float32 [M, V] (skipped when !write_logits),
+    // argmax uint32 [M] (gemv_rows specialized for MR in {2, 3, 4, 8}, reading weights once for all M rows).
+    void encode_head_argmax_rows(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, id logits, id argmax_out, uint32_t M,
+                                 bool write_logits = true);
     void encode_head_argmax_rows_at(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, size_t x_off, id logits,
-                                    size_t logits_off, id argmax_out, size_t argmax_off, uint32_t M);
+                                    size_t logits_off, id argmax_out, size_t argmax_off, uint32_t M, bool write_logits = true);
     static constexpr uint32_t kRowsMax = 4;   // rows per chunk of the verify head (gemv_rows)
     // dst[0..n) = src[0..n) (float32, byte offsets).
     void encode_copy_f32(id<MTLComputeCommandEncoder> enc, id src, size_t src_off, id dst, size_t dst_off, uint32_t n);
@@ -157,7 +158,7 @@ private:
     std::unique_ptr<Impl> impl_;
     // encode_gdn for a speculative verify call (see GdnVerify).
     void encode_gdn_verify(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, const GdnState& s, id x, id y, uint32_t M,
-                           const GdnVerify& v);
+                           const GdnVerify& v, id h, id inject);
     // encode_attn_core past the Q/KV/indexer prep of a chunk that selects: the selection and the sparse pass into core_out().
     void encode_attn_sparse(id<MTLComputeCommandEncoder> enc, const KvCache& c, uint32_t M, uint32_t pos);
 };
@@ -188,7 +189,7 @@ public:
     // "auto" (see find_mtp) or "" / "off" (none); mtp_depth: draft tokens per round (0: 1).
     static constexpr int kDefaultMaxContext = 262144;
     Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = kDefaultMaxContext, const Qwen4AneConfig& ane = {},
-               const std::string& mtp_dir = "", int mtp_depth = 0);
+               const std::string& mtp_dir = "", int mtp_depth = 0, bool enable_pld = true);
     ~Qwen4Model() override;
 
     const ModelInfo& info() const override;
@@ -211,6 +212,7 @@ public:
     bool supports_mtp_sampled() const override;
     void forward_mtp_sampled(int anchor_token, Sampler& sampler, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
     void set_max_spec_tokens(int max_tokens) override;
+    void add_suffix_corpus(const int* tokens, int n_tokens) override;
     bool ane_prefill() const;   // the ANE packs loaded (prefill calls of Qwen4AneConfig::min_tokens or more use them)
 
     // Where --mtp auto looks for the MTP head of the model in model_dir, in this order (the first that exists):

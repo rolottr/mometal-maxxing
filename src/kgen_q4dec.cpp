@@ -172,6 +172,123 @@ std::string q4d_moe_router1(const std::string& name, const MoeShape& s) {
              name, s.D, s.E, s.K, s.SI, U, U);
 }
 
+std::string q4d_moe_router_m(const std::string& name, const MoeShape& s, uint32_t MR) {
+    check(s.D % 1024 == 0 && s.E % MOE_R1_ROWS == 0 && s.D % 64 == 0 && s.SI % 4 == 0 && MR >= 2 && MR <= MOE_DECODE_MAX_ROWS,
+          "q4d router_m: D % 1024 == 0, E % rows == 0, SI % 4 == 0, 2 <= MR <= 8");
+    return F(R"K(kernel void $(const device uchar* WR [[buffer(0)]], const device half* X [[buffer(1)]], device float* L [[buffer(2)]],
+    const device uchar* SW [[buffer(3)]], const device uchar* SS [[buffer(4)]], const device uchar* SB [[buffer(5)]],
+    device float* SG [[buffer(6)]], constant MoeRt& rt [[buffer(7)]],
+    const device uchar* W_G [[buffer(8)]], const device uchar* S_G [[buffer(9)]], const device uchar* B_G [[buffer(10)]],
+    const device uchar* W_U [[buffer(11)]], const device uchar* S_U [[buffer(12)]], const device uchar* B_U [[buffer(13)]],
+    device half* MID [[buffer(14)]], uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint D = $u, E = $u, RT = $u, MR = $u, KQ = D / 4u, G = D / 64u, KT = $u, I = $u, KW = D / 8u;
+    const uint M = rt.M;
+    if (tgid > E / RT) {   // shared expert gate/up + SwiGLU: read W_G/W_U ONCE across all M rows
+        const ulong o = (tgid - E / RT - 1u) * 4u + sg;
+        float ag[MR], au[MR];
+        $
+        for (uint m = 0u; m < MR; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+        for (uint wi = lane * 4u; wi < KW; wi += 128u) {
+            const uint g = wi >> 3;
+            const uint4 qg = moe_ld16u(W_G + (o * KW + wi) * 4u), qu = moe_ld16u(W_U + (o * KW + wi) * 4u);
+            const float scg = moe_bf(S_G + (o * G + g) * 2u), big = moe_bf(B_G + (o * G + g) * 2u);
+            const float scu = moe_bf(S_U + (o * G + g) * 2u), biu = moe_bf(B_U + (o * G + g) * 2u);
+            $
+            for (uint m = 0u; m < MR; ++m) {
+                if (m < M) {
+                    half4 xv[8];
+                    float xs = 0.0f;
+                    const device half4* xp = (const device half4*)(X + (ulong)m * D + wi * 8u);
+                    $
+                    for (uint j = 0u; j < 8u; ++j) { const half4 h = xp[j]; xv[j] = h; xs += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w)); }
+                    ag[m] = fma(scg, dot32(qg, xv), fma(big, xs, ag[m]));
+                    au[m] = fma(scu, dot32(qu, xv), fma(biu, xs, au[m]));
+                }
+            }
+        }
+        const ulong sh_base = (ulong)M * KT;
+        $
+        for (uint m = 0u; m < MR; ++m) {
+            if (m < M) {
+                const float gv = simd_sum(ag[m]), uv = simd_sum(au[m]);
+                if (lane == 0u) MID[(sh_base + m) * I + o] = clamp_h(silu(gv) * uv);
+            }
+        }
+        return;
+    }
+    if (tgid == E / RT) {   // shared-expert gate: read SW once across all M rows
+        if (sg != 0u) return;
+        float acc[MR];
+        $
+        for (uint m = 0u; m < MR; ++m) acc[m] = 0.0f;
+        for (uint g = lane; g < G; g += 32u) {
+            const uint4 q0 = moe_ld16u(SW + g * 32u), q1 = moe_ld16u(SW + g * 32u + 16u);
+            const float sc = moe_bf(SS + g * 2u), bi = moe_bf(SB + g * 2u);
+            $
+            for (uint m = 0u; m < MR; ++m) {
+                if (m < M) {
+                    const device half4* xp = (const device half4*)(X + (ulong)m * D + g * 64u);
+                    half4 xv[16];
+                    float xs = 0.0f;
+                    $
+                    for (uint j = 0u; j < 16u; ++j) { const half4 h = xp[j]; xv[j] = h; xs += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w)); }
+                    acc[m] += sc * (dot32(q0, xv) + dot32(q1, xv + 8)) + bi * xs;
+                }
+            }
+        }
+        $
+        for (uint m = 0u; m < MR; ++m) {
+            if (m < M) {
+                const float z = simd_sum(acc[m]);
+                if (lane == 0u) SG[m] = 1.0f / (1.0f + precise::exp(-z));
+            }
+        }
+        return;
+    }
+    const uint e0 = tgid * RT;
+    float acc[RT][MR];
+    $
+    for (uint r = 0u; r < RT; ++r) {
+        $
+        for (uint m = 0u; m < MR; ++m) acc[r][m] = 0.0f;
+    }
+    $
+    for (uint st = 0u; st < KQ / 256u; ++st) {
+        const uint k = sg * KQ + st * 256u + lane * 8u;
+        uint4 wv[RT];
+        $
+        for (uint r = 0u; r < RT; ++r) wv[r] = moe_ld16u(WR + ((ulong)(e0 + r) * D + k) * 2u);
+        $
+        for (uint m = 0u; m < MR; ++m) {
+            if (m < M) {
+                const uint4 xu = *(const device uint4*)(X + (ulong)m * D + k);
+                $
+                for (uint r = 0u; r < RT; ++r) acc[r][m] += moe_dot8bf(wv[r], xu);
+            }
+        }
+    }
+    threadgroup float red[4][RT][MR];
+    $
+    for (uint r = 0u; r < RT; ++r) {
+        $
+        for (uint m = 0u; m < MR; ++m) {
+            if (m < M) {
+                const float v = simd_sum(acc[r][m]);
+                if (lane == 0u) red[sg][r][m] = v;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < RT * MR) {
+        const uint r = tid / MR, m = tid % MR;
+        if (m < M) L[(ulong)m * E + e0 + r] = (red[0][r][m] + red[1][r][m]) + (red[2][r][m] + red[3][r][m]);
+    }
+})K",
+             name, s.D, s.E, MOE_R1_ROWS, MR, s.K, s.SI,
+             U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U);
+}
+
 std::string q4d_moe_gu(const std::string& name, const MoeShape& s, uint32_t R, uint32_t NSG) {
     check(s.D % 1024 == 0 && s.I % (NSG * R) == 0 && s.E % 32 == 0 && s.K >= 1 && s.K <= 32 && s.K < s.E,
           "q4d gu: D % 1024 == 0, I % (NSG * rows) == 0, E % 32 == 0, K <= 32");
@@ -369,6 +486,59 @@ std::string q4d_gemv4(const std::string& name, uint32_t N0, uint32_t N1, uint32_
     }
 })K",
              name, N0, N1, N2, K, R, NSG, U, U, U, U);
+}
+
+std::string q4d_gemv4_m(const std::string& name, uint32_t N0, uint32_t N1, uint32_t N2, uint32_t N3, uint32_t K, uint32_t NSG, uint32_t MR) {
+    check(N0 % NSG == 0 && N1 % NSG == 0 && N2 % NSG == 0 && N3 % NSG == 0 && K % 32 == 0 && NSG >= 1 && MR >= 2 && MR <= 8,
+          "q4d gemv4_m: segment rows % NSG == 0, K % 32 == 0, 2 <= MR <= 8");
+    return F(R"K(kernel void $(
+    const device uchar* W0 [[buffer(0)]], const device uchar* S0 [[buffer(1)]], const device uchar* B0 [[buffer(2)]],
+    const device uchar* W1 [[buffer(3)]], const device uchar* S1 [[buffer(4)]], const device uchar* B1 [[buffer(5)]],
+    const device uchar* W2 [[buffer(6)]], const device uchar* S2 [[buffer(7)]], const device uchar* B2 [[buffer(8)]],
+    const device uchar* W3 [[buffer(9)]], const device uchar* S3 [[buffer(10)]], const device uchar* B3 [[buffer(11)]],
+    const device half* X [[buffer(12)]],
+    device float* Y0 [[buffer(13)]], device float* Y1 [[buffer(14)]], device float* Y2 [[buffer(15)]], device float* Y3 [[buffer(16)]],
+    constant uint& M [[buffer(17)]],
+    uint tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint N0 = $u, N1 = $u, N2 = $u, N3 = $u, K = $u, KW = K >> 3, KG = K >> 6, NSG = $u, MR = $u;
+    const uint row = tgid * NSG + sg;
+    const device uchar* W;
+    const device uchar* S;
+    const device uchar* B;
+    device float* Y;
+    uint Nseg, o0;
+    if (row < N0) { W = W0; S = S0; B = B0; Y = Y0; Nseg = N0; o0 = row; }
+    else if (row < N0 + N1) { W = W1; S = S1; B = B1; Y = Y1; Nseg = N1; o0 = row - N0; }
+    else if (row < N0 + N1 + N2) { W = W2; S = S2; B = B2; Y = Y2; Nseg = N2; o0 = row - (N0 + N1); }
+    else { W = W3; S = S3; B = B3; Y = Y3; Nseg = N3; o0 = row - (N0 + N1 + N2); }
+    float acc[MR];
+    $
+    for (uint m = 0u; m < MR; ++m) acc[m] = 0.0f;
+    for (uint wi = lane * 4u; wi < KW; wi += 128u) {
+        const uint k0 = wi << 3, g = wi >> 3;
+        const uint4 uq = ld_u32x4(W, (ulong)o0 * KW + wi);
+        const float sc = bf16f(ld_u16(S, (ulong)o0 * KG + g)), bi = bf16f(ld_u16(B, (ulong)o0 * KG + g));
+        $
+        for (uint m = 0u; m < MR; ++m) {
+            if (m < M) {
+                half4 xv[8];
+                float xs = 0.0f;
+                const device half4* xp = (const device half4*)(X + (ulong)m * K + k0);
+                $
+                for (uint j = 0u; j < 8u; ++j) { const half4 v = xp[j]; xv[j] = v; xs += (float(v.x) + float(v.y)) + (float(v.z) + float(v.w)); }
+                acc[m] = fma(sc, dot32(uq, xv), fma(bi, xs, acc[m]));
+            }
+        }
+    }
+    $
+    for (uint m = 0u; m < MR; ++m) {
+        if (m < M) {
+            const float v = simd_sum(acc[m]);
+            if (lane == 0u) Y[(ulong)m * Nseg + o0] = v;
+        }
+    }
+})K",
+             name, N0, N1, N2, N3, K, NSG, MR, U, U, U, U);
 }
 
 std::string q4d_attn_dec(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh) {
@@ -583,6 +753,52 @@ kernel void $(
     for (uint i = 0u; i < 4u; i++) bdst[i * 32u + lane] = v[i];
 })K",
              name, Hq, Hkv, qsa_ih, qsa_cr);
+}
+
+std::string q4d_gemv_rows_inj(const std::string& name, uint32_t N, uint32_t K, uint32_t MR, uint32_t HC) {
+    check(N % 4 == 0 && K % 32 == 0 && MR >= 2 && MR <= 8 && HC >= 1, "q4d gemv_rows_inj");
+    return F(R"K(kernel void $(const device uchar* W0 [[buffer(0)]], const device uchar* S0 [[buffer(1)]], const device uchar* B0 [[buffer(2)]],
+    const device half* X [[buffer(3)]], device float* Y [[buffer(4)]], device float* H [[buffer(5)]],
+    const device float* INJ [[buffer(6)]], constant QmmParams& p [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint N = $u, K = $u, KW = K >> 3, KG = K >> 6, MR = $u, HC = $u;
+    const uint M = p.M;
+    const uint o = tgid.x * 4u + sg;
+    float acc[MR];
+    $
+    for (uint m = 0u; m < MR; ++m) acc[m] = 0.0f;
+    for (uint wi = lane * 4u; wi < KW; wi += 128u) {
+        const uint k0 = wi << 3, g = wi >> 3;
+        const uint4 uq = ld_u32x4(W0, (ulong)o * KW + wi);
+        const float sc = bf16f(ld_u16(S0, (ulong)o * KG + g)), bi = bf16f(ld_u16(B0, (ulong)o * KG + g));
+        $
+        for (uint m = 0u; m < MR; ++m) {
+            if (m < M) {
+                half4 xv[8];
+                float xs = 0.0f;
+                const device half4* xp = (const device half4*)(X + (ulong)m * K + k0);
+                $
+                for (uint j = 0u; j < 8u; ++j) { const half4 v = xp[j]; xv[j] = v; xs += (float(v.x) + float(v.y)) + (float(v.z) + float(v.w)); }
+                acc[m] = fma(sc, dot32(uq, xv), fma(bi, xs, acc[m]));
+            }
+        }
+    }
+    $
+    for (uint m = 0u; m < MR; ++m) {
+        if (m < M) {
+            const float v = simd_sum(acc[m]);
+            if (lane == 0u) {
+                Y[(ulong)m * N + o] = v;
+                $
+                for (uint s = 0u; s < HC; ++s) {
+                    const ulong hi = ((ulong)m * HC + s) * N + o;
+                    H[hi] = H[hi] + v * INJ[m * HC + s];
+                }
+            }
+        }
+    }
+})K",
+             name, N, K, MR, HC, U, U, U, U, U);
 }
 
 std::string q4d_gemv(const std::string& name, uint32_t N, uint32_t K, uint32_t R, uint32_t NSG, uint32_t HC) {

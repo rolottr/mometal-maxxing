@@ -82,7 +82,11 @@ struct Core {
     Dims d;
     kgen::MoeShape shape;
     id<MTLComputePipelineState> pso[kgen::MOE_COUNT] = {};
-    id<MTLComputePipelineState> f_router = nil, f_router1 = nil, f_gu = nil, f_dn = nil;   // decode path with inject
+    id<MTLComputePipelineState> f_router = nil, f_router1 = nil, f_gu = nil, f_dn = nil;   // M=1 decode path
+    // M = 2..8 multi-row router + shared-expert gate/up, specialized for MR in {2, 3, 4, 8}.
+    static constexpr uint32_t kRouterMBuckets = 4;
+    static constexpr uint32_t kRouterMMr[kRouterMBuckets] = {2, 3, 4, 8};
+    id<MTLComputePipelineState> f_router_m[kRouterMBuckets] = {};
     // Its gate/up and down kernels: output rows per simdgroup and simdgroups per threadgroup.
     uint32_t gu_r = 1, gu_nsg = 8, dn_r = 2, dn_nsg = 2;
     // Scratch (shared storage, sized for d.max_rows rows).
@@ -140,24 +144,28 @@ struct Core {
                                                                                                            : (r == kgen::MOE_REDUCE ? kgen::MOE_RED_TG : 128);
             expect(pso[r].maxTotalThreadsPerThreadgroup >= need, "pipeline " + lib.kernels[r] + " allows fewer than " + std::to_string(need) + " threads");
         }
-        {   // decode path (M <= 8): router + shared gate + shared expert gate/up, top-k + gate/up, down + inject
+        {   // decode path (M=1..8)
             const std::string nr = "q4d_router", nr1 = "q4d_router1", ng = "q4d_gu", nd = "q4d_dn";
-            const std::string src = kgen::prelude() + "\n" + kgen::gemv_helpers() + "\n" + kgen::moe_helpers() + "\n" +
-                                    kgen::q4d_helpers() + "\n" + kgen::q4d_moe_router(nr, shape) + "\n\n" +
-                                    kgen::q4d_moe_router1(nr1, shape) + "\n\n" +
-                                    kgen::q4d_moe_gu(ng, shape, gu_r, gu_nsg) + "\n\n" +
-                                    kgen::q4d_moe_dn(nd, shape, d.HC, dn_r, dn_nsg) + "\n";
+            std::string src = kgen::prelude() + "\n" + kgen::gemv_helpers() + "\n" + kgen::moe_helpers() + "\n" +
+                              kgen::q4d_helpers() + "\n" + kgen::q4d_moe_router(nr, shape) + "\n\n" +
+                              kgen::q4d_moe_router1(nr1, shape) + "\n\n" +
+                              kgen::q4d_moe_gu(ng, shape, gu_r, gu_nsg) + "\n\n" +
+                              kgen::q4d_moe_dn(nd, shape, d.HC, dn_r, dn_nsg) + "\n";
+            for (uint32_t bi = 0; bi < kRouterMBuckets; ++bi)
+                src += "\n" + kgen::q4d_moe_router_m("q4d_router_m" + std::to_string(kRouterMMr[bi]), shape, kRouterMMr[bi]) + "\n";
             id<MTLLibrary> fl = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opts error:&err];
             if (fl == nil) throw std::runtime_error(std::string("qwen4 moe: fused kernel compile: ") + [[err localizedDescription] UTF8String]);
-            auto mk = [&](const std::string& n, uint32_t imm) {
+            auto mk = [&](const std::string& n, uint32_t imm, NSUInteger need_t) {
                 id<MTLComputePipelineState> p = mk_pso(fl, n, imm);
-                expect(p.maxTotalThreadsPerThreadgroup >= 32 * std::max<NSUInteger>({4, gu_nsg, dn_nsg}), "pipeline " + n);
+                expect(p.maxTotalThreadsPerThreadgroup >= need_t, "pipeline " + n);
                 return p;
             };
-            f_router = mk(nr, 0x3F3Bu);
-            f_router1 = mk(nr1, 0x3F3Bu);
-            f_gu = mk(ng, 0xFFu);
-            f_dn = mk(nd, 0x3FFu);
+            f_router = mk(nr, 0x3F3Bu, 128);
+            f_router1 = mk(nr1, 0x3F3Bu, 128);
+            f_gu = mk(ng, 0xFFu, 32 * gu_nsg);
+            f_dn = mk(nd, 0x3FFu, 32 * dn_nsg);
+            for (uint32_t bi = 0; bi < kRouterMBuckets; ++bi)
+                f_router_m[bi] = mk("q4d_router_m" + std::to_string(kRouterMMr[bi]), 0x3F3Bu, 128);
         }
         const size_t R = d.max_rows, K = d.K, slots_n = R * (K + 1);
         max_items = std::max(kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BM), kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BMV));
@@ -364,13 +372,27 @@ struct Core {
             tv(w.router, 0); b(x, 1); b(logits, 2); q4(w.sh_router, 3); b(sg, 6);
             q4(w.sh_gate, 8); q4(w.sh_up, 11); b(mid, 14);
             [enc dispatchThreadgroups:MTLSizeMake(d.E / 4u + 1u + d.SI / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else {
-            [enc setComputePipelineState:f_router];
-            tv(w.router, 0); b(x, 1); b(logits, 2); q4(w.sh_router, 3); b(sg, 6);
-            [enc setBytes:&rt length:4 atIndex:7];
-            q4(w.sh_gate, 8); q4(w.sh_up, 11); b(mid, 14);
-            [enc dispatchThreadgroups:MTLSizeMake(d.E / kgen::MOE_R1_ROWS + 1 + M * d.SI / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier();
+            [enc setComputePipelineState:f_gu];
+            q4(w.gate, 0); q4(w.up, 3);
+            b(x, 6); b(logits, 7); b(idx, 8); b(wt, 9); b(mid, 10);
+            [enc setBytes:&rt length:4 atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(d.I / (gu_nsg * gu_r), K, 1) threadsPerThreadgroup:MTLSizeMake(32 * gu_nsg, 1, 1)];
+            barrier();
+            [enc setComputePipelineState:f_dn];
+            q4(w.down, 0); q4(w.sh_down, 3);
+            b(mid, 6); b(idx, 7); b(wt, 8); b(sg, 9); b(y, 10);
+            [enc setBytes:&rt length:4 atIndex:11];
+            b(h, 12); b(inject, 13);
+            [enc dispatchThreadgroups:MTLSizeMake(d.D / (dn_nsg * dn_r), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * dn_nsg, 1, 1)];
+            return true;
         }
+        const uint32_t bi = (M <= 2u) ? 0u : (M <= 3u ? 1u : (M <= 4u ? 2u : 3u));
+        [enc setComputePipelineState:f_router_m[bi]];
+        tv(w.router, 0); b(x, 1); b(logits, 2); q4(w.sh_router, 3); b(sg, 6);
+        [enc setBytes:&rt length:4 atIndex:7];
+        q4(w.sh_gate, 8); q4(w.sh_up, 11); b(mid, 14);
+        [enc dispatchThreadgroups:MTLSizeMake(d.E / kgen::MOE_R1_ROWS + 1u + d.SI / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         barrier();
         [enc setComputePipelineState:f_gu];
         q4(w.gate, 0); q4(w.up, 3);

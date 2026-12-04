@@ -106,6 +106,20 @@ public:
         }
     }
 
+    // Clear the session arena while keeping the repo arena (--suffix-dir) intact.
+    void clear_session() {
+        if (sess_tokens_.empty()) return;
+        sess_tokens_.clear();
+        std::memset(sess_tbl3_.data(), 0xFF, sess_tbl3_.size() * sizeof(Slot8));
+        std::memset(sess_tbl6_.data(), 0xFF, sess_tbl6_.size() * sizeof(Slot8));
+        ++compact_epoch_;
+        last_compact_drop_ = 0;
+        indexed_prefix_count_ = 0;
+        indexed_prefix_cursor_ = 0;
+        indexed_block_count_ = 0;
+        indexed_block_cursor_ = 0;
+    }
+
     void push_session_token(int tok) {
         if (tok < 0) { begin_turn(); return; }
         if (sess_tokens_.size() >= MAX_SESSION_TOKENS) {

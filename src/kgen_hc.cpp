@@ -114,7 +114,7 @@ std::string k_inject(const std::string& name, const HcShape& s) {
 std::string k_downv(const std::string& name, const HcShape& s, const HcTune& t, uint32_t MR, bool combine) {
     const uint32_t N = s.R + (combine ? s.HC : 0u);
     const uint32_t span = s.D / t.down_sps;
-    const uint32_t cpl = (MR == 1u && span % 1024u == 0u) ? 32u : ((MR <= 2u) ? 16u : 8u);
+    const uint32_t cpl = (MR == 1u && span % 1024u == 0u) ? 32u : 16u;
     std::string body;
     if (cpl == 32u) {
         body = R"K(        const uint k = s * D + part * SPAN + it * 1024u + lane * 32u;
@@ -150,21 +150,19 @@ std::string k_downv(const std::string& name, const HcShape& s, const HcTune& t, 
             const float4 dp = a0 + a1;
             acc[jj][0] = fma(sc, (dp.x + dp.y) + (dp.z + dp.w), fma(bi, xs, acc[jj][0]));
         })K";
-    } else if (cpl == 16u) {
+    } else if (MR == 1u) {
         body = R"K(        const uint k = s * D + part * SPAN + it * 512u + lane * 16u;
-        float4 x[MR][4];
-        float xs[MR];
+        float4 x[4];
+        float xs;
         {
             const float4 w0 = hc_bf4(WN + 2u * k), w1 = hc_bf4(WN + 2u * k + 8u), w2 = hc_bf4(WN + 2u * k + 16u), w3 = hc_bf4(WN + 2u * k + 24u);
-            HC_UNROLL for (uint m = 0u; m < MR; m++) {
-                const device float4* hp = (const device float4*)(H + m * K + k);
-                const float4 h0 = hp[0], h1 = hp[1], h2 = hp[2], h3 = hp[3];
-                ss[m] += (dot(h0, h0) + dot(h1, h1)) + (dot(h2, h2) + dot(h3, h3));
-                const float4 hw0 = h0 * w0, hw1 = h1 * w1, hw2 = h2 * w2, hw3 = h3 * w3;
-                x[m][0] = hw0; x[m][1] = hw1; x[m][2] = hw2; x[m][3] = hw3;
-                const float4 sm = (hw0 + hw1) + (hw2 + hw3);
-                xs[m] = (sm.x + sm.y) + (sm.z + sm.w);
-            }
+            const device float4* hp = (const device float4*)(H + k);
+            const float4 h0 = hp[0], h1 = hp[1], h2 = hp[2], h3 = hp[3];
+            ss[0] += (dot(h0, h0) + dot(h1, h1)) + (dot(h2, h2) + dot(h3, h3));
+            const float4 hw0 = h0 * w0, hw1 = h1 * w1, hw2 = h2 * w2, hw3 = h3 * w3;
+            x[0] = hw0; x[1] = hw1; x[2] = hw2; x[3] = hw3;
+            const float4 sm = (hw0 + hw1) + (hw2 + hw3);
+            xs = (sm.x + sm.y) + (sm.z + sm.w);
         }
         HC_UNROLL for (uint jj = 0u; jj < RB; jj++) {
             const uint row = j0 + jj;
@@ -173,37 +171,42 @@ std::string k_downv(const std::string& name, const HcShape& s, const HcTune& t, 
             const float sc = hc_bf(S + ((ulong)row * G + k / 64u) * 2u), bi = hc_bf(B + ((ulong)row * G + k / 64u) * 2u);
             half4 q0, q1, q2, q3;
             hc_u8h(q.x, q0, q1); hc_u8h(q.y, q2, q3);
-            HC_UNROLL for (uint m = 0u; m < MR; m++) {
-                const float4 a0 = fma(float4(q0), x[m][0], float4(q2) * x[m][2]);
-                const float4 a1 = fma(float4(q1), x[m][1], float4(q3) * x[m][3]);
-                const float4 dp = a0 + a1;
-                acc[jj][m] = fma(sc, (dp.x + dp.y) + (dp.z + dp.w), fma(bi, xs[m], acc[jj][m]));
-            }
+            const float4 a0 = fma(float4(q0), x[0], float4(q2) * x[2]);
+            const float4 a1 = fma(float4(q1), x[1], float4(q3) * x[3]);
+            const float4 dp = a0 + a1;
+            acc[jj][0] = fma(sc, (dp.x + dp.y) + (dp.z + dp.w), fma(bi, xs, acc[jj][0]));
         })K";
     } else {
-        body = R"K(        const uint k = s * D + part * SPAN + it * 256u + lane * 8u;
-        const float4 w0 = hc_bf4(WN + 2u * k), w1 = hc_bf4(WN + 2u * k + 8u);
-        float4 x[MR][2];
-        float xs[MR];
-        HC_UNROLL for (uint m = 0u; m < MR; m++) {
-            const device float4* hp = (const device float4*)(H + m * K + k);
-            const float4 h0 = hp[0], h1 = hp[1];
-            ss[m] += dot(h0, h0) + dot(h1, h1);
-            const float4 hw0 = h0 * w0, hw1 = h1 * w1;
-            x[m][0] = hw0; x[m][1] = hw1;
-            const float4 sm = hw0 + hw1;
-            xs[m] = (sm.x + sm.y) + (sm.z + sm.w);
-        }
+        // Multi-row (MR = 2..4): stream H[m] one row at a time while keeping RB weight words in registers so register
+        // usage stays O(RB) instead of O(MR * 16), eliminating register spills and preserving 16-col hc_w8 loads.
+        body = R"K(        const uint k = s * D + part * SPAN + it * 512u + lane * 16u;
+        const float4 w0 = hc_bf4(WN + 2u * k), w1 = hc_bf4(WN + 2u * k + 8u), w2 = hc_bf4(WN + 2u * k + 16u), w3 = hc_bf4(WN + 2u * k + 24u);
+        uint2 qv[RB];
+        float scv[RB], biv[RB];
         HC_UNROLL for (uint jj = 0u; jj < RB; jj++) {
             const uint row = j0 + jj;
-            if (N % RB != 0u && row >= N) break;
-            const uint q = hc_w4(W + (ulong)row * KB + k / 2u);
-            const float sc = hc_bf(S + ((ulong)row * G + k / 64u) * 2u), bi = hc_bf(B + ((ulong)row * G + k / 64u) * 2u);
-            half4 q0, q1;
-            hc_u8h(q, q0, q1);
-            HC_UNROLL for (uint m = 0u; m < MR; m++) {
-                const float4 dp = fma(float4(q0), x[m][0], float4(q1) * x[m][1]);
-                acc[jj][m] = fma(sc, (dp.x + dp.y) + (dp.z + dp.w), fma(bi, xs[m], acc[jj][m]));
+            if (N % RB == 0u || row < N) {
+                qv[jj] = hc_w8(W + (ulong)row * KB + k / 2u);
+                scv[jj] = hc_bf(S + ((ulong)row * G + k / 64u) * 2u);
+                biv[jj] = hc_bf(B + ((ulong)row * G + k / 64u) * 2u);
+            }
+        }
+        HC_UNROLL for (uint m = 0u; m < MR; m++) {
+            const device float4* hp = (const device float4*)(H + m * K + k);
+            const float4 h0 = hp[0], h1 = hp[1], h2 = hp[2], h3 = hp[3];
+            ss[m] += (dot(h0, h0) + dot(h1, h1)) + (dot(h2, h2) + dot(h3, h3));
+            const float4 hw0 = h0 * w0, hw1 = h1 * w1, hw2 = h2 * w2, hw3 = h3 * w3;
+            const float4 sm = (hw0 + hw1) + (hw2 + hw3);
+            const float xs = (sm.x + sm.y) + (sm.z + sm.w);
+            HC_UNROLL for (uint jj = 0u; jj < RB; jj++) {
+                const uint row = j0 + jj;
+                if (N % RB != 0u && row >= N) break;
+                half4 q0, q1, q2, q3;
+                hc_u8h(qv[jj].x, q0, q1); hc_u8h(qv[jj].y, q2, q3);
+                const float4 a0 = fma(float4(q0), hw0, float4(q2) * hw2);
+                const float4 a1 = fma(float4(q1), hw1, float4(q3) * hw3);
+                const float4 dp = a0 + a1;
+                acc[jj][m] = fma(scv[jj], (dp.x + dp.y) + (dp.z + dp.w), fma(biv[jj], xs, acc[jj][m]));
             }
         })K";
     }
@@ -270,8 +273,9 @@ static bool upv1_gpr32(const HcShape& s, const HcTune& t) {
 }
 
 std::string k_upv(const std::string& name, const HcShape& s, const HcTune& t, uint32_t MR) {
-    if (MR == 1u && upv1_gpr32(s, t)) {
-        return F(R"K(kernel void $(const device uchar* W [[buffer(0)]], const device uchar* S [[buffer(1)]], const device uchar* B [[buffer(2)]],
+    if (upv1_gpr32(s, t)) {
+        if (MR == 1u) {
+            return F(R"K(kernel void $(const device uchar* W [[buffer(0)]], const device uchar* S [[buffer(1)]], const device uchar* B [[buffer(2)]],
     const device float* A [[buffer(3)]], const device float* H [[buffer(4)]], const device uchar* WN [[buffer(5)]],
     const device float* RINV [[buffer(6)]], device half* X [[buffer(7)]],
     uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -310,8 +314,58 @@ std::string k_upv(const std::string& name, const HcShape& s, const HcTune& t, ui
         X[d] = half(acc / float(HC));
     }
 })K",
-                 name, s.D, s.HC, s.R, t.up_nsg);
+                     name, s.D, s.HC, s.R, t.up_nsg);
+        }
+        // Multi-row (MR = 2..4) zero-barrier GPR8: read W_up ONCE per stream, stream A[m] from L1 cache, zero TG mem!
+        return F(R"K(kernel void $(const device uchar* W [[buffer(0)]], const device uchar* S [[buffer(1)]], const device uchar* B [[buffer(2)]],
+    const device float* A [[buffer(3)]], const device float* H [[buffer(4)]], const device uchar* WN [[buffer(5)]],
+    const device float* RINV [[buffer(6)]], device half* X [[buffer(7)]],
+    uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint D = $u, HC = $u, R = $u, MR = $u, NSG = $u;
+    constexpr uint GPR = R / 32u, G = R / 64u, DPS = 32u / GPR, KB = R / 2u, K = HC * D, R4 = R / 4u;
+    const uint q = lane % GPR, j = lane / GPR, d = (tg * NSG + sg) * DPS + j;
+    float asum[MR];
+    HC_UNROLL for (uint m = 0u; m < MR; m++) {
+        const device float4* ap = (const device float4*)A + m * R4 + q * 8u;
+        float4 a4 = float4(0.0f);
+        HC_UNROLL for (uint i = 0u; i < 8u; i++) a4 += ap[i];
+        asum[m] = (a4.x + a4.y) + (a4.z + a4.w);
     }
+    float u[HC][MR];
+    HC_UNROLL for (uint s = 0u; s < HC; s++) {
+        const ulong row = (ulong)(s * D + d);
+        const uint4 wa = hc_w16(W + row * KB + q * 16u);
+        const float sc = hc_bf(S + (row * G + (q >> 1)) * 2u), bi = hc_bf(B + (row * G + (q >> 1)) * 2u);
+        const uint ws[4] = {wa.x, wa.y, wa.z, wa.w};
+        HC_UNROLL for (uint m = 0u; m < MR; m++) {
+            const device float4* ap = (const device float4*)A + m * R4 + q * 8u;
+            float4 a0 = float4(0.0f), a1 = float4(0.0f);
+            HC_UNROLL for (uint wi = 0u; wi < 4u; wi++) {
+                half4 lo, hi;
+                hc_u8h(ws[wi], lo, hi);
+                a0 = fma(float4(lo), ap[2u * wi], a0);
+                a1 = fma(float4(hi), ap[2u * wi + 1u], a1);
+            }
+            const float4 dp = a0 + a1;
+            u[s][m] = fma(sc, (dp.x + dp.y) + (dp.z + dp.w), bi * asum[m]);
+        }
+    }
+    HC_UNROLL for (uint s = 0u; s < HC; s++)
+        HC_UNROLL for (uint m = 0u; m < MR; m++)
+            HC_UNROLL for (uint off = 1u; off < GPR; off <<= 1u) u[s][m] += simd_shuffle_xor(u[s][m], off);
+    HC_UNROLL for (uint m = 0u; m < MR; m++) {
+        if (m % GPR != q) continue;
+        float acc = 0.0f;
+        HC_UNROLL for (uint s = 0u; s < HC; s++) {
+            const uint k = s * D + d;
+            acc += sigmoid(u[s][m]) * ((H[m * K + k] * RINV[m * HC + s]) * hc_bf(WN + 2u * k));
+        }
+        X[m * D + d] = half(acc / float(HC));
+    }
+})K",
+                 name, s.D, s.HC, s.R, MR, t.up_nsg);
+    }
+    const uint32_t nsg_m = std::min(t.up_nsg, 8u);
     return F(R"K(kernel void $(const device uchar* W [[buffer(0)]], const device uchar* S [[buffer(1)]], const device uchar* B [[buffer(2)]],
     const device float* A [[buffer(3)]], const device float* H [[buffer(4)]], const device uchar* WN [[buffer(5)]],
     const device float* RINV [[buffer(6)]], device half* X [[buffer(7)]],
@@ -365,7 +419,7 @@ std::string k_upv(const std::string& name, const HcShape& s, const HcTune& t, ui
         X[m * D + d] = half(acc / float(HC));
     }
 })K",
-             name, s.D, s.HC, s.R, MR, t.up_nsg);
+             name, s.D, s.HC, s.R, MR, nsg_m);
 }
 
 // Large path, RMSNorm per stream: one threadgroup of 256 threads per row.
@@ -791,12 +845,16 @@ HcGrid hc_grid(int role, const HcShape& s, const HcTune& t, uint32_t M) {
             g.threads = s.HC * t.down_sps * 32u; g.x = (s.R + s.HC + t.down_rb - 1u) / t.down_rb; break;
         case HC_DOWNV_F1: case HC_DOWNV_F2: case HC_DOWNV_F3: case HC_DOWNV_F4:
             g.threads = s.HC * t.down_sps * 32u; g.x = (s.R + t.down_rb - 1u) / t.down_rb; break;
-        case HC_UPV1:
-            g.threads = t.up_nsg * 32u;
-            g.x = s.D / (t.up_nsg * (32u / (upv1_gpr32(s, t) ? (s.R / 32u) : (s.R / 64u))));
+        case HC_UPV1: case HC_UPV2: case HC_UPV3: case HC_UPV4:
+            if (upv1_gpr32(s, t)) {
+                g.threads = t.up_nsg * 32u;
+                g.x = s.D / (t.up_nsg * (32u / (s.R / 32u)));
+            } else {
+                const uint32_t nsg_m = std::min(t.up_nsg, 8u);
+                g.threads = nsg_m * 32u;
+                g.x = s.D / (nsg_m * (32u / (s.R / 64u)));
+            }
             break;
-        case HC_UPV2: case HC_UPV3: case HC_UPV4:
-            g.threads = t.up_nsg * 32u; g.x = s.D / (t.up_nsg * (32u / (s.R / 64u))); break;
         case HC_NORM_C: case HC_NORM_F: case HC_NORM_CI: g.threads = 256; g.x = M; break;
         case HC_DOWN_T: g.threads = 128; g.x = s.R / 64u; g.y = (M + 63u) / 64u; g.z = hc_split_k_t(s, M); break;
         case HC_UP_T: g.threads = 128; g.x = s.D / (64u / s.HC); g.y = (M + 63u) / 64u; break;
