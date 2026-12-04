@@ -880,7 +880,7 @@ private:
     // 8 argmax pass 2, 9 prework, 10 recurrence, 11 gated norm, 12 attention (one 8-row query tile).
     id pso_gen_d1_[13] = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
     uint64_t gen_d1_uses_[3] = {0, 0, 0};
-    uint32_t gen_d1_mask_ = 0xFu;   // MOMETAL_GEN_D1_MASK: 1 recurrent layer, 2 attention projections, 4 vocabulary, 8 attention core
+    uint32_t gen_out_k_ = 0;   // K of the generated split-K output projections (recurrent value heads x value dim)
     void init_gen_d1();
     void encode_gen_d1_outproj(id enc, const Q4Weight& w, id x_buf, const TensorView& norm);
     bool encode_gen_down_big(id enc, const LayerWeights& lw, uint32_t M, size_t hid_off);

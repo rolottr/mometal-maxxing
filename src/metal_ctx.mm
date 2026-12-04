@@ -590,8 +590,8 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
 
         // Load the precompiled .metallib of this tree if it is present and not older than its sources.
         if (has_lib) {
-            // Experiment: MOMETAL_STRICT_MATH skips precompiled libraries so every shader compiles from source with safe math.
-            bool lib_fresh = (std::getenv("MOMETAL_STRICT_MATH") == nullptr) && (std::getenv("MOMETAL_RUNTIME_SHADERS") == nullptr);
+            // MOMETAL_STRICT_MATH skips precompiled libraries so every shader compiles from source with safe math (bitwise checks).
+            bool lib_fresh = (std::getenv("MOMETAL_STRICT_MATH") == nullptr);
             if (has_src) {
                 std::error_code ec_tl;
                 auto lib_mtime = fs::last_write_time(tree.lib_path, ec_tl);
