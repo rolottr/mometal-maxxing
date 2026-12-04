@@ -1,13 +1,10 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
+#include "mometal_math.h"
 using namespace metal;
 
 constant uint FC_VIS_ACT     [[function_constant(0)]]; // 0=none(FP32 out), 1=gelu_tanh(BF16 out), 2=gelu_exact(BF16 out)
 constant bool FC_VIS_ADD_POS [[function_constant(1)]]; // true: fused 2D bilinear pos_embed add + LayerNorm
-
-inline float bf16_to_f32(ushort bits) {
-    return as_type<float>(uint(bits) << 16);
-}
 
 inline ushort vis_load_u16(const device uchar* base, ulong idx) {
     const device uchar* p = base + (idx << 1);
@@ -48,13 +45,13 @@ inline vis_bf16_2 vis_f32x2_to_bf16x2(float a, float b)     { return ushort2(f32
 #endif
 
 inline float gelu_tanh_f32(float v) {
-    // Clamp inner to [-15, 15] so fast-math tanh never overflows exp(2*x) -> NaN!
+    // Clamp inner to [-15, 15]: under fast-math, tanh of a large argument can overflow exp(2 * x) and give NaN.
     float inner = clamp(0.7978845608028654f * (v + 0.044715f * v * v * v), -15.0f, 15.0f);
     return 0.5f * v * (1.0f + tanh(inner));
 }
 
 inline float erff_approx(float x) {
-    // Abramowitz & Stegun 7.1.26 (max error < 1.5e-7, exact for BF16/FP32!)
+    // Abramowitz and Stegun 7.1.26, maximum absolute error 1.5e-7.
     float ax = fabs(x);
     float t = 1.0f / (1.0f + 0.3275911f * ax);
     float poly = t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f))));
@@ -67,12 +64,12 @@ inline float gelu_exact_f32(float v) {
 }
 
 // ============================================================================
-// 1. Native Apple9+ Hardware simdgroup_bfloat8x8 BF16 AMX GEMM!
-//    ZERO weight conversion, ZERO activation conversion (pure bfloat4 copies!)
-//    BM=64, BN=64, BK=32, 128 threads, sA[64][36]+sB[64][36]=9.2 KB (3 TGs/core!)
-//    - ACT=0: FP32 output (+ optional bias + optional residual add)
-//    - ACT=1: Fused bias + gelu_pytorch_tanh -> BF16 output (eliminates 27x [N,4304] DRAM round-trips!)
-//    - ACT=2: Fused bias + exact erf GELU -> BF16 output (PatchMerger fc1!)
+// BF16 GEMM. Metal 3.1 builds (Apple9 and later) use simdgroup_bfloat8x8,
+//    so weights and activations load as bfloat4 without conversion.
+//    BM=64, BN=64, BK=32, 128 threads, sA[64][36] + sB[64][36] = 9,216 bytes.
+//    - ACT=0: FP32 output, with optional bias and residual add
+//    - ACT=1: bias and gelu_pytorch_tanh, BF16 output
+//    - ACT=2: bias and erf GELU, BF16 output (the patch merger's fc1)
 // ============================================================================
 
 struct VisGemmParams {
@@ -270,7 +267,7 @@ kernel void vis_bf16_gemm_f16x(
     }
 }
 #else
-// Metal 3.0 fallback for M1/M2 (Apple7/Apple8): BF16 stored as uchar/ushort, AMX via simdgroup_half8x8
+// Metal 3.0 fallback: BF16 bit patterns are converted to FP16 and multiplied in simdgroup_half8x8.
 template<int ACT, typename OutT>
 inline void vis_bf16_gemm_m30_impl(
     const device uchar*  W,
@@ -415,8 +412,8 @@ kernel void vis_bf16_gemm_f16x(
 #endif
 
 // ============================================================================
-// 2. Single-Pass Register-Cached LayerNorm (FP32 -> BF16), optionally fused
-//    with Bilinear 2D PosEmbed Add (FC_VIS_ADD_POS = true)
+// LayerNorm, FP32 in and BF16 out, optionally fused with the bilinear 2D position-embedding add
+//    (FC_VIS_ADD_POS = true). With D <= 1280 and 256 threads a row is read once, into registers.
 // ============================================================================
 
 struct VisNormParams {
@@ -448,7 +445,10 @@ kernel void vis_layernorm_f16_unified(
         wt  = pos_wt[row];
     }
 
+    // The variance partials use their own slots: a simdgroup may still be reading the mean from smem[0] when
+    // another one has finished its variance sum.
     threadgroup float smem[32];
+    threadgroup float svar[32];
     uint sg = tid >> 5, lane = tid & 31u, nsg = (tg_size + 31u) >> 5;
 
     if (p.D <= 1280u && tg_size == 256u) {
@@ -491,14 +491,14 @@ kernel void vis_layernorm_f16_unified(
             }
         }
         var = simd_sum(var);
-        if (lane == 0u) smem[sg] = var;
+        if (lane == 0u) svar[sg] = var;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float tot = simd_sum((lane < nsg) ? smem[lane] : 0.0f);
-            if (lane == 0u) smem[0] = rsqrt(tot / float(p.D) + p.eps);
+            float tot = simd_sum((lane < nsg) ? svar[lane] : 0.0f);
+            if (lane == 0u) svar[0] = rsqrt(tot / float(p.D) + p.eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv_std = smem[0];
+        float inv_std = svar[0];
 
         #pragma clang loop unroll(full)
         for (uint k = 0; k < 5u; k++) {
@@ -537,14 +537,14 @@ kernel void vis_layernorm_f16_unified(
             var = fma(diff, diff, var);
         }
         var = simd_sum(var);
-        if (lane == 0u) smem[sg] = var;
+        if (lane == 0u) svar[sg] = var;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float tot = simd_sum((lane < nsg) ? smem[lane] : 0.0f);
-            if (lane == 0u) smem[0] = rsqrt(tot / float(p.D) + p.eps);
+            float tot = simd_sum((lane < nsg) ? svar[lane] : 0.0f);
+            if (lane == 0u) svar[0] = rsqrt(tot / float(p.D) + p.eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv_std = smem[0];
+        float inv_std = svar[0];
 
         for (uint d = tid; d < p.D; d += tg_size) {
             op[d] = vis_f32_to_bf16((xp[d] - mean) * inv_std * vis_load_bf16_f32(weight, d) + vis_load_bf16_f32(bias, d));
@@ -553,7 +553,7 @@ kernel void vis_layernorm_f16_unified(
 }
 
 // ============================================================================
-// 4. 16x-Fewer-Trig Split QKV + 2D Vision RoPE -> Q, K, V FP16
+// Split QKV with 2D vision RoPE -> Q, K, V in FP16. One sincos per token and frequency serves all heads.
 // ============================================================================
 
 struct VisAttnParams {
@@ -587,7 +587,7 @@ kernel void vis_qkv_rope_split(
         float c;
         float s = sincos(freq, c);
 
-        // Write Q, K, V in contiguous Head-Major [H, N, Dh] layout for 100% coalesced FlashAttention!
+        // Q, K and V are written head-major, [H, N, Dh], so vis_flash_attn_f16 reads one head contiguously.
         for (uint h = 0; h < p.H; h++) {
             ulong h_off   = (ulong)h * p.Dh;
             ulong dst_off = ((ulong)h * p.N + t) * p.Dh;
@@ -609,16 +609,16 @@ kernel void vis_qkv_rope_split(
 }
 
 // ============================================================================
-// 5. Exact-16KB Bank-Conflict-Free BQ=32, BK=32, D=72 Bidirectional AMX FA2!
-//    sQ[32][76] + sKV[32][76] + sS[32][32] + sP[32][36] + sAlpha/sInvL = 16,384 B exact!
-//    Outputs native BF16 directly for zero-conversion attn.proj bfloat8x8 GEMM!
+// Bidirectional FlashAttention, BQ=32, BK=32, D=72.
+//    sQ[32][76] + sKV[32][76] + sS[32][33] + sP[32][36] + sRowScale[32] = 16,384 bytes.
+//    Writes BF16, the input format of the attn.proj GEMM.
 // ============================================================================
 
 kernel void vis_flash_attn_f16(
-    const device half* q_in [[buffer(0)]], // [N, H, 72] FP16
-    const device half* k_in [[buffer(1)]], // [N, H, 72] FP16
-    const device half* v_in [[buffer(2)]], // [N, H, 72] FP16
-    device vis_bf16_t* out  [[buffer(3)]], // [N, H, 72] BF16 -> feeds proj GEMM!
+    const device half* q_in [[buffer(0)]], // [H, N, 72] FP16
+    const device half* k_in [[buffer(1)]], // [H, N, 72] FP16
+    const device half* v_in [[buffer(2)]], // [H, N, 72] FP16
+    device vis_bf16_t* out  [[buffer(3)]], // [N, H, 72] BF16, input of the proj GEMM
     constant VisAttnParams& p [[buffer(4)]],
     uint2 tgid              [[threadgroup_position_in_grid]],
     uint  tid               [[thread_index_in_threadgroup]],
@@ -628,7 +628,7 @@ kernel void vis_flash_attn_f16(
     constexpr uint BQ = 32u;
     constexpr uint BK = 32u;
     constexpr uint D  = 72u;
-    constexpr uint DS = 76u; // +4 padding eliminates shared memory bank conflicts!
+    constexpr uint DS = 76u; // D + 4: row padding meant to avoid bank conflicts in threadgroup memory
 
     uint t0 = tgid.x * BQ;
     uint h  = tgid.y;
@@ -636,16 +636,16 @@ kernel void vis_flash_attn_f16(
 
     ulong out_stride = (ulong)p.H * D;
     ulong out_h_off  = (ulong)h * D;
-    // Head-major contiguous pointers [H, N, 72] -> 100% cache-line & hardware prefetcher coalescing!
+    // Q, K and V are head-major, [H, N, 72], so the rows of one head are contiguous.
     const device half* q_head = q_in + ((ulong)h * p.N + p.seq_start) * D;
     const device half* k_head = k_in + ((ulong)h * p.N + p.seq_start) * D;
     const device half* v_head = v_in + ((ulong)h * p.N + p.seq_start) * D;
 
-    threadgroup half  sQ[BQ][DS];      // 4,864 B
-    threadgroup half  sKV[BK][DS];     // 4,864 B
-    threadgroup float sS[BQ][BK + 1u]; // 4,224 B (+1 padding eliminates 8-way bank conflicts!)
-    threadgroup half  sP[BQ][36];      // 2,304 B
-    threadgroup float sRowScale[BQ];   //   128 B (aliases alpha inside loop & inv_l after loop -> 16,384 B EXACTLY!)
+    threadgroup half  sQ[BQ][DS];      // 4,864 bytes
+    threadgroup half  sKV[BK][DS];     // 4,864 bytes
+    threadgroup float sS[BQ][BK + 1u]; // 4,224 bytes (+1 column of padding, as for DS)
+    threadgroup half  sP[BQ][36];      // 2,304 bytes
+    threadgroup float sRowScale[BQ];   //   128 bytes: alpha inside the loop, 1/l after it. Total: 16,384 bytes.
 
     uint r_ld = tid >> 2;          // 0..31
     uint c_ld = (tid & 3u) * 18u;  // 0, 18, 36, 54

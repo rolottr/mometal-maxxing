@@ -18,7 +18,7 @@ struct EncodedImage {
     int grid_h = 0; // patch grid height (multiple of spatial_merge_size=2)
     int grid_w = 0; // patch grid width  (multiple of spatial_merge_size=2)
     int num_tokens() const { return grid_t * (grid_h / 2) * (grid_w / 2); }
-    // Shared immutable embedding buffer [num_tokens, out_hidden_size] FP32 (O(1) copy-on-hit!)
+    // Immutable float32 embeddings [num_tokens, out_hidden_size]. Copies of an EncodedImage share them.
     std::shared_ptr<const std::vector<float>> embeddings_shared;
     const float* embeddings_data() const { return embeddings_shared ? embeddings_shared->data() : nullptr; }
     size_t embeddings_size() const { return embeddings_shared ? embeddings_shared->size() : 0u; }
@@ -54,36 +54,36 @@ public:
 
     virtual const ModelInfo& info() const = 0;
 
-    // Reset KV / recurrent / conv caches to position 0
+    // Resets the KV, recurrent and conv caches to position 0.
     virtual void reset() = 0;
 
-    // Current sequence position (number of tokens in cache)
+    // Current sequence position (number of tokens in the cache).
     virtual int position() const = 0;
 
-    // Run forward pass on tokens[0..n-1], advancing cache by n.
-    // Returns pointer to shared GPU buffer containing logits [vocab_size] for the LAST token.
-    // If out_argmax != nullptr, also computes argmax on GPU and writes top token ID (zero vocab copy!).
+    // Runs the forward pass on tokens[0..n-1] and advances the cache by n.
+    // Returns a pointer to a shared GPU buffer holding the logits [vocab_size] of the last token.
+    // If out_argmax != nullptr, also computes the argmax on the GPU and writes the top token ID.
     virtual const float* forward(const int* tokens, int n_tokens, int* out_argmax = nullptr, StepStats* stats = nullptr) = 0;
 
-    // Fast greedy decode step: feeds a single token, runs entire forward + GPU argmax in ONE command buffer,
-    // returns next token ID without copying logits to CPU!
+    // Greedy decode step: feeds one token and returns the next token ID. The argmax runs on the GPU,
+    // so the logits are not read on the CPU.
     virtual int forward_greedy(int token, StepStats* stats = nullptr) = 0;
 
-    // MTP / DFlash speculative decoding support (optional, active when --mtp or --dflash loaded)
+    // MTP / DFlash speculative decoding (optional, active when --mtp or --dflash is loaded)
     virtual bool has_mtp() const { return false; }
     virtual bool has_dflash() const { return false; }
     virtual int mtp_depth() const { return 0; }
 
-    // Run one speculative draft+verify round starting from `anchor_token` (the most recently emitted
-    // token that has NOT yet been fed into the target cache).
-    // Appends 1..(depth+1) guaranteed-exact greedy tokens to `out_tokens` (ending with the bonus/correction token).
-    // Advances both target and drafter caches cleanly (rolling back rejected draft tokens).
+    // Runs one speculative draft-and-verify round starting from `anchor_token`, the most recently emitted
+    // token, which has not yet been fed into the target cache.
+    // Appends 1..(depth+1) tokens to `out_tokens`, each the target's greedy choice; the last is the bonus or
+    // correction token. Advances the target and drafter caches and rolls back rejected draft tokens.
     virtual void forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats = nullptr) {
         int next = forward_greedy(anchor_token, stats);
         out_tokens.push_back(next);
     }
 
-    // Speculative draft+verify round with exact rejection sampling for temperature > 0 / penalties!
+    // Speculative draft-and-verify round with rejection sampling, for temperature > 0 or penalties.
     virtual bool supports_mtp_sampled() const { return false; }
     virtual void forward_mtp_sampled(int anchor_token, Sampler& sampler, std::vector<int>& out_tokens, StepStats* stats = nullptr) {
         (void)sampler;
@@ -92,18 +92,18 @@ public:
     }
 
     // Optional upper bound on tokens accepted in the next speculative round (<= 0 means unlimited).
-    // Prevents wide speculative bursts from advancing model.position() past max_tokens.
+    // It keeps a wide speculative round from advancing position() past max_tokens.
     virtual void set_max_spec_tokens(int max_tokens) { (void)max_tokens; }
 
-    // Vision / multimodal support (optional, active when model has vision_tower)
+    // Vision / multimodal input (optional, active when the model has a vision_tower)
     virtual bool has_vision() const { return false; }
     virtual int image_token_id() const { return -1; }
-    virtual EncodedImage encode_image_url(const std::string& url, int max_edge = 1280) {
-        (void)url; (void)max_edge;
+    virtual EncodedImage encode_image_url(const std::string& url) {
+        (void)url;
         throw std::runtime_error("This model does not support vision inputs");
     }
-    virtual int count_image_tokens_url(const std::string& url, int max_edge = 1280) const {
-        (void)url; (void)max_edge;
+    virtual int count_image_tokens_url(const std::string& url) const {
+        (void)url;
         throw std::runtime_error("This model does not support vision inputs");
     }
     virtual const float* forward_multimodal(
@@ -114,7 +114,7 @@ public:
         return forward(tokens, n_tokens, out_argmax, stats);
     }
 
-    // Disk-backed prefix/state cache serialization (MICACHE1 text + MICACHE2 multimodal with image hashes & rope_delta)
+    // Prefix-cache state files on disk (format in prefix_cache.hpp). Multimodal state carries its image hashes.
     virtual bool save_state_to_file(const std::string& path, const std::vector<int>& tokens) {
         (void)path; (void)tokens;
         return false;
@@ -133,11 +133,11 @@ public:
         return load_state_from_file(path, out_tokens);
     }
 
-    // Query/wait for any asynchronous background state save before scanning/reusing cache_dir
+    // A save may finish writing its file on another thread. Wait for it before scanning or reusing cache_dir.
     virtual bool has_pending_save() const { return false; }
     virtual void wait_pending_save() {}
 
-    // Fast in-RAM GDN/state snapshot ring (sub-ms GPU blit rollback/fork across tool gaps & subagents)
+    // In-RAM state snapshot ring, for rolling back or forking a conversation without a disk load
     virtual bool save_ram_snapshot(const std::vector<int>& tokens,
                                    const std::vector<uint64_t>& image_hashes = {},
                                    int pin_priority = 0) {
@@ -153,18 +153,15 @@ public:
     }
     virtual void clear_ram_snapshots() {}
 
-    // Lightweight non-mutating GPU + ANE keep-warm ping (prevents macOS idle clock/power sleep between turns)
+    // Keep-warm ping for the GPU and ANE between turns. It does not change model state.
     virtual void keep_warm() {}
 
-    // Optional prefill cancellation / preemption hook (polled between prefill chunks)
+    // Optional prefill cancellation hook, polled between prefill chunks
     virtual void set_prefill_cancel_check(std::function<bool()> fn) { (void)fn; }
     virtual bool was_prefill_cancelled() const { return false; }
 
-    // Optional workspace/repo suffix corpus indexing for zero-cost multi-branch speculative drafting
+    // Optional: adds workspace or repository tokens to the suffix corpus used for speculative drafting
     virtual void add_suffix_corpus(const int* tokens, int n_tokens) { (void)tokens; (void)n_tokens; }
-
-    // Populate structural delimiter tokens from the already-loaded Tokenizer for suffix re-anchoring
-    virtual void init_suffix_delimiters(const Tokenizer& tok) { (void)tok; }
 };
 
 } // namespace mi

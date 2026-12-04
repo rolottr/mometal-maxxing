@@ -20,11 +20,12 @@
 namespace mi {
 
 struct PrefixCacheHeader {
-    char magic[8];        // "MICACHE1" (text-only), "MICACHE2" (multimodal), or "MICACHE3" (multimodal + V3 ext + checksum)
-    uint64_t model_hash;  // FNV-1a hash of arch + model_dir + quant_desc + layers
+    char magic[8];        // "MICACHE1" (text only), "MICACHE2" (multimodal), "MICACHE3" (multimodal, V3 ext, checksum)
+    uint64_t model_hash;  // compute_model_hash()
     uint32_t pos;         // number of cached tokens
-    uint32_t reserved;    // bit 31 = has_mtp, bit 28 = 16B-aligned state_bytes, bits 0..27 = mtp_pos / df_kv_len
-    uint64_t state_bytes; // payload bytes following token_ids (+ MultimodalCacheMeta, hashes, optional V3 ext, and optional 16B pad)
+    uint32_t reserved;    // bit 31: MTP state present. bit 30: MTP KV quantized, or DFlash state when bit 31 is clear.
+                          // bit 29: MTP KV is 4-bit. bit 28: MICACHE_FLAG_ALIGNED16. bits 0..27: mtp_pos or df_kv_len.
+    uint64_t state_bytes; // model state bytes, after token ids, MultimodalCacheMeta, image hashes, V3 ext and padding
 };
 
 inline constexpr uint32_t MICACHE_FLAG_ALIGNED16 = 0x10000000u;
@@ -33,7 +34,7 @@ inline constexpr uint32_t MICACHE_V3_FLAG_HAS_CHECKSUM = 0x00000001u;
 struct MicacheV3Ext {
     uint32_t df_ring_valid_from = 0u;
     uint32_t flags = 0u;
-    uint64_t payload_hash = 0ull; // 4-lane 64-bit integrity hash over tokens + meta + image_hashes + state_bytes
+    uint64_t payload_hash = 0ull; // compute_micache_v3_hash() of header, this struct, tokens, meta, image hashes, state
 };
 
 inline bool is_micache_v3(const PrefixCacheHeader& hdr) {
@@ -166,8 +167,8 @@ inline uint64_t compute_safetensors_dir_fingerprint(const std::string& model_dir
                     fp = micache_fast_hash64(sample_buf, static_cast<size_t>(nr), fp);
                 }
             };
-            // Sample header/head, middle, and tail of each shard (<0.2 ms total across multi-shard models)
-            // so replacing weights with identical file sizes still invalidates caches & ANE packs.
+            // Hash 4 KiB from the start, middle and end of each shard, so that replacing weights with
+            // files of the same size still changes the fingerprint.
             fold_slice(0ull);
             if (sz > 2ull * sizeof(sample_buf)) {
                 fold_slice((sz / 2ull) & ~7ull);
@@ -182,23 +183,21 @@ inline uint64_t compute_safetensors_dir_fingerprint(const std::string& model_dir
     return st_names.empty() ? 0ull : fp;
 }
 
-inline uint64_t compute_model_hash(const ModelInfo& info, const std::string& ane_tag = "") {
-    // Strip decode-only Quest sparse budget suffix so Dense and Quest share identical KV/GDN checkpoints
+inline uint64_t compute_model_hash(const ModelInfo& info) {
+    // Drop the " + Quest(<budget>)" suffix, so runs with and without the sparse KV budget share checkpoints.
     std::string qd = info.quant_desc;
     size_t qp = qd.find(" + Quest(");
     if (qp != std::string::npos) {
         size_t qe = qd.find(')', qp);
         if (qe != std::string::npos) qd.erase(qp, qe - qp + 1);
     }
-    // Extract ane_tag embedded in quant_desc (" + ANE(<tag>)") when explicit ane_tag isn't passed
-    std::string eff_ane_tag = ane_tag;
-    if (eff_ane_tag.empty()) {
-        size_t ap = qd.find(" + ANE(");
-        if (ap != std::string::npos) {
-            size_t ts = ap + 7;
-            size_t te = qd.find(')', ts);
-            if (te != std::string::npos) eff_ane_tag = qd.substr(ts, te - ts);
-        }
+    // The ANE pack format is part of quant_desc as " + ANE(<tag>)".
+    std::string ane_tag;
+    const size_t ap = qd.find(" + ANE(");
+    if (ap != std::string::npos) {
+        const size_t ts = ap + 7;
+        const size_t te = qd.find(')', ts);
+        if (te != std::string::npos) ane_tag = qd.substr(ts, te - ts);
     }
     uint64_t scanned_bytes = 0ull;
     const uint64_t weight_fp = compute_safetensors_dir_fingerprint(info.model_dir, &scanned_bytes);
@@ -213,8 +212,8 @@ inline uint64_t compute_model_hash(const ModelInfo& info, const std::string& ane
     h = fnv1a_64(&info.hidden_size, sizeof(info.hidden_size), h);
     h = fnv1a_64(&weight_bytes, sizeof(weight_bytes), h);
     h = fnv1a_64(&weight_fp, sizeof(weight_fp), h);
-    if (!eff_ane_tag.empty()) {
-        h = fnv1a_64(eff_ane_tag.data(), eff_ane_tag.size(), h);
+    if (!ane_tag.empty()) {
+        h = fnv1a_64(ane_tag.data(), ane_tag.size(), h);
     }
     return h;
 }
@@ -247,14 +246,14 @@ public:
     bool enabled() const { return !dir_.empty(); }
     uint64_t max_bytes() const { return max_bytes_; }
 
-    // Find the longest cached prefix (text or multimodal!) strictly shorter than prompt_ids.size()
+    // Restores the longest cached prefix, text or multimodal, that is shorter than prompt_ids. Returns its length or 0.
     int try_restore(Model& model, const std::vector<int>& prompt_ids, std::vector<int>& restored_tokens,
                     const std::vector<uint64_t>& req_image_hashes = {},
                     std::vector<uint64_t>* restored_image_hashes = nullptr) const {
         if (restored_image_hashes) restored_image_hashes->clear();
         if (dir_.empty() || prompt_ids.size() < 2) return 0;
 
-        // Ensure any in-flight async save finishes renaming .tmp -> .micache before scanning dir_
+        // Wait for a save in flight to rename its .tmp to .micache before scanning dir_.
         model.wait_pending_save();
 
         uint64_t want_hash = compute_model_hash(model.info());
@@ -262,9 +261,8 @@ public:
             ? static_cast<uint32_t>(model.info().max_seq_len) : UINT32_MAX;
 
         struct FileEntry {
-            size_t hint_len; // parsed from _<len>.micache filename (0 if unrecognized -> still checked)
+            size_t hint_len; // from the "_<len>.micache" file name; 0 if has_hint is false (the file is still checked)
             bool has_hint;
-            uint64_t fsz;
             std::filesystem::path path;
         };
         std::vector<FileEntry> files;
@@ -275,19 +273,19 @@ public:
             uint64_t fsz = entry.file_size(ec);
             if (ec || fsz < sizeof(PrefixCacheHeader)) continue;
 
-            // Pre-filter and order descending by token count embedded in "<hash>_<len>.micache"
-            // so we avoid opening/reading oversized or shorter checkpoints once a longer match loads!
+            // The token count in "<hash>_<len>.micache" rules out a checkpoint that is not shorter than
+            // the prompt without opening it, and later orders the rest longest first.
             size_t hint_len = 0;
             bool has_hint = parse_filename_len_hint(entry.path().filename().string(), hint_len);
             if (has_hint && (hint_len == 0 || hint_len >= prompt_ids.size() || hint_len > max_seq)) {
                 continue;
             }
-            files.push_back(FileEntry{hint_len, has_hint, fsz, entry.path()});
+            files.push_back(FileEntry{hint_len, has_hint, entry.path()});
         }
         if (files.empty()) return 0;
 
-        // Inspect unrecognized-name (unhinted) files first so their true `hdr.pos` is known before
-        // hinted files in descending `hint_len` order allow safe immediate early-return on the longest match!
+        // Files without a length hint come first, so their `hdr.pos` is known. Hinted files follow in
+        // descending `hint_len` order, which lets the loop return as soon as the longest match loads.
         std::sort(files.begin(), files.end(), [](const FileEntry& a, const FileEntry& b) {
             if (a.has_hint != b.has_hint) return !a.has_hint;
             return a.hint_len > b.hint_len;
@@ -322,8 +320,8 @@ public:
         };
 
         for (const auto& fe : files) {
-            // Once we've verified all hinted files strictly longer than `fe.hint_len`, try loading
-            // the longest verified candidate immediately without opening shorter files on disk!
+            // Every hinted file longer than `fe.hint_len` has been checked. Load a candidate that is at
+            // least that long now, without opening the shorter files.
             if (fe.has_hint && !candidates.empty()) {
                 std::sort(candidates.begin(), candidates.end(),
                           [](const Candidate& a, const Candidate& b) { return a.len > b.len; });
@@ -390,7 +388,7 @@ public:
                 cursor += sizeof(ext);
                 if (!ifs || (ext.flags & MICACHE_V3_FLAG_HAS_CHECKSUM) == 0u) continue;
             }
-            // Prevent multimodal prefix false-hits: verify prefix never splits an image span and image counts match.
+            // A multimodal prefix must not end inside an image span, and must hold as many spans as cached images.
             const int img_tok = model.image_token_id();
             if (img_tok >= 0 && (!req_image_hashes.empty() || cached_num_imgs > 0u)) {
                 if (prompt_ids[hdr.pos - 1] == img_tok && prompt_ids[hdr.pos] == img_tok) continue;
@@ -407,11 +405,11 @@ public:
                 if (cursor > fsz) continue;
             }
 
-            // Skip truncated or trailing-garbage payloads early so a damaged file never masks shorter valid checkpoints
+            // Skip a truncated or over-long file here, so a damaged file does not hide a shorter valid checkpoint.
             if (hdr.state_bytes != fsz - cursor) continue;
 
-            // Fast path: all unhinted files have already been inspected and all remaining hinted files
-            // have `hint_len <= fe.hint_len`, so an exact-hint match >= any pending candidate is guaranteed longest!
+            // All unhinted files have been inspected and the remaining hinted files have `hint_len <= fe.hint_len`,
+            // so a file whose hint is exact and at least as long as every pending candidate is the longest match.
             if (fe.has_hint && hdr.pos == fe.hint_len && hdr.pos >= max_candidate_len()) {
                 int n_loaded = try_load_candidate(fe.path.string());
                 if (n_loaded > 0) return n_loaded;
@@ -436,13 +434,13 @@ public:
               size_t min_advance_tokens = 0,
               bool skip_if_busy = false) const {
         if (dir_.empty() || tokens.empty()) return false;
-        // Never block inference on an in-flight async NVMe write for non-critical post-turn saves
+        // With skip_if_busy, drop this save while the previous one is still writing, so the caller does not wait.
         if (skip_if_busy && model.has_pending_save()) return false;
 
         uint64_t mhash = compute_model_hash(model.info());
 
-        // Scale advance threshold with context length (pos / 8) to avoid multi-GiB NVMe thrashing
-        // every 512 tokens at 64k-128k context!
+        // The advance threshold grows with the context (tokens / 8), so a long context, whose checkpoint
+        // is large, is not rewritten every min_advance_tokens.
         const size_t eff_min_adv = (min_advance_tokens > 0)
             ? std::max(min_advance_tokens, tokens.size() / 8u)
             : 0u;
@@ -456,7 +454,7 @@ public:
 
         std::string path = dir_ + "/" + token_prefix_filename(mhash, tokens, image_hashes);
 
-        // Wait for any previous async save so its renamed .micache is visible to exists() and evict_lru()
+        // Wait for the previous save, so its renamed .micache is visible to exists() and evict_lru().
         model.wait_pending_save();
 
         std::error_code ec;
@@ -477,7 +475,7 @@ public:
         return ok;
     }
 
-    // Refresh on-disk mtime (true LRU) without scanning dir_ when a prefix is served from RAM snapshots
+    // Updates the file mtime of a prefix served from a RAM snapshot, so LRU eviction counts the use. No scan of dir_.
     bool touch_prefix(const Model& model, const std::vector<int>& tokens,
                       const std::vector<uint64_t>& image_hashes = {}) const {
         if (dir_.empty() || tokens.empty()) return false;
@@ -533,7 +531,7 @@ private:
         std::lock_guard<std::mutex> lk(ckpt_mtx_);
         if (saved_ckpts_.empty()) return 0;
 
-        // Collect candidate indices whose length is within [tokens.size() - min_advance + 1, tokens.size()]
+        // Candidates are records whose length is in [tokens.size() - min_advance + 1, tokens.size()].
         std::vector<size_t> cands;
         for (size_t i = 0; i < saved_ckpts_.size(); ++i) {
             const auto& e = saved_ckpts_[i];
@@ -553,7 +551,7 @@ private:
         size_t best_len = 0;
         for (size_t idx : cands) {
             const auto& e = saved_ckpts_[idx];
-            // Verify on-disk file still exists; allow grace ONLY while an async save is actually in flight
+            // The file must still exist, except that a record under 10 s old is trusted while a save is in flight.
             std::error_code ec;
             const bool exists_on_disk = !e.path.empty() && std::filesystem::exists(e.path, ec);
             const bool recent_async = save_in_flight && (now >= e.saved_at) &&
@@ -670,12 +668,12 @@ private:
         return hdr.state_bytes <= (fsz - cursor);
     }
     static uint64_t estimate_checkpoint_bytes(const ModelInfo& info, size_t n_tokens, size_t n_images) {
-        // Conservative upper-bound estimate for incoming .micache size so evict_lru frees room BEFORE writing.
+        // Estimates the size of an incoming .micache, so evict_lru can free room before the write.
         uint64_t hdr_meta = sizeof(PrefixCacheHeader) + sizeof(MultimodalCacheMeta) + sizeof(MicacheV3Ext) +
                             static_cast<uint64_t>(n_tokens) * sizeof(int) +
                             static_cast<uint64_t>(n_images) * sizeof(uint64_t) + 16ull;
-        // Fixed recurrent/DFlash overhead (~128 MiB for 48L GDN + 40 MiB DFlash ring) + per-token KV estimate
-        uint64_t per_tok_kv = 36ull * 1024ull; // ~36 KiB/tok for Qwen3.8 27B KV8
+        // Fixed state (2 MiB per layer, or 128 MiB when the layer count is unknown) plus a per-token KV estimate.
+        uint64_t per_tok_kv = 36ull * 1024ull; // 8-bit KV at 64 layers; scaled by num_layers / 64 below
         if (info.quant_desc.find("KV16") != std::string::npos || info.quant_desc.find("FP16 KV") != std::string::npos) {
             per_tok_kv = 68ull * 1024ull;
         } else if (info.quant_desc.find("KV4") != std::string::npos) {
@@ -689,10 +687,13 @@ private:
             : (128ull * 1024ull * 1024ull);
         return hdr_meta + fixed_state + static_cast<uint64_t>(n_tokens) * per_tok_kv;
     }
+    // Temp files this cache writes: "<name>.micache.<pid>.<seq>.tmp" and "<name>.micache.tmp.<pid>".
+    // Other programs' .tmp files in the same directory are not ours to delete.
     static bool is_tmp_cache_file(const std::filesystem::path& p) {
-        if (p.extension() == ".tmp") return true;
         const std::string fn = p.filename().string();
-        return fn.find(".micache.tmp") != std::string::npos;
+        const size_t at = fn.find(".micache.");
+        if (at == std::string::npos) return false;
+        return p.extension() == ".tmp" || fn.find(".tmp.", at) != std::string::npos;
     }
 
     void reap_stale_tmp(std::chrono::seconds min_age) const {
@@ -723,8 +724,8 @@ private:
             uint64_t sz = e.file_size(ec);
             if (ec) { ec.clear(); continue; }
             if (is_tmp_cache_file(e.path())) {
-                // Reap stale .micache.tmp orphans (>60s) so crashed saves never leak the 6 GiB cap;
-                // count fresh in-flight .tmp files toward the cap without deleting them.
+                // Delete temp files older than 60 s, which a crashed save left behind. A newer one belongs
+                // to a save in flight: it counts toward the cap and is kept.
                 auto mt = e.last_write_time(ec);
                 if (!ec && now > mt && (now - mt) >= kStaleTmpAge) {
                     std::filesystem::remove(e.path(), ec);
@@ -742,8 +743,8 @@ private:
             total += sz;
         }
         const uint64_t budget = (incoming_bytes >= max_bytes) ? 0ull : (max_bytes - incoming_bytes);
-        // When evicting to make room for an incoming save (`incoming_bytes > 0`), allow clearing all old files
-        // so disk usage stays bounded by `max_bytes`; when pruning post-hoc (`incoming_bytes == 0`), keep >= 1 newest.
+        // When making room for an incoming save (`incoming_bytes > 0`), every old file may be removed, so disk
+        // use stays within `max_bytes`. When pruning after a save (`incoming_bytes == 0`), the newest file is kept.
         const size_t min_keep = (incoming_bytes > 0ull) ? 0u : 1u;
         if (total <= budget || items.size() <= min_keep) return;
         std::sort(items.begin(), items.end(), [](const Entry& a, const Entry& b) { return a.mtime < b.mtime; });

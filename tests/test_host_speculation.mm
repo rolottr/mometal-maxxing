@@ -1,5 +1,5 @@
-// Wave 1 CPU Regression, Exact Losslessness & Statistical Proof Suite
-// Built directly to /tmp/test_wave1_cpu (zero external test dependencies).
+// CPU tests for the speculative verifiers, HPYP suffix fusion, the M=1 gate, the calibrator and the prefix cache.
+// Built by CMake and run by ctest. It needs no test framework, model weights or GPU.
 
 #include <algorithm>
 #include <array>
@@ -108,14 +108,14 @@ void compute_chi2_tv(const std::vector<uint64_t>& counts, const std::vector<doub
     }
 }
 
-// Conservative upper critical value for Pearson chi-squared at alpha ~ 1e-5 (p-value < 1e-5 fails).
+// Upper critical value of Pearson chi-squared at alpha of about 1e-5. A test fails below that p-value.
 double chi2_crit_1e5(int df) {
     if (df <= 1) return 19.51;
     if (df == 2) return 23.03;
     if (df == 3) return 25.90;
     if (df == 4) return 28.47;
     if (df == 5) return 30.86;
-    // Wilson-Hilferty approximation at z = 4.42 (alpha ~ 5e-6)
+    // Wilson-Hilferty approximation at z = 4.42 (alpha of about 5e-6).
     const double d = static_cast<double>(df);
     const double h = 2.0 / (9.0 * d);
     const double t = 1.0 - h + 4.42 * std::sqrt(h);
@@ -133,8 +133,8 @@ Sampler make_unit_temp_sampler(uint64_t seed) {
     return Sampler(cfg);
 }
 
-// Populate contiguous logits matrix [dag.n_nodes x V] from exact root target p0 and
-// conditional child targets p1[parent_tok][next_tok] (and p2 for depth >= 2).
+// Fills a logits matrix [dag.n_nodes x V]. The root row holds the target p0, a depth-1 row holds the
+// conditional target of that node's token, and deeper rows hold lg_deep.
 void fill_dag_logits(
     const WideDag& dag,
     int V,
@@ -160,11 +160,11 @@ void fill_dag_logits(
 }
 
 // ============================================================================
-// Test 1: CanOT2-BTV Exact Analytical Enumeration + 200k-Trial MC Chi-Squared
+// CanOT2-BTV: analytic enumeration and 200k-trial Monte Carlo chi-squared
 // ============================================================================
 bool test_canot2_btv_exact_and_mc() {
     constexpr int V = 4;
-    // Asymmetric target p vs flat/overlapping draft q (q_top1 = 0.41 < 0.45 -> CanOT-2 sweet spot)
+    // An asymmetric target p against a flat, overlapping draft q with q_top1 = 0.41.
     const std::vector<double> p0 = {0.12, 0.38, 0.40, 0.10};
     const std::vector<double> q0 = {0.41, 0.29, 0.18, 0.12};
     const std::vector<std::vector<double>> p1 = {
@@ -181,7 +181,7 @@ bool test_canot2_btv_exact_and_mc() {
     };
     const std::vector<double> p_deep = {0.25, 0.25, 0.25, 0.25};
 
-    // Part A: Exact analytical enumeration of CanOT-2 (both without and with deterministic sibling det_s)
+    // Part A: analytic enumeration of CanOT-2, without and with a deterministic sibling.
     double max_exact_err_plain = 0.0;
     double max_exact_err_with_det = 0.0;
     double max_qis_err = 0.0;
@@ -197,7 +197,7 @@ bool test_canot2_btv_exact_and_mc() {
         Sampler::solve_canot2_marginal(p_ids, p0.data(), V, qd, marg, det_ptr, n_det, 10);
         CHECK(marg.valid, "solve_canot2_marginal returned invalid (mode_det=%d)", mode_det);
 
-        // Build normalized conditional draft q_c on S_comp using the exact FP32-stored qd.cands
+        // Normalized conditional draft q_c, excluding the deterministic sibling, from the float values in qd.cands.
         std::vector<double> qc(V, 0.0);
         double qc_sum = 0.0;
         for (uint32_t j = 0; j < qd.count; ++j) {
@@ -208,7 +208,7 @@ bool test_canot2_btv_exact_and_mc() {
         }
         for (int v = 0; v < V; ++v) qc[static_cast<size_t>(v)] /= qc_sum;
 
-        // Verify exact importance-selection marginal matches marg.q_is[v] AND exact emitted P_out(y) == p0(y)
+        // The enumerated importance-selection marginal must match marg.q_is[v], and P_out(y) must equal p0(y).
         std::vector<double> q_is_exact(V, 0.0);
         std::vector<double> p_out_exact(V, 0.0);
 
@@ -238,7 +238,7 @@ bool test_canot2_btv_exact_and_mc() {
                 q_is_exact[x1] += p_pair * sel1;
                 q_is_exact[x2] += p_pair * sel2;
 
-                // Branch star = x1
+                // The selected proposal is x1.
                 const double acc1 = std::min(1.0, p0[x1] / marg.q_is[i1]);
                 p_out_exact[x1] += p_pair * sel1 * acc1;
                 const double rej1 = p_pair * sel1 * (1.0 - acc1);
@@ -246,7 +246,7 @@ bool test_canot2_btv_exact_and_mc() {
                     for (int y = 0; y < V; ++y) p_out_exact[y] += rej1 * (rem[y] / rem_sum);
                 }
 
-                // Branch star = x2
+                // The selected proposal is x2.
                 const double acc2 = std::min(1.0, p0[x2] / marg.q_is[i2]);
                 p_out_exact[x2] += p_pair * sel2 * acc2;
                 const double rej2 = p_pair * sel2 * (1.0 - acc2);
@@ -268,7 +268,7 @@ bool test_canot2_btv_exact_and_mc() {
     CHECK(max_exact_err_plain < 1e-12, "CanOT-2 exact losslessness mismatch (plain): %.3e", max_exact_err_plain);
     CHECK(max_exact_err_with_det < 1e-12, "CanOT-2 exact losslessness mismatch (with det): %.3e", max_exact_err_with_det);
 
-    // Part B: 200,000-trial MC of direct prepare_canot2_proposals + verify_tree_node_canot2 (with det sibling)
+    // Part B: 200,000 trials of prepare_canot2_proposals + verify_tree_node_canot2 with a deterministic sibling.
     constexpr uint64_t N = 200000;
     const std::vector<float> lg0 = probs_to_logits(p0);
     std::vector<std::vector<float>> lg1(V);
@@ -301,7 +301,7 @@ bool test_canot2_btv_exact_and_mc() {
           "Direct CanOT-2 MC failed: TV=%.5f chi2=%.2f (crit=%.2f)",
           tv_dir, chi2_dir, chi2_crit_1e5(V - 1));
 
-    // Part C: 200,000-trial MC end-to-end build_dflash_btv_tree(CANOT2_BTV) + verify_wide_dag_btv (root + 2-tok joint!)
+    // Part C: 200,000 trials of build_dflash_btv_tree(CANOT2_BTV) + verify_wide_dag_btv: root and 2-token joint.
     Sampler sampler_e2e = make_unit_temp_sampler(1103ULL);
     std::mt19937_64 e2e_rng(1104ULL);
     SubmodularTreeDP dp;
@@ -352,7 +352,7 @@ bool test_canot2_btv_exact_and_mc() {
             y1 = vres.emitted_tokens[1];
             multi_accepts++;
         } else {
-            // Next step drawn from exact conditional target p1(. | y0)
+            // Only one token was emitted: draw the next from the conditional target p1(. | y0).
             y1 = sample_discrete(p1[static_cast<size_t>(y0)], e2e_rng);
         }
         CHECK(y1 >= 0 && y1 < V, "Invalid y1=%d", y1);
@@ -375,12 +375,12 @@ bool test_canot2_btv_exact_and_mc() {
 }
 
 // ============================================================================
-// Test 2: KH-BTV Exact Analytical Enumeration + 200k-Trial MC Chi-Squared
+// KH-BTV: analytic enumeration and 350k-trial Monte Carlo chi-squared
 // ============================================================================
 bool test_kh_btv_exact_and_mc() {
     constexpr int V = 4;
     const std::vector<double> p0 = {0.42, 0.30, 0.18, 0.10};
-    const std::vector<double> q0 = {0.58, 0.22, 0.12, 0.08}; // q_top1 = 0.58 -> KH-BTV sweet spot
+    const std::vector<double> q0 = {0.58, 0.22, 0.12, 0.08}; // q_top1 = 0.58: one dominant mode
     const std::vector<std::vector<double>> p1 = {
         {0.15, 0.55, 0.20, 0.10},
         {0.40, 0.15, 0.30, 0.15},
@@ -395,9 +395,8 @@ bool test_kh_btv_exact_and_mc() {
     };
     const std::vector<double> p_deep = {0.25, 0.25, 0.25, 0.25};
 
-    // Part A: Exact analytical enumeration of Kantorovich-Hybrid verification
-    // S = {s0 = 0}, residual proposal X_K ~ q0(. | != s0).
-    // Verify exact output marginal over all realizations of X_K matches p0 to < 1e-12!
+    // Part A: analytic enumeration of Kantorovich-hybrid verification with S = {s0 = 0} and the residual
+    // proposal X_K ~ q0(. | != s0). Summed over every X_K, the output marginal must match p0 to within 1e-12.
     const int s0 = 0;
     const double q_comp_sum = 1.0 - q0[s0];
     std::vector<double> q_cond(V, 0.0);
@@ -410,9 +409,9 @@ bool test_kh_btv_exact_and_mc() {
         if (v != s0) p_cond[v] = p0[v] / p_comp;
     }
     std::vector<double> p_out_exact(V, 0.0);
-    // Deterministic sibling s0 accepted with probability p0[s0]:
+    // The deterministic sibling s0 is accepted with probability p0[s0].
     p_out_exact[s0] += p0[s0];
-    // Given s0 rejected (prob p_comp), test X_K ~ q_cond against p_cond via maximal coupling:
+    // With s0 rejected (probability p_comp), X_K ~ q_cond is tested against p_cond by maximal coupling.
     double res_sum = 0.0;
     std::vector<double> res_w(V, 0.0);
     for (int v = 0; v < V; ++v) {
@@ -437,7 +436,7 @@ bool test_kh_btv_exact_and_mc() {
     }
     CHECK(max_exact_err < 1e-12, "KH-BTV exact analytical losslessness mismatch: %.3e", max_exact_err);
 
-    // Part B: 350,000-trial MC end-to-end build_dflash_btv_tree(KH_BTV) + verify_wide_dag_btv
+    // Part B: 350,000 Monte Carlo trials of build_dflash_btv_tree(KH_BTV) + verify_wide_dag_btv.
     constexpr uint64_t N = 350000;
     const std::vector<float> lg0 = probs_to_logits(p0);
     std::vector<std::vector<float>> lg1(V);
@@ -513,12 +512,12 @@ bool test_kh_btv_exact_and_mc() {
 }
 
 // ============================================================================
-// Test 3: verify_linear_block Exact Enumeration + 200k MC + BTV Rescue + Penalties & EOS
+// verify_linear_block: analytic enumeration, 200k-trial Monte Carlo, penalties and EOS
 // ============================================================================
 bool test_verify_linear_block_exact_mc_and_penalties() {
     constexpr int V = 3;
-    // Deliberately make step 0 have p0(0) < q0(0) (over-proposed) while step 1 has p1(0|0) > q1(0|0)
-    // so Block Verification rescues (x0=0, x1=0) far more often than token-by-token Leviathan!
+    // Step 0 over-proposes token 0 (p0(0) < q0(0)) and step 1 under-proposes it (p1(0|0) > q1(0|0)), so block
+    // verification accepts (x0 = 0, x1 = 0) more often than token-by-token Leviathan verification.
     const std::vector<double> p0 = {0.30, 0.45, 0.25};
     const std::vector<double> q0 = {0.60, 0.25, 0.15};
     const std::vector<std::vector<double>> p1 = {
@@ -534,8 +533,8 @@ bool test_verify_linear_block_exact_mc_and_penalties() {
     const std::vector<double> p2 = {0.25, 0.50, 0.25};
     const std::vector<double> q2 = {0.35, 0.35, 0.30};
 
-    // Part A: Exact analytical enumeration of 2-step Block Verification (Sun et al. NeurIPS 2024)
-    // Verify emitted 2-token distribution P_out(y0, y1) == p0(y0) * p1(y1 | y0) to < 1e-12!
+    // Part A: analytic enumeration of 2-step block verification (Sun et al., 2024). The emitted 2-token
+    // distribution P_out(y0, y1) must equal p0(y0) * p1(y1 | y0) to within 1e-12.
     std::vector<double> p_joint_true(V * V, 0.0);
     for (int a = 0; a < V; ++a)
         for (int b = 0; b < V; ++b)
@@ -552,18 +551,18 @@ bool test_verify_linear_block_exact_mc_and_penalties() {
             const double p_draft = q0[x0] * q1[x0][x1];
             const double b2 = std::min(1.0, b1 * p1[x0][x1] / q1[x0][x1]);
 
-            // Token-by-token Leviathan expected accepted tokens for comparison
+            // Expected accepted tokens under token-by-token Leviathan verification, for comparison.
             const double lev_a0 = std::min(1.0, p0[x0] / q0[x0]);
             const double lev_a1 = std::min(1.0, p1[x0][x1] / q1[x0][x1]);
             exact_lev_exp_accept += p_draft * (lev_a0 + lev_a0 * lev_a1);
 
-            // Backward BTV pass (K = 2):
-            // Case 1: accept all 2 tokens with prob b2
+            // Backward pass of block verification (K = 2).
+            // Case 1: accept both tokens with probability b2.
             const double prob_acc2 = b2;
             p_joint_btv[static_cast<size_t>(x0 * V + x1)] += p_draft * prob_acc2;
 
-            // Case 2: reject at depth 1 (accept x0, sample y1 from residual r1) with prob (1 - b2) * stop_1
-            // Exact Sun et al. NeurIPS 2024 backward stopping probability: stop_1 = Z_1 / ((1 - b1) + Z_1)
+            // Case 2: reject at depth 1 with probability (1 - b2) * stop_1: accept x0, sample y1 from residual r1.
+            // The backward stopping probability is stop_1 = Z_1 / ((1 - b1) + Z_1).
             double z1 = 0.0;
             double r1[V]{};
             for (int v = 0; v < V; ++v) {
@@ -580,7 +579,7 @@ bool test_verify_linear_block_exact_mc_and_penalties() {
                 }
             }
 
-            // Case 3: reject at depth 0 (accept 0, sample y0 from r0, then next step y1 ~ p1(.|y0))
+            // Case 3: reject at depth 0: accept nothing, sample y0 from r0, then draw y1 from p1(. | y0).
             const double prob_acc0 = 1.0 - prob_acc2 - prob_acc1;
             double z0 = 0.0;
             double r0[V]{};
@@ -609,7 +608,7 @@ bool test_verify_linear_block_exact_mc_and_penalties() {
           "Expected BTV rescue gain over Leviathan: btv=%.4f vs lev=%.4f",
           exact_btv_exp_accept, exact_lev_exp_accept);
 
-    // Part B: 200,000-trial MC of Sampler::verify_linear_block(K=3)
+    // Part B: 200,000 Monte Carlo trials of Sampler::verify_linear_block with K = 3.
     constexpr uint64_t N = 200000;
     const std::vector<float> lg0 = probs_to_logits(p0);
     std::vector<std::vector<float>> lg1(V);
@@ -659,7 +658,7 @@ bool test_verify_linear_block_exact_mc_and_penalties() {
     CHECK(tv_j < 0.004 && chi2_j < chi2_crit_1e5(V * V - 1),
           "verify_linear_block MC 2-tok joint failed: TV=%.5f chi2=%.2f", tv_j, chi2_j);
 
-    // Part C: observe_tokens=true with penalties + exact EOS truncation!
+    // Part C: observe_tokens = true with penalties, and truncation at EOS.
     {
         SamplerConfig pcfg{};
         pcfg.temperature = 1.0f;
@@ -669,8 +668,8 @@ bool test_verify_linear_block_exact_mc_and_penalties() {
         pcfg.presence_penalty = 0.50f;
         pcfg.seed = 3399ULL;
 
-        // Check EOS truncation: if draft_toks[1] == EOS (2), accepted_count MUST be <= 2 and
-        // if draft_toks[1] is accepted, stopped_at_eos == true (no post-EOS leak!).
+        // EOS truncation: draft_toks[1] is EOS (2), so no draft token after position 1 may be accepted, and an
+        // EOS that is accepted or sampled as the bonus token must set stopped_at_eos.
         Sampler sp = Sampler(pcfg);
         const int eos_id = 2;
         const std::vector<float> flat_lg = {0.2f, 0.3f, 0.5f};
@@ -697,10 +696,10 @@ bool test_verify_linear_block_exact_mc_and_penalties() {
         }
         CHECK(eos_stops > 50, "Expected EOS stops during 500 trials, got %d", eos_stops);
 
-        // Verify penalty observation matches exact step-by-step autoregressive marginal (60k trials)!
+        // With observe_tokens, penalties must apply as in step-by-step decoding: 60k trials against the joint.
         constexpr uint64_t N_PEN = 60000;
         const std::vector<float> base_lg = {1.0f, 0.8f, 0.4f};
-        // Compute exact target p0 (empty history) and exact p1(. | y0) (after observing y0 with penalties!)
+        // Target p0 with an empty history, and p1(. | y0) with the penalties applied to y0.
         auto apply_pen_softmax = [&](const std::vector<float>& lg, int prev_tok) -> std::vector<double> {
             std::vector<double> z(V);
             double mx = -1e300;
@@ -744,8 +743,8 @@ bool test_verify_linear_block_exact_mc_and_penalties() {
             } else if (vr.accepted_count == 1) {
                 y1 = vr.bonus_token;
             } else {
-                // On rejection at step 0, verify_linear_block rolled back draft observations cleanly;
-                // observe y0 now and sample y1 from sp to prove rollback was exact!
+                // Rejected at step 0: verify_linear_block has rolled back its draft observations. Observing y0
+                // and sampling y1 from sp checks that the rollback restored the penalty state.
                 sp.observe(y0);
                 y1 = sp.sample(base_lg.data(), V);
             }
@@ -763,7 +762,7 @@ bool test_verify_linear_block_exact_mc_and_penalties() {
 }
 
 // ============================================================================
-// Test 4: HPYP Suffix-DFlash Fusion Exact + 200k-Trial MC Losslessness (Root + Mid-Block)
+// HPYP suffix and DFlash fusion: analytic check and 300k-trial Monte Carlo, root and mid-block
 // ============================================================================
 bool test_hpyp_suffix_dflash_fusion_exact_and_mc() {
     constexpr int V = 4;
@@ -783,9 +782,8 @@ bool test_hpyp_suffix_dflash_fusion_exact_and_mc() {
     };
     const std::vector<double> p_deep = {0.25, 0.25, 0.25, 0.25};
 
-    // Build SuffixCache containing a 12-token prefix [100..111] followed by known continuations
-    // (1 -> 2 -> 0 -> 1 -> 2) multiple times AND (0 -> 1 -> 2 -> 3 -> 0) so BOTH root (d=0)
-    // AND mid-block (d=1..4) HPYP fusions trigger!
+    // A SuffixCache holding the 12-token prefix [100..111] followed four times by (1, 2, 0, 1, 2) and twice by
+    // (0, 1, 2, 3, 0), so that HPYP fusion triggers at the root (d = 0) and mid-block (d = 1..4).
     SuffixCache sc;
     std::vector<int> prefix_ctx;
     for (int i = 0; i < 12; ++i) prefix_ctx.push_back(100 + i);
@@ -810,7 +808,7 @@ bool test_hpyp_suffix_dflash_fusion_exact_and_mc() {
     std::vector<int> hist(prefix_ctx.begin(), prefix_ctx.end() - 1);
     const int root_tok = prefix_ctx.back(); // 111
 
-    // Part A: Verify fuse_dflash_hpyp_dist exact mixture math & exact analytic verification
+    // Part A: the mixture arithmetic of fuse_dflash_hpyp_dist, then analytic verification against the fused q.
     const HpypSuffixDist h0 = sc.lookup_hpyp_dist(hist, root_tok, nullptr, 0, -1, true, 16);
     CHECK(h0.n_cands >= 2 && h0.best_match_len >= 10,
           "Expected >=2 HPYP root cands with match_len>=10, got n=%d mlen=%d",
@@ -831,7 +829,7 @@ bool test_hpyp_suffix_dflash_fusion_exact_and_mc() {
     }
     CHECK(std::fabs(qmix_sum - 1.0) < 1e-5, "Fused qmix does not sum to 1: %.8f", qmix_sum);
 
-    // Check exact convex combination formula q_mix = (1-w)*q_df + w*q_hpyp
+    // q_mix must be the convex combination (1 - w) * q_df + w * q_hpyp.
     std::vector<double> h_vec(V, 0.0);
     double h_sum = 0.0;
     for (int i = 0; i < h0.n_cands; ++i) { h_vec[static_cast<size_t>(h0.cands[i].tok)] += h0.cands[i].prob; h_sum += h0.cands[i].prob; }
@@ -842,7 +840,7 @@ bool test_hpyp_suffix_dflash_fusion_exact_and_mc() {
     }
     CHECK(max_mix_err < 1e-5, "fuse_dflash_hpyp_dist convex mixture error: %.3e", max_mix_err);
 
-    // Exact analytic Leviathan verification against q_mix -> must equal p0 to < 1e-12!
+    // Analytic Leviathan verification against q_mix must reproduce p0 to within 1e-12.
     double res_sum = 0.0;
     std::vector<double> res_w(V, 0.0);
     for (int v = 0; v < V; ++v) {
@@ -864,7 +862,7 @@ bool test_hpyp_suffix_dflash_fusion_exact_and_mc() {
     for (int v = 0; v < V; ++v) max_exact_err = std::max(max_exact_err, std::fabs(p_out_exact[v] - p0[v]));
     CHECK(max_exact_err < 1e-12, "HPYP fused exact verification error: %.3e", max_exact_err);
 
-    // Part B: 300,000-trial MC end-to-end build_dflash_btv_tree (with SuffixCache root+midblock fusion) + verify_wide_dag_btv!
+    // Part B: 300,000 trials of build_dflash_btv_tree with SuffixCache fusion, then verify_wide_dag_btv.
     constexpr uint64_t N = 300000;
     const std::vector<float> lg0 = probs_to_logits(p0);
     std::vector<std::vector<float>> lg1(V);
@@ -934,7 +932,7 @@ bool test_hpyp_suffix_dflash_fusion_exact_and_mc() {
 }
 
 // ============================================================================
-// Test 5: qwen-spec-mtp #142 Adversarial X_0-Conditioned dflash_dists[1..6] Test
+// The root tree must not depend on dflash_dists[1..6], which are conditioned on the draw X_0
 // ============================================================================
 bool test_adversarial_x0_conditioned_dflash_dists_142() {
     constexpr uint64_t N = 300000;
@@ -943,9 +941,8 @@ bool test_adversarial_x0_conditioned_dflash_dists_142() {
     DraftDist out_dists[16];
     std::vector<float> dag_logits;
 
-    // Timing curve specifically tuned so that reading dflash_dists[1..6].q_top1 (0.98 vs 0.12)
-    // WOULD flip M_budget between M=2/4 and M=8 (or flip mode between LINEAR_BTV and KH/CANOT2),
-    // causing severe bias (TV ~ 0.125!) if any X_0 conditioning leaks into root tree construction!
+    // dflash_dists[1..6] are conditioned on X_0 (q_top1 of 0.98 against 0.12 below). If the root tree's size or
+    // mode read them, the output would be biased. This timing curve makes the best M sensitive to such a read.
     float T_ms[17]{};
     T_ms[1] = 10.0f;
     T_ms[2] = 11.0f;
@@ -957,7 +954,7 @@ bool test_adversarial_x0_conditioned_dflash_dists_142() {
     T_ms[8] = 19.5f;
     for (int m = 9; m <= 16; ++m) T_ms[m] = 19.5f + 2.5f * static_cast<float>(m - 8);
 
-    // Case A: Exact #142 minimal 2-token killer: p=(0.25, 0.75), q_0=(0.50, 0.50)
+    // Case A: the minimal 2-token case, p = (0.25, 0.75) and q_0 = (0.50, 0.50).
     {
         constexpr int V = 2;
         const std::vector<double> p0 = {0.25, 0.75};
@@ -977,14 +974,14 @@ bool test_adversarial_x0_conditioned_dflash_dists_142() {
             const int x0 = sample_discrete(q0, rng);
             DraftDist df[7]{};
             df[0] = make_draft_dist(q0, x0);
-            // Adversarially condition dflash_dists[1..6] on X_0!
+            // dflash_dists[1..6] depend on X_0.
             const std::vector<double> q_adv = (x0 == 0)
                 ? std::vector<double>{0.98, 0.02}
                 : std::vector<double>{0.51, 0.49};
             for (int d = 1; d < 7; ++d) {
                 const int xd = sample_discrete(q_adv, rng);
                 df[d] = make_draft_dist(q_adv, xd);
-                if (x0 == 1) df[d].q_top1 = 0.12f; // extreme adversarial q_top1 flip
+                if (x0 == 1) df[d].q_top1 = 0.12f; // q_top1 flips with X_0
             }
             auto no_bigram = [](int, int, DraftDist&) -> bool { return false; };
             const BtvTreeResult bres = dp.build_dflash_btv_tree(
@@ -1021,7 +1018,7 @@ bool test_adversarial_x0_conditioned_dflash_dists_142() {
                     static_cast<double>(cnt_root[0]) / static_cast<double>(N));
     }
 
-    // Case B: 4-token multi-level test with BtvTreeMode::AUTO, M_max=16, checking BOTH root AND 2-tok joint!
+    // Case B: 4 tokens, BtvTreeMode::AUTO, M_max = 16. Checks the root marginal and the 2-token joint.
     {
         constexpr int V = 4;
         const std::vector<double> p0 = {0.25, 0.45, 0.20, 0.10};
@@ -1053,7 +1050,7 @@ bool test_adversarial_x0_conditioned_dflash_dists_142() {
             const int x0 = sample_discrete(q0, rng);
             DraftDist df[7]{};
             df[0] = make_draft_dist(q0, x0);
-            // Adversarially condition dflash_dists[1..6] strongly on X_0!
+            // dflash_dists[1..6] depend strongly on X_0.
             const std::vector<double> q_d = (x0 == 0)
                 ? std::vector<double>{0.94, 0.03, 0.02, 0.01}
                 : std::vector<double>{0.26, 0.25, 0.25, 0.24};
@@ -1102,19 +1099,19 @@ bool test_adversarial_x0_conditioned_dflash_dists_142() {
 }
 
 // ============================================================================
-// Test 6: SuffixCache O(1) Cursor Fast-Path + lookup_hpyp_dist Correctness & <1 us Latency
+// SuffixCache: cursor fast path, lookup_hpyp_dist results and the 1 us latency limit
 // ============================================================================
 bool test_suffix_cache_hpyp_cursor_and_latency() {
     SuffixCache sc;
     std::mt19937_64 rng(6601ULL);
 
-    // 1. Ingest 16,384 background tokens to exercise realistic hash table load
+    // 1. Ingest 16,384 background tokens to load the hash table.
     sc.begin_turn();
     for (int i = 0; i < 16384; ++i) {
         sc.push_session_token(10000 + static_cast<int>(rng() % 8000));
     }
 
-    // 2. Ingest a unique 48-token verbatim passage for O(1) cursor fast-path testing
+    // 2. Ingest a unique 48-token passage for the cursor fast path.
     sc.begin_turn();
     const int32_t passage_start = static_cast<int32_t>(sc.session_token_count());
     std::vector<int> passage(48);
@@ -1123,8 +1120,8 @@ bool test_suffix_cache_hpyp_cursor_and_latency() {
         sc.push_session_token(passage[static_cast<size_t>(i)]);
     }
 
-    // 3. Ingest a branching 10-token context with 3 distinct continuations (5x tok 901, 2x tok 902, 1x tok 903)
-    //    to verify multi-candidate Pitman-Yor discounting when cursor_hint == -1.
+    // 3. Ingest a 10-token context with 3 continuations (5x token 901, 2x token 902, 1x token 903) to check
+    //    Pitman-Yor discounting over several candidates when cursor_hint == -1.
     std::vector<int> branch_ctx(10);
     for (int i = 0; i < 10; ++i) branch_ctx[static_cast<size_t>(i)] = 2000 + i;
     const int branch_nexts[8] = {901, 901, 901, 901, 901, 902, 902, 903};
@@ -1137,7 +1134,7 @@ bool test_suffix_cache_hpyp_cursor_and_latency() {
         sc.push_session_token(970 + r);
     }
 
-    // Check A: Multi-candidate HPYP distribution (cold lookup, cursor_hint = -1)
+    // Check A: HPYP distribution over several candidates, looked up without a cursor (cursor_hint = -1).
     {
         std::vector<int> hist(branch_ctx.begin(), branch_ctx.end() - 1);
         const int anchor = branch_ctx.back();
@@ -1154,9 +1151,9 @@ bool test_suffix_cache_hpyp_cursor_and_latency() {
         CHECK(std::fabs(psum - 1.0) < 1e-5, "HPYP probs sum %.7f != 1", psum);
     }
 
-    // Check B: O(1) Cursor Fast-Path at root (d=0) AND mid-block virtual_prefix (d=1..4)
-    // Match the first 24 tokens of `passage`: hist = passage[0..22], anchor = passage[23].
-    // cursor_hint = arena index of hist.back() = passage_start + 22 -> exp_cursor_p = passage_start + 23.
+    // Check B: the cursor fast path at the root (d = 0) and with a mid-block virtual_prefix (d = 1..4).
+    // The first 24 tokens of `passage` are matched: hist = passage[0..22], anchor = passage[23].
+    // cursor_hint is the arena index of hist.back(), passage_start + 22, so best_pos must be passage_start + 23.
     std::vector<int> p_hist(passage.begin(), passage.begin() + 23);
     const int p_anchor = passage[23];
     const int32_t cursor_hint = passage_start + 22;
@@ -1191,7 +1188,7 @@ bool test_suffix_cache_hpyp_cursor_and_latency() {
               "O(1) cursor mid-block d=%d disagrees with cold lookup", d);
     }
 
-    // Check C: Latency benchmark (< 1.0 us average over 20,000 O(1) cursor calls, root + mid-block)
+    // Check C: cursor lookups must average under 1.0 us over 20,000 iterations of one root and one mid-block call.
     constexpr int ITERS = 20000;
     const int vpref2[2] = {passage[24], passage[25]};
     volatile int64_t sink = 0;
@@ -1218,7 +1215,7 @@ bool test_suffix_cache_hpyp_cursor_and_latency() {
 }
 
 // ============================================================================
-// Test 7: BayesRiskM1Gate + OnlineTempCalibrator Causality & Stability
+// BayesRiskM1Gate and OnlineTempCalibrator
 // ============================================================================
 bool test_bayes_risk_m1_gate_and_online_temp_calibrator() {
     // --- Part A: BayesRiskM1Gate ---
@@ -1227,19 +1224,19 @@ bool test_bayes_risk_m1_gate_and_online_temp_calibrator() {
         cfg.probe_interval = 6;
         BayesRiskM1Gate gate(cfg);
 
-        // Cold prior: init_alpha=5, init_beta=3 -> mean = 0.625, should NOT skip on Apple Silicon roofline timings
+        // Prior: init_alpha = 5 and init_beta = 3 give mean 0.625. The gate must not skip at these timings.
         CHECK(std::fabs(gate.accept_mean() - 0.625f) < 1e-4f, "Unexpected cold prior %.4f", gate.accept_mean());
         CHECK(!gate.should_skip_to_m1(20.0f, 23.0f, 26.0f, 34.0f),
               "Cold prior should not prematurely skip to M=1");
 
-        // Sustained drought (0 accepted out of 7 repeatedly) -> triggers M=1 skip
+        // 20 rounds with 0 of 7 accepted must trigger the M=1 skip.
         for (int i = 0; i < 20; ++i) gate.observe(0, 7, 1.5f);
         CHECK(gate.accept_mean() < 0.25f && gate.accept_lcb() < 0.15f,
               "Drought did not reduce posterior: mean=%.3f lcb=%.3f", gate.accept_mean(), gate.accept_lcb());
         CHECK(gate.should_skip_to_m1(20.0f, 24.0f, 28.0f, 36.0f),
               "Gate failed to skip to M=1 during severe drought");
 
-        // Periodic probe_interval recovery: after `probe_interval` skips, MUST return false to re-probe!
+        // After `probe_interval` skips the gate must return false, so that speculation is probed again.
         for (int s = 0; s < cfg.probe_interval - 1; ++s) {
             gate.observe_m1_skip();
             CHECK(gate.should_skip_to_m1(20.0f, 24.0f, 28.0f, 36.0f),
@@ -1249,13 +1246,13 @@ bool test_bayes_risk_m1_gate_and_online_temp_calibrator() {
         CHECK(!gate.should_skip_to_m1(20.0f, 24.0f, 28.0f, 36.0f),
               "Gate failed to re-probe at probe_interval=%d", cfg.probe_interval);
 
-        // Recovery on strong speculation (6/7 accepted)
+        // 15 rounds with 6 of 7 accepted: the gate must recover.
         for (int i = 0; i < 15; ++i) gate.observe(6, 7, 0.5f);
         CHECK(gate.accept_mean() > 0.70f, "Gate failed to recover: mean=%.3f", gate.accept_mean());
         CHECK(!gate.should_skip_to_m1(20.0f, 24.0f, 28.0f, 36.0f),
               "Gate still skipping after strong recovery");
 
-        // High bonus entropy penalty makes skipping trigger at borderline acceptance
+        // At borderline acceptance, a high bonus entropy must tip the gate to skipping.
         BayesRiskM1Gate g_ent(cfg);
         for (int i = 0; i < 12; ++i) g_ent.observe(1, 7, 1.0f);
         const bool skip_low_ent = g_ent.should_skip_to_m1(20.0f, 34.0f, 38.0f, 0.0f, 0.5f);
@@ -1264,7 +1261,7 @@ bool test_bayes_risk_m1_gate_and_online_temp_calibrator() {
               "High bonus entropy discount failed (low=%d hi=%d, lcb=%.3f)",
               skip_low_ent ? 1 : 0, skip_hi_ent ? 1 : 0, g_ent.accept_lcb());
 
-        // select_optimal_m_bucket picks M=1 vs M=4 vs M=8 vs M=16 accurately
+        // select_optimal_m_bucket returns the M with the highest expected tokens per millisecond.
         CHECK(BayesRiskM1Gate::select_optimal_m_bucket(1.1f, 1.15f, 1.2f, 20.0f, 24.0f, 28.0f, 36.0f, 16, 1) == 1,
               "select_optimal_m_bucket should pick M=1 when spec yield is tiny");
         CHECK(BayesRiskM1Gate::select_optimal_m_bucket(3.2f, 4.8f, 5.2f, 20.0f, 23.0f, 26.0f, 36.0f, 16, 1) == 8,
@@ -1272,7 +1269,7 @@ bool test_bayes_risk_m1_gate_and_online_temp_calibrator() {
         CHECK(BayesRiskM1Gate::select_optimal_m_bucket(3.2f, 5.0f, 9.0f, 20.0f, 23.0f, 26.0f, 34.0f, 16, 1) == 16,
               "select_optimal_m_bucket should pick M=16 when M=16 has peak tok/ms");
 
-        // 50,000-step long-horizon numerical stability (bounded mass, zero NaN/Inf)
+        // 50,000 steps, some with a NaN entropy: the posterior must stay finite.
         for (int i = 0; i < 50000; ++i) {
             gate.observe((i % 5 == 0) ? 7 : 0, 7, (i % 7 == 0) ? std::numeric_limits<float>::quiet_NaN() : 1.2f);
         }
@@ -1283,7 +1280,7 @@ bool test_bayes_risk_m1_gate_and_online_temp_calibrator() {
     // --- Part B: OnlineTempCalibrator ---
     {
         OnlineTempCalibrator cal;
-        // Strict causality: initial beta[d] == 1.0 for all depths; out-of-range returns 1.0 safely
+        // Initial beta[d] == 1.0 at every depth. A negative depth returns 1.0 and a depth past the end is clamped.
         for (int d = 0; d < OnlineTempCalibrator::MAX_DEPTH; ++d) {
             CHECK(std::fabs(cal.get(d) - 1.0f) < 1e-6f, "Initial beta[%d] != 1.0", d);
         }
@@ -1291,7 +1288,7 @@ bool test_bayes_risk_m1_gate_and_online_temp_calibrator() {
               std::fabs(cal.get(99) - cal.get(OnlineTempCalibrator::MAX_DEPTH - 1)) < 1e-6f,
               "OOB get() clamping check failed");
 
-        // Pure rescaling: beta == 1.0 is identity; arbitrary beta produces valid normalized DraftDist
+        // apply_beta_rescaling with beta == 1.0 must be the identity.
         const std::vector<double> base_logits = {2.0, 1.0, 0.2, -0.5};
         auto softmax_t = [&](double inv_temp) -> std::vector<double> {
             std::vector<double> p(base_logits.size());
@@ -1306,8 +1303,8 @@ bool test_bayes_risk_m1_gate_and_online_temp_calibrator() {
             return p;
         };
         const std::vector<double> p_true = softmax_t(1.0);
-        const std::vector<double> q_overconf = softmax_t(2.2);   // too sharp -> beta should decrease < 1.0
-        const std::vector<double> q_underconf = softmax_t(0.45); // too flat  -> beta should increase > 1.0
+        const std::vector<double> q_overconf = softmax_t(2.2);   // too sharp: beta must fall below 1.0
+        const std::vector<double> q_underconf = softmax_t(0.45); // too flat: beta must rise above 1.0
         const int p_ids[4] = {0, 1, 2, 3};
 
         DraftDist q_in = make_draft_dist(q_overconf, 0);
@@ -1318,7 +1315,7 @@ bool test_bayes_risk_m1_gate_and_online_temp_calibrator() {
                   "apply_beta_rescaling(beta=1.0) altered cand %u", i);
         }
 
-        // Causality check: updating depth 0 MUST NOT alter depth 1, and reading before update sees prior beta!
+        // Updating depth 0 must not change depth 1.
         const float b0_before = cal.get(0);
         const float b1_before = cal.get(1);
         for (int step = 0; step < 60; ++step) {
@@ -1328,14 +1325,14 @@ bool test_bayes_risk_m1_gate_and_online_temp_calibrator() {
         CHECK(cal.get(0) < b0_before - 0.10f && cal.get(0) >= cal.min_beta - 1e-6f,
               "Overconfident draft did not drive beta[0] downward: %.4f", cal.get(0));
 
-        // Underconfident draft at depth 1 drives beta[1] upward toward max_beta
+        // An underconfident draft at depth 1 drives beta[1] up, bounded by max_beta.
         for (int step = 0; step < 60; ++step) {
             cal.update_depth(1, p_ids, p_true.data(), 4, make_draft_dist(q_underconf, 0), 0.04f);
         }
         CHECK(cal.get(1) > 1.10f && cal.get(1) <= cal.max_beta + 1e-6f,
               "Underconfident draft did not drive beta[1] upward: %.4f", cal.get(1));
 
-        // Verify rescaled acceptance sum_v min(p(v), q_beta(v)) STRICTLY improved on both depths!
+        // The rescaled acceptance sum_v min(p(v), q_beta(v)) must improve by more than 0.02 at both depths.
         auto overlap = [&](const DraftDist& q) -> double {
             double acc = 0.0;
             for (uint32_t i = 0; i < q.count; ++i) {
@@ -1355,7 +1352,7 @@ bool test_bayes_risk_m1_gate_and_online_temp_calibrator() {
               "Calibrated underconfident draft failed to lift acceptance: %.4f vs %.4f",
               overlap(q_under_cal), overlap(q_under_raw));
 
-        // Degenerate / NaN / OOB inputs must never corrupt state
+        // NaN, negative, infinite and out-of-range inputs must leave the state unchanged.
         DraftDist q_bad{};
         q_bad.count = 3;
         q_bad.cands[0] = LogitCand{std::numeric_limits<float>::quiet_NaN(), 0u};
@@ -1376,7 +1373,7 @@ bool test_bayes_risk_m1_gate_and_online_temp_calibrator() {
 }
 
 // ============================================================================
-// Test 8: PrefixCacheManager True-LRU Regression (Disk try_restore + RAM touch_prefix)
+// PrefixCacheManager LRU order: disk try_restore and RAM touch_prefix
 // ============================================================================
 bool test_prefix_cache_true_lru() {
     namespace fs = std::filesystem;
@@ -1474,14 +1471,14 @@ bool test_prefix_cache_true_lru() {
                                static_cast<uint64_t>(kTokLen) * sizeof(int) +
                                kLruPayloadBytes;
 
-    // Exact match to PrefixCacheManager::estimate_checkpoint_bytes(info_, kTokLen, 0):
-    //   num_layers=1, quant_desc="Q4 + KV4" -> fixed_state=2 MiB, per_tok_kv=max(4096, 20480*1/64)=4096 B/tok.
+    // Must equal PrefixCacheManager::estimate_checkpoint_bytes(info_, kTokLen, 0). num_layers = 1 and quant_desc
+    //   "Q4 + KV4" give fixed_state = 2 MiB and per_tok_kv = max(4096, 20480 * 1 / 64) = 4096 bytes per token.
     const uint64_t est_incoming =
         (sizeof(PrefixCacheHeader) + sizeof(MultimodalCacheMeta) + sizeof(MicacheV3Ext) +
          static_cast<uint64_t>(kTokLen) * sizeof(int) + 16ull) +
         (1ull * 2ull * 1024ull * 1024ull) +
         (static_cast<uint64_t>(kTokLen) * 4096ull);
-    // Budget after subtracting est_incoming = 1.5 * file_size: holds 1 existing file, evicts 1 of 2 on save C!
+    // Less est_incoming, the budget is 1.5 * file_size: room for one existing file, so saving C evicts one of two.
     const uint64_t max_bytes = est_incoming + file_size + (file_size / 2ull);
 
     std::vector<int> toks_A(kTokLen), toks_B(kTokLen), toks_C(kTokLen);
@@ -1496,7 +1493,7 @@ bool test_prefix_cache_true_lru() {
         return dir / token_prefix_filename(mhash, toks);
     };
 
-    // (a) Disk-hit LRU via try_restore()
+    // (a) A disk hit in try_restore() makes the checkpoint the most recently used.
     {
         const fs::path dir_a = base_tmp / "disk_hit";
         PrefixCacheManager cache(dir_a.string(), max_bytes);
@@ -1517,7 +1514,7 @@ bool test_prefix_cache_true_lru() {
         CHECK(fs::last_write_time(pA) < fs::last_write_time(pB), "Case (a): backdate A < B failed");
 
         std::vector<int> prompt_A = toks_A;
-        prompt_A.push_back(9999); // try_restore requires cached prefix strictly shorter than prompt
+        prompt_A.push_back(9999); // try_restore needs a cached prefix shorter than the prompt
         std::vector<int> restored;
         const int n_rest = cache.try_restore(model, prompt_A, restored);
         CHECK(n_rest == static_cast<int>(kTokLen) && restored == toks_A,
@@ -1526,12 +1523,12 @@ bool test_prefix_cache_true_lru() {
               "Case (a): try_restore did not refresh A mtime above B");
 
         CHECK(cache.save(model, toks_C), "Case (a): failed to save checkpoint C");
-        CHECK(fs::exists(pA), "Case (a): MRU checkpoint A was evicted!");
-        CHECK(!fs::exists(pB), "Case (a): LRU checkpoint B should have been evicted!");
-        CHECK(fs::exists(pC), "Case (a): newly saved checkpoint C missing!");
+        CHECK(fs::exists(pA), "Case (a): MRU checkpoint A was evicted");
+        CHECK(!fs::exists(pB), "Case (a): LRU checkpoint B should have been evicted");
+        CHECK(fs::exists(pC), "Case (a): newly saved checkpoint C missing");
     }
 
-    // (b) RAM-hit LRU via touch_prefix() (no try_restore() call!)
+    // (b) A RAM hit reported through touch_prefix() does the same, without try_restore().
     {
         const fs::path dir_b = base_tmp / "ram_touch";
         PrefixCacheManager cache(dir_b.string(), max_bytes);
@@ -1554,15 +1551,14 @@ bool test_prefix_cache_true_lru() {
               "Case (b): touch_prefix did not refresh A mtime above B");
 
         CHECK(cache.save(model, toks_C), "Case (b): failed to save checkpoint C");
-        CHECK(fs::exists(pA), "Case (b): RAM-touched MRU checkpoint A was evicted!");
-        CHECK(!fs::exists(pB), "Case (b): LRU checkpoint B should have been evicted!");
-        CHECK(fs::exists(pC), "Case (b): newly saved checkpoint C missing!");
+        CHECK(fs::exists(pA), "Case (b): RAM-touched MRU checkpoint A was evicted");
+        CHECK(!fs::exists(pB), "Case (b): LRU checkpoint B should have been evicted");
+        CHECK(fs::exists(pC), "Case (b): newly saved checkpoint C missing");
     }
 
-    // (c) Identical-prompt N - 1 prefix reuse invariant:
-    //     try_restore() requires strictly shorter prefix (< prompt.size()) so the final prompt
-    //     token still runs forward() for logits. Saving length N returns 0 on identical toks_N,
-    //     whereas saving N - 1 (toks_N[0 .. N-2]) restores all N - 1 tokens cleanly!
+    // (c) Prefix reuse for an identical prompt. try_restore() accepts only a prefix shorter than the prompt,
+    //     so that the last prompt token still runs forward() and produces logits. A checkpoint of length N
+    //     restores nothing for the same N tokens; one of length N - 1 (toks_N[0 .. N-2]) restores N - 1.
     {
         const fs::path dir_c = base_tmp / "n_minus_1_reuse";
         PrefixCacheManager cache(dir_c.string(), max_bytes * 4ull);
@@ -1588,24 +1584,24 @@ bool test_prefix_cache_true_lru() {
 }
 
 // ============================================================================
-// Test 9: Adaptive M=2..8 Cost Curve + BayesRiskM1Gate t2_ms + Monotonic Calibration
+// Tree size M = 2..8 chosen from the cost curve, and BayesRiskM1Gate with t2_ms
 // ============================================================================
 bool test_adaptive_m2_to_m8_cost_and_calibration() {
-    // Part A: BayesRiskM1Gate with t2_ms evaluates M=2 before throttling to M=1,
-    // and consec_skips() tracks & resets cleanly around probe_interval=4.
+    // Part A: given t2_ms, BayesRiskM1Gate considers M=2 before it falls back to M=1, and consec_skips()
+    // counts skips and resets on observe().
     {
         BayesRiskM1Gate gate; // default probe_interval = 4
         for (int i = 0; i < 6; ++i) gate.observe(0, 7, 1.0f);
-        // Tune acceptance into the ~0.26 band where M=4 (56ms) & M=8 (66ms) lose to M=1 (38ms),
-        // while fast qmv_mr+reg4d M=2 (44ms) still beats M=1: (1+0.26)/44 = 0.0286 > 1/38 = 0.0263.
+        // Bring the acceptance bound into a band (0.10 to 0.35, checked below) where M=4 and M=8 lose to M=1
+        // while a cheap M=2 still beats it.
         BayesRiskM1Gate g2;
         for (int i = 0; i < 4; ++i) g2.observe(1, 7, 1.0f);
         for (int i = 0; i < 6; ++i) g2.observe(0, 7, 1.0f);
         const float lcb = g2.accept_lcb();
         CHECK(lcb > 0.10f && lcb < 0.35f, "Unexpected borderline lcb=%.3f", lcb);
-        // Choose t1, t2, t4, t8 so (1+lcb)/t2 > 1/t1 while (1+lcb+lcb^2+lcb^3)/t4 < 1/t1:
+        // t1, t2, t4 and t8 are chosen so that (1+lcb)/t2 > 1/t1 while (1+lcb+lcb^2+lcb^3)/t4 < 1/t1.
         const float t1 = 38.0f;
-        const float t2 = t1 * (1.0f + 0.5f * lcb);       // strictly dominated by M=2
+        const float t2 = t1 * (1.0f + 0.5f * lcb);       // M=2 beats M=1
         const float t4 = t1 * (1.0f + 2.5f * lcb + 0.25f); // M=4 loses to M=1
         const float t8 = t4 * 1.25f;
         CHECK(g2.should_skip_to_m1(t1, t4, t8, 0.0f, -1.0f, 1.0f, 0.0f),
@@ -1613,7 +1609,7 @@ bool test_adaptive_m2_to_m8_cost_and_calibration() {
         CHECK(!g2.should_skip_to_m1(t1, t4, t8, 0.0f, -1.0f, 1.0f, t2),
               "With fast M=2 t2_ms=%.2f, gate must prefer M=2 over M=1 (lcb=%.3f)", t2, lcb);
 
-        // Verify consec_skips() getter increments on observe_m1_skip() and resets on observe()
+        // consec_skips() increments on observe_m1_skip() and resets on observe().
         CHECK(gate.consec_skips() == 0, "Expected consec_skips==0 initially");
         gate.observe_m1_skip();
         gate.observe_m1_skip();
@@ -1622,11 +1618,11 @@ bool test_adaptive_m2_to_m8_cost_and_calibration() {
         CHECK(gate.consec_skips() == 0, "Expected consec_skips==0 after observe(), got %d", gate.consec_skips());
     }
 
-    // Part B: SubmodularTreeDP::build_dflash_btv_tree (T==0, M_min=2..M_max=8) with realistic 67k
-    // reg4d+qmv_mr per-M cost table preserves M=8 on confident streaks even at low est_accept_rate=0.20,
-    // and shrinks cleanly to M<=4 on uncertain flat guesses!
+    // Part B: SubmodularTreeDP::build_dflash_btv_tree at T == 0 with M_min = 2 and M_max = 8. On the cost table
+    // below it must keep M = 8 for a confident draft, even at est_accept_rate = 0.20, and shrink to M <= 4 for
+    // a flat one.
     {
-        // Realistic 67k Qwen3.8-27B DFlash2 cost curve (verify + gdn + cb1 = 4.8ms)
+        // Round cost in ms for M = 1..8, shaped like a round at a 67k-token context.
         float T_ms[17]{};
         T_ms[0] = 1.0f;
         T_ms[1] = 38.2f;
@@ -1642,7 +1638,7 @@ bool test_adaptive_m2_to_m8_cost_and_calibration() {
         WideDag dag;
         DraftDist out_dists[16];
 
-        // Case 1: High-confidence boilerplate streak (q=0.94 across all 7 depths) despite low est_accept_rate=0.20
+        // Case 1: a confident draft (q = 0.94 at all 7 depths) with est_accept_rate = 0.20 keeps M = 8.
         DraftDist df_sharp[7]{};
         for (int d = 0; d < 7; ++d) {
             df_sharp[d] = make_draft_dist({0.94, 0.03, 0.02, 0.01}, 0);
@@ -1665,7 +1661,7 @@ bool test_adaptive_m2_to_m8_cost_and_calibration() {
               "Monotonic calibration failed: sharp q=0.94 streak truncated to M=%u (expected 8) at est=0.20",
               r_sharp.dp.best_m);
 
-        // Case 2: High-entropy 12-way flat distribution (q_top1 = 1/12 = 0.083) at 67k with est=0.18 -> downsizes to M<=4!
+        // Case 2: a flat 12-way draft (q_top1 = 1/12 = 0.083) with est_accept_rate = 0.18 shrinks to M <= 4.
         const std::vector<double> p_flat(12, 1.0 / 12.0);
         DraftDist df_flat[7]{};
         for (int d = 0; d < 7; ++d) {
@@ -1712,12 +1708,12 @@ void run_test(const char* name, bool (*fn)()) {
 } // namespace
 
 int main() {
-    std::printf("=== Wave 1 CPU Regression & Losslessness Suite ===\n");
+    std::printf("=== Host tests: speculation ===\n");
     run_test("1. CanOT2-BTV exact enumeration + 200k MC chi-squared", test_canot2_btv_exact_and_mc);
     run_test("2. KH-BTV exact enumeration + 200k MC chi-squared", test_kh_btv_exact_and_mc);
     run_test("3. verify_linear_block exact + 200k MC + penalties & EOS", test_verify_linear_block_exact_mc_and_penalties);
     run_test("4. HPYP Suffix-DFlash fusion exact + 200k MC (root+midblock)", test_hpyp_suffix_dflash_fusion_exact_and_mc);
-    run_test("5. #142 Adversarial X_0-conditioned dflash_dists[1..6] (200k MC)", test_adversarial_x0_conditioned_dflash_dists_142);
+    run_test("5. Adversarial X_0-conditioned dflash_dists[1..6] (200k MC)", test_adversarial_x0_conditioned_dflash_dists_142);
     run_test("6. SuffixCache O(1) cursor fast-path + lookup_hpyp_dist (<1 us)", test_suffix_cache_hpyp_cursor_and_latency);
     run_test("7. BayesRiskM1Gate + OnlineTempCalibrator causality & stability", test_bayes_risk_m1_gate_and_online_temp_calibrator);
     run_test("8. PrefixCacheManager true-LRU (disk try_restore + RAM touch_prefix)", test_prefix_cache_true_lru);

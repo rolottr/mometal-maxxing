@@ -30,8 +30,8 @@ enum class DType {
 };
 
 struct TensorView {
-    id buffer = nil;      // id<MTLBuffer> (shard buffer, zero-copy mmap)
-    size_t offset = 0;    // byte offset inside shard buffer
+    id buffer = nil;      // id<MTLBuffer>: the mmap'd shard buffer, or an aligned copy
+    size_t offset = 0;    // byte offset inside `buffer`
     size_t nbytes = 0;
     const uint8_t* host_ptr = nullptr;
     DType dtype = DType::UNKNOWN;
@@ -51,8 +51,8 @@ struct TensorView {
     }
 };
 
-// Ref-counted RAII owner for an mmap'd safetensors shard; captured by NoCopy MTLBuffer deallocators
-// so munmap() NEVER executes before Metal finishes GPU work and releases every referencing MTLBuffer.
+// Owner of an mmap'd safetensors shard, held by shared_ptr. Every NoCopy MTLBuffer deallocator captures
+// one, so munmap() runs only after Metal has released every buffer that points into the mapping.
 struct MmapRegion {
     void* ptr = nullptr;
     size_t size = 0;
@@ -77,8 +77,8 @@ struct MappedShard {
     void* mmap_ptr = nullptr; // non-owning view of region->ptr
     size_t file_size = 0;
     size_t mapped_size = 0;
-    id mtl_buffer = nil; // id<MTLBuffer> (whole-shard buffer when no skip_prefixes)
-    std::vector<MappedSubRange> sub_ranges; // selective page-aligned Metal sub-buffers when filtering
+    id mtl_buffer = nil; // id<MTLBuffer> over the whole shard; nil when sub_ranges is used
+    std::vector<MappedSubRange> sub_ranges; // page-aligned buffers, used when filtering or past maxBufferLength
 };
 
 class SafetensorsStore {
@@ -89,52 +89,39 @@ public:
     SafetensorsStore(const SafetensorsStore&) = delete;
     SafetensorsStore& operator=(const SafetensorsStore&) = delete;
 
-    // Load a model directory (reads model.safetensors.index.json if present, else all *.safetensors).
-    // Parallelizes multi-shard mmap + Metal mapping; skips tensors matching any skip_prefix.
+    // Loads a model directory: the shards in model.safetensors.index.json if present, else every *.safetensors
+    // file without "mtp" in its name. Maps shards in parallel and skips tensors matching any skip_prefix.
     void load_dir(id device, const std::string& dir, const std::vector<std::string>& skip_prefixes = {},
                   bool prefetch_now = true, bool allow_unaligned_q4 = false,
                   bool allow_unaligned_bf16 = false);
 
-    // Load ONLY tensors matching at least one include_prefix (zero mmap/wiring of non-matching shards/tensors).
+    // Loads only tensors matching at least one include_prefix. Metal buffers cover only their pages.
     void load_dir_only(id device, const std::string& dir, const std::vector<std::string>& include_prefixes,
                        bool prefetch_now = true, bool allow_unaligned_q4 = false,
                        bool allow_unaligned_bf16 = false);
 
-    // Load a single .safetensors file (e.g., mtp.safetensors)
-    void load_file(id device, const std::string& path, const std::string& key_prefix = "",
+    // Loads a single .safetensors file (e.g. mtp.safetensors).
+    void load_file(id device, const std::string& path,
                    bool prefetch_now = true, const std::vector<std::string>& skip_prefixes = {},
                    bool allow_unaligned_q4 = false, bool allow_unaligned_bf16 = false);
 
     bool has(const std::string& name) const;
     const TensorView& get(const std::string& name) const;
-    TensorView get_optional(const std::string& name) const;
 
     size_t total_mapped_bytes() const { return total_mapped_bytes_; }
     size_t tensor_count() const { return tensors_.size(); }
 
-    // Collect all live MTLBuffer allocations owned by this store (e.g. for MetalContext::add_resident_allocations)
-    std::vector<id> metal_buffers() const;
-
-    // Advise OS kernel to asynchronously pre-read non-evicted mapped shards back into RAM
-    void prefetch() const;
-
-    // Non-blocking fcntl(F_RDADVISE) bounded prefetch into Unified Buffer Cache (never stalls boot; 0 = unbounded)
-    void prefetch_async(size_t max_bytes = 0) const;
-
-    // Release resident pages of an unused mmap'd tensor back to macOS (e.g. GPU MLP weights replaced by ANE_SHARE)
-    void evict_tensor(const TensorView& tv);
-
 private:
     std::vector<MappedShard> shards_;
-    std::vector<id> aligned_copies_; // fallback only if a tensor offset is misaligned
+    std::vector<id> aligned_copies_; // packed copies of tensors whose file offset is misaligned, and of 0-byte tensors
     std::unordered_map<std::string, TensorView> tensors_;
     mutable std::mutex evict_mtx_;
     std::vector<std::pair<uintptr_t, uintptr_t>> evicted_ranges_;
     size_t total_mapped_bytes_ = 0;
 };
 
-// Zero-Metal-wiring CPU-only read-only mmap reader for Q4_g64 embedding tables (e.g. embed_tokens).
-// Never creates an MTLBuffer or calls MADV_WILLNEED, so untouched vocab rows stay un-faulted & unwired!
+// CPU-only, read-only mmap reader for Q4_g64 embedding tables (e.g. embed_tokens).
+// It creates no MTLBuffer and requests no read-ahead, so rows that are never read are not faulted in or wired.
 class CpuMmapQ4Weight {
 public:
     CpuMmapQ4Weight() = default;
@@ -143,7 +130,7 @@ public:
     CpuMmapQ4Weight(const CpuMmapQ4Weight&) = delete;
     CpuMmapQ4Weight& operator=(const CpuMmapQ4Weight&) = delete;
 
-    // Open <prefix>.weight / .scales / .biases from model_dir (index.json or model.safetensors)
+    // Opens <prefix>.weight / .scales / .biases from model_dir, located through index.json or a scan of *.safetensors.
     bool open(const std::string& model_dir, const std::string& prefix);
     void close();
 
@@ -151,7 +138,7 @@ public:
     uint32_t out_dim() const { return out_dim_; }
     uint32_t in_dim() const { return in_dim_; }
 
-    // Dequantize M requested rows into contiguous float32 out_f32[M * in_dim] using ARM NEON
+    // Dequantizes the M requested rows into out_f32[M * in_dim]. An out-of-range token id reads row 0.
     void gather_f32(const int* token_ids, int M, float* out_f32) const;
 
 private:

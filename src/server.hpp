@@ -16,7 +16,10 @@ struct ServerConfig {
     uint64_t cache_max_bytes = 6ull * 1024 * 1024 * 1024;
     int min_disk_cache_tokens = 1024;
     bool enable_keep_warm = true;
-    std::string cors_origin = "*";
+    // Extra web origin allowed to call the server, or "*" for any. Pages served from this machine are always allowed.
+    std::string cors_origin;
+    // When set, every request must carry it as "Authorization: Bearer KEY" or "x-api-key: KEY".
+    std::string api_key;
 };
 
 void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg);

@@ -46,8 +46,8 @@ const char* mtl_cb_error_code_name(NSInteger code) {
     }
 }
 
-// Read exact hardware GPU core count from public IOKit ("gpu-core-count") via dlopen,
-// matching the exact MTLDevice registryID first (safe on multi-GPU / VM hosts).
+// Reads the GPU core count ("gpu-core-count") from the IORegistry through a dlopen'd IOKit.
+// Matches the MTLDevice registryID first, then falls back to the first IOAccelerator.
 int query_ioreg_gpu_cores(uint64_t registry_id) {
     void* iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
     if (!iokit) return 0;
@@ -162,12 +162,12 @@ void estimate_chip_specs(const std::string& dev_name, uint64_t registry_id,
         else if (is_pro) { out_cores = 16; out_bw = 200.0; }
         else             { out_cores = 8;  out_bw = 68.0; }
     } else {
-        // Conservative fallback for unrecognized Apple Silicon SKUs
+        // Fallback for an unrecognized chip name.
         out_cores = is_ultra ? 64 : (is_max ? 32 : (is_pro ? 16 : 10));
         out_bw    = is_ultra ? 800.0 : (is_max ? 400.0 : (is_pro ? 200.0 : 100.0));
     }
 
-    // Override heuristic core count with exact hardware IORegistry gpu-core-count (and refine binned Max BW)
+    // The IORegistry gpu-core-count replaces the estimate. Max chips with fewer cores get a lower bandwidth.
     const int hw_cores = query_ioreg_gpu_cores(registry_id);
     if (hw_cores > 0) {
         out_cores = hw_cores;
@@ -203,8 +203,8 @@ std::string query_os_build() {
 }
 
 std::string resolve_pso_cache_dir() {
-    // MTLGPUDebugDevice (MTL_SHADER_VALIDATION=1) crashes inside Apple's _MTLBinaryArchive loader
-    // when opening non-validation PSO archives; disable disk binary archives under shader validation.
+    // MTLGPUDebugDevice (MTL_SHADER_VALIDATION=1) crashes in the _MTLBinaryArchive loader when it opens
+    // an archive built without validation, so disk archives are disabled under shader validation.
     const char* sv = std::getenv("MTL_SHADER_VALIDATION");
     if (sv && sv[0] != '\0' && std::string(sv) != "0") {
         return "";
@@ -213,7 +213,7 @@ std::string resolve_pso_cache_dir() {
     if (env_dir) {
         std::string v(env_dir);
         if (v.empty() || v == "0" || v == "none" || v == "off" || v == "NONE" || v == "OFF") {
-            return ""; // Disk binary archive explicitly disabled
+            return ""; // MOMETAL_PSO_CACHE_DIR disables the disk archive.
         }
         return v;
     }
@@ -261,7 +261,7 @@ std::atomic<uint64_t> g_tmp_archive_seq{0};
 
 struct MetalContext::BinaryArchiveState {
     std::string cache_dir;
-    std::string prune_prefix; // pso_archive_<gpu>_<os>_<tag>_
+    std::string prune_prefix; // pso_archive_<gpu>_<os>_<tag>_, plus m30_ or m31_ for Metal 3 libraries
     std::string final_filename;
     std::string final_path;
     id<MTLBinaryArchive> archive = nil;
@@ -303,7 +303,7 @@ MetalContext::MetalContext() {
         throw std::runtime_error("Failed to create MTLCommandQueue");
     }
 
-    // Queue-level MTLResidencySet (macOS 15+): keeps registered weights & KV slabs resident natively
+    // Queue-level MTLResidencySet (macOS 15+): allocations added to it stay resident.
     if (@available(macOS 15.0, *)) {
         @autoreleasepool {
             MTLResidencySetDescriptor* rdesc = [MTLResidencySetDescriptor new];
@@ -325,7 +325,7 @@ MetalContext::~MetalContext() {
     try {
         flush_pso_cache();
     } catch (...) {
-        // Never throw from destructor
+        // A destructor must not throw.
     }
     @autoreleasepool {
         if (residency_set_) {
@@ -346,30 +346,6 @@ MetalContext::~MetalContext() {
     }
 }
 
-id MetalContext::new_shared_event() const {
-    id<MTLDevice> dev = (id<MTLDevice>)device_;
-    if (!dev) {
-        throw std::runtime_error("MTLDevice is null");
-    }
-    id<MTLSharedEvent> ev = [dev newSharedEvent];
-    if (!ev) {
-        throw std::runtime_error("Failed to create MTLSharedEvent");
-    }
-    return ev;
-}
-
-void MetalContext::add_resident_allocation(id alloc, bool commit_now) {
-    if (!alloc || !residency_set_) return;
-    if (@available(macOS 15.0, *)) {
-        std::lock_guard<std::mutex> lk(residency_mtx_);
-        id<MTLResidencySet> rset = (id<MTLResidencySet>)residency_set_;
-        [rset addAllocation:(id<MTLAllocation>)alloc];
-        if (commit_now) {
-            [rset commit];
-        }
-    }
-}
-
 void MetalContext::add_resident_allocations(const std::vector<id>& allocs, bool commit_now) {
     if (allocs.empty() || !residency_set_) return;
     if (@available(macOS 15.0, *)) {
@@ -382,18 +358,6 @@ void MetalContext::add_resident_allocations(const std::vector<id>& allocs, bool 
         std::lock_guard<std::mutex> lk(residency_mtx_);
         id<MTLResidencySet> rset = (id<MTLResidencySet>)residency_set_;
         [rset addAllocations:valid.data() count:valid.size()];
-        if (commit_now) {
-            [rset commit];
-        }
-    }
-}
-
-void MetalContext::remove_resident_allocation(id alloc, bool commit_now) {
-    if (!alloc || !residency_set_) return;
-    if (@available(macOS 15.0, *)) {
-        std::lock_guard<std::mutex> lk(residency_mtx_);
-        id<MTLResidencySet> rset = (id<MTLResidencySet>)residency_set_;
-        [rset removeAllocation:(id<MTLAllocation>)alloc];
         if (commit_now) {
             [rset commit];
         }
@@ -418,26 +382,6 @@ void MetalContext::remove_resident_allocations(const std::vector<id>& allocs, bo
     }
 }
 
-void MetalContext::commit_residency_set() {
-    if (!residency_set_) return;
-    if (@available(macOS 15.0, *)) {
-        std::lock_guard<std::mutex> lk(residency_mtx_);
-        id<MTLResidencySet> rset = (id<MTLResidencySet>)residency_set_;
-        [rset commit];
-        [rset requestResidency];
-    }
-}
-
-size_t MetalContext::residency_allocation_count() const {
-    if (!residency_set_) return 0u;
-    if (@available(macOS 15.0, *)) {
-        std::lock_guard<std::mutex> lk(residency_mtx_);
-        id<MTLResidencySet> rset = (id<MTLResidencySet>)residency_set_;
-        return static_cast<size_t>([rset allocationCount]);
-    }
-    return 0u;
-}
-
 void MetalContext::flush_pso_cache() {
     std::vector<std::shared_ptr<BinaryArchiveState>> snapshot;
     {
@@ -454,7 +398,7 @@ void MetalContext::flush_pso_cache() {
         std::error_code ec;
         fs::create_directories(st->cache_dir, ec);
         if (ec) {
-            st->dirty = false; // Unwritable cache dir: degrade silently
+            st->dirty = false; // The cache directory is not writable: skip the save.
             continue;
         }
         const uint64_t seq = g_tmp_archive_seq.fetch_add(1, std::memory_order_relaxed);
@@ -475,7 +419,7 @@ void MetalContext::flush_pso_cache() {
             if (::rename(tmp_path.c_str(), st->final_path.c_str()) != 0) {
                 ::unlink(tmp_path.c_str());
             } else {
-                // Prune superseded archives for the same (gpu, os, tag) so cache stays bounded
+                // Remove older archives with the same prune_prefix so the cache stays bounded.
                 std::error_code ec_it;
                 for (const auto& entry : fs::directory_iterator(st->cache_dir, ec_it)) {
                     if (ec_it) break;
@@ -531,18 +475,6 @@ void MetalContext::check_command_buffer(id cb_id, const char* label) {
     }
 }
 
-void MetalContext::commit_and_wait(id cb_id, const char* label) const {
-    if (!cb_id) {
-        check_command_buffer(nil, label);
-    }
-    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)cb_id;
-    if (cb.status < MTLCommandBufferStatusCommitted) {
-        [cb commit];
-    }
-    [cb waitUntilCompleted];
-    check_command_buffer(cb, label);
-}
-
 std::string MetalContext::device_name() const {
     return ns_to_std([(id<MTLDevice>)device_ name]);
 }
@@ -559,9 +491,9 @@ struct ShaderTreePair {
 };
 
 std::vector<ShaderTreePair> build_shader_tree_pairs(const std::string& path, const std::string& lib_name) {
-    // Build ordered list of COHERENT (source .metal, precompiled .metallib) directory pairs so we NEVER
-    // mix a .metallib from one tree (e.g. installed share/mometal/shaders) with a .metal from another
-    // (e.g. compile-time MOMETAL_SHADER_DIR git checkout).
+    // Returns an ordered list of (source .metal, precompiled .metallib) pairs, each from one tree, so a
+    // .metallib from one tree (e.g. installed share/mometal/shaders) is never checked against a .metal
+    // from another (e.g. the compile-time MOMETAL_SHADER_DIR checkout).
     const std::string exe_d = executable_dir();
     const std::string base_name = fs::path(path).filename().string();
 
@@ -589,13 +521,13 @@ std::vector<ShaderTreePair> build_shader_tree_pairs(const std::string& path, con
     };
 
     if (!is_default_shader_path) {
-        // Explicit caller-supplied shader path: honor its own directory first
+        // A shader path outside MOMETAL_SHADER_DIR: try its own directory first.
         std::string custom_dir = fs::path(path).parent_path().string();
         push_pair(path, custom_dir.empty() ? lib_name : (custom_dir + "/" + lib_name));
     }
 
     if (is_dev_build_exe) {
-        // Running directly out of CMake build directory: pair MOMETAL_SHADER_DIR with MOMETAL_METALLIB_DIR first
+        // Running from the CMake build directory: pair MOMETAL_SHADER_DIR with MOMETAL_METALLIB_DIR first.
         push_pair(path, build_d.empty() ? "" : (build_d + "/" + lib_name));
         if (!exe_d.empty() && !base_name.empty()) {
             push_pair(exe_d + "/shaders/" + base_name, exe_d + "/shaders/" + lib_name);
@@ -604,14 +536,14 @@ std::vector<ShaderTreePair> build_shader_tree_pairs(const std::string& path, con
                       exe_d + "/../share/mometal/shaders/" + lib_name);
         }
     } else {
-        // Installed or relocated binary: prefer executable-relative installed trees BEFORE hardcoded build dirs
+        // Installed or relocated binary: try executable-relative trees before the compile-time build directories.
         if (!exe_d.empty() && !base_name.empty()) {
             push_pair(exe_d + "/../share/mometal/shaders/" + base_name,
                       exe_d + "/../share/mometal/shaders/" + lib_name);
             push_pair(exe_d + "/shaders/" + base_name, exe_d + "/shaders/" + lib_name);
             push_pair(exe_d + "/" + base_name, exe_d + "/" + lib_name);
         }
-        // Fallback to build/source tree only if no executable-relative shader tree exists
+        // The build and source tree come last, for when no executable-relative shader tree exists.
         push_pair(path, build_d.empty() ? "" : (build_d + "/" + lib_name));
     }
     return trees;
@@ -656,13 +588,13 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
             have_expanded = true;
         }
 
-        // Fast path: load co-located precompiled .metallib if present and provably up-to-date
+        // Load the precompiled .metallib of this tree if it is present and not older than its sources.
         if (has_lib) {
             bool lib_fresh = true;
             if (has_src) {
                 std::error_code ec_tl;
                 auto lib_mtime = fs::last_write_time(tree.lib_path, ec_tl);
-                // If timestamp lookup fails or .metallib is older than .metal or any included header, NEVER load stale .metallib
+                // Skip the .metallib if its timestamp is unreadable or older than the .metal or any included header.
                 if (ec_tl || !have_expanded || lib_mtime < newest_src_mtime) {
                     lib_fresh = false;
                 }
@@ -708,7 +640,7 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
                 MTLCompileOptions* opts = [MTLCompileOptions new];
                 const char* math_salt = "fast";
                 if (@available(macOS 15.0, *)) {
-                    // Relaxed preserves -INFINITY / NaN / isfinite() while keeping FMA & fast fp32 math
+                    // Relaxed mode honors infinity, NaN and isfinite() and still allows FMA and fast fp32 math.
                     opts.mathMode = MTLMathModeRelaxed;
                     opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
                     math_salt = "relaxed_fp32fast";
@@ -718,7 +650,7 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
                     opts.fastMathEnabled = YES;
 #pragma clang diagnostic pop
                 }
-                // Metal 3.0 across M1-M5 for all LLM kernels; Metal 3.1 bfloat8x8 for vision on Apple9+ (M3/M4/M5)
+                // Metal 3.0 for every library except vision, which uses Metal 3.1 (simdgroup_bfloat8x8) on Apple9+.
                 const char* lang_salt = "m30";
                 if (use_m31) {
                     if (@available(macOS 14.0, *)) {
@@ -754,7 +686,7 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
             : ("Metal shader not found (tried '" + path + "' and executable-relative paths)"));
     }
 
-    // Open or create persistent disk MTLBinaryArchive keyed by (GPU, macOS build, tag, shader SHA-256)
+    // Open or create the on-disk MTLBinaryArchive keyed by (GPU, macOS build, tag, language version, shader SHA-256).
     std::shared_ptr<BinaryArchiveState> arch_state;
     const std::string cache_dir = resolve_pso_cache_dir();
     if (!cache_dir.empty() && !shader_sha16.empty()) {
@@ -904,7 +836,7 @@ bool MetalContext::load_library_metal4(const std::string& tag, const std::string
                 return false;
             }
 
-            // Wire up persistent disk MTLBinaryArchive keyed by (GPU, macOS build, tag, m40 shader SHA-256)
+            // Open or create the on-disk MTLBinaryArchive keyed by (GPU, macOS build, tag, shader SHA-256).
             std::shared_ptr<BinaryArchiveState> arch_state;
             const std::string cache_dir = resolve_pso_cache_dir();
             if (!cache_dir.empty() && !shader_sha16.empty()) {
@@ -994,7 +926,7 @@ id MetalContext::create_pipeline_from_function(const std::string& tag, const std
     id<MTLComputePipelineState> pso = nil;
     if (arch_state && arch_state->archive != nil) {
         id<MTLBinaryArchive> arch = arch_state->archive;
-        // Fast path: probe existing binary archive without mutating or re-serializing on hit
+        // Probe the existing archive first. A hit leaves it unmodified, so nothing is serialized again.
         if (arch_state->has_entries.load(std::memory_order_acquire)) {
             desc.binaryArchives = @[arch];
             NSError* miss_err = nil;
@@ -1008,7 +940,7 @@ id MetalContext::create_pipeline_from_function(const std::string& tag, const std
             }
         }
 
-        // Archive miss: compile once into archive, then instantiate PSO straight from archive
+        // Archive miss: add the pipeline to the archive, then create the PSO from it.
         pso_archive_misses_.fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> alk(arch_state->mtx);
@@ -1068,9 +1000,9 @@ id MetalContext::pipeline(const std::string& tag, const std::string& func_name, 
         }
         id<MTLFunction> fn = [lib newFunctionWithName:ns_name];
         if (!fn || fn.functionConstantsDictionary.count > 0) {
-            // Apple Metal returns either nil or an unspecialized MTLFunction (non-empty
-            // functionConstantsDictionary) from newFunctionWithName: when a kernel uses
-            // [[function_constant]]; specialize with empty MTLFunctionConstantValues so defaults apply.
+            // newFunctionWithName: returns nil or an unspecialized MTLFunction (non-empty
+            // functionConstantsDictionary) when a kernel uses [[function_constant]].
+            // Specializing with empty MTLFunctionConstantValues applies the defaults.
             MTLFunctionConstantValues* empty_fc = [[MTLFunctionConstantValues alloc] init];
             NSError* ferr = nil;
             fn = [lib newFunctionWithName:ns_name constantValues:empty_fc error:&ferr];
@@ -1093,8 +1025,8 @@ id MetalContext::pipeline_u32_constants(const std::string& tag, const std::strin
                                         const std::vector<std::pair<uint32_t, uint32_t>>& consts,
                                         const std::vector<std::pair<uint32_t, bool>>& bool_consts,
                                         PipelineHints hints) {
-    // Derive canonical cache key directly from (consts, bool_consts, hints) with last-write-wins semantics
-    // matching MTLFunctionConstantValues::setConstantValue:atIndex:, preventing caller cache_key collisions.
+    // The cache key is derived from (consts, bool_consts, hints), not from the caller's cache_key, so callers
+    // cannot collide. A repeated index keeps its last value, as setConstantValue:atIndex: does.
     std::vector<std::pair<uint32_t, uint32_t>> canon_u32;
     canon_u32.reserve(consts.size());
     for (const auto& kv : consts) {

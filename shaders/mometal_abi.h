@@ -1,6 +1,5 @@
-// Shared Host (C++20) <-> Device (Metal Shading Language) ABI Header.
-// Single source of truth for cross-TU parameter structs so host/shader layout drift
-// becomes a compile-time error instead of silent GPU memory corruption.
+// Parameter structs shared by the C++ host and the Metal shaders. Both sides include this
+// file, and the static_asserts below pin each struct's size on the host.
 #pragma once
 
 #ifdef __METAL_VERSION__
@@ -47,7 +46,7 @@ struct QmmSkNormParams {
 struct EmbedParams {
     MOMETAL_U32 M;
     MOMETAL_U32 D;
-    MOMETAL_U32 V; // Clamps tok < V (with legacy float-eps ABI guard if V >= 0x10000000u)
+    MOMETAL_U32 V; // Token ids >= V read row 0. V == 0 or V >= 0x10000000 means a limit of 0x10000000.
 };
 
 struct NormParams {

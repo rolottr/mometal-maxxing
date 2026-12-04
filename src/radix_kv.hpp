@@ -8,19 +8,19 @@
 
 namespace mi {
 
-// 32-token Copy-On-Write (COW) Paged KV slab pool with O(1) free-list allocation.
+// Copy-on-write (COW) pool of 32-token KV pages, allocated in slabs with per-slab free lists.
 //
-// Shared Paged COW KV Slab Contract:
+// Contract shared with the GPU backend:
 //   - Page size: 32 tokens (PAGE_TOK = 32, PAGE_SHIFT = 5).
 //   - Physical page ID encoding (uint32_t):
 //       slab_idx     = packed_id >> 16       (0 .. MAX_SLABS-1, MAX_SLABS = 16)
 //       page_in_slab = packed_id & 0xFFFFu   (0 .. slab_pages[slab_idx]-1)
-//   - Exact power-of-2 boundary slab schedule (zero overshoot at 1k/2k/4k/8k/16k/32k/64k/128k/256k):
+//   - Slab schedule, chosen so capacity lands on each power of two from 1k to 256k tokens:
 //       {32, 32, 64, 128, 256, 512, 512, 512, 512, 512, 512, 512, 1024, 1024, 1024, 1024} pages
 //       -> cumulative tokens: 1k, 2k, 4k, 8k, 16k, 32k, 48k, 64k, 80k, 96k, 112k, 128k, ..., 256k.
-//   - Golden COW invariant: NO physical page with refcnt > 1 (or sealed) is EVER mutated in place.
-//     Appending to a shared partial tail page (< 32 tokens, refcnt > 1) allocates a fresh private
-//     page and emits a CowCopyOp{src_packed_id, dst_packed_id, valid_tokens} for the GPU copy kernel.
+//   - COW invariant: a physical page that is shared (refcnt > 1) or sealed is not written in place.
+//     Appending to a shared or sealed partial tail page allocates a private page and emits a
+//     CowCopyOp{src_packed_id, dst_packed_id, valid_tokens} for the GPU copy kernel.
 class RadixKvPool {
 public:
     static constexpr uint32_t PAGE_TOK     = 32u;
@@ -39,8 +39,8 @@ public:
         uint32_t src_packed_id = INVALID_PAGE;
         uint32_t dst_packed_id = INVALID_PAGE;
         uint32_t valid_tokens  = 0u; // 1..31
-        uint32_t src_slot      = INVALID_SLOT; // retained until GPU copy finishes (or restored on rollback)
-        uint32_t dst_slot      = INVALID_SLOT; // newly allocated COW destination page
+        uint32_t src_slot      = INVALID_SLOT; // retained until the GPU copy finishes, or restored on rollback
+        uint32_t dst_slot      = INVALID_SLOT; // COW destination page
         uint32_t logical_page  = INVALID_SLOT; // logical index into seq_pages
     };
 
@@ -58,8 +58,8 @@ public:
         bool     in_free         = false;
     };
 
-    // Callback invoked when the pool needs the GPU backend to allocate slab `slab_idx`
-    // containing `num_pages` physical pages. Returns true on success.
+    // Called when the pool needs the GPU backend to allocate slab `slab_idx` with
+    // `num_pages` physical pages. Returns true on success.
     using SlabAllocFn = std::function<bool(uint32_t slab_idx, uint32_t num_pages)>;
 
     RadixKvPool() = default;
@@ -102,7 +102,7 @@ public:
     const PageMeta& page(uint32_t slot) const { return pages_[slot]; }
     uint32_t packed_id(uint32_t slot) const { return pages_[slot].packed_id; }
 
-    // Register an already-allocated slab `slab_idx` (must be called sequentially for 0, 1, ..., MAX_SLABS-1).
+    // Register an already-allocated slab. Slabs must be registered in order 0, 1, ..., MAX_SLABS-1.
     void register_slab(uint32_t slab_idx, uint32_t num_pages) {
         if (slab_idx != num_slabs_ || slab_idx >= MAX_SLABS || num_pages == 0u) return;
         const uint32_t base_slot = static_cast<uint32_t>(pages_.size());
@@ -110,7 +110,7 @@ public:
         slab_pages_[slab_idx] = num_pages;
         slab_live_[slab_idx] = 0u;
         pages_.resize(static_cast<size_t>(base_slot) + num_pages);
-        // Push in reverse order so lower page indices within each slab pop first
+        // Push in reverse order so lower page indices pop first.
         auto& fl = slab_free_[slab_idx];
         fl.clear();
         fl.reserve(num_pages);
@@ -162,8 +162,8 @@ public:
         slots.clear();
     }
 
-    // Allocate one exclusive physical page (refcnt == 1, filled == 0, unsealed) in O(1),
-    // strictly preferring the lowest slab index so trailing slabs stay empty and trimmable.
+    // Allocate one exclusive physical page (refcnt == 1, filled == 0, unsealed), preferring
+    // the lowest slab index so trailing slabs stay empty and can be trimmed.
     uint32_t alloc_page(const SlabAllocFn& alloc_cb) {
         for (uint32_t s = 0u; s < num_slabs_; ++s) {
             auto& fl = slab_free_[s];
@@ -179,7 +179,7 @@ public:
             }
         }
 
-        // Grow a new slab on demand (zero blits!)
+        // No free page: add the next slab. Existing page ids stay valid.
         if (num_slabs_ < MAX_SLABS) {
             const uint32_t s_idx = num_slabs_;
             const uint32_t n_pages = SLAB_SCHEDULE[s_idx];
@@ -193,9 +193,9 @@ public:
 
     // Ensure `seq_pages` has exclusive (refcnt == 1, unsealed) writable physical pages covering
     // [start_pos, start_pos + n_tokens). If the partial tail page at `start_pos` (start_pos % 32 != 0)
-    // is shared (refcnt > 1) or sealed, allocates a fresh private page, replaces `seq_pages[tail_pg]`,
+    // is shared (refcnt > 1) or sealed, allocates a private page, replaces `seq_pages[tail_pg]`,
     // and appends a CowCopyOp to `out_cow_ops`.
-    // Atomic on failure: returns false without mutating `seq_pages` or `out_cow_ops` if allocation fails.
+    // If allocation fails, returns false and leaves `seq_pages` and `out_cow_ops` unchanged.
     bool ensure_writable_range(std::vector<uint32_t>& seq_pages,
                                int start_pos,
                                int n_tokens,
@@ -213,8 +213,8 @@ public:
         const uint32_t first_off = static_cast<uint32_t>(start_u) & (PAGE_TOK - 1u);
         const uint32_t need_pages = static_cast<uint32_t>(last_pg_u) + 1u;
 
-        // Allocation phase: acquire all required new slots before mutating `seq_pages` or `out_cow_ops`.
-        // RAII guard ensures zero leaked pages even if `alloc_cb` throws (e.g. Metal OOM).
+        // Allocation phase: acquire every new slot before mutating `seq_pages` or `out_cow_ops`.
+        // The guard releases them if an allocation fails or `alloc_cb` throws.
         std::vector<uint32_t> newly_alloc;
         struct AllocRollbackGuard {
             RadixKvPool* pool;
@@ -268,7 +268,7 @@ public:
             }
         }
 
-        // Commit phase (infallible): apply COW copy, replacements, tail trim, and appends.
+        // Commit phase: apply the COW copy, replacements, tail trim and appends.
         alloc_guard.armed = false;
         if (cow_first_slot != INVALID_SLOT) {
             const uint32_t old_slot = seq_pages[first_pg];
@@ -280,7 +280,7 @@ public:
             dst_m.last_rope_delta = src_copy.last_rope_delta;
             dst_m.last_img_sig = src_copy.last_img_sig;
 
-            // Keep `old_slot` retained inside CowCopyOp until GPU copy finishes (or rollback restores it).
+            // The CowCopyOp takes over the reference on `old_slot` until the GPU copy finishes or is rolled back.
             out_cow_ops.push_back(CowCopyOp{
                 src_copy.packed_id, dst_m.packed_id, first_off,
                 old_slot, cow_first_slot, first_pg
@@ -299,7 +299,7 @@ public:
             release(old_slot);
         }
 
-        // Reset kept exclusive unsealed pages in [excl_from, overlap_end) and drop any excess tail past need_pages.
+        // Reset kept exclusive unsealed pages in [excl_from, overlap_end) and drop the tail past need_pages.
         for (uint32_t pg = excl_from; pg < overlap_end; ++pg) {
             PageMeta& m = pages_[seq_pages[pg]];
             if (!m.sealed && m.refcnt == 1u) {
@@ -321,7 +321,7 @@ public:
         return true;
     }
 
-    // Release retained COW source pages once their GPU page-copy commands have completed.
+    // Release the COW source pages once their GPU page-copy commands have completed.
     void finish_cow_ops(std::vector<CowCopyOp>& cow_ops) {
         for (const auto& op : cow_ops) {
             if (op.src_slot != INVALID_SLOT && op.src_slot < pages_.size()) {
@@ -331,7 +331,7 @@ public:
         cow_ops.clear();
     }
 
-    // Roll back pending/failed COW ops before GPU copy completion: restore original `src_slot`
+    // Roll back pending or failed COW ops before the GPU copy completes: restore `src_slot`
     // into `seq_pages[logical_page]` and release the uncopied `dst_slot`.
     void rollback_cow_ops(std::vector<uint32_t>& seq_pages, std::vector<CowCopyOp>& cow_ops) {
         for (const auto& op : cow_ops) {
@@ -361,7 +361,7 @@ public:
         const uint64_t end_pos_u = static_cast<uint64_t>(start_pos) + static_cast<uint64_t>(n_tokens);
         const uint32_t keep_pages = static_cast<uint32_t>((end_pos_u + PAGE_TOK - 1ull) >> PAGE_SHIFT);
 
-        // Release any speculative pages allocated past `end_pos` (e.g. rejected verify rows)
+        // Release speculative pages allocated past `end_pos` (e.g. rejected verify rows).
         while (seq_pages.size() > keep_pages) {
             release(seq_pages.back());
             seq_pages.pop_back();
@@ -400,7 +400,7 @@ public:
             }
             pos += span;
         }
-        // Clamp final tail page filled count to exact end_pos % 32 (if partial)
+        // Set the filled count of a partial tail page to end_pos % 32.
         const uint32_t tail_off = static_cast<uint32_t>(end_pos_u) & (PAGE_TOK - 1u);
         if (tail_off > 0u && !seq_pages.empty()) {
             PageMeta& tail = pages_[seq_pages.back()];
@@ -408,7 +408,7 @@ public:
         }
     }
 
-    // Release any unused trailing pages beyond `ceil(valid_pos / 32)` (e.g. after error rollback).
+    // Release trailing pages beyond `ceil(valid_pos / 32)` (e.g. after error rollback).
     void truncate_seq(std::vector<uint32_t>& seq_pages, int valid_pos) {
         const uint32_t keep_pages = (valid_pos > 0)
             ? ((static_cast<uint32_t>(valid_pos) + PAGE_TOK - 1u) >> PAGE_SHIFT)
@@ -426,8 +426,8 @@ public:
         }
     }
 
-    // Pop trailing empty slabs (slab_live_[s] == 0) above `min_keep_slabs` so GPU buffers can be freed on reset().
-    // Returns the new `num_slabs_` count.
+    // Pop trailing empty slabs (slab_live_[s] == 0) above `min_keep_slabs` so the caller can free their GPU buffers.
+    // Returns the new slab count.
     uint32_t trim_trailing_empty_slabs(uint32_t min_keep_slabs = 1u) {
         while (num_slabs_ > min_keep_slabs && slab_live_[num_slabs_ - 1u] == 0u) {
             const uint32_t s = num_slabs_ - 1u;
@@ -440,13 +440,6 @@ public:
             --num_slabs_;
         }
         return num_slabs_;
-    }
-
-    // Build flat GPU page-table array of packed (slab<<16 | page_in_slab) IDs for `seq_pages`.
-    void fill_packed_page_table(const std::vector<uint32_t>& seq_pages, uint32_t* dst) const {
-        for (size_t i = 0; i < seq_pages.size(); ++i) {
-            dst[i] = pages_[seq_pages[i]].packed_id;
-        }
     }
 
 private:

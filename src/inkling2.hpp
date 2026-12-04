@@ -53,7 +53,7 @@ private:
         bool is_boundary = false;
         bool has_controllers = false;
 
-        TensorView attn_query;  // f32 [D] or [3, D] (nil for layer 0)
+        TensorView attn_query;  // f32 [D] or [3, D] (unset for layer 0)
         TensorView mlp_query;   // f32 [D]
 
         // Input norms
@@ -110,7 +110,7 @@ private:
         id conv_v = nil;    // f32 [3, Hkv*head_dim]
         id conv_attn = nil; // f32 [3, D]
         id conv_mlp = nil;  // f32 [3, D]
-        // Post-step conv state tapes [4, 3, C] for instant zero-replay MTP rollback
+        // Conv state after each token of a verify chunk, [4, 3, C]. An MTP rollback restores from it without a replay.
         id tape_k = nil;
         id tape_v = nil;
         id tape_attn = nil;
@@ -131,8 +131,8 @@ private:
     struct DraftBlockState {
         bool is_sliding = true;
         int kv_cap = 1024;
-        id k_cache = nil; // half [kv_cap, Hkv, D]
-        id v_cache = nil; // half [kv_cap, Hkv, D]
+        id k_cache = nil; // half [kv_cap, Hkv, head_dim]
+        id v_cache = nil; // half [kv_cap, Hkv, head_dim]
     };
 
     MetalContext& ctx_;
@@ -179,7 +179,7 @@ private:
     TensorView final_norm_;
     TensorView output_query_;
     LinearWeight unembed_;
-    std::vector<id> msg_queries_buf_; // 12 shared f32[4, D] buffers assembled at load time
+    std::vector<id> msg_queries_buf_; // one shared f32[4, D] buffer per core layer (12), assembled at load time
     std::vector<LayerWeights> layers_;
     std::vector<VisitState> visit_states_;
 
@@ -229,7 +229,7 @@ private:
     id buf_argmax_parts_ = nil;  // private ArgmaxOut[4 * 128]
     id buf_argmax_out_ = nil;    // shared uint32[4]
 
-    // Inkling DSpark MTP drafter state
+    // MTP drafter state
     bool mtp_loaded_ = false;
     int mtp_depth_ = 3;          // 1..3 draft tokens (verify M = depth + 1 <= 4)
     int max_spec_tokens_ = 0;    // <= 0 means unlimited
@@ -238,7 +238,7 @@ private:
     int mtp_block_size_ = 8;
     int mtp_markov_rank_ = 256;
     float mtp_rope_theta_ = 1000000.0f;
-    int mtp_pos_ = 0;            // committed tokens observed by drafter
+    int mtp_pos_ = 0;            // committed tokens observed by the drafter
     int target_capture_ids_[4] = {5, 23, 41, 48};
     float mtp_blend_[4][4] = {}; // softmax(fuse_weight, axis=-1)
     TensorView mtp_mask_embed_;

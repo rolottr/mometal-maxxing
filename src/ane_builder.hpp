@@ -7,16 +7,16 @@ namespace mi {
 
 struct AneBuildOptions {
     std::string model_dir;
-    std::string out_dir;            // empty -> auto (~/.cache/mometal/ane/<name>-<fmt>)
-    std::string format = "auto";    // "auto" (nf4 on M1-M3, hf4 on M4/M5+), "hf4", "lut4", or "nf4"
-    std::string tag = "auto";       // "auto" -> resolved format ("hf4", "lut4", or "nf4")
+    std::string out_dir;            // empty -> default_ane_cache_dir()
+    std::string format = "auto";    // "auto" (nf4 on M1-M3, hf4 otherwise), "hf4", "lut4", or "nf4"
+    std::string tag = "auto";       // "auto" -> the resolved format ("hf4", "lut4", or "nf4")
     std::string layers_spec = "all";// "all" or e.g. "0-63" or "0,1,2"
-    float alpha = 0.85f;            // Gentle uncalibrated SmoothQuant exponent (clamped to [1/max_sq_scale, max_sq_scale])
-    float max_sq_scale = 1.4f;      // Clamp bound for uncalibrated weight-only SmoothQuant (prevents L0 down_proj blowup!)
-    bool mse_clip = true;           // Hardware-exact per-row 2-stage coarse-to-fine NEON MSE clipping
-    int rows = 256;                 // ANE batch rows per dispatch (256 for prefill, 64 for golden-knee Wide-DAG, 32)
-    bool conv4d = true;             // Native 4D [1, C, 1, S] conv1x1 layout (13-16% faster than 2D linear, same single-copy .hwx)
-    int workers = 0;                // 0 = auto min(12, hardware_concurrency)
+    float alpha = 0.85f;            // SmoothQuant alpha; the scale exponent is -(1 - alpha)
+    float max_sq_scale = 1.4f;      // SmoothQuant scales are clamped to [1/max_sq_scale, max_sq_scale]
+    bool mse_clip = true;           // Per-row scale search by squared error; for nf4, also fits the LUT per linear
+    int rows = 256;                 // Rows per ANE dispatch: a multiple of 16 in 96..512
+    bool conv4d = true;             // 4D [1, C, 1, S] conv1x1 layout instead of 2D [S, C] linear
+    int workers = 0;                // 0 = auto: min(12, max(4, hardware_concurrency)), 4 at most for large layers
 };
 
 struct AneBuildResult {
@@ -31,23 +31,22 @@ struct AneBuildResult {
     std::string error;
 };
 
-// Native zero-Python C++ CoreML 4-bit ANE MLP builder (NEON-accelerated).
-// Reads MLX 4-bit g64 safetensors directly via mmap, applies clamped SmoothQuant + hardware-exact
-// MSE clipping (hf4 / lut4 / nf4), and emits ready-to-load .mlmodelc bundles + pieces_inv1_<tag>_L<L>.npy
-// targeting iOS18 (macOS 15+, M1-M5 compatible).
+// Builds the 4-bit CoreML MLP pack for the ANE. Reads MLX 4-bit or unquantized safetensors through mmap,
+// applies clamped SmoothQuant and per-row MSE clipping (hf4, lut4 or nf4), and writes one .mlmodelc bundle
+// and one pieces_inv1_<tag>_L<L>.npy per layer, targeting iOS18 (macOS 15+).
 AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts);
 
-// Resolve default cache directory for auto-built ANE packs (~/.cache/mometal/ane/<basename>-<fmt>[-r<rows>[-c4d]]).
+// Default cache directory for packs built automatically: ~/.cache/mometal/ane/<basename>-<fmt>[-r<rows>[-c4d]].
 std::string default_ane_cache_dir(const std::string& model_dir, const std::string& fmt, int rows = 256, bool conv4d = false);
 
-// Resolve "auto" format -> "nf4" on M1/M2/M3 (h13-h15), "hf4" on M4/M5+ (h16+); passes through "hf4"/"lut4"/"nf4".
+// Resolves "auto" to "nf4" on M1 to M3 (h13 to h15) and to "hf4" otherwise. "hf4", "lut4" and "nf4" pass through.
 std::string resolve_ane_build_format(const std::string& format);
 
-// Verify an existing ANE pack directory matches `model_dir`'s config + safetensors fingerprint
-// (via `.ane_build_meta_<tag>`) and has all layer bundles intact.
-// When `require_meta == true` (auto-managed cache dirs), missing `.ane_build_meta_<tag>` is rejected.
-// When `require_meta == false` (explicit/legacy dirs), missing meta still requires all N layers present,
-// while a present-but-mismatched meta file is ALWAYS rejected.
+// Checks that the pack in `pack_dir` was built from `model_dir` (config and safetensors fingerprint, recorded
+// in `.ane_build_meta_<tag>`) and that every layer bundle is present.
+// With `require_meta` (cache directories the builder manages), a missing meta file is rejected.
+// Without it (a directory the user supplies), a missing meta file is accepted if all layers are present.
+// A meta file that is present but does not match is rejected in both cases.
 bool verify_ane_pack_matches_model(const std::string& model_dir,
                                    const std::string& pack_dir,
                                    const std::string& tag,

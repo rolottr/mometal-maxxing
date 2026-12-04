@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include "inkling2.hpp"
+#include "metal_bind.hpp"
 #include "mometal_abi.h"
 #include "json.hpp"
 #include "prefix_cache.hpp"
@@ -237,7 +238,7 @@ Inkling2Model::Inkling2Model(
     num_passes_ = static_cast<int>(lc["num_passes"].as_int(3));
     gate_rank_  = static_cast<int>(lc["gate_rank"].as_int(64));
 
-    // Validate model hyperparameters against fixed Metal threadgroup & scratch buffer bounds
+    // Check the hyperparameters against the fixed threadgroup and scratch buffer sizes of the kernels.
     if (hidden_size_ <= 0 || hidden_size_ > 2304 || (hidden_size_ % 32) != 0) {
         throw std::runtime_error("Inkling2Model: unsupported hidden_size " + std::to_string(hidden_size_) +
                                  " (expected multiple of 32 in 1..2304)");
@@ -295,7 +296,7 @@ Inkling2Model::Inkling2Model(
         local_ids.insert(static_cast<int>(lid.as_int()));
     }
 
-    // Parse optional mtplx_inkling_precision overrides
+    // Optional per-tensor quantization bits from mtplx_inkling_precision.
     std::unordered_map<std::string, int> quant_bits;
     bool has_q8 = false;
     if (cfg.contains("mtplx_inkling_precision") && cfg["mtplx_inkling_precision"].is_object()) {
@@ -306,9 +307,9 @@ Inkling2Model::Inkling2Model(
         }
     }
 
-    // Zero-copy mmap weights (skip vision tower). All inkling2.metal BF16/NVFP4/MXFP8 kernels
-    // and common.metal Q4 kernels use byte-safe packed_uchar2/packed_uchar4 loads; only keep
-    // aligned copies when Q8 weights/scales are present (common::qmm_q8_g64_* use typed uint*/ushort*).
+    // Map the weights, skipping the vision tower. The inkling2.metal BF16/NVFP4/MXFP8 kernels and the
+    // common.metal Q4 kernels load through packed_uchar2/packed_uchar4, so unaligned tensors are used in place.
+    // The qmm_q8_g64_* kernels take typed uint*/ushort* pointers, so a model with Q8 tensors keeps aligned copies.
     store_.load_dir(ctx_.device(), model_dir, {"model.visual."},
                     /*prefetch_now=*/true, /*allow_unaligned_q4=*/!has_q8,
                     /*allow_unaligned_bf16=*/!has_q8);
@@ -336,7 +337,7 @@ Inkling2Model::Inkling2Model(
     validate_tensor(final_norm_,   pfx + "norm.weight",          DType::BF16, D_sz_v);
     validate_tensor(output_query_, pfx + "attn_res.output_query", DType::F32, D_sz_v);
 
-    // Assemble cross-pass message queries [core_size, 4, D] from main [core_size*2, D] and kv [core_size*2, D]
+    // Assemble the cross-pass message queries [core_size, 4, D] from main [core_size*2, D] and kv [core_size*2, D].
     int core_size = core_end_ - core_start_;
     if (core_size > 0) {
         const TensorView& mq_main = store_.get(pfx + "middle_cycle_cross_pass_queries");
@@ -362,7 +363,7 @@ Inkling2Model::Inkling2Model(
         }
     }
 
-    // Load physical layers
+    // Per-layer weights
     layers_.resize(num_layers_);
     for (int i = 0; i < num_layers_; ++i) {
         std::string lp = pfx + "layers." + std::to_string(i) + ".";
@@ -482,16 +483,16 @@ Inkling2Model::Inkling2Model(
         }
     }
 
-    // Build 48-visit execution schedule: [0..5, (6..17) x 3, 18..23]
+    // Visit schedule. With the default config: [0..5, (6..17) x 3, 18..23], 48 visits.
     for (int i = 0; i < core_start_; ++i) visit_order_.push_back(i);
     for (int p = 0; p < num_passes_; ++p) {
         for (int i = core_start_; i < core_end_; ++i) visit_order_.push_back(i);
     }
     for (int i = core_end_; i < num_layers_; ++i) visit_order_.push_back(i);
 
-    // Allocate per-visit KV + short-conv caches.
-    // Sliding ring needs >= window + chunk_size - 1 slots so M=chunk_size prefill writes
-    // never overwrite live past KV slots before attention reads them (+16 MTP slack, 32-aligned = 1184).
+    // Per-visit KV and short-conv caches.
+    // The sliding ring needs at least window + chunk_size - 1 slots, so that a prefill of chunk_size tokens does not
+    // overwrite KV slots that attention still reads. With 16 slots of MTP slack, rounded up to 32: 1184.
     const int sliding_ring_cap = ((sliding_window_ + std::max(chunk_size_, 16) + 16 + 31) / 32) * 32;
     const int eff_sliding_cap  = std::max(1, std::min(max_seq_len_, sliding_ring_cap));
     visit_states_.resize(visit_order_.size());
@@ -512,7 +513,7 @@ Inkling2Model::Inkling2Model(
         kv_bytes += 2 * kv_sz + 3ull * (2 * kv_dim + 2 * hidden_size_) * sizeof(float);
     }
 
-    // Optional DSpark MTP drafter loading (auto-detects <model_dir>/mtp.safetensors)
+    // Optional MTP drafter. "auto" uses <model_dir>/mtp.safetensors when it exists.
     std::string resolved_mtp = mtp_dir;
     if (resolved_mtp == "off" || resolved_mtp == "none") {
         resolved_mtp.clear();
@@ -526,8 +527,8 @@ Inkling2Model::Inkling2Model(
         if (std::filesystem::is_directory(resolved_mtp)) {
             resolved_mtp = resolved_mtp + "/mtp.safetensors";
         }
-        // DSpark MTP drafter tensors are all BF16 and consumed solely by byte-safe inkling2.metal kernels
-        mtp_store_.load_file(ctx_.device(), resolved_mtp, "", /*prefetch_now=*/true, {},
+        // The drafter tensors are all BF16 and only inkling2.metal kernels read them, at any byte offset.
+        mtp_store_.load_file(ctx_.device(), resolved_mtp, /*prefetch_now=*/true, {},
                              /*allow_unaligned_q4=*/false, /*allow_unaligned_bf16=*/true);
 
         std::set<int> mtp_local = {0, 2};
@@ -556,7 +557,7 @@ Inkling2Model::Inkling2Model(
         if (mtp_block_size_ < 2 || mtp_block_size_ > 8) {
             throw std::runtime_error("Inkling2Model: mtp block_size out of supported range 2..8");
         }
-        // Guarantee mtp_block_size_ >= mtp_depth_ + 1 so Markov step s+1 never reads OOB of buf_mtp_normed_
+        // Keep mtp_depth_ + 1 <= mtp_block_size_: Markov step s reads row s + 1 of buf_mtp_normed_.
         mtp_depth_ = std::min(mtp_depth_, mtp_block_size_ - 1);
         if (mtp_inter_ <= 0 || mtp_markov_rank_ <= 0) {
             throw std::runtime_error("Inkling2Model: mtp intermediate_size and markov_rank must be > 0");
@@ -567,7 +568,7 @@ Inkling2Model::Inkling2Model(
             }
         }
 
-        // Compute softmax(fuse_weight [4, 4], axis=-1) once on CPU (alignment-safe memcpy)
+        // softmax(fuse_weight [4, 4], axis=-1), computed once on the CPU. memcpy because the tensor may be unaligned.
         TensorView fw = mtp_store_.get("fuse_weight");
         if (fw.dtype != DType::BF16 || !fw.host_ptr || fw.nbytes < 16u * sizeof(uint16_t)) {
             throw std::runtime_error("Inkling2Model: invalid MTP fuse_weight tensor dtype/size (expected BF16 [4, 4])");
@@ -659,7 +660,7 @@ Inkling2Model::Inkling2Model(
             kv_bytes += 2 * dkv_sz;
         }
 
-        // Per-visit 4-step conv tapes for instant zero-replay rollback (~15.3 MB total)
+        // Per-visit conv tapes of 4 steps, so a rollback needs no replay (about 15.3 MB in total).
         for (auto& vs : visit_states_) {
             vs.tape_k    = ctx_.alloc_private(4ull * 3ull * kv_dim * sizeof(float));
             vs.tape_v    = ctx_.alloc_private(4ull * 3ull * kv_dim * sizeof(float));
@@ -690,7 +691,7 @@ Inkling2Model::Inkling2Model(
         mtp_loaded_ = true;
     }
 
-    // Allocate persistent GPU scratch arena
+    // Scratch buffers, allocated once and reused by every chunk.
     size_t C = static_cast<size_t>(chunk_size_);
     size_t D = static_cast<size_t>(hidden_size_);
     size_t q_dim = static_cast<size_t>(num_heads_) * head_dim_;
@@ -740,7 +741,7 @@ Inkling2Model::Inkling2Model(
     buf_argmax_parts_  = ctx_.alloc_private(4 * 128 * 8);
     buf_argmax_out_    = ctx_.alloc_shared(4 * sizeof(uint32_t));
 
-    // Populate ModelInfo
+    // ModelInfo
     info_.arch = "inkling2";
     info_.model_dir = model_dir;
     info_.quant_desc = quant_bits.empty()
@@ -806,7 +807,8 @@ void Inkling2Model::encode_linear(
     id<MTLComputeCommandEncoder> enc = enc_id;
     QmmParams p{M, w.out_dim, w.in_dim, add_res ? 1u : 0u};
 
-    // Quantized Q4_G64 / Q8_G64 tiled & m8 kernels step k0 by 64 (group size 64); require K % 64 == 0
+    // The tiled and m8 kernels are used only when K is a multiple of 64 (the group size) for Q4_G64 / Q8_G64,
+    // or of 32 for BF16.
     const bool k_ok_tiled = (w.kind == LinKind::BF16)
         ? ((w.in_dim % 32u) == 0u)
         : ((w.in_dim % 64u) == 0u);
@@ -814,30 +816,20 @@ void Inkling2Model::encode_linear(
     if (M > 8u && k_ok_tiled) {
         if (w.kind == LinKind::BF16) {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmm_bf16_tiled_];
-            [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:2];
+            bind_buffers(enc, {w.w, {x_buf, x_off}, {y_buf, y_off}});
             [enc setBytes:&p length:sizeof(p) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 32u), ceil_div(M, 32u), 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (w.kind == LinKind::Q8_G64) {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmm_q8_tiled_];
-            [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)w.s.buffer offset:w.s.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:4];
+            bind_buffers(enc, {w.w, w.s, w.b, {x_buf, x_off}, {y_buf, y_off}});
             [enc setBytes:&p length:sizeof(p) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 32u), ceil_div(M, 32u), 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
-            // Q4_G64 upgraded to BM=64, BN=64, BK=32 (128 threads, 4x4 AMX + hw transpose)
+            // qmm_q4_g64_tiled uses BM=64, BN=64, BK=32 with 128 threads, so its grid divides by 64.
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmm_q4_tiled_];
-            [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)w.s.buffer offset:w.s.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:4];
+            bind_buffers(enc, {w.w, w.s, w.b, {x_buf, x_off}, {y_buf, y_off}});
             [enc setBytes:&p length:sizeof(p) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 64u), ceil_div(M, 64u), 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -850,18 +842,12 @@ void Inkling2Model::encode_linear(
         MTLSize grid = MTLSizeMake(ceil_div(w.out_dim, 32u), ceil_div(M, 8u), 1);
         if (w.kind == LinKind::BF16) {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmm_bf16_b4_];
-            [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:2];
+            bind_buffers(enc, {w.w, {x_buf, x_off}, {y_buf, y_off}});
             [enc setBytes:&p length:sizeof(p) atIndex:3];
         } else {
             id pso = (w.kind == LinKind::Q8_G64) ? pso_qmm_q8_b4_ : pso_qmm_q4_b4_;
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
-            [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)w.s.buffer offset:w.s.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:4];
+            bind_buffers(enc, {w.w, w.s, w.b, {x_buf, x_off}, {y_buf, y_off}});
             [enc setBytes:&p length:sizeof(p) atIndex:5];
         }
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
@@ -873,18 +859,12 @@ void Inkling2Model::encode_linear(
 
     if (w.kind == LinKind::BF16) {
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmm_bf16_];
-        [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:2];
+        bind_buffers(enc, {w.w, {x_buf, x_off}, {y_buf, y_off}});
         [enc setBytes:&p length:sizeof(p) atIndex:3];
     } else {
         id pso = (w.kind == LinKind::Q8_G64) ? pso_qmm_q8_ : pso_qmm_q4_;
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
-        [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)w.s.buffer offset:w.s.offset atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:4];
+        bind_buffers(enc, {w.w, w.s, w.b, {x_buf, x_off}, {y_buf, y_off}});
         [enc setBytes:&p length:sizeof(p) atIndex:5];
     }
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
@@ -898,9 +878,7 @@ void Inkling2Model::encode_bf16_mat(
     QmmParams p{M, out_dim, in_dim, add_res ? 1u : 0u};
     if (M > 8u && (in_dim % 32u == 0u)) {
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmm_bf16_tiled_];
-        [enc setBuffer:(id<MTLBuffer>)w.buffer offset:w.offset atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:2];
+        bind_buffers(enc, {w, {x_buf, x_off}, {y_buf, y_off}});
         [enc setBytes:&p length:sizeof(p) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(out_dim, 32u), ceil_div(M, 32u), 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -908,18 +886,14 @@ void Inkling2Model::encode_bf16_mat(
     }
     if (M > 1u && (in_dim % 32u == 0u)) {
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmm_bf16_b4_];
-        [enc setBuffer:(id<MTLBuffer>)w.buffer offset:w.offset atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:2];
+        bind_buffers(enc, {w, {x_buf, x_off}, {y_buf, y_off}});
         [enc setBytes:&p length:sizeof(p) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(out_dim, 32u), ceil_div(M, 8u), 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmm_bf16_];
-    [enc setBuffer:(id<MTLBuffer>)w.buffer offset:w.offset atIndex:0];
-    [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:1];
-    [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:2];
+    bind_buffers(enc, {w, {x_buf, x_off}, {y_buf, y_off}});
     [enc setBytes:&p length:sizeof(p) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(out_dim, 16u), M, 1)
         threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
@@ -928,8 +902,7 @@ void Inkling2Model::encode_bf16_mat(
 void Inkling2Model::encode_copy(id enc_id, id src, size_t src_off, id dst, size_t dst_off, uint32_t count) {
     id<MTLComputeCommandEncoder> enc = enc_id;
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_copy_];
-    [enc setBuffer:(id<MTLBuffer>)src offset:src_off atIndex:0];
-    [enc setBuffer:(id<MTLBuffer>)dst offset:dst_off atIndex:1];
+    bind_buffers(enc, {{src, src_off}, {dst, dst_off}});
     [enc setBytes:&count length:sizeof(count) atIndex:2];
     [enc dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
@@ -938,9 +911,7 @@ void Inkling2Model::encode_rmsnorm(id enc_id, id x_buf, size_t x_off, const Tens
     id<MTLComputeCommandEncoder> enc = enc_id;
     NormParams np{M, static_cast<uint32_t>(hidden_size_), rms_eps_};
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_rmsnorm_];
-    [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:0];
-    [enc setBuffer:(id<MTLBuffer>)w.buffer offset:w.offset atIndex:1];
-    [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:2];
+    bind_buffers(enc, {{x_buf, x_off}, w, {y_buf, y_off}});
     [enc setBytes:&np length:sizeof(np) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
@@ -965,20 +936,13 @@ void Inkling2Model::encode_chunk(
     if (embed_.kind == LinKind::BF16) {
         InkEmbedParams ep{M, D, rms_eps_, static_cast<uint32_t>(vocab_size_)};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_embed_];
-        [enc setBuffer:(id<MTLBuffer>)embed_.w.buffer offset:embed_.w.offset atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)embed_norm_.buffer offset:embed_norm_.offset atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)buf_token_ids_ offset:0 atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:3];
+        bind_buffers(enc, {embed_.w, embed_norm_, buf_token_ids_, buf_x_});
         [enc setBytes:&ep length:sizeof(ep) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else if (embed_.kind == LinKind::Q4_G64) {
         EmbedParams ep{M, D, static_cast<uint32_t>(vocab_size_)};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_embed_q4_];
-        [enc setBuffer:(id<MTLBuffer>)embed_.w.buffer offset:embed_.w.offset atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)embed_.s.buffer offset:embed_.s.offset atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)embed_.b.buffer offset:embed_.b.offset atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_token_ids_ offset:0 atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)buf_q_in_ offset:0 atIndex:4];
+        bind_buffers(enc, {embed_.w, embed_.s, embed_.b, buf_token_ids_, buf_q_in_});
         [enc setBytes:&ep length:sizeof(ep) atIndex:5];
         [enc dispatchThreads:MTLSizeMake(D, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier();
@@ -992,13 +956,13 @@ void Inkling2Model::encode_chunk(
     int entry_n_closed = 0;
     int msg_bank_count = 0;
 
-    // 2. Execute all 48 visits
+    // 2. Run every visit in visit_order_.
     for (size_t visit = 0; visit < visit_order_.size(); ++visit) {
         int lidx = visit_order_[visit];
         const LayerWeights& lw = layers_[lidx];
         const VisitState& vs = visit_states_[visit];
 
-        // Loop pass boundary management (copies are independent -> single barrier after)
+        // Loop pass boundary. The copies in each group are independent, so one barrier follows the group.
         if (lidx == core_start_) {
             if (static_cast<int>(visit) == core_start_) {
                 encode_copy(enc, buf_x_, 0, buf_entry_x_, 0, MD);
@@ -1030,7 +994,7 @@ void Inkling2Model::encode_chunk(
             }
         }
 
-        // Capture pre-visit hidden for DSpark MTP drafter (target_layer_ids = [5, 23, 41, 48])
+        // Capture the hidden state before this visit for the MTP drafter (target_layer_ids, default [5, 23, 41, 48]).
         if (capture_mtp) {
             for (int c = 0; c < 4; ++c) {
                 if (static_cast<int>(visit) == target_capture_ids_[c]) {
@@ -1039,24 +1003,22 @@ void Inkling2Model::encode_chunk(
             }
         }
 
-        // Cross-pass message retrieval (can run concurrently with attn_res!)
+        // Cross-pass message retrieval into buf_msg_out_. It can run concurrently with the attn_res dispatch below.
         bool has_messages = (lidx >= core_start_ && lidx < core_end_ && msg_bank_count > 0);
         if (has_messages) {
             AttnResParams mp{M, D, static_cast<uint32_t>(msg_bank_count), 0u, 4u, closed_stride, rms_eps_, inv_sqrt_D};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_attn_res_];
-            [enc setBuffer:(id<MTLBuffer>)buf_msg_bank_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)msg_queries_buf_[lidx - core_start_] offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_msg_out_ offset:0 atIndex:3];
+            bind_buffers(enc, {buf_msg_bank_, buf_x_, msg_queries_buf_[lidx - core_start_], buf_msg_out_});
             [enc setBytes:&mp length:sizeof(mp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
 
-        // Attention input via Block Attention Residual (fused norm when sliding & no messages!)
+        // Attention input through the block attention residual. A sliding layer without messages uses the kernel
+        // variant that also applies the norm.
         bool shared_qkv_in = false;
         if (lidx == 0) {
             if (has_messages) {
-                // core_start_ == 0 Pass 1+: wait for buf_msg_out_, then run fused controllers on buf_x_
+                // core_start_ == 0, pass 1 or later: wait for buf_msg_out_, then run the fused controllers on buf_x_.
                 barrier();
                 id dst_bufs[3] = {buf_q_in_, buf_k_in_, buf_v_in_};
                 const TensorView* norms[3] = {
@@ -1067,13 +1029,8 @@ void Inkling2Model::encode_chunk(
                 CtrlParams cp{M, D, static_cast<uint32_t>(gate_rank_), rms_eps_};
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_ctrl_fused_];
                 for (int s = 0; s < 3; ++s) {
-                    [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)buf_msg_out_ offset:s * MD_bytes atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)lw.ctrl[s].down.buffer offset:lw.ctrl[s].down.offset atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)lw.ctrl[s].forget.buffer offset:lw.ctrl[s].forget.offset atIndex:3];
-                    [enc setBuffer:(id<MTLBuffer>)lw.ctrl[s].gain.buffer offset:lw.ctrl[s].gain.offset atIndex:4];
-                    [enc setBuffer:(id<MTLBuffer>)norms[s]->buffer offset:norms[s]->offset atIndex:5];
-                    [enc setBuffer:(id<MTLBuffer>)dst_bufs[s] offset:0 atIndex:6];
+                    bind_buffers(enc, {buf_x_, {buf_msg_out_, s * MD_bytes}, lw.ctrl[s].down, lw.ctrl[s].forget,
+                                       lw.ctrl[s].gain, {norms[s]->buffer, norms[s]->offset}, dst_bufs[s]});
                     [enc setBytes:&cp length:sizeof(cp) atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
@@ -1091,10 +1048,7 @@ void Inkling2Model::encode_chunk(
         } else if (lw.is_sliding && !has_messages) {
             AttnResParams ap{M, D, static_cast<uint32_t>(n_closed), 1u, 1u, closed_stride, rms_eps_, inv_sqrt_D};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_attn_res_norm1_];
-            [enc setBuffer:(id<MTLBuffer>)buf_closed_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.attn_query.buffer offset:lw.attn_query.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_q_in_ offset:0 atIndex:3];
+            bind_buffers(enc, {buf_closed_, buf_x_, lw.attn_query, buf_q_in_});
             [enc setBytes:&ap length:sizeof(ap) atIndex:4];
             [enc setBuffer:(id<MTLBuffer>)lw.attn_norm.buffer offset:lw.attn_norm.offset atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1104,10 +1058,7 @@ void Inkling2Model::encode_chunk(
             uint32_t n_q = lw.is_sliding ? 1u : 3u;
             AttnResParams ap{M, D, static_cast<uint32_t>(n_closed), 1u, n_q, closed_stride, rms_eps_, inv_sqrt_D};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_attn_res_];
-            [enc setBuffer:(id<MTLBuffer>)buf_closed_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.attn_query.buffer offset:lw.attn_query.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_read_out_ offset:0 atIndex:3];
+            bind_buffers(enc, {buf_closed_, buf_x_, lw.attn_query, buf_read_out_});
             [enc setBytes:&ap length:sizeof(ap) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             barrier();
@@ -1124,23 +1075,19 @@ void Inkling2Model::encode_chunk(
                 lw.is_sliding ? &lw.attn_norm : &lw.v_input_norm
             };
             if (has_messages) {
-                // ALL 3 fused controller+RMSNorm kernels run CONCURRENTLY with ZERO intermediate buffers!
+                // The three fused controller + RMSNorm dispatches write separate buffers and can run concurrently.
                 CtrlParams cp{M, D, static_cast<uint32_t>(gate_rank_), rms_eps_};
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_ctrl_fused_];
                 for (int s = 0; s < 3; ++s) {
-                    [enc setBuffer:(id<MTLBuffer>)buf_read_out_ offset:src_off[s] atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)buf_msg_out_ offset:s * MD_bytes atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)lw.ctrl[s].down.buffer offset:lw.ctrl[s].down.offset atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)lw.ctrl[s].forget.buffer offset:lw.ctrl[s].forget.offset atIndex:3];
-                    [enc setBuffer:(id<MTLBuffer>)lw.ctrl[s].gain.buffer offset:lw.ctrl[s].gain.offset atIndex:4];
-                    [enc setBuffer:(id<MTLBuffer>)norms[s]->buffer offset:norms[s]->offset atIndex:5];
-                    [enc setBuffer:(id<MTLBuffer>)dst_bufs[s] offset:0 atIndex:6];
+                    bind_buffers(enc, {{buf_read_out_, src_off[s]}, {buf_msg_out_, s * MD_bytes}, lw.ctrl[s].down,
+                                       lw.ctrl[s].forget, lw.ctrl[s].gain, {norms[s]->buffer, norms[s]->offset},
+                                       dst_bufs[s]});
                     [enc setBytes:&cp length:sizeof(cp) atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
                 barrier();
             } else {
-                // Global layer, pass 0: all 3 RMSNorms run CONCURRENTLY!
+                // Global layer without messages: the three RMSNorms can run concurrently.
                 for (int s = 0; s < 3; ++s) {
                     encode_rmsnorm(enc, buf_read_out_, src_off[s], *norms[s], dst_bufs[s], 0, M);
                 }
@@ -1151,7 +1098,8 @@ void Inkling2Model::encode_chunk(
         id k_in_buf = shared_qkv_in ? buf_q_in_ : buf_k_in_;
         id v_in_buf = shared_qkv_in ? buf_q_in_ : buf_v_in_;
 
-        // ALL 6 attention projections (+ dynamic conv weight projs on global layers) run CONCURRENTLY!
+        // The six attention projections, and the dynamic conv weight projections on global layers, share no outputs
+        // and can run concurrently.
         encode_linear(enc, lw.wq_du,     buf_q_in_, 0, buf_q_lin_, 0, M);
         encode_linear(enc, lw.wr_du,     buf_q_in_, 0, buf_r_lin_, 0, M);
         encode_linear(enc, lw.sink_proj, buf_q_in_, 0, buf_sink_,  0, M);
@@ -1166,7 +1114,7 @@ void Inkling2Model::encode_chunk(
         }
         barrier();
 
-        // K/V Short Convs + Q/Rel head prep all read independent inputs -> run CONCURRENTLY!
+        // The K/V short convs and the Q/rel head prep read separate inputs and can run concurrently.
         uint32_t kv_dim = static_cast<uint32_t>(num_kv_heads_ * head_dim_);
         InkAttnParams ap{
             M, static_cast<uint32_t>(num_heads_), static_cast<uint32_t>(num_kv_heads_),
@@ -1178,52 +1126,34 @@ void Inkling2Model::encode_chunk(
             1.0f / std::sqrt(static_cast<float>(head_dim_)), 1u
         };
 
-        // Q + Rel prep runs in parallel with K + V short convs!
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_q_rel_prep_];
-        [enc setBuffer:(id<MTLBuffer>)buf_q_lin_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)lw.q_scale.buffer offset:lw.q_scale.offset atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)buf_r_lin_ offset:0 atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)lw.r_scale.buffer offset:lw.r_scale.offset atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)buf_q_ready_ offset:0 atIndex:4];
-        [enc setBuffer:(id<MTLBuffer>)buf_r_ready_ offset:0 atIndex:5];
+        bind_buffers(enc, {buf_q_lin_, lw.q_scale, buf_r_lin_, lw.r_scale, buf_q_ready_, buf_r_ready_});
         [enc setBytes:&ap length:sizeof(ap) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(num_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
         if (lw.is_sliding) {
             SconvParams sp{M, kv_dim, static_cast<uint32_t>(num_kv_heads_), 0u, inv_sqrt_5, save_conv_tape ? 1u : 0u};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_sconv_st_];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_lin_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_sconv_w.buffer offset:lw.k_sconv_w.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)vs.conv_k offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_conv_ offset:0 atIndex:4];
+            bind_buffers(enc, {buf_k_lin_, lw.k_sconv_w, vs.conv_k, buf_x_, buf_k_conv_});
             [enc setBytes:&sp length:sizeof(sp) atIndex:5];
             [enc setBuffer:(id<MTLBuffer>)(save_conv_tape ? vs.tape_k : vs.conv_k) offset:0 atIndex:6];
             [enc dispatchThreads:MTLSizeMake(kv_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            [enc setBuffer:(id<MTLBuffer>)buf_v_lin_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)lw.v_sconv_w.buffer offset:lw.v_sconv_w.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)vs.conv_v offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_conv_ offset:0 atIndex:4];
+            bind_buffers(enc, {buf_v_lin_, lw.v_sconv_w, vs.conv_v, buf_x_, buf_v_conv_});
             [enc setBytes:&sp length:sizeof(sp) atIndex:5];
             [enc setBuffer:(id<MTLBuffer>)(save_conv_tape ? vs.tape_v : vs.conv_v) offset:0 atIndex:6];
             [enc dispatchThreads:MTLSizeMake(kv_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             SconvParams sp{M, kv_dim, static_cast<uint32_t>(num_kv_heads_), 0u, inv_sqrt_9, save_conv_tape ? 1u : 0u};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_sconv_dy_];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_lin_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_sconv_w.buffer offset:lw.k_sconv_w.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)vs.conv_k offset:0 atIndex:2];
+            bind_buffers(enc, {buf_k_lin_, lw.k_sconv_w, vs.conv_k});
             [enc setBuffer:(id<MTLBuffer>)buf_k_conv_ offset:0 atIndex:4];
             [enc setBytes:&sp length:sizeof(sp) atIndex:5];
             [enc setBuffer:(id<MTLBuffer>)(save_conv_tape ? vs.tape_k : vs.conv_k) offset:0 atIndex:6];
             [enc setBuffer:(id<MTLBuffer>)buf_dyn_w_k_ offset:0 atIndex:7];
             [enc dispatchThreads:MTLSizeMake(kv_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            [enc setBuffer:(id<MTLBuffer>)buf_v_lin_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)lw.v_sconv_w.buffer offset:lw.v_sconv_w.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)vs.conv_v offset:0 atIndex:2];
+            bind_buffers(enc, {buf_v_lin_, lw.v_sconv_w, vs.conv_v});
             [enc setBuffer:(id<MTLBuffer>)buf_v_conv_ offset:0 atIndex:4];
             [enc setBytes:&sp length:sizeof(sp) atIndex:5];
             [enc setBuffer:(id<MTLBuffer>)(save_conv_tape ? vs.tape_v : vs.conv_v) offset:0 atIndex:6];
@@ -1232,53 +1162,38 @@ void Inkling2Model::encode_chunk(
         }
         barrier();
 
-        // KV prep + Relative bias profiles (only up to min(rel_extent, kv_len)!) run CONCURRENTLY!
+        // KV prep and the relative bias profiles can run concurrently. Profiles cover min(rel_extent, kv_len) lags.
         {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_kv_prep_];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_conv_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_conv_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)vs.k_cache offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)vs.v_cache offset:0 atIndex:3];
+            bind_buffers(enc, {buf_k_conv_, buf_v_conv_, vs.k_cache, vs.v_cache});
             [enc setBytes:&ap length:sizeof(ap) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
             uint32_t active_dist = std::min<uint32_t>(rel_extent_, ap.kv_len);
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_rel_prof_];
-            [enc setBuffer:(id<MTLBuffer>)buf_r_ready_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)lw.rel_basis.buffer offset:lw.rel_basis.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)buf_profiles_ offset:0 atIndex:2];
+            bind_buffers(enc, {buf_r_ready_, lw.rel_basis, buf_profiles_});
             [enc setBytes:&ap length:sizeof(ap) atIndex:3];
             [enc dispatchThreads:MTLSizeMake(active_dist, num_heads_, M)
                 threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(64u, active_dist), 4, 1)];
             barrier();
 
-            // Flash GQA + Relative Bias + Sink + Output Gate
+            // GQA attention with relative bias, sink and output gate
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_attn_];
-            [enc setBuffer:(id<MTLBuffer>)buf_q_ready_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_profiles_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)buf_sink_ offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_gate_ offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)vs.k_cache offset:0 atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)vs.v_cache offset:0 atIndex:5];
-            [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:6];
+            bind_buffers(enc, {buf_q_ready_, buf_profiles_, buf_sink_, buf_gate_, vs.k_cache, vs.v_cache,
+                               buf_attn_out_});
             [enc setBytes:&ap length:sizeof(ap) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(num_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             barrier();
         }
 
-        // Output projection wo_ud
         encode_linear(enc, lw.wo_ud, buf_attn_out_, 0, buf_proj_out_, 0, M);
         barrier();
 
-        // Post-attention short conv + optional block boundary copy (independent -> concurrent!)
+        // Post-attention short conv and, on a block boundary, the copy of x into buf_closed_. The two are independent.
         {
             SconvParams sp{M, D, 1u, lw.is_boundary ? 0u : 1u, inv_sqrt_5, save_conv_tape ? 1u : 0u};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_sconv_st_];
-            [enc setBuffer:(id<MTLBuffer>)buf_proj_out_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)lw.attn_sconv_w.buffer offset:lw.attn_sconv_w.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)vs.conv_attn offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_residual_ offset:0 atIndex:4];
+            bind_buffers(enc, {buf_proj_out_, lw.attn_sconv_w, vs.conv_attn, buf_x_, buf_residual_});
             [enc setBytes:&sp length:sizeof(sp) atIndex:5];
             [enc setBuffer:(id<MTLBuffer>)(save_conv_tape ? vs.tape_attn : vs.conv_attn) offset:0 atIndex:6];
             [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1290,14 +1205,11 @@ void Inkling2Model::encode_chunk(
             barrier();
         }
 
-        // MLP input via Block Attention Residual (fused norm when no messages!)
+        // MLP input through the block attention residual, with the norm in the same kernel when there are no messages.
         if (!has_messages) {
             AttnResParams mp{M, D, static_cast<uint32_t>(n_closed), 1u, 1u, closed_stride, rms_eps_, inv_sqrt_D};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_attn_res_norm1_];
-            [enc setBuffer:(id<MTLBuffer>)buf_closed_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_residual_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.mlp_query.buffer offset:lw.mlp_query.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_ffn_in_ offset:0 atIndex:3];
+            bind_buffers(enc, {buf_closed_, buf_residual_, lw.mlp_query, buf_ffn_in_});
             [enc setBytes:&mp length:sizeof(mp) atIndex:4];
             [enc setBuffer:(id<MTLBuffer>)lw.mlp_norm.buffer offset:lw.mlp_norm.offset atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1305,29 +1217,21 @@ void Inkling2Model::encode_chunk(
         } else {
             AttnResParams mp{M, D, static_cast<uint32_t>(n_closed), 1u, 1u, closed_stride, rms_eps_, inv_sqrt_D};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_attn_res_];
-            [enc setBuffer:(id<MTLBuffer>)buf_closed_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_residual_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.mlp_query.buffer offset:lw.mlp_query.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_read_out_ offset:0 atIndex:3];
+            bind_buffers(enc, {buf_closed_, buf_residual_, lw.mlp_query, buf_read_out_});
             [enc setBytes:&mp length:sizeof(mp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             barrier();
 
             CtrlParams cp{M, D, static_cast<uint32_t>(gate_rank_), rms_eps_};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_ctrl_fused_];
-            [enc setBuffer:(id<MTLBuffer>)buf_read_out_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_msg_out_ offset:3 * MD_bytes atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.ctrl[3].down.buffer offset:lw.ctrl[3].down.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)lw.ctrl[3].forget.buffer offset:lw.ctrl[3].forget.offset atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)lw.ctrl[3].gain.buffer offset:lw.ctrl[3].gain.offset atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)lw.mlp_norm.buffer offset:lw.mlp_norm.offset atIndex:5];
-            [enc setBuffer:(id<MTLBuffer>)buf_ffn_in_ offset:0 atIndex:6];
+            bind_buffers(enc, {buf_read_out_, {buf_msg_out_, 3 * MD_bytes}, lw.ctrl[3].down, lw.ctrl[3].forget,
+                               lw.ctrl[3].gain, lw.mlp_norm, buf_ffn_in_});
             [enc setBytes:&cp length:sizeof(cp) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             barrier();
         }
 
-        // Sparse MoE: Router matmul + NVFP4/MXFP8 activation quant run CONCURRENTLY!
+        // Sparse MoE. The router matmul and the NVFP4/MXFP8 activation quantization can run concurrently.
         {
             encode_bf16_mat(enc, lw.router_w, static_cast<uint32_t>(num_experts_), D,
                             buf_ffn_in_, 0, buf_router_logits_, 0, M);
@@ -1337,13 +1241,11 @@ void Inkling2Model::encode_chunk(
                 ActQuantParams aq{M, D};
                 if (lw.is_mxfp8) {
                     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_mxfp8_act_q_];
-                    [enc setBuffer:(id<MTLBuffer>)buf_ffn_in_ offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)buf_ffn_q_ offset:0 atIndex:1];
+                    bind_buffers(enc, {buf_ffn_in_, buf_ffn_q_});
                     [enc setBytes:&aq length:sizeof(aq) atIndex:2];
                 } else {
                     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_act_q_];
-                    [enc setBuffer:(id<MTLBuffer>)buf_ffn_in_ offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)buf_ffn_q_ offset:0 atIndex:1];
+                    bind_buffers(enc, {buf_ffn_in_, buf_ffn_q_});
                     [enc setBytes:&aq length:sizeof(aq) atIndex:2];
                     [enc setBuffer:(id<MTLBuffer>)buf_ffn_outer_ offset:0 atIndex:3];
                 }
@@ -1354,10 +1256,7 @@ void Inkling2Model::encode_chunk(
 
             RouterParams rp{M, D, static_cast<uint32_t>(num_experts_), static_cast<uint32_t>(top_k_), route_scale_};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_router_sel_];
-            [enc setBuffer:(id<MTLBuffer>)buf_router_logits_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)lw.router_bias.buffer offset:lw.router_bias.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)buf_top_idx_ offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_top_w_ offset:0 atIndex:3];
+            bind_buffers(enc, {buf_router_logits_, lw.router_bias, buf_top_idx_, buf_top_w_});
             [enc setBytes:&rp length:sizeof(rp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             barrier();
@@ -1368,23 +1267,15 @@ void Inkling2Model::encode_chunk(
             if (use_grouped_moe) {
                 MoeGroupParams gp{M * static_cast<uint32_t>(top_k_), static_cast<uint32_t>(num_experts_)};
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_moe_sort_];
-                [enc setBuffer:(id<MTLBuffer>)buf_top_idx_ offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_cnt_ offset:0 atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_off_ offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_moe_sorted_ offset:0 atIndex:3];
+                bind_buffers(enc, {buf_top_idx_, buf_moe_exp_cnt_, buf_moe_exp_off_, buf_moe_sorted_});
                 [enc setBytes:&gp length:sizeof(gp) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 barrier();
 
                 if (lw.is_mxfp8) {
                     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_moe_mxfp8_w13_grp_];
-                    [enc setBuffer:(id<MTLBuffer>)lw.w13_w.buffer offset:lw.w13_w.offset atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)lw.w13_scale.buffer offset:lw.w13_scale.offset atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)w13_x_buf offset:0 atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_cnt_ offset:0 atIndex:3];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_off_ offset:0 atIndex:4];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_sorted_ offset:0 atIndex:5];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_ offset:0 atIndex:6];
+                    bind_buffers(enc, {lw.w13_w, lw.w13_scale, w13_x_buf, buf_moe_exp_cnt_, buf_moe_exp_off_,
+                                       buf_moe_sorted_, buf_moe_mid_});
                     [enc setBytes:&mp length:sizeof(mp) atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(2u * moe_inter_, 32u), num_experts_, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -1394,8 +1285,7 @@ void Inkling2Model::encode_chunk(
                     if (exact_nvfp4_act_) {
                         ActQuantParams aq{M * static_cast<uint32_t>(top_k_), static_cast<uint32_t>(moe_inter_)};
                         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_mxfp8_act_q_];
-                        [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_ offset:0 atIndex:0];
-                        [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_q_ offset:0 atIndex:1];
+                        bind_buffers(enc, {buf_moe_mid_, buf_moe_mid_q_});
                         [enc setBytes:&aq length:sizeof(aq) atIndex:2];
                         [enc dispatchThreadgroups:MTLSizeMake(M * top_k_, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                         barrier();
@@ -1403,31 +1293,18 @@ void Inkling2Model::encode_chunk(
                     }
 
                     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_moe_mxfp8_w2_grp_];
-                    [enc setBuffer:(id<MTLBuffer>)lw.w2_w.buffer offset:lw.w2_w.offset atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)lw.w2_scale.buffer offset:lw.w2_scale.offset atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)w2_mid_buf offset:0 atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)buf_top_w_ offset:0 atIndex:3];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_cnt_ offset:0 atIndex:4];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_off_ offset:0 atIndex:5];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_sorted_ offset:0 atIndex:6];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_slot_out_ offset:0 atIndex:7];
+                    bind_buffers(enc, {lw.w2_w, lw.w2_scale, w2_mid_buf, buf_top_w_, buf_moe_exp_cnt_, buf_moe_exp_off_,
+                                       buf_moe_sorted_, buf_moe_slot_out_});
                     [enc setBytes:&mp length:sizeof(mp) atIndex:8];
                     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(D, 32u), num_experts_, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     barrier();
                 } else {
                     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_moe_w13_grp_];
-                    [enc setBuffer:(id<MTLBuffer>)lw.w13_w.buffer offset:lw.w13_w.offset atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)lw.w13_scale.buffer offset:lw.w13_scale.offset atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)w13_x_buf offset:0 atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_cnt_ offset:0 atIndex:3];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_off_ offset:0 atIndex:4];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_sorted_ offset:0 atIndex:5];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_ offset:0 atIndex:6];
+                    bind_buffers(enc, {lw.w13_w, lw.w13_scale, w13_x_buf, buf_moe_exp_cnt_, buf_moe_exp_off_,
+                                       buf_moe_sorted_, buf_moe_mid_});
                     [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-                    [enc setBuffer:(id<MTLBuffer>)lw.w13_amax.buffer offset:lw.w13_amax.offset atIndex:8];
-                    [enc setBuffer:(id<MTLBuffer>)lw.w13_denom.buffer offset:lw.w13_denom.offset atIndex:9];
-                    [enc setBuffer:(id<MTLBuffer>)buf_ffn_outer_ offset:0 atIndex:10];
+                    bind_buffers(enc, {lw.w13_amax, lw.w13_denom, buf_ffn_outer_}, 8);
                     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(2u * moe_inter_, 32u), num_experts_, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     barrier();
@@ -1436,8 +1313,7 @@ void Inkling2Model::encode_chunk(
                     if (exact_nvfp4_act_) {
                         ActQuantParams aq{M * static_cast<uint32_t>(top_k_), static_cast<uint32_t>(moe_inter_)};
                         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_act_q_];
-                        [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_ offset:0 atIndex:0];
-                        [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_q_ offset:0 atIndex:1];
+                        bind_buffers(enc, {buf_moe_mid_, buf_moe_mid_q_});
                         [enc setBytes:&aq length:sizeof(aq) atIndex:2];
                         [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_outer_ offset:0 atIndex:3];
                         [enc dispatchThreadgroups:MTLSizeMake(M * top_k_, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1446,36 +1322,23 @@ void Inkling2Model::encode_chunk(
                     }
 
                     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_moe_w2_grp_];
-                    [enc setBuffer:(id<MTLBuffer>)lw.w2_w.buffer offset:lw.w2_w.offset atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)lw.w2_scale.buffer offset:lw.w2_scale.offset atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)w2_mid_buf offset:0 atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)buf_top_w_ offset:0 atIndex:3];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_cnt_ offset:0 atIndex:4];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_off_ offset:0 atIndex:5];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_sorted_ offset:0 atIndex:6];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_slot_out_ offset:0 atIndex:7];
+                    bind_buffers(enc, {lw.w2_w, lw.w2_scale, w2_mid_buf, buf_top_w_, buf_moe_exp_cnt_, buf_moe_exp_off_,
+                                       buf_moe_sorted_, buf_moe_slot_out_});
                     [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-                    [enc setBuffer:(id<MTLBuffer>)lw.w2_amax.buffer offset:lw.w2_amax.offset atIndex:9];
-                    [enc setBuffer:(id<MTLBuffer>)lw.w2_denom.buffer offset:lw.w2_denom.offset atIndex:10];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_outer_ offset:0 atIndex:11];
+                    bind_buffers(enc, {lw.w2_amax, lw.w2_denom, buf_moe_mid_outer_}, 9);
                     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(D, 32u), num_experts_, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     barrier();
                 }
 
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_moe_reduce_];
-                [enc setBuffer:(id<MTLBuffer>)buf_moe_slot_out_ offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)buf_moe_out_ offset:0 atIndex:1];
+                bind_buffers(enc, {buf_moe_slot_out_, buf_moe_out_});
                 [enc setBytes:&mp length:sizeof(mp) atIndex:2];
                 [enc dispatchThreads:MTLSizeMake(D, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 barrier();
             } else if (lw.is_mxfp8) {
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_moe_mxfp8_w13_];
-                [enc setBuffer:(id<MTLBuffer>)lw.w13_w.buffer offset:lw.w13_w.offset atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)lw.w13_scale.buffer offset:lw.w13_scale.offset atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)w13_x_buf offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_top_idx_ offset:0 atIndex:3];
-                [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_ offset:0 atIndex:4];
+                bind_buffers(enc, {lw.w13_w, lw.w13_scale, w13_x_buf, buf_top_idx_, buf_moe_mid_});
                 [enc setBytes:&mp length:sizeof(mp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(ceil_div(moe_inter_, 16u), M * top_k_, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
@@ -1485,8 +1348,7 @@ void Inkling2Model::encode_chunk(
                 if (exact_nvfp4_act_) {
                     ActQuantParams aq{M * static_cast<uint32_t>(top_k_), static_cast<uint32_t>(moe_inter_)};
                     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_mxfp8_act_q_];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_ offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_q_ offset:0 atIndex:1];
+                    bind_buffers(enc, {buf_moe_mid_, buf_moe_mid_q_});
                     [enc setBytes:&aq length:sizeof(aq) atIndex:2];
                     [enc dispatchThreadgroups:MTLSizeMake(M * top_k_, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     barrier();
@@ -1494,27 +1356,16 @@ void Inkling2Model::encode_chunk(
                 }
 
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_moe_mxfp8_w2_];
-                [enc setBuffer:(id<MTLBuffer>)lw.w2_w.buffer offset:lw.w2_w.offset atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)lw.w2_scale.buffer offset:lw.w2_scale.offset atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)w2_mid_buf offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_top_idx_ offset:0 atIndex:3];
-                [enc setBuffer:(id<MTLBuffer>)buf_top_w_ offset:0 atIndex:4];
-                [enc setBuffer:(id<MTLBuffer>)buf_moe_out_ offset:0 atIndex:5];
+                bind_buffers(enc, {lw.w2_w, lw.w2_scale, w2_mid_buf, buf_top_idx_, buf_top_w_, buf_moe_out_});
                 [enc setBytes:&mp length:sizeof(mp) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(ceil_div(D, 16u), M, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                 barrier();
             } else {
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_moe_w13_];
-                [enc setBuffer:(id<MTLBuffer>)lw.w13_w.buffer offset:lw.w13_w.offset atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)lw.w13_scale.buffer offset:lw.w13_scale.offset atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)w13_x_buf offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_top_idx_ offset:0 atIndex:3];
-                [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_ offset:0 atIndex:4];
+                bind_buffers(enc, {lw.w13_w, lw.w13_scale, w13_x_buf, buf_top_idx_, buf_moe_mid_});
                 [enc setBytes:&mp length:sizeof(mp) atIndex:5];
-                [enc setBuffer:(id<MTLBuffer>)lw.w13_amax.buffer offset:lw.w13_amax.offset atIndex:6];
-                [enc setBuffer:(id<MTLBuffer>)lw.w13_denom.buffer offset:lw.w13_denom.offset atIndex:7];
-                [enc setBuffer:(id<MTLBuffer>)buf_ffn_outer_ offset:0 atIndex:8];
+                bind_buffers(enc, {lw.w13_amax, lw.w13_denom, buf_ffn_outer_}, 6);
                 [enc dispatchThreadgroups:MTLSizeMake(ceil_div(moe_inter_, 16u), M * top_k_, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                 barrier();
@@ -1523,8 +1374,7 @@ void Inkling2Model::encode_chunk(
                 if (exact_nvfp4_act_) {
                     ActQuantParams aq{M * static_cast<uint32_t>(top_k_), static_cast<uint32_t>(moe_inter_)};
                     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_act_q_];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_ offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_q_ offset:0 atIndex:1];
+                    bind_buffers(enc, {buf_moe_mid_, buf_moe_mid_q_});
                     [enc setBytes:&aq length:sizeof(aq) atIndex:2];
                     [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_outer_ offset:0 atIndex:3];
                     [enc dispatchThreadgroups:MTLSizeMake(M * top_k_, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1533,31 +1383,20 @@ void Inkling2Model::encode_chunk(
                 }
 
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_moe_w2_];
-                [enc setBuffer:(id<MTLBuffer>)lw.w2_w.buffer offset:lw.w2_w.offset atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)lw.w2_scale.buffer offset:lw.w2_scale.offset atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)w2_mid_buf offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_top_idx_ offset:0 atIndex:3];
-                [enc setBuffer:(id<MTLBuffer>)buf_top_w_ offset:0 atIndex:4];
-                [enc setBuffer:(id<MTLBuffer>)buf_moe_out_ offset:0 atIndex:5];
+                bind_buffers(enc, {lw.w2_w, lw.w2_scale, w2_mid_buf, buf_top_idx_, buf_top_w_, buf_moe_out_});
                 [enc setBytes:&mp length:sizeof(mp) atIndex:6];
-                [enc setBuffer:(id<MTLBuffer>)lw.w2_amax.buffer offset:lw.w2_amax.offset atIndex:7];
-                [enc setBuffer:(id<MTLBuffer>)lw.w2_denom.buffer offset:lw.w2_denom.offset atIndex:8];
-                [enc setBuffer:(id<MTLBuffer>)buf_moe_mid_outer_ offset:0 atIndex:9];
+                bind_buffers(enc, {lw.w2_amax, lw.w2_denom, buf_moe_mid_outer_}, 7);
                 [enc dispatchThreadgroups:MTLSizeMake(ceil_div(D, 16u), M, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                 barrier();
             }
         }
 
-        // Post-MLP short conv + residual -> new x
+        // Post-MLP short conv plus the residual gives the new x.
         {
             SconvParams sp{M, D, 1u, 1u, inv_sqrt_5, save_conv_tape ? 1u : 0u};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_sconv_st_];
-            [enc setBuffer:(id<MTLBuffer>)buf_moe_out_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)lw.mlp_sconv_w.buffer offset:lw.mlp_sconv_w.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)vs.conv_mlp offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_residual_ offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:4];
+            bind_buffers(enc, {buf_moe_out_, lw.mlp_sconv_w, vs.conv_mlp, buf_residual_, buf_x_});
             [enc setBytes:&sp length:sizeof(sp) atIndex:5];
             [enc setBuffer:(id<MTLBuffer>)(save_conv_tape ? vs.tape_mlp : vs.conv_mlp) offset:0 atIndex:6];
             [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1565,15 +1404,12 @@ void Inkling2Model::encode_chunk(
         }
     }
 
-    // 3. Final Block Attention Residual + Final Norm + optional capture[3] + Unembed
+    // 3. Final block attention residual and norm, optional MTP capture, unembed.
     if (compute_logits || capture_mtp) {
         {
             AttnResParams fp{M, D, static_cast<uint32_t>(n_closed), 1u, 1u, closed_stride, rms_eps_, inv_sqrt_D};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_attn_res_norm1_];
-            [enc setBuffer:(id<MTLBuffer>)buf_closed_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)output_query_.buffer offset:output_query_.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_read_out_ offset:0 atIndex:3];
+            bind_buffers(enc, {buf_closed_, buf_x_, output_query_, buf_read_out_});
             [enc setBytes:&fp length:sizeof(fp) atIndex:4];
             [enc setBuffer:(id<MTLBuffer>)final_norm_.buffer offset:final_norm_.offset atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1609,15 +1445,13 @@ void Inkling2Model::encode_chunk(
 
             uint32_t n_tg = 128u;
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_argmax1_];
-            [enc setBuffer:(id<MTLBuffer>)buf_mtp_verify_logits_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_argmax_parts_ offset:0 atIndex:1];
+            bind_buffers(enc, {buf_mtp_verify_logits_, buf_argmax_parts_});
             [enc setBytes:&V length:sizeof(V) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(n_tg, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             barrier();
 
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_argmax2_];
-            [enc setBuffer:(id<MTLBuffer>)buf_argmax_parts_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_argmax_out_ offset:0 atIndex:1];
+            bind_buffers(enc, {buf_argmax_parts_, buf_argmax_out_});
             [enc setBytes:&n_tg length:sizeof(n_tg) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (compute_logits) {
@@ -1640,15 +1474,13 @@ void Inkling2Model::encode_chunk(
                 uint32_t V = static_cast<uint32_t>(unpadded_vocab_size_);
                 uint32_t n_tg = 128u;
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_argmax1_];
-                [enc setBuffer:(id<MTLBuffer>)buf_logits_ offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)buf_argmax_parts_ offset:0 atIndex:1];
+                bind_buffers(enc, {buf_logits_, buf_argmax_parts_});
                 [enc setBytes:&V length:sizeof(V) atIndex:2];
                 [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 barrier();
 
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_argmax2_];
-                [enc setBuffer:(id<MTLBuffer>)buf_argmax_parts_ offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)buf_argmax_out_ offset:0 atIndex:1];
+                bind_buffers(enc, {buf_argmax_parts_, buf_argmax_out_});
                 [enc setBytes:&n_tg length:sizeof(n_tg) atIndex:2];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
@@ -1670,12 +1502,8 @@ void Inkling2Model::encode_mtp_observe(id enc_id, int M_int, int start_pos) {
 
         MtpMixParams mp{M, D, 0u, rms_eps_, mtp_blend_[b][0], mtp_blend_[b][1], mtp_blend_[b][2], mtp_blend_[b][3]};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_mix_norm_];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_cap_[0] offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_cap_[1] offset:0 atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_cap_[2] offset:0 atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_cap_[3] offset:0 atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)bw.dflare_norm.buffer offset:bw.dflare_norm.offset atIndex:4];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_mix_ offset:0 atIndex:5];
+        bind_buffers(enc, {buf_mtp_cap_[0], buf_mtp_cap_[1], buf_mtp_cap_[2], buf_mtp_cap_[3], bw.dflare_norm,
+                           buf_mtp_mix_});
         [enc setBytes:&mp length:sizeof(mp) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier();
@@ -1692,25 +1520,17 @@ void Inkling2Model::encode_mtp_observe(id enc_id, int M_int, int start_pos) {
             rms_eps_, mtp_rope_theta_, attn_scale
         };
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_k_rope_];
-        [enc setBuffer:(id<MTLBuffer>)buf_k_lin_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)buf_v_lin_ offset:0 atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)bw.k_norm_ctx.buffer offset:bw.k_norm_ctx.offset atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)bs.k_cache offset:0 atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)bs.v_cache offset:0 atIndex:4];
+        bind_buffers(enc, {buf_k_lin_, buf_v_lin_, bw.k_norm_ctx, bs.k_cache, bs.v_cache});
         [enc setBytes:&ap length:sizeof(ap) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         barrier();
     }
 
-    // Markov context uses only the last committed row (M - 1)
+    // The Markov context uses only the last committed row (M - 1).
     MtpMixParams mmp{1u, D, M - 1u, rms_eps_, mtp_blend_[3][0], mtp_blend_[3][1], mtp_blend_[3][2], mtp_blend_[3][3]};
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_mix_norm_];
-    [enc setBuffer:(id<MTLBuffer>)buf_mtp_cap_[0] offset:0 atIndex:0];
-    [enc setBuffer:(id<MTLBuffer>)buf_mtp_cap_[1] offset:0 atIndex:1];
-    [enc setBuffer:(id<MTLBuffer>)buf_mtp_cap_[2] offset:0 atIndex:2];
-    [enc setBuffer:(id<MTLBuffer>)buf_mtp_cap_[3] offset:0 atIndex:3];
-    [enc setBuffer:(id<MTLBuffer>)mtp_markov_dflare_norm_.buffer offset:mtp_markov_dflare_norm_.offset atIndex:4];
-    [enc setBuffer:(id<MTLBuffer>)buf_mtp_markov_ctx_ offset:0 atIndex:5];
+    bind_buffers(enc, {buf_mtp_cap_[0], buf_mtp_cap_[1], buf_mtp_cap_[2], buf_mtp_cap_[3], mtp_markov_dflare_norm_,
+                       buf_mtp_markov_ctx_});
     [enc setBytes:&mmp length:sizeof(mmp) atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     barrier();
@@ -1729,20 +1549,13 @@ void Inkling2Model::encode_mtp_propose(id enc_id, int /*anchor_token*/, int coun
     if (embed_.kind == LinKind::BF16) {
         InkEmbedParams ep{1u, D, rms_eps_, static_cast<uint32_t>(vocab_size_)};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_embed_];
-        [enc setBuffer:(id<MTLBuffer>)embed_.w.buffer offset:embed_.w.offset atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)embed_norm_.buffer offset:embed_norm_.offset atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_tok_ring_ offset:0 atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_h_ offset:0 atIndex:3];
+        bind_buffers(enc, {embed_.w, embed_norm_, buf_mtp_tok_ring_, buf_mtp_h_});
         [enc setBytes:&ep length:sizeof(ep) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else if (embed_.kind == LinKind::Q4_G64) {
         EmbedParams ep{1u, D, static_cast<uint32_t>(vocab_size_)};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_embed_q4_];
-        [enc setBuffer:(id<MTLBuffer>)embed_.w.buffer offset:embed_.w.offset atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)embed_.s.buffer offset:embed_.s.offset atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)embed_.b.buffer offset:embed_.b.offset atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_tok_ring_ offset:0 atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)buf_q_in_ offset:0 atIndex:4];
+        bind_buffers(enc, {embed_.w, embed_.s, embed_.b, buf_mtp_tok_ring_, buf_q_in_});
         [enc setBytes:&ep length:sizeof(ep) atIndex:5];
         [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier();
@@ -1752,13 +1565,12 @@ void Inkling2Model::encode_mtp_propose(id enc_id, int /*anchor_token*/, int coun
     }
 
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_fill_masks_];
-    [enc setBuffer:(id<MTLBuffer>)mtp_mask_embed_.buffer offset:mtp_mask_embed_.offset atIndex:0];
-    [enc setBuffer:(id<MTLBuffer>)buf_mtp_h_ offset:0 atIndex:1];
+    bind_buffers(enc, {mtp_mask_embed_, buf_mtp_h_});
     [enc setBytes:&D length:sizeof(D) atIndex:2];
     [enc dispatchThreads:MTLSizeMake(D, B - 1u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     barrier();
 
-    // 2. 3 Bidirectional Block-8 DraftBlocks
+    // 2. Draft blocks, bidirectional over the B rows.
     for (int b = 0; b < mtp_num_layers_; ++b) {
         const DraftBlockWeights& bw = mtp_blocks_[b];
         const DraftBlockState& bs = mtp_states_[b];
@@ -1766,16 +1578,12 @@ void Inkling2Model::encode_mtp_propose(id enc_id, int /*anchor_token*/, int coun
         // summed = (b==0) ? h : (h + res) -> buf_mtp_res_, normed -> buf_mtp_normed_
         MtpAddNormParams anp{B, D, (b > 0) ? 1u : 0u, 1u, rms_eps_};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_add_norm_];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_h_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_res_ offset:0 atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)bw.input_layernorm.buffer offset:bw.input_layernorm.offset atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_res_ offset:0 atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_normed_ offset:0 atIndex:4];
+        bind_buffers(enc, {buf_mtp_h_, buf_mtp_res_, bw.input_layernorm, buf_mtp_res_, buf_mtp_normed_});
         [enc setBytes:&anp length:sizeof(anp) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier();
 
-        // Concurrent Q, K, V projections (M=8 -> fast tiled GEMM!)
+        // Q, K and V projections, which can run concurrently. With B <= 8 rows they take the inkling_qmm_bf16_m8 path.
         encode_bf16_mat(enc, bw.q_proj, q_dim, D, buf_mtp_normed_, 0, buf_q_lin_, 0, B);
         encode_bf16_mat(enc, bw.k_proj, kv_dim, D, buf_mtp_normed_, 0, buf_k_lin_, 0, B);
         encode_bf16_mat(enc, bw.v_proj, kv_dim, D, buf_mtp_normed_, 0, buf_v_lin_, 0, B);
@@ -1789,25 +1597,14 @@ void Inkling2Model::encode_mtp_propose(id enc_id, int /*anchor_token*/, int coun
             rms_eps_, mtp_rope_theta_, attn_scale
         };
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_qkv_prep_];
-        [enc setBuffer:(id<MTLBuffer>)buf_q_lin_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)buf_k_lin_ offset:0 atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)buf_v_lin_ offset:0 atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)bw.q_norm.buffer offset:bw.q_norm.offset atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)bw.k_norm.buffer offset:bw.k_norm.offset atIndex:4];
-        [enc setBuffer:(id<MTLBuffer>)buf_q_ready_ offset:0 atIndex:5];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_k_self_ offset:0 atIndex:6];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_v_self_ offset:0 atIndex:7];
+        bind_buffers(enc, {buf_q_lin_, buf_k_lin_, buf_v_lin_, bw.q_norm, bw.k_norm, buf_q_ready_, buf_mtp_k_self_,
+                           buf_mtp_v_self_});
         [enc setBytes:&ap length:sizeof(ap) atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(num_heads_ + num_kv_heads_, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         barrier();
 
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_attn_];
-        [enc setBuffer:(id<MTLBuffer>)buf_q_ready_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)bs.k_cache offset:0 atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)bs.v_cache offset:0 atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_k_self_ offset:0 atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_v_self_ offset:0 atIndex:4];
-        [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:5];
+        bind_buffers(enc, {buf_q_ready_, bs.k_cache, bs.v_cache, buf_mtp_k_self_, buf_mtp_v_self_, buf_attn_out_});
         [enc setBytes:&ap length:sizeof(ap) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(num_heads_, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         barrier();
@@ -1826,9 +1623,7 @@ void Inkling2Model::encode_mtp_propose(id enc_id, int /*anchor_token*/, int coun
 
         uint32_t n_mlp = B * static_cast<uint32_t>(mtp_inter_);
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_swiglu_];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_mlp_g_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_mlp_u_ offset:0 atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_mlp_g_ offset:0 atIndex:2];
+        bind_buffers(enc, {buf_mtp_mlp_g_, buf_mtp_mlp_u_, buf_mtp_mlp_g_});
         [enc setBytes:&n_mlp length:sizeof(n_mlp) atIndex:3];
         [enc dispatchThreads:MTLSizeMake(n_mlp, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier();
@@ -1841,17 +1636,13 @@ void Inkling2Model::encode_mtp_propose(id enc_id, int /*anchor_token*/, int coun
     {
         MtpAddNormParams fnp{B, D, 1u, 0u, rms_eps_};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_add_norm_];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_h_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_res_ offset:0 atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)mtp_output_norm_.buffer offset:mtp_output_norm_.offset atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_res_ offset:0 atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_normed_ offset:0 atIndex:4];
+        bind_buffers(enc, {buf_mtp_h_, buf_mtp_res_, mtp_output_norm_, buf_mtp_res_, buf_mtp_normed_});
         [enc setBytes:&fnp length:sizeof(fnp) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier();
     }
 
-    // 4. Markov RNN head: produce `count` draft tokens into buf_mtp_tok_ring_[1..count] with ZERO CPU sync!
+    // 4. Markov RNN head: writes `count` draft tokens to buf_mtp_tok_ring_[1..count], with no CPU readback in between.
     uint32_t rank = static_cast<uint32_t>(mtp_markov_rank_);
     uint32_t rnn_in_dim = 2u * rank + 2u * D;
     uint32_t V = static_cast<uint32_t>(unpadded_vocab_size_);
@@ -1866,12 +1657,8 @@ void Inkling2Model::encode_mtp_propose(id enc_id, int /*anchor_token*/, int coun
         uint32_t step_u = static_cast<uint32_t>(s);
         MarkovPrepParams mpp{rank, D, step_u, step_u, markov_V, static_cast<uint32_t>(mtp_block_size_)};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_markov_prep_];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_rnn_state_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)mtp_markov_w1_.buffer offset:mtp_markov_w1_.offset atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_tok_ring_ offset:0 atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_normed_ offset:0 atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_markov_ctx_ offset:0 atIndex:4];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_rnn_in_ offset:0 atIndex:5];
+        bind_buffers(enc, {buf_mtp_rnn_state_, mtp_markov_w1_, buf_mtp_tok_ring_, buf_mtp_normed_, buf_mtp_markov_ctx_,
+                           buf_mtp_rnn_in_});
         [enc setBytes:&mpp length:sizeof(mpp) atIndex:6];
         [enc dispatchThreads:MTLSizeMake(rnn_in_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier();
@@ -1880,25 +1667,19 @@ void Inkling2Model::encode_mtp_propose(id enc_id, int /*anchor_token*/, int coun
         barrier();
 
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_markov_gate_];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_rnn_out_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)mtp_markov_rnn_b_.buffer offset:mtp_markov_rnn_b_.offset atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_rnn_state_ offset:0 atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_signal_ offset:0 atIndex:3];
+        bind_buffers(enc, {buf_mtp_rnn_out_, mtp_markov_rnn_b_, buf_mtp_rnn_state_, buf_mtp_signal_});
         [enc setBytes:&rank length:sizeof(rank) atIndex:4];
         [enc setBytes:&step_u length:sizeof(step_u) atIndex:5];
         [enc dispatchThreads:MTLSizeMake(rank, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier();
 
-        // Algebraic fold-free identity: unembed @ (h[s+1] + hidden_out.weight @ signal + hidden_out.bias)
+        // logits = unembed @ (h[s+1] + hidden_out.weight @ signal + hidden_out.bias)
         encode_bf16_mat(enc, mtp_markov_hid_w_, D, rank, buf_mtp_signal_, 0, buf_proj_out_, 0, 1u);
         barrier();
 
         size_t h_step_off = static_cast<size_t>(s + 1) * D * sizeof(float);
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_add_h_bias_];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_normed_ offset:h_step_off atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)buf_proj_out_ offset:0 atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)mtp_markov_hid_b_.buffer offset:mtp_markov_hid_b_.offset atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_eff_h_ offset:0 atIndex:3];
+        bind_buffers(enc, {{buf_mtp_normed_, h_step_off}, buf_proj_out_, mtp_markov_hid_b_, buf_mtp_eff_h_});
         [enc setBytes:&D length:sizeof(D) atIndex:4];
         [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier();
@@ -1916,15 +1697,13 @@ void Inkling2Model::encode_mtp_propose(id enc_id, int /*anchor_token*/, int coun
         }
 
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_argmax1_];
-        [enc setBuffer:(id<MTLBuffer>)buf_logits_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)buf_argmax_parts_ offset:0 atIndex:1];
+        bind_buffers(enc, {buf_logits_, buf_argmax_parts_});
         [enc setBytes:&V length:sizeof(V) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier();
 
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_argmax2_];
-        [enc setBuffer:(id<MTLBuffer>)buf_argmax_parts_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_tok_ring_ offset:static_cast<size_t>(s + 1) * sizeof(uint32_t) atIndex:1];
+        bind_buffers(enc, {buf_argmax_parts_, {buf_mtp_tok_ring_, static_cast<size_t>(s + 1) * sizeof(uint32_t)}});
         [enc setBytes:&n_tg length:sizeof(n_tg) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         barrier();
@@ -2012,7 +1791,7 @@ int Inkling2Model::forward_greedy(int token, StepStats* stats) {
 }
 
 void Inkling2Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats) {
-    int K = mtp_depth_; // 1..3 draft tokens; verify M = K + 1 <= 4
+    int K = mtp_depth_; // 1..3 draft tokens; the verify chunk has M = K + 1 <= 4 rows
     if (max_spec_tokens_ > 0) {
         K = std::min(K, max_spec_tokens_ - 1);
     }
@@ -2032,19 +1811,18 @@ void Inkling2Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_t
     int M = K + 1;
     int pre_pos = pos_;
 
-    // Seed anchor_token into tok_ring[0]
     uint32_t* ring = reinterpret_cast<uint32_t*>([(id<MTLBuffer>)buf_mtp_tok_ring_ contents]);
     int safe_anchor = (anchor_token >= 0 && anchor_token < vocab_size_) ? anchor_token : 0;
     ring[0] = static_cast<uint32_t>(safe_anchor);
 
-    // Execute ENTIRE DSpark propose (3 blocks + K Markov steps) AND target M-token verify in ONE command buffer!
+    // The drafter propose (draft blocks and K Markov steps) and the M-token verify run in one command buffer.
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         encode_mtp_propose(enc, anchor_token, K);
         [enc endEncoding];
 
-        // Exact integer blit copy (never float-copy token IDs under fast-math!)
+        // Blit copy: token ids are integers, and a float copy kernel under fast-math may not preserve their bits.
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         [blit copyFromBuffer:(id<MTLBuffer>)buf_mtp_tok_ring_ sourceOffset:0
                     toBuffer:(id<MTLBuffer>)buf_token_ids_ destinationOffset:0
@@ -2062,7 +1840,7 @@ void Inkling2Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_t
         }
     }
 
-    // Exact greedy verification: compare target argmax predictions against drafts
+    // Greedy verification: accept drafts while each one equals the target model's argmax.
     const uint32_t* preds = reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_argmax_out_ contents]);
     int accepted = 0;
     for (int d = 0; d < K; ++d) {
@@ -2078,8 +1856,8 @@ void Inkling2Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_t
     out_tokens.push_back(bonus_tok);
 
     int kept = accepted + 1;
-    // Sliding KV has kv_cap = sliding_window + 16 so rejected tail NEVER overwrites valid window!
-    // Only conv states need a tiny blit rollback if kept < M, followed by drafter observe(kept).
+    // The sliding KV ring has slack beyond the window (see sliding_ring_cap), so the rejected rows did not overwrite
+    // slots inside it. Only the conv states need a rollback when kept < M. The drafter then observes the kept rows.
     if (kept < M) {
         rollback_conv_tapes(kept - 1);
     }
@@ -2163,6 +1941,11 @@ bool Inkling2Model::save_state_to_file(const std::string& path, const std::vecto
 
         namespace fs = std::filesystem;
         std::string tmp_path = path + ".tmp." + std::to_string(getpid());
+        // The file holds prompt tokens: create it readable by the owner only, then write through the stream.
+        ::unlink(tmp_path.c_str());
+        int tmp_fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (tmp_fd < 0) return false;
+        ::close(tmp_fd);
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
         if (!ofs) return false;
         PrefixCacheHeader hdr{};

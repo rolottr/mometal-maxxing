@@ -1,9 +1,10 @@
-// Wave 0 GPU Metal Kernel Regression Test Suite
-// Compiled directly to /tmp/test_wave0_gpu linking Metal & Foundation.
+// GPU tests for Metal kernels: Q4 matmul, Quest page selection, prefill attention, BF16 rounding, BitScreen
+// and DFlash capture. Built by CMake and run by ctest with the shader directory as its argument. No model weights.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "metal_bind.hpp"
 #include "metal_include.hpp"
 
 #include <algorithm>
@@ -77,7 +78,7 @@ std::string read_text_file(const std::string& path) {
     }
 }
 
-// Compile a .metal source file from disk under MTLMathModeRelaxed (matching src/metal_ctx.mm).
+// Compiles a .metal file under MTLMathModeRelaxed, as src/metal_ctx.mm does.
 id<MTLLibrary> compile_metal_file(id<MTLDevice> dev, const std::string& path, bool use_m31,
                                   double& out_ms, std::string& out_err) {
     const std::string src = read_text_file(path);
@@ -152,7 +153,7 @@ id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, cons
     return pso;
 }
 
-// Metal ABI mirror structs
+// Host mirrors of the Metal parameter structs.
 struct QmmParams {
     uint32_t M, N, K, add_residual;
 };
@@ -198,14 +199,14 @@ struct GpuCtx {
     std::string shader_dir;
 };
 
-// Helper: pack a synthetic Q4_AFFINE_G64 matrix [N, K] with both small scales (0.002) and huge scales
-// (80.0 -> 1024 * 80 = 81920 > 65504 FP16 max, which exploded under the old `-1024.0h*sc_h` bias fold!).
+// A synthetic Q4_AFFINE_G64 matrix [N, K] with small scales (0.002) and large ones (80.0). 1024 * 80 = 81920
+// exceeds the FP16 maximum of 65504, so a kernel that folds -1024 * scale into the bias overflows.
 struct Q4HostMat {
     uint32_t N, K, KW, KG;
     std::vector<uint32_t> W; // [N * KW]
     std::vector<uint16_t> S; // bf16 [N * KG]
     std::vector<uint16_t> B; // bf16 [N * KG]
-    std::vector<double>   W_f64; // exact dequantized [N * K]
+    std::vector<double>   W_f64; // dequantized [N * K]
 };
 
 Q4HostMat make_q4_mat(uint32_t N, uint32_t K, uint64_t seed, bool include_huge_scales) {
@@ -224,13 +225,13 @@ Q4HostMat make_q4_mat(uint32_t N, uint32_t K, uint64_t seed, bool include_huge_s
 
     for (uint32_t n = 0; n < N; ++n) {
         for (uint32_t g = 0; g < m.KG; ++g) {
-            // Alternate between tiny scale (exposes mantissa loss under old -1024*sc_h)
-            // and huge scale 80.0 (1024*80 > 65504 -> INF/NaN under old -1024*sc_h!).
+            // Small scales, where folding -1024 * scale into the bias loses mantissa bits, alternate with
+            // the scale 80.0, where it overflows FP16.
             float sc = 0.0f;
             float bi = 0.0f;
             if (include_huge_scales && (g == m.KG - 1u) && (n % 4u == 0u)) {
                 sc = 80.0f;
-                bi = -600.0f; // centered around 0 for q in 0..15 -> W in [-600, +600]
+                bi = -600.0f; // centers W on 0: q in 0..15 gives W in [-600, +600]
             } else if (g % 2u == 0u) {
                 sc = 0.002f + 0.001f * (n % 5u);
                 bi = -7.5f * sc + 0.0005f * bdist(rng);
@@ -259,7 +260,7 @@ Q4HostMat make_q4_mat(uint32_t N, uint32_t K, uint64_t seed, bool include_huge_s
 }
 
 // ============================================================================
-// 1. Runtime Compilation of All 5 .metal Files under MTLMathModeRelaxed
+// Runtime compilation of every .metal file under MTLMathModeRelaxed
 // ============================================================================
 
 bool test_compile_all_shaders(GpuCtx& g) {
@@ -298,7 +299,7 @@ bool test_compile_all_shaders(GpuCtx& g) {
 }
 
 // ============================================================================
-// 2. Exact FP64-Referenced Q4 `-1024.0h*sc_h` Bias Fix Test (3 Kernels)
+// Three Q4 kernels against an FP64 reference, with scales where 1024 * scale overflows FP16
 // ============================================================================
 
 bool test_q4_bias_fix_fp64(GpuCtx& g) {
@@ -306,7 +307,7 @@ bool test_q4_bias_fix_fp64(GpuCtx& g) {
     constexpr uint32_t N = 128u;
     constexpr uint32_t K = 256u;
 
-    // Input X [M, K] in FP16; keep last K-group small (~0.001) so even sc_h=80.0 (W~600) stays cleanly in FP16 range
+    // Input X [M, K] in FP16. The last K-group is small (about 0.001) so that products with W up to 600 fit FP16.
     std::mt19937_64 rng(202601);
     std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
     std::vector<uint16_t> X_h(M * K);
@@ -324,7 +325,7 @@ bool test_q4_bias_fix_fp64(GpuCtx& g) {
     Q4HostMat W1 = make_q4_mat(N, K, 101, /*include_huge_scales=*/true);
     Q4HostMat W2 = make_q4_mat(N, K, 202, /*include_huge_scales=*/true);
 
-    // Exact FP64 references
+    // FP64 references
     std::vector<double> Y1_ref(M * N, 0.0);
     std::vector<double> Y2_ref(M * N, 0.0);
     std::vector<double> Swi_ref(M * N, 0.0);
@@ -373,36 +374,21 @@ bool test_q4_bias_fix_fp64(GpuCtx& g) {
 
     // (a) qmm_q4_g64_tiled_f16x
     [enc setComputePipelineState:pso_tiled];
-    [enc setBuffer:bW1 offset:0 atIndex:0];
-    [enc setBuffer:bS1 offset:0 atIndex:1];
-    [enc setBuffer:bB1 offset:0 atIndex:2];
-    [enc setBuffer:bX  offset:0 atIndex:3];
-    [enc setBuffer:bY_tiled offset:0 atIndex:4];
+    bind_buffers(enc, {bW1, bS1, bB1, bX, bY_tiled});
     [enc setBytes:&qp length:sizeof(qp) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, 64u), ceil_div(M, 64u), 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     // (b) qmm_q4_g64_swiglu_f16x
     [enc setComputePipelineState:pso_swiglu];
-    [enc setBuffer:bW1 offset:0 atIndex:0];
-    [enc setBuffer:bS1 offset:0 atIndex:1];
-    [enc setBuffer:bB1 offset:0 atIndex:2];
-    [enc setBuffer:bW2 offset:0 atIndex:3];
-    [enc setBuffer:bS2 offset:0 atIndex:4];
-    [enc setBuffer:bB2 offset:0 atIndex:5];
-    [enc setBuffer:bX  offset:0 atIndex:6];
-    [enc setBuffer:bY_swiglu offset:0 atIndex:7];
+    bind_buffers(enc, {bW1, bS1, bB1, bW2, bS2, bB2, bX, bY_swiglu});
     [enc setBytes:&qp length:sizeof(qp) atIndex:8];
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, 32u), ceil_div(M, 64u), 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     // (c) qmm_q4_g64_tiled_lmhead_max_f16x
     [enc setComputePipelineState:pso_lmmax];
-    [enc setBuffer:bW1 offset:0 atIndex:0];
-    [enc setBuffer:bS1 offset:0 atIndex:1];
-    [enc setBuffer:bB1 offset:0 atIndex:2];
-    [enc setBuffer:bX  offset:0 atIndex:3];
-    [enc setBuffer:bParts offset:0 atIndex:4];
+    bind_buffers(enc, {bW1, bS1, bB1, bX, bParts});
     [enc setBytes:&qp length:sizeof(qp) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(n_tiles, ceil_div(M, 64u), 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -412,7 +398,7 @@ bool test_q4_bias_fix_fp64(GpuCtx& g) {
     [cb waitUntilCompleted];
     CHECK(!cb.error, "Q4 CB error: %s", [[cb.error localizedDescription] UTF8String]);
 
-    // Check tiled_f16x relRMSE vs FP64
+    // tiled_f16x: relative RMSE against FP64.
     const float* yt = static_cast<const float*>([bY_tiled contents]);
     double sq_err = 0.0, sq_ref = 0.0;
     for (size_t i = 0; i < M * N; ++i) {
@@ -423,7 +409,7 @@ bool test_q4_bias_fix_fp64(GpuCtx& g) {
     }
     const double rmse_tiled = std::sqrt(sq_err / std::max(sq_ref, 1e-18));
 
-    // Check swiglu_f16x relRMSE vs FP64
+    // swiglu_f16x: relative RMSE against FP64.
     const uint16_t* ys = static_cast<const uint16_t*>([bY_swiglu contents]);
     double sw_err = 0.0, sw_ref = 0.0;
     for (size_t i = 0; i < M * N; ++i) {
@@ -435,7 +421,7 @@ bool test_q4_bias_fix_fp64(GpuCtx& g) {
     }
     const double rmse_swiglu = std::sqrt(sw_err / std::max(sw_ref, 1e-18));
 
-    // Check tiled_lmhead_max_f16x tile argmax & value relRMSE vs FP64
+    // tiled_lmhead_max_f16x: per-tile argmax, and relative RMSE of its value against FP64.
     const ArgmaxOut* parts = static_cast<const ArgmaxOut*>([bParts contents]);
     double lm_err = 0.0, lm_ref = 0.0;
     uint32_t idx_matches = 0u;
@@ -468,7 +454,7 @@ bool test_q4_bias_fix_fp64(GpuCtx& g) {
 }
 
 // ============================================================================
-// 3. GPU Test of `qwen_quest_select_topk` (`c==0.0` Needle Survives 400 Ties + -INF)
+// `qwen_quest_select_topk_unified`: the top page survives 400 near-ties, -INF and NaN
 // ============================================================================
 
 bool test_quest_select_topk_needle(GpuCtx& g) {
@@ -489,13 +475,13 @@ bool test_quest_select_topk_needle(GpuCtx& g) {
 
     std::vector<float> scores(Hkv * 7u * stride, -std::numeric_limits<float>::infinity());
     for (uint32_t hkv = 0; hkv < Hkv; ++hkv) {
-        // Fill 400 middle pages [10..409] with tight tied scores (c = -0.001f below needle)
+        // 400 middle pages [10..409] tie at 99.999, just below the needle: their combined score c is -0.001.
         for (uint32_t pg = 10u; pg < 410u; ++pg) {
             for (uint32_t hl = 0; hl < 6u; ++hl) {
                 scores[(hkv * 7u + hl) * stride + pg] = 99.999f;
             }
         }
-        // Mix wide dynamic range background (score = 0.0f -> c = -100.0f), -INF, and NaN on [410..495]
+        // Pages [410..495] mix a far lower score (0.0, so c = -100), -INF and NaN.
         for (uint32_t pg = 410u; pg < recent_start; ++pg) {
             for (uint32_t hl = 0; hl < 6u; ++hl) {
                 scores[(hkv * 7u + hl) * stride + pg] =
@@ -504,7 +490,7 @@ bool test_quest_select_topk_needle(GpuCtx& g) {
                                        : std::numeric_limits<float>::quiet_NaN());
             }
         }
-        // Unique needle at pg = 250 across all 6 GQA heads -> ONLY pg=250 has c==0.0f; 400 ties have c==-0.001f!
+        // The needle at page 250 scores 100.0 in all 6 heads of the group, so it alone has c == 0.
         for (uint32_t hl = 0; hl < 6u; ++hl) {
             scores[(hkv * 7u + hl) * stride + needle_pg] = 100.0f;
         }
@@ -526,9 +512,7 @@ bool test_quest_select_topk_needle(GpuCtx& g) {
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:pso];
-    [enc setBuffer:bScores offset:0 atIndex:0];
-    [enc setBuffer:bPages  offset:0 atIndex:1];
-    [enc setBuffer:bCounts offset:0 atIndex:2];
+    bind_buffers(enc, {bScores, bPages, bCounts});
     [enc setBytes:&qp length:sizeof(qp) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(Hkv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [enc endEncoding];
@@ -546,7 +530,7 @@ bool test_quest_select_topk_needle(GpuCtx& g) {
             if (i > 0u) CHECK(row[i] > row[i - 1u], "hkv=%u active_pages not strictly ascending at %u", hkv, i);
             if (row[i] == needle_pg) found_needle = true;
         }
-        CHECK(found_needle, "hkv=%u c==0.0 needle page %u EVICTED by 400 ties!", hkv, needle_pg);
+        CHECK(found_needle, "hkv=%u c==0.0 needle page %u evicted by 400 ties", hkv, needle_pg);
     }
     std::printf("    qwen_quest_select_topk: needle pg=%u survived 400 ties + -INF/NaN on all %u/%u heads\n",
                 needle_pg, Hkv, Hkv);
@@ -554,13 +538,13 @@ bool test_quest_select_topk_needle(GpuCtx& g) {
 }
 
 // ============================================================================
-// 4. GPU Test of `qwen_gqa_prefill_flash_hier_f16_f16` Extreme Q·K (0 NaN/Inf)
+// `qwen_gqa_prefill_flash_hier_unified` with Q·K of +/-25,600: the output stays finite
 // ============================================================================
 
 bool test_prefill_flash_hier_extreme_qk(GpuCtx& g) {
     constexpr uint32_t M = 64u, Hq = 8u, Hkv = 4u, D = 256u;
     constexpr uint32_t gqa = Hq / Hkv; // 2
-    constexpr uint32_t pos = 512u;     // forces 2 CHUNK_K=512 chunks -> exercises inter-chunk rescale!
+    constexpr uint32_t pos = 512u;     // two CHUNK_K = 512 chunks, so the rescale between chunks runs
     constexpr uint32_t kv_len = pos + M; // 576
     const uint32_t M_pad = ceil_div(M, 64u) * 64u;
 
@@ -572,15 +556,15 @@ bool test_prefill_flash_hier_extreme_qk(GpuCtx& g) {
     id<MTLComputePipelineState> pso = make_pso(g.dev, g.lib_qwen38, "qwen_gqa_prefill_flash_hier_unified", fcv);
     CHECK(pso != nil, "failed to create qwen_gqa_prefill_flash_hier_unified PSO");
 
-    // Pre-scaled Q [Hq, M_pad, 256] FP16: extreme magnitude -> Q·K reaches +/- 25,600 (would overflow FP16 QK^T
-    // or produce exp2(-inf)=0 / 0*inf NaN on chunk rescale without FP32 QK^T & zero-guards!)
+    // Pre-scaled Q [Hq, M_pad, 256] in FP16, large enough that Q·K reaches +/-25,600. The running maximum jumps
+    // by 51,200 between the chunks, so the rescale factor underflows to 0. The output must stay finite.
     std::vector<uint16_t> Q_h(Hq * M_pad * D, f32_to_f16(10.0f));
     std::vector<uint16_t> K_h(kv_len * Hkv * D, 0);
     std::vector<uint16_t> V_h(kv_len * Hkv * D, 0);
     std::vector<float>    G_f(M * Hq * D, 0.0f); // sigmoid(0) = 0.5
 
-    // Chunk 0 (0..511): extreme negative Q·K = -25,600, large V = 4.0
-    // Chunk 1 (512..575): extreme positive Q·K = +25,600 on even keys, -25,600 on odd keys; V = 1.5
+    // Chunk 0 (keys 0..511): Q·K = -25,600, V = 4.0.
+    // Chunk 1 (keys 512..575): Q·K = +25,600 and V = 1.5 on even keys, Q·K = -25,600 and V = -3.0 on odd keys.
     for (uint32_t t = 0; t < kv_len; ++t) {
         const float kval = (t < 512u) ? -10.0f : ((t % 2u == 0u) ? 10.0f : -10.0f);
         const float vval = (t < 512u) ? 4.0f : ((t % 2u == 0u) ? 1.5f : -3.0f);
@@ -613,13 +597,9 @@ bool test_prefill_flash_hier_extreme_qk(GpuCtx& g) {
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:pso];
-    [enc setBuffer:bQ offset:0 atIndex:0];
-    [enc setBuffer:bG offset:0 atIndex:1];
-    [enc setBuffer:bO offset:0 atIndex:2];
-    [enc setBuffer:bOf32 offset:0 atIndex:3];
+    bind_buffers(enc, {bQ, bG, bO, bOf32});
     [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-    [enc setBuffer:bK offset:0 atIndex:5];
-    [enc setBuffer:bV offset:0 atIndex:6];
+    bind_buffers(enc, {bK, bV}, 5);
     [enc dispatchThreadgroups:MTLSizeMake(gqa, Hkv * (M_pad / 64u), 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [enc endEncoding];
@@ -627,8 +607,8 @@ bool test_prefill_flash_hier_extreme_qk(GpuCtx& g) {
     [cb waitUntilCompleted];
     CHECK(!cb.error, "prefill_flash_hier CB error: %s", [[cb.error localizedDescription] UTF8String]);
 
-    // Every token t in [0..63] sees kv_pos <= 512+t, which always includes even pos 512 (Q·K=+25600, V=1.5),
-    // so exact gated softmax output = 1.5 * sigmoid(0) = 0.75 for every element!
+    // Token t in [0..63] attends to keys up to 512 + t, which always include key 512 (Q·K = +25,600, V = 1.5).
+    // The softmax puts all its weight on such keys, so every gated output element is 1.5 * sigmoid(0) = 0.75.
     const uint16_t* out_h = static_cast<const uint16_t*>([bO contents]);
     uint32_t non_finite = 0u;
     double max_abs_err = 0.0;
@@ -642,13 +622,13 @@ bool test_prefill_flash_hier_extreme_qk(GpuCtx& g) {
     }
     std::printf("    prefill_flash_hier (Q·K=+/-25600, 2 chunks): non_finite=%u/%u, max_err=%.4f (expected 0.75)\n",
                 non_finite, M * Hq * D, max_abs_err);
-    CHECK(non_finite == 0u, "prefill_flash_hier emitted %u NaN/Inf values!", non_finite);
+    CHECK(non_finite == 0u, "prefill_flash_hier emitted %u NaN/Inf values", non_finite);
     CHECK(max_abs_err < 0.02, "prefill_flash_hier accuracy error %.4f >= 0.02", max_abs_err);
     return true;
 }
 
 // ============================================================================
-// 5. GPU Test of BF16 Stochastic Rounding Decay over 1,200 Steps at g = 0.9995
+// BF16 stochastic rounding: the state must decay as g^N over 1,200 steps at g = 0.9995
 // ============================================================================
 
 bool test_bf16_stochastic_rounding_decay(GpuCtx& g) {
@@ -667,8 +647,8 @@ bool test_bf16_stochastic_rounding_decay(GpuCtx& g) {
     const size_t st_elems = static_cast<size_t>(Hv) * Dv * Dk; // 65,536 BF16 elements
     std::vector<uint16_t> init_st(st_elems, f32_to_bf16(1.0f));
 
-    // Pre-generate step-varying k_in & qkv_conv (with beta = 0.0 so update is purely s *= g,
-    // while qwen_sr_step_seed hashes fresh kv & vv on every step just like real token decode!).
+    // k_in and qkv_conv vary per step. beta = 0.0 reduces the update to s *= g, while qwen_sr_step_seed
+    // still hashes a different kv and vv at every step, as in token-by-token decoding.
     std::mt19937_64 rng(99951200);
     std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
     std::vector<float> k_steps(N_STEPS * Hk * Dk);
@@ -688,15 +668,14 @@ bool test_bf16_stochastic_rounding_decay(GpuCtx& g) {
     id<MTLBuffer> bStB   = [g.dev newBufferWithLength:st_elems * sizeof(uint16_t) options:MTLResourceStorageModeShared];
     id<MTLBuffer> bY     = [g.dev newBufferWithLength:Hv * Dv * sizeof(float) options:MTLResourceStorageModeShared];
 
-    // State-only flag (bit 31 of C) skips y_out writes; M = 1 commits BF16 SR every single step!
+    // Bit 31 of C selects state-only replay, which skips the y_out writes. With M = 1 every step rounds to BF16.
     GdnRecParams rp{1u, Hk, Hv, Dk, Dv, C_raw | 0x80000000u};
 
     id<MTLCommandBuffer> cb = [g.queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:pso];
     [enc setBuffer:bQ    offset:0 atIndex:0];
-    [enc setBuffer:bG    offset:0 atIndex:3];
-    [enc setBuffer:bBeta offset:0 atIndex:4];
+    bind_buffers(enc, {bG, bBeta}, 3);
     [enc setBuffer:bY    offset:0 atIndex:6];
     [enc setBytes:&rp length:sizeof(rp) atIndex:7];
 
@@ -705,8 +684,7 @@ bool test_bf16_stochastic_rounding_decay(GpuCtx& g) {
     for (uint32_t s = 0; s < N_STEPS; ++s) {
         id<MTLBuffer> st_in  = (s & 1u) ? bStB : bStA;
         id<MTLBuffer> st_out = (s & 1u) ? bStA : bStB;
-        [enc setBuffer:bK    offset:s * k_stride atIndex:1];
-        [enc setBuffer:bQkv  offset:s * c_stride atIndex:2];
+        bind_buffers(enc, {{bK, s * k_stride}, {bQkv, s * c_stride}}, 1);
         [enc setBuffer:st_in  offset:0 atIndex:5];
         [enc setBuffer:st_out offset:0 atIndex:8];
         [enc dispatchThreads:MTLSizeMake(32, Dv / 4u, Hv)
@@ -737,11 +715,11 @@ bool test_bf16_stochastic_rounding_decay(GpuCtx& g) {
 }
 
 // ============================================================================
-// 6. GPU Test of `bitscreen_select_cands` (R==1 + bin-63 argmax) & `dflash_capture_hidden`
+// `bitscreen_select_cands` (R == 1, and an overflowing top bin) and `dflash_capture_hidden`
 // ============================================================================
 
 bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
-    // 6a-i: R == 1 end-to-end (bitscreen_score_b1 -> bitscreen_select_cands)
+    // R == 1 end to end: bitscreen_score_unified with FC_BS_NB = 1, then bitscreen_select_cands.
     {
         uint32_t fc_d = 128u; // bs_kw = 4
         uint32_t fc_nb = 1u;
@@ -784,19 +762,12 @@ bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
         [enc setComputePipelineState:pso_score];
-        [enc setBuffer:bWb offset:0 atIndex:0];
-        [enc setBuffer:bWm offset:0 atIndex:1];
-        [enc setBuffer:bXbp offset:0 atIndex:2];
-        [enc setBuffer:bXpc offset:0 atIndex:3];
-        [enc setBuffer:bTop2 offset:0 atIndex:4];
+        bind_buffers(enc, {bWb, bWm, bXbp, bXpc, bTop2});
         [enc setBytes:&bsp length:sizeof(bsp) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 
         [enc setComputePipelineState:pso_sel];
-        [enc setBuffer:bTop2 offset:0 atIndex:0];
-        [enc setBuffer:bEx offset:0 atIndex:1];
-        [enc setBuffer:bCd offset:0 atIndex:2];
-        [enc setBuffer:bCnt offset:0 atIndex:3];
+        bind_buffers(enc, {bTop2, bEx, bCd, bCnt});
         [enc setBytes:&bsp length:sizeof(bsp) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
@@ -813,7 +784,7 @@ bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
                     cnt, cds[0]);
     }
 
-    // 6a-ii: Bin-63 saturation overflow + -INF/NaN -> exact #1 argmax + top bin-63 refinement survival
+    // The top bin overflows amid -INF and NaN: the argmax must come first and the second pass must keep the best ties.
     {
         id<MTLComputePipelineState> pso_sel = make_pso(g.dev, g.lib_common, "bitscreen_select_cands");
         CHECK(pso_sel != nil, "failed to create bitscreen_select_cands PSO");
@@ -825,7 +796,7 @@ bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
             if (i == 3777u) {
                 top2[i] = ArgmaxOut{winner_id, 100.0f};
             } else if (i < 400u) {
-                // 400 candidates packed tightly into bin 63 ([99.90..99.99], > max_bs=240!)
+                // 400 candidates in [99.90..99.99] all land in the top bin, more than max_bs = 240.
                 top2[i] = ArgmaxOut{1000u + i, 99.90f + 0.09f * (static_cast<float>(i) / 399.0f)};
             } else if (i < 1400u) {
                 top2[i] = ArgmaxOut{2000u + i,
@@ -847,10 +818,7 @@ bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:pso_sel];
-        [enc setBuffer:bTop2 offset:0 atIndex:0];
-        [enc setBuffer:bEx   offset:0 atIndex:1];
-        [enc setBuffer:bCd   offset:0 atIndex:2];
-        [enc setBuffer:bCnt  offset:0 atIndex:3];
+        bind_buffers(enc, {bTop2, bEx, bCd, bCnt});
         [enc setBytes:&bsp length:sizeof(bsp) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
@@ -863,11 +831,11 @@ bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
         CHECK(cnt >= 160u && cnt <= 256u, "bin-63 invalid cand_cnt=%u", cnt);
         CHECK(cds[0] == winner_id, "bin-63 dropped #1 argmax! cds[0]=%u != %u", cds[0], winner_id);
         std::unordered_set<uint32_t> cset(cds, cds + cnt);
-        // Top-10 bin-63 runners-up (ids 1390..1399) must survive 2nd-pass refinement!
+        // The 10 best runners-up in that bin (ids 1390..1399) must survive the second pass.
         for (uint32_t id = 1390u; id < 1400u; ++id) {
             CHECK(cset.count(id) > 0u, "bin-63 refinement dropped high runner-up id=%u", id);
         }
-        // All extra_ids must be appended
+        // Every extra_id must be appended.
         for (uint32_t ex : extra_ids) {
             CHECK(cset.count(ex) > 0u, "extra_id %u missing", ex);
         }
@@ -875,12 +843,12 @@ bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
                     cnt, cds[0]);
     }
 
-    // 6b: `dflash_capture_hidden` FP16 spike clamping (>65504 -> finite +/-65504, NaN -> 0.0, 0 NaN)
+    // `dflash_capture_hidden` clamps to the FP16 range: values beyond +/-65504 become +/-65504 and NaN becomes 0.0.
     {
         id<MTLComputePipelineState> pso_cap = make_pso(g.dev, g.lib_dflash, "dflash_capture_hidden");
         CHECK(pso_cap != nil, "failed to create dflash_capture_hidden PSO");
 
-        // Test BOTH vectorized float4 path (D=256) and scalar fallback path (D=258)
+        // D = 256 takes the float4 path and D = 258 the scalar path.
         for (uint32_t D : {256u, 258u}) {
             constexpr uint32_t M = 4u, num_targets = 5u, slot_idx = 2u;
             std::vector<float> src(M * D, 1.5f);
@@ -903,8 +871,7 @@ bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
             id<MTLCommandBuffer> cb = [g.queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:pso_cap];
-            [enc setBuffer:bSrc offset:0 atIndex:0];
-            [enc setBuffer:bDst offset:0 atIndex:1];
+            bind_buffers(enc, {bSrc, bDst});
             [enc setBytes:&cp length:sizeof(cp) atIndex:2];
             [enc dispatchThreads:MTLSizeMake(ceil_div(D, 4u), M, 1)
                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -938,7 +905,7 @@ bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
 
 int main(int argc, char** argv) {
     @autoreleasepool {
-        std::printf("=== Wave 0 GPU Metal Kernel Regression Suite ===\n");
+        std::printf("=== GPU kernel tests: core ===\n");
         GpuCtx g{};
         g.shader_dir = (argc >= 2) ? std::string(argv[1]) : std::string("shaders");
         g.dev = MTLCreateSystemDefaultDevice();
@@ -963,7 +930,7 @@ int main(int argc, char** argv) {
             }
         };
 
-        run("1. Runtime compile ALL 5 .metal shaders (MTLMathModeRelaxed)", test_compile_all_shaders);
+        run("1. Runtime compile of every .metal shader (MTLMathModeRelaxed)", test_compile_all_shaders);
         if (g.lib_common && g.lib_qwen38 && g.lib_dflash) {
             run("2. Q4 -1024.0h*sc_h bias fix vs FP64 (tiled + swiglu + lmhead_max)", test_q4_bias_fix_fp64);
             run("3. qwen_quest_select_topk c==0.0 needle vs 400 ties + -INF/NaN", test_quest_select_topk_needle);

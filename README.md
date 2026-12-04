@@ -92,7 +92,7 @@ Checks:
 
 ## Key Capabilities
 
-- **Single-Copy ANE + Metal GPU Weight Sharing (`--ane-share`)**: Runs dense MLP prefill on Apple's Neural Engine (`r64-c4d` unified default; `--ane-rows 256` `r256-c4d` peak-prefill) while Metal GPU decode reads the **exact same physical pages** from `/Library/Caches/com.apple.aned/.../model.hwx` via read-only `MAP_SHARED` — eliminating duplicate `.safetensors` MLP wiring. Features zero-copy `IOSurface ↔ MTLBuffer` bridging with async `MTLSharedEvent` GPU↔ANE pipelining, dynamic `G=32 ↔ G=8` group-size probing across M1–M5, automatic existing-pack tag detection for explicit `--ane-models <dir>`, and a native zero-Python ARM64 NEON 4-bit `.mlmodelc` builder (`mometal build-ane`, ~7–8 s for 64 layers across `hf4`, `lut4`, and zero-runtime-cost **per-linear Lloyd-Max `nf4`** LUTs that cut WT-2 KL by `-38.3%` vs `hf4`). When macOS SIP restricts `/Library/Caches/com.apple.aned`, automatically falls back to **SIP-safe CoreML ANE prefill** (`--no-ane-share`, `r256-c4d`, `743 tok/s` 4k prefill on M4 Max — `2.7×` GPU-only) on Macs with sufficient RAM headroom (`>= 36 GiB` for 27B), while safely staying GPU-only on `16–32 GiB` Macs (or when `--ane-models off` is passed).
+- **Single-Copy ANE + Metal GPU Weight Sharing (`--ane-share`)**: Runs dense MLP prefill on Apple's Neural Engine (`r256-c4d` packs, 256 rows per dispatch) while Metal GPU decode reads the **exact same physical pages** from `/Library/Caches/com.apple.aned/.../model.hwx` via read-only `MAP_SHARED` — eliminating duplicate `.safetensors` MLP wiring. Features zero-copy `IOSurface ↔ MTLBuffer` bridging with async `MTLSharedEvent` GPU↔ANE pipelining, GPU kernels for the 8-row (`G=8`) weight layout, automatic existing-pack tag detection for explicit `--ane-models <dir>`, and a native zero-Python ARM64 NEON 4-bit `.mlmodelc` builder (`mometal build-ane`, ~7–8 s for 64 layers across `hf4`, `lut4`, and zero-runtime-cost **per-linear Lloyd-Max `nf4`** LUTs that cut WT-2 KL by `-38.3%` vs `hf4`). When macOS SIP restricts `/Library/Caches/com.apple.aned`, automatically falls back to **SIP-safe CoreML ANE prefill** (`--no-ane-share`, `r256-c4d`, `743 tok/s` 4k prefill on M4 Max — `2.7×` GPU-only) on Macs with sufficient RAM headroom (`>= 36 GiB` for 27B), while safely staying GPU-only on `16–32 GiB` Macs (or when `--ane-models off` is passed).
 - **Zero-Disk-Copy GPU DFlash 2, Optimal-Transport Speculative Trees & Wide-DAG (`--dflash`, `--mtp`, `--suffix-dir`)**: On-the-fly ARM64 NEON `BF16 → Q4_AFFINE_G64` loading with automatic `hidden_size` + `vocab_size` validation, `K_sel=32` fused single-command-buffer GPU block-diffusion drafting (`CB#1`), fallback to built-in 1-layer MTP (`BitScreen` 1-bit sign pre-filter), Submodular PQ-DP tree verification (`M ∈ {4, 8}` context-aware target verify), Bayesian **HPYP** SuffixCache+DFlash fusion, multi-branch **SuffixCache / Wide-DAG** prompt & repository drafting (up to `387.5 tok/s` at `T=0` and `387.3 tok/s` at `T=0.7` on real codebase edits), and optimal-transport block verification that is tested to preserve the sampling distribution (`KH-BTV` / `CanOT2-BTV` + Philox Gumbel-Clock; greedy text is not byte-identical to no-drafter decode, see Limits).
 - **128k Long-Context Metal Kernels, Radix KV & Prefix Caching (`KV8` / `KV4` / `FP16`)**:
   - Single-pass `BQ=48` FP16-MMA and `M=1` register-resident FlashDecoding kernels, **Chunkwise Extended-WY** & **Tree-WY** Gated DeltaNet (GDN) kernels, **Metal 4 `mpp::tensor_ops::matmul2d`** backend for M5 (`Apple10`) Neural Accelerators (`shaders/m4_matmul.metal`, auto-enabled on M5 / macOS 26+ with SIP on and zero extra RAM; `MOMETAL_DISABLE_METAL4=1` to A/B against Metal 3.0), persistent `MTLBinaryArchive` PSO cache (`~1.2 ms` warm reload), and `MTLResidencySet` resource residency across Metal 3.0/3.1/4.0 (M1–M5).
@@ -100,7 +100,7 @@ Checks:
   - Optional opt-in **Quest** query-aware block-sparse decode (`--sparse-kv-budget 8192` / `12288`, `59.3 tok/s` at `128k` with `7/7` non-sink needles recalled and `KL=0.0070` at `32k` Quest-12k).
   - 6-slot in-RAM GDN/KV/DFlash snapshot ring (`0.8–2.9 ms` rollback/fork across agent turns) + 16-byte-aligned zero-copy `mmap` checksummed **`MICACHE3`** disk prefix caching (`--cache-dir`, backward-compatible with `MICACHE1/2`, `142 ms` restore for `18.2k` tokens / `721 MiB`, configurable `--max-disk-cache-gb`).
 - **Built-In OpenAI & Anthropic HTTP Server (`mometal serve`) & Native Tokenizer**: Native C++20 UTF-8 / UAX#15 NFC tokenizer (`2.56 ms` cold on `132k` tokens; `0/8,728` mismatches vs HuggingFace across `4.1M` tokens). Supports OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`), native Anthropic (`/v1/messages`, `/v1/messages/count_tokens` in `0.4–0.5 ms`, `thinking`, `tool_use`/`tool_result`, `cache_control` breakpoints, vision with cached ViT embeddings), preemptible shadow pre-prefill (`/v1/messages/prewarm`, `/v1/prewarm`, `~24 ms` preemption), mid-prefill disconnect cancellation (`TCP FIN` & `RST`) with partial prefix salvage, coalesced RFC 3629 UTF-8 streaming SSE, and `/health`.
-- **Zero External Runtime Dependencies & Regression Suite**: Pure C++20 + Objective-C++ + Apple frameworks (`Metal`, `Foundation`, `CoreML`, `ImageIO`). No Python, no MLX, no external JSON/HTTP libraries. Verified by a CPU/GPU `ctest` regression and numerical-parity suite: 2 targets, 42 named checks (`ctest --test-dir build --output-on-failure`).
+- **Zero External Runtime Dependencies & Regression Suite**: Pure C++20 + Objective-C++ + Apple frameworks (`Metal`, `Foundation`, `CoreML`, `ImageIO`). No Python, no MLX, no external JSON/HTTP libraries. Verified by a CPU/GPU `ctest` regression and numerical-parity suite: 5 test programs with 41 named checks, plus a syntax check of the Python scripts (`ctest --test-dir build --output-on-failure`).
 
 ## How Single-Copy ANE Weight Sharing Works
 
@@ -108,9 +108,9 @@ Offloading 27B dense MLP prefill to Apple's Neural Engine more than doubles prom
 
 `mometal` enforces a strict all-layer **single-copy ANE-Share** path (if any layer fails boot-time verification, ANE is unloaded and the engine falls back cleanly to GPU-only):
 
-1. `mometal build-ane` (also invoked automatically on first `--ane-share` run) quantizes dense MLP weights natively on CPU using ARM64 NEON into 4D `conv1x1` `.mlmodelc` packs (`r64-c4d` unified default; `--ane-rows 256` `r256-c4d` peak-prefill option).
+1. `mometal build-ane` (also invoked automatically on first `--ane-share` run) quantizes dense MLP weights natively on CPU using ARM64 NEON into 4D `conv1x1` `.mlmodelc` packs (`r256-c4d`, 256 rows per dispatch by default).
 2. At boot, `mometal` parses Apple's Mach-O (`0xbeefface`) `__KERN*` 16-chunk 4-bit weight layout inside `/Library/Caches/com.apple.aned/.../model.hwx`, verifies the bytes bit-exact against `weight.bin` (cached in `.hwx_manifest`), and maps those files read-only via `MAP_SHARED`.
-3. Metal GPU decode kernels read directly from those shared physical pages (`G=32` / `G=8` probed dynamically across M1–M5), while prefill exchanges activations over zero-copy `IOSurface ↔ MTLBuffer` with `MTLSharedEvent` synchronization, leaving duplicate `.safetensors` MLP weights unmapped and unwired.
+3. Metal GPU decode kernels read directly from those shared physical pages (8-row `G=8` layout), while prefill exchanges activations over zero-copy `IOSurface ↔ MTLBuffer` with `MTLSharedEvent` synchronization, leaving duplicate `.safetensors` MLP weights unmapped and unwired.
 
 ## Earlier Measurements (commit `4a4b3e5`, 2026-11-29, not re-run)
 
@@ -168,7 +168,7 @@ Live `eval-ppl` parity checks on `4a4b3e5` (WikiText-2 `512` prefix + `256` scor
 - **Qwen3.8-27B (`ANE-Share hf4` vs Pure GPU):** `PPL 3.9652` vs `3.8939` (`+0.0713`), **`mean_kl = 0.0302`**, `Top-1 = 94.14%`, `Top-5 = 100.00%`.
 - **Per-linear Lloyd-Max `nf4` vs `hf4` (`small-qwen`, 32 layers built in `2.06 s`):** cuts KL vs Pure GPU (`PPL 5.4433`) by **`-38.3%`** (`mean_kl 0.04216 → 0.02602`, `PPL 5.8388 → 5.6066`, `Top-1 91.80% → 94.53%`, `Top-5 = 100.00%`) at zero decode overhead.
 
-On M1–M3, `ANECompiler` promotes linear `hf4` to 8-bit; `lut4` and `nf4` preserve true `0.503 B/wt` across M1–M5 (and `mometal` probes and binds both `G=8` and `G=32` single-copy GPU dequantization kernels dynamically across M1–M5). Run `python3 scripts/probe_m_chip.py` to check local Metal 3.0, ANE architecture, and single-copy compatibility in ~30 seconds.
+On M1–M3, `ANECompiler` promotes linear `hf4` to 8-bit; `lut4` and `nf4` preserve true `0.503 B/wt` across M1–M5 (the single-copy GPU dequantization kernels read the `G=8` layout only). Run `python3 scripts/probe_m_chip.py` to check local Metal 3.0, ANE architecture, and single-copy compatibility in ~30 seconds.
 
 ## Build & Install
 
@@ -178,7 +178,7 @@ Requires macOS 15+ on Apple Silicon (M1–M5), Xcode Command Line Tools, and CMa
 # Build Release binary (ThinLTO, zero runtime dependencies)
 cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 
-# Run the CPU/GPU regression & numerical-parity suite (2 ctest targets, 42 named checks)
+# Run the CPU/GPU regression and numerical-parity suite (6 ctest tests, 41 named checks)
 ctest --test-dir build --output-on-failure
 
 # Optional: install binary and Metal shaders (resolved relative to the executable)
@@ -190,7 +190,7 @@ cmake --install build --prefix /usr/local
 Download any compatible 4-bit MLX checkpoint (e.g., [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit)) and optional DFlash 2 drafter (e.g., [`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)):
 
 ```bash
-# 1. Serve with single-copy ANE-Share + DFlash 2 (auto-builds r64-c4d ANE pack on first run)
+# 1. Serve with single-copy ANE-Share + DFlash 2 (auto-builds r256-c4d ANE pack on first run)
 ./build/mometal serve \
   --model /path/to/Qwen3.8-27B-4bit \
   --dflash /path/to/Qwen3.8-27B-DFlash2 \
@@ -242,11 +242,12 @@ Download any compatible 4-bit MLX checkpoint (e.g., [`mlx-community/Qwen3.8-27B-
 | `--suffix-dir <dir>` | Index code/text files into SuffixCache for speculative drafting (repeatable) |
 | `--ane-share` / `--no-ane-share` | Enable/disable single-copy ANE-Share (`--no-ane-share` uses SIP-safe CoreML ANE prefill with auto-build; auto-enabled on `>=36 GiB` Macs when SIP is on; combine with `--ane-models off` for pure GPU) |
 | `--ane-models <dir\|auto\|off>` | ANE `.mlmodelc` directory (`off` disables ANE MLP prefill; explicit `<dir>` auto-detects existing `nf4`/`lut4`/`hf4` tags when `--ane-tag auto`) |
-| `--ane-rows 64\|256\|32` | ANE batch rows per dispatch (default: unified `r64-c4d`; `256` for peak long prefill) |
+| `--ane-rows N` | ANE batch rows per dispatch, a multiple of 16 in 96..512 (default: 256) |
 | `--cache-dir <dir>` | Enable checksummed disk-backed `MICACHE3` prefix cache (reads legacy `MICACHE1/2`) |
 | `--max-disk-cache-gb <N>` | Disk prefix cache cap in GiB (default: `6`; `0` = unlimited) |
 | `--min-cache-tokens <N>` | Minimum token length before writing a `.micache` checkpoint to SSD when `--cache-dir` is set (default: `1024`; prevents SSD wear from short one-off prompts while RAM snapshots still cache `>=32`-token turns) |
-| `--cors-origin <origin>` | CORS `Access-Control-Allow-Origin` header in `serve` mode (default: `*`; empty omits header) |
+| `--cors-origin <origin>` | Extra web origin allowed to call the server, or `*` for any (default: only pages served from this machine) |
+| `--api-key <key>` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` on every request (default: `$MOMETAL_API_KEY`, else none) |
 | `--no-keep-warm` | Disable periodic idle GPU/ANE keep-warm pings in `serve` mode |
 | `--seed <N>` | Deterministic RNG seed for stochastic sampling (default: `42`) |
 | `--synthetic` | Use legacy uniform random token IDs in `mometal bench` (default uses a realistic non-repetitive technical/coding prompt; `--prompt` sets a custom prompt) |

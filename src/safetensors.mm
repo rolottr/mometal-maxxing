@@ -32,7 +32,7 @@ namespace mi {
 
 namespace {
 
-// Official HuggingFace safetensors specification caps header JSON at 100 MB (prevents OOM/DoS).
+// The safetensors format caps the header JSON at 100 MB. Enforcing it bounds memory on a corrupt file.
 constexpr uint64_t kMaxSafetensorsHeaderBytes = 100ull * 1024ull * 1024ull;
 constexpr size_t   kMaxReadFileBytes          = 256ull * 1024ull * 1024ull;
 
@@ -50,9 +50,9 @@ struct ShardLoadResult {
     ShardLoadResult& operator=(const ShardLoadResult&) = delete;
 
     ~ShardLoadResult() {
-        // Release ARC Metal buffers inside @autoreleasepool BEFORE dropping shard.region.
+        // Release the Metal buffers inside @autoreleasepool before dropping shard.region.
         // Each NoCopy MTLBuffer's deallocator also holds a shared_ptr<MmapRegion>, so munmap()
-        // never runs while Metal or any external reference still owns a buffer!
+        // does not run while Metal or any other reference still owns a buffer.
         @autoreleasepool {
             tensors.clear();
             aligned_copies.clear();
@@ -97,8 +97,8 @@ id<MTLBuffer> make_nocopy_weight_buffer(id<MTLDevice> device,
     }
     void* buf_ptr = reinterpret_cast<uint8_t*>(region->ptr) + offset;
     __block std::shared_ptr<MmapRegion> owner = std::move(region);
-    // Immutable model weights are strictly read-only on GPU -> Untracked avoids per-dispatch
-    // driver hazard tracking across all layers while deallocator guarantees safe mmap lifetime!
+    // Weights are read-only on the GPU, so the buffer is untracked and the driver does no hazard
+    // tracking for it. The deallocator keeps the mapping alive until Metal releases the buffer.
     return [device newBufferWithBytesNoCopy:buf_ptr
                                      length:length
                                     options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)
@@ -145,9 +145,9 @@ std::string resolve_safe_shard_path(const std::string& model_dir, const std::str
     if (ec) {
         throw std::runtime_error("Cannot canonicalize model directory: " + model_dir);
     }
-    // Keep lexical confinement without dereferencing the leaf shard file so
-    // HuggingFace Hub snapshot symlinks (snapshots/<rev>/*.safetensors -> ../../blobs/<sha>)
-    // continue to work, while canonicalizing intermediate parent directories to block dir-symlink escapes.
+    // The leaf shard file is checked lexically and not dereferenced, so HuggingFace Hub snapshot
+    // symlinks (snapshots/<rev>/*.safetensors -> ../../blobs/<sha>) keep working. Its parent
+    // directory is canonicalized, which blocks an escape through a directory symlink.
     fs::path cand = (base_canon / rel_p).lexically_normal();
     fs::path rel_check = cand.lexically_relative(base_canon);
     if (rel_check.empty() || rel_check == "." || *rel_check.begin() == ".." ||
@@ -259,7 +259,7 @@ void materialize_packed_copies(id<MTLDevice> device, std::vector<PackedCopyItem>
     if (!base) {
         throw std::runtime_error("Metal packed aligned copy buffer returned null contents");
     }
-    // Zero only inter-item alignment padding & trailing slack (avoids 2x full-buffer memory traffic)
+    // Zero only the alignment padding between items and the trailing slack; the copies fill the rest.
     size_t cursor = 0;
     for (const auto& it : items) {
         if (it.dst_off > cursor) {
@@ -312,8 +312,8 @@ struct ScopedFd {
     }
 };
 
-// Issue non-blocking macOS UBC read-ahead via fcntl(F_RDADVISE) in <=64 MiB chunks (fits 32-bit ra_count),
-// atomically bounded by `budget` (if non-null) so multi-shard loads never thrash working set or stall boot.
+// Requests read-ahead with fcntl(F_RDADVISE) in chunks of at most 64 MiB. When `budget` is non-null the
+// request is capped by what is left of it, claimed atomically, so shards loading in parallel share one limit.
 void advise_fd_readahead(int fd, size_t offset, size_t length, std::atomic<size_t>* budget) {
     if (fd < 0 || length == 0) return;
     size_t to_advise = length;
@@ -330,7 +330,7 @@ void advise_fd_readahead(int fd, size_t offset, size_t length, std::atomic<size_
         }
     }
 #ifdef F_RDADVISE
-    constexpr size_t kMaxChunk = 64ull * 1024ull * 1024ull; // <= INT_MAX, optimal XNU cluster size
+    constexpr size_t kMaxChunk = 64ull * 1024ull * 1024ull; // must fit ra_count, an int
     size_t pos = offset;
     size_t rem = to_advise;
     while (rem > 0) {
@@ -351,18 +351,18 @@ void advise_fd_readahead(int fd, size_t offset, size_t length, std::atomic<size_
 size_t default_working_set_prefetch_budget(id<MTLDevice> device) {
     uint64_t ws = device ? [device recommendedMaxWorkingSetSize] : 0ull;
     if (ws == 0ull) return 8ull * 1024ull * 1024ull * 1024ull;
-    // Cap async UBC read-ahead to 75% of GPU working set so large models never trigger VM thrash
+    // Cap read-ahead at 75% of the recommended GPU working set, so a large model does not cause paging.
     return static_cast<size_t>((ws / 4ull) * 3ull);
 }
 
-ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const std::string& key_prefix,
+ShardLoadResult load_shard_isolated(id device_id, const std::string& path,
                                     bool prefetch_now,
                                     const std::vector<std::string>& skip_prefixes,
                                     const std::vector<std::string>& include_prefixes,
                                     bool allow_unaligned_q4,
                                     bool allow_unaligned_bf16,
                                     std::atomic<size_t>* prefetch_budget = nullptr) {
-    // Declare `out` BEFORE @autoreleasepool so ARC retains out's MTLBuffers across pool drain!
+    // `out` is declared outside the @autoreleasepool so its MTLBuffers outlive the pool drain.
     ShardLoadResult out;
     @autoreleasepool {
         id<MTLDevice> device = device_id;
@@ -388,7 +388,7 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
         if (ptr == MAP_FAILED) {
             throw std::runtime_error("mmap failed for " + path);
         }
-        // Immediately wrap mmap in RAII shared_ptr<MmapRegion>; captured by every NoCopy MTLBuffer deallocator.
+        // The shared_ptr<MmapRegion> owns the mapping from here. Every NoCopy MTLBuffer deallocator captures it.
         auto region = std::make_shared<MmapRegion>(ptr, aligned_size);
 
         uint64_t header_len = 0;
@@ -436,11 +436,10 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
             std::vector<std::pair<size_t, size_t>> ranges;
             for (const auto& [k, info] : hdr.as_object()) {
                 if (k == "__metadata__") continue;
-                std::string full_key = key_prefix.empty() ? k : (key_prefix + k);
-                if (!keep_key(full_key)) continue;
+                if (!keep_key(k)) continue;
                 size_t raw_off = 0, nbytes = 0, elem_sz = 1;
                 PendingTensor pt;
-                pt.full_key = std::move(full_key);
+                pt.full_key = k;
                 parse_checked_tensor_meta(info, data_base, file_size, path,
                                           pt.dtype, elem_sz, pt.shape, raw_off, nbytes);
                 pt.elem_sz = elem_sz;
@@ -460,7 +459,7 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
                 kept.push_back(std::move(pt));
             }
             if (kept.empty()) {
-                return out; // `region` unmaps and `fd` closes cleanly on scope exit
+                return out; // `region` unmaps and `fd` closes on scope exit
             }
             std::sort(ranges.begin(), ranges.end());
             std::vector<std::pair<size_t, size_t>> merged;
@@ -470,7 +469,7 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
                 } else {
                     size_t new_hi = std::max(merged.back().second, r.second);
                     if (max_buf_len > 0 && (new_hi - merged.back().first) > max_buf_len) {
-                        // Start a new page-aligned sub-range bounded by maxBufferLength
+                        // Merging would exceed maxBufferLength: start a new sub-range.
                         merged.push_back(r);
                     } else {
                         merged.back().second = new_hi;
@@ -526,7 +525,7 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
                         if (out.shard.sub_ranges[mid].offset <= pt.raw_off) lo = mid;
                         else hi = mid;
                     }
-                    // Verify [raw_off, raw_off + nbytes] fits in selected sub-range (handles 1-page split overlap)
+                    // Split sub-ranges can share a page: step back until [raw_off, raw_off + nbytes) fits in one.
                     while (lo > 0 &&
                            (pt.raw_off < out.shard.sub_ranges[lo].offset ||
                             pt.raw_off + pt.nbytes > out.shard.sub_ranges[lo].offset + out.shard.sub_ranges[lo].length)) {
@@ -541,8 +540,8 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
                     tv.host_ptr = reinterpret_cast<const uint8_t*>(ptr) + pt.raw_off;
                     tv.buffer = sr.mtl_buffer;
 
-                    // Byte-element tensors (U8 / F8_E4M3) have 1-byte natural alignment and use byte-safe
-                    // packed_uchar loads in kernels -> zero-copy MAP_SHARED without multi-GiB aligned_copies!
+                    // U8 and F8_E4M3 tensors have 1-byte alignment and kernels read them with packed_uchar
+                    // loads, so they are used in place and never copied into aligned_copies.
                     size_t req_align = (tv.dtype == DType::U8 || tv.dtype == DType::F8_E4M3)
                         ? 1u
                         : std::max<size_t>(4, pt.elem_sz);
@@ -564,7 +563,7 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
             }
             materialize_packed_copies(device, packed_items, packed_bytes, out);
 
-            // Drop any sub-ranges whose tensors were 100% copied into aligned_copies_ (prevents retaining unused mmaps)
+            // Drop sub-ranges whose tensors were all copied into aligned_copies, so no unused mapping is retained.
             std::vector<MappedSubRange> live_ranges;
             live_ranges.reserve(out.shard.sub_ranges.size());
             for (size_t i = 0; i < out.shard.sub_ranges.size(); ++i) {
@@ -608,7 +607,6 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
         size_t packed_bytes = 0;
         for (const auto& [k, info] : hdr.as_object()) {
             if (k == "__metadata__") continue;
-            std::string full_key = key_prefix.empty() ? k : (key_prefix + k);
             TensorView tv;
             size_t raw_off = 0, nbytes = 0, elem_sz = 1;
             parse_checked_tensor_meta(info, data_base, file_size, path,
@@ -621,15 +619,15 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
             size_t req_align = (tv.dtype == DType::U8 || tv.dtype == DType::F8_E4M3)
                 ? 1u
                 : std::max<size_t>(4, elem_sz);
-            bool skip_copy = (allow_unaligned_q4 && is_unaligned_q4_key(full_key, tv.dtype)) ||
+            bool skip_copy = (allow_unaligned_q4 && is_unaligned_q4_key(k, tv.dtype)) ||
                              (allow_unaligned_bf16 && tv.dtype == DType::BF16);
-            // 0-byte tensors at exact page-aligned EOF would have offset == [mtl_buf length] (invalid in Metal)
+            // A 0-byte tensor at a page-aligned end of file would have offset == [mtl_buf length], invalid in Metal.
             bool need_packed = (tv.nbytes == 0) || (!skip_copy && (tv.offset % req_align != 0));
             const uint8_t* copy_src = (tv.nbytes > 0) ? tv.host_ptr : nullptr;
             size_t copy_nbytes = tv.nbytes;
             if (!need_packed) any_direct = true;
             size_t tidx = out.tensors.size();
-            out.tensors.emplace_back(std::move(full_key), std::move(tv));
+            out.tensors.emplace_back(k, std::move(tv));
             if (need_packed) {
                 enqueue_packed_copy(device, packed_items, packed_bytes, out, tidx, copy_src, copy_nbytes);
             }
@@ -643,7 +641,7 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
             return out;
         }
         if (!any_direct) {
-            // Every tensor was copied into aligned_copies_; release unused whole-shard NoCopy buffer & mmap!
+            // Every tensor was copied into aligned_copies: release the unused whole-shard buffer and mapping.
             out.mapped_bytes -= std::min(out.mapped_bytes, file_size);
             out.shard.mtl_buffer = nil;
             out.shard.region.reset();
@@ -735,9 +733,9 @@ MmapRegion::~MmapRegion() {
 }
 
 SafetensorsStore::~SafetensorsStore() {
-    // Release Metal NoCopy buffers inside @autoreleasepool BEFORE releasing shard MmapRegion refs.
-    // Even if external callers or in-flight GPU CBs still retain a TensorView::buffer, its deallocator
-    // retains its own shared_ptr<MmapRegion>, guaranteeing munmap() never races GPU execution!
+    // Release the NoCopy buffers inside @autoreleasepool before the shard MmapRegion references.
+    // A TensorView::buffer still retained by a caller or an in-flight command buffer keeps its mapping:
+    // its deallocator holds its own shared_ptr<MmapRegion>, so munmap() waits for the last buffer.
     @autoreleasepool {
         tensors_.clear();
         aligned_copies_.clear();
@@ -766,7 +764,7 @@ std::vector<ShardLoadResult> load_shards_parallel(id device_id,
         prefetch_now ? default_working_set_prefetch_budget((id<MTLDevice>)device_id) : 0u
     };
     if (files.size() == 1u) {
-        results[0] = load_shard_isolated(device_id, files[0], "", prefetch_now,
+        results[0] = load_shard_isolated(device_id, files[0], prefetch_now,
                                          skip_prefixes, include_prefixes,
                                          allow_unaligned_q4, allow_unaligned_bf16,
                                          prefetch_now ? &prefetch_budget : nullptr);
@@ -781,7 +779,7 @@ std::vector<ShardLoadResult> load_shards_parallel(id device_id,
     std::vector<std::thread> threads;
     threads.reserve(n_thr);
     {
-        // RAII join guard ensures partial thread-launch exceptions join live threads cleanly (never std::terminate!)
+        // If starting a thread throws, the guard aborts and joins those already running (no std::terminate).
         ThreadJoinGuard join_guard{threads, abort_flag};
         for (size_t ti = 0; ti < n_thr; ++ti) {
             threads.emplace_back([&]() {
@@ -790,7 +788,7 @@ std::vector<ShardLoadResult> load_shards_parallel(id device_id,
                         size_t idx = next_i.fetch_add(1);
                         if (idx >= files.size()) break;
                         try {
-                            results[idx] = load_shard_isolated(device_id, files[idx], "", prefetch_now,
+                            results[idx] = load_shard_isolated(device_id, files[idx], prefetch_now,
                                                                skip_prefixes, include_prefixes,
                                                                allow_unaligned_q4, allow_unaligned_bf16,
                                                                prefetch_now ? &prefetch_budget : nullptr);
@@ -804,12 +802,12 @@ std::vector<ShardLoadResult> load_shards_parallel(id device_id,
                 }
             });
         }
-        // All workers launched cleanly: let them run all shards to completion (only abort if launch threw or a worker fails).
+        // Every worker started: the guard now joins without aborting. A worker that fails still sets abort_flag.
         join_guard.abort_on_exit = false;
     }
 
     if (first_exc) {
-        // ShardLoadResult::~ShardLoadResult() safely releases all MTLBuffers & MmapRegions on unwind
+        // ~ShardLoadResult() releases the MTLBuffers and MmapRegions of the shards that did load.
         std::rethrow_exception(first_exc);
     }
     return results;
@@ -825,10 +823,10 @@ const Json::Object& parse_checked_weight_map(const std::string& index_path, Json
 
 } // namespace
 
-void SafetensorsStore::load_file(id device_id, const std::string& path, const std::string& key_prefix,
+void SafetensorsStore::load_file(id device_id, const std::string& path,
                                  bool prefetch_now, const std::vector<std::string>& skip_prefixes,
                                  bool allow_unaligned_q4, bool allow_unaligned_bf16) {
-    ShardLoadResult r = load_shard_isolated(device_id, path, key_prefix, prefetch_now, skip_prefixes, {},
+    ShardLoadResult r = load_shard_isolated(device_id, path, prefetch_now, skip_prefixes, {},
                                             allow_unaligned_q4, allow_unaligned_bf16);
     if (!r.has_shard) return;
     shards_.reserve(shards_.size() + 1u);
@@ -948,154 +946,6 @@ void SafetensorsStore::load_dir_only(id device_id, const std::string& dir,
     }
 }
 
-std::vector<id> SafetensorsStore::metal_buffers() const {
-    std::vector<id> out;
-    out.reserve(shards_.size() + aligned_copies_.size());
-    for (const auto& sh : shards_) {
-        if (sh.mtl_buffer != nil) out.push_back(sh.mtl_buffer);
-        for (const auto& sr : sh.sub_ranges) {
-            if (sr.mtl_buffer != nil) out.push_back(sr.mtl_buffer);
-        }
-    }
-    for (id c : aligned_copies_) {
-        if (c != nil) out.push_back(c);
-    }
-    return out;
-}
-
-void SafetensorsStore::prefetch_async(size_t max_bytes) const {
-    std::vector<std::pair<uintptr_t, uintptr_t>> evicted;
-    {
-        std::lock_guard<std::mutex> lk(evict_mtx_);
-        evicted = evicted_ranges_;
-    }
-    std::atomic<size_t> budget{max_bytes > 0 ? max_bytes : std::numeric_limits<size_t>::max()};
-
-    for (const auto& sh : shards_) {
-        if (!sh.mmap_ptr || sh.mmap_ptr == MAP_FAILED || sh.path.empty()) continue;
-        if (budget.load(std::memory_order_relaxed) == 0) break;
-        ScopedFd fd(open(sh.path.c_str(), O_RDONLY | O_NONBLOCK));
-        if (fd.fd < 0) continue;
-        uintptr_t base = reinterpret_cast<uintptr_t>(sh.mmap_ptr);
-
-        auto advise_non_evicted_fd = [&](size_t f_off, size_t f_len) {
-            if (f_off >= sh.file_size || f_len == 0) return;
-            f_len = std::min(f_len, sh.file_size - f_off);
-            uintptr_t lo = base + f_off;
-            uintptr_t hi = lo + f_len;
-            if (evicted.empty()) {
-                advise_fd_readahead(fd.fd, f_off, f_len, &budget);
-                return;
-            }
-            uintptr_t cur = lo;
-            for (const auto& [e_lo, e_hi] : evicted) {
-                if (e_hi <= cur) continue;
-                if (e_lo >= hi) break;
-                if (e_lo > cur) {
-                    advise_fd_readahead(fd.fd, static_cast<size_t>(cur - base), static_cast<size_t>(e_lo - cur), &budget);
-                }
-                cur = std::max(cur, e_hi);
-                if (cur >= hi) break;
-            }
-            if (cur < hi) {
-                advise_fd_readahead(fd.fd, static_cast<size_t>(cur - base), static_cast<size_t>(hi - cur), &budget);
-            }
-        };
-
-        if (!sh.sub_ranges.empty()) {
-            for (const auto& sr : sh.sub_ranges) {
-                advise_non_evicted_fd(sr.offset, sr.length);
-            }
-        } else if (sh.file_size > 0) {
-            advise_non_evicted_fd(0, sh.file_size);
-        }
-    }
-}
-
-void SafetensorsStore::prefetch() const {
-    // Copy merged evicted intervals under lock so MADV_WILLNEED NEVER re-faults pages freed by evict_tensor()!
-    std::vector<std::pair<uintptr_t, uintptr_t>> evicted;
-    {
-        std::lock_guard<std::mutex> lk(evict_mtx_);
-        evicted = evicted_ranges_;
-    }
-
-    auto advise_non_evicted = [&](uintptr_t lo, uintptr_t hi) {
-        if (hi <= lo) return;
-        if (evicted.empty()) {
-            madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_WILLNEED);
-            return;
-        }
-        uintptr_t cur = lo;
-        for (const auto& [e_lo, e_hi] : evicted) {
-            if (e_hi <= cur) continue;
-            if (e_lo >= hi) break;
-            if (e_lo > cur) {
-                madvise(reinterpret_cast<void*>(cur), e_lo - cur, MADV_WILLNEED);
-            }
-            cur = std::max(cur, e_hi);
-            if (cur >= hi) break;
-        }
-        if (cur < hi) {
-            madvise(reinterpret_cast<void*>(cur), hi - cur, MADV_WILLNEED);
-        }
-    };
-
-    for (const auto& sh : shards_) {
-        if (!sh.mmap_ptr || sh.mmap_ptr == MAP_FAILED) continue;
-        uintptr_t base = reinterpret_cast<uintptr_t>(sh.mmap_ptr);
-        if (!sh.sub_ranges.empty()) {
-            for (const auto& sr : sh.sub_ranges) {
-                advise_non_evicted(base + sr.offset, base + sr.offset + sr.length);
-            }
-        } else if (sh.file_size > 0) {
-            advise_non_evicted(base, base + sh.file_size);
-        }
-    }
-}
-
-void SafetensorsStore::evict_tensor(const TensorView& tv) {
-    if (!tv.host_ptr || tv.nbytes == 0) return;
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(tv.host_ptr);
-    if (tv.nbytes > std::numeric_limits<uintptr_t>::max() - lo) return;
-    const uintptr_t hi = lo + tv.nbytes;
-
-    // Verify tv.host_ptr belongs to one of our file-backed shard mmaps (NEVER call MADV_DONTNEED
-    // on anonymous aligned_copies_ Metal heap buffers or foreign pointers!).
-    bool in_shard_mmap = false;
-    for (const auto& sh : shards_) {
-        if (!sh.mmap_ptr || sh.mmap_ptr == MAP_FAILED || sh.mapped_size == 0) continue;
-        uintptr_t s_lo = reinterpret_cast<uintptr_t>(sh.mmap_ptr);
-        uintptr_t s_hi = s_lo + sh.mapped_size;
-        if (lo >= s_lo && hi <= s_hi) {
-            in_shard_mmap = true;
-            break;
-        }
-    }
-    if (!in_shard_mmap) return;
-
-    const size_t ps = static_cast<size_t>(getpagesize());
-    if (lo > std::numeric_limits<uintptr_t>::max() - (ps - 1u)) return;
-    uintptr_t p_lo = (lo + ps - 1u) & ~(ps - 1u);
-    uintptr_t p_hi = hi & ~(ps - 1u);
-    if (p_hi > p_lo) {
-        madvise(reinterpret_cast<void*>(p_lo), p_hi - p_lo, MADV_DONTNEED);
-        std::lock_guard<std::mutex> lk(evict_mtx_);
-        evicted_ranges_.emplace_back(p_lo, p_hi);
-        std::sort(evicted_ranges_.begin(), evicted_ranges_.end());
-        std::vector<std::pair<uintptr_t, uintptr_t>> merged;
-        merged.reserve(evicted_ranges_.size());
-        for (const auto& er : evicted_ranges_) {
-            if (merged.empty() || er.first > merged.back().second) {
-                merged.push_back(er);
-            } else if (er.second > merged.back().second) {
-                merged.back().second = er.second;
-            }
-        }
-        evicted_ranges_ = std::move(merged);
-    }
-}
-
 bool SafetensorsStore::has(const std::string& name) const {
     return tensors_.find(name) != tensors_.end();
 }
@@ -1108,14 +958,8 @@ const TensorView& SafetensorsStore::get(const std::string& name) const {
     return it->second;
 }
 
-TensorView SafetensorsStore::get_optional(const std::string& name) const {
-    auto it = tensors_.find(name);
-    if (it == tensors_.end()) return TensorView{};
-    return it->second;
-}
-
 // ---------------------------------------------------------------------------
-// CpuMmapQ4Weight: Zero-Metal-wiring CPU-only Q4_g64 reader (for embed_tokens)
+// CpuMmapQ4Weight: CPU-only Q4_g64 reader with no Metal buffers (for embed_tokens)
 // ---------------------------------------------------------------------------
 CpuMmapQ4Weight::~CpuMmapQ4Weight() {
     close();
@@ -1150,7 +994,7 @@ bool CpuMmapQ4Weight::open(const std::string& model_dir, const std::string& pref
             ::close(fd);
             return false;
         }
-        // Disable kernel sequential cluster read-ahead so untouched vocab rows stay un-faulted!
+        // Turn off kernel read-ahead so vocabulary rows that are never read are not faulted in.
 #ifdef F_RDAHEAD
         (void)fcntl(fd, F_RDAHEAD, 0);
 #endif
@@ -1224,7 +1068,7 @@ bool CpuMmapQ4Weight::open(const std::string& model_dir, const std::string& pref
             return false;
         }
     } else {
-        // Fallback without index.json: support arbitrary single-file names AND unindexed multi-shard dirs!
+        // No index.json: search every *.safetensors file in the directory for the three tensors.
         std::set<std::string> cand_files;
         std::error_code ec_dir;
         for (const auto& entry : fs::directory_iterator(model_dir, ec_dir)) {

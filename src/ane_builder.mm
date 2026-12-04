@@ -40,7 +40,7 @@ namespace mi {
 namespace {
 
 // ---------------------------------------------------------------------------
-// Minimal CoreML MIL BlobStorage v2 writer (weights/weight.bin), reusable across layers
+// Minimal CoreML MIL BlobStorage v2 writer (weights/weight.bin), reusable across layers after reset()
 // ---------------------------------------------------------------------------
 class BlobWriter {
 public:
@@ -324,7 +324,7 @@ bool write_npy_f16(const std::string& path, const std::vector<uint16_t>& vals) {
 }
 
 // ---------------------------------------------------------------------------
-// Shared read-only CPU-only mmap safetensors shard pool (zero Metal GPU wiring!)
+// Read-only mmap pool of safetensors shards, shared by all workers (CPU only, no Metal buffers)
 // ---------------------------------------------------------------------------
 struct RawTensorMeta {
     DType dtype = DType::UNKNOWN;
@@ -444,9 +444,9 @@ struct ShardPool {
             for (const auto& part : rel_p) {
                 if (part == "..") return false;
             }
-            // Keep lexical confinement without dereferencing the leaf shard file so
-            // HuggingFace Hub snapshot symlinks (snapshots/<rev>/*.safetensors -> ../../blobs/<sha>)
-            // continue to load cleanly.
+            // Confine the path lexically, without resolving the shard file itself: in a HuggingFace Hub
+            // snapshot the shard is a symlink (snapshots/<rev>/*.safetensors -> ../../blobs/<sha>)
+            // that points outside the model directory.
             fs::path cand = (base_canon / rel_p).lexically_normal();
             fs::path rel_chk = cand.lexically_relative(base_canon);
             if (rel_chk.empty() || rel_chk == "." || *rel_chk.begin() == ".." ||
@@ -545,7 +545,7 @@ inline float f16_bits_to_scale(uint16_t bits) {
     return sanitize_scale_f32(f16_bits_to_f32(bits));
 }
 
-// Lightweight direct pointer descriptor to a safetensors weight matrix (ZERO FP32 matrix allocation!)
+// Pointers into the mmapped shards for one weight matrix. No FP32 copy of the matrix is made.
 struct RawWeightRef {
     bool is_q4 = false;
     DType w_dtype = DType::UNKNOWN;
@@ -586,7 +586,7 @@ bool resolve_weight_ref(const ShardPool& pool,
     };
 
     if (wm.dtype == DType::U32) {
-        // Strictly validate 4-bit MLX U32 packing (8 nibbles per uint32 => shape[1] == exp_K / 8)
+        // MLX 4-bit packing stores 8 nibbles per uint32, so shape[1] must equal exp_K / 8.
         if ((exp_K % 8u) != 0u || wm.shape[1] != static_cast<int64_t>(exp_K / 8u)) return false;
         const size_t exp_w_bytes = static_cast<size_t>(exp_O) * (exp_K >> 1);
         if (wm.nbytes != exp_w_bytes) return false;
@@ -625,7 +625,7 @@ bool resolve_weight_ref(const ShardPool& pool,
     return wm.nbytes == static_cast<size_t>(exp_O) * exp_K * dtype_size(wm.dtype);
 }
 
-// Reusable tiny per-worker L1-resident scratch buffers (20 KB row_f32 + 10 KB row_f16 vs old 1.07 GB!)
+// Per-worker scratch, reused across layers. row_f32 and row_f16 hold one row: 20 KB and 10 KB for K=5120.
 struct WorkerScratch {
     std::vector<float> row_f32;
     std::vector<__fp16> row_f16;
@@ -639,7 +639,7 @@ struct WorkerScratch {
     BlobWriter bw;
 };
 
-// Pass 1 (zero FP32 matrix writes!): stream 4-bit safetensors directly into L1-resident aw[K] via pure NEON 32-wt unpack!
+// Pass 1: accumulates the per-column maximum |w| of a matrix into aw[K], reading the 4-bit data in place.
 void accumulate_col_amax(const RawWeightRef& w, float* aw) {
     if (w.is_q4 && (w.gsize & 31u) == 0u) {
 #if defined(__aarch64__) || defined(__ARM_NEON)
@@ -720,7 +720,7 @@ void accumulate_col_amax(const RawWeightRef& w, float* aw) {
     }
 }
 
-// Pass 2: dequantize row `r` slice `[col0 .. col0+K)` into L1-resident `dst[K]`, fused with SmoothQuant scaling + min/max/mean/rms!
+// Pass 2: dequantizes columns [col0, col0+K) of row `r` into `dst[K]`, scaled, and returns its min, max, mean and RMS.
 inline void dequant_row_slice_scaled(const RawWeightRef& w, uint32_t r, uint32_t col0, uint32_t K,
                                      const float* col_scale, float row_scale,
                                      float* dst, float& out_min, float& out_max,
@@ -855,7 +855,7 @@ inline void dequant_row_slice_scaled(const RawWeightRef& w, uint32_t r, uint32_t
 }
 
 // ---------------------------------------------------------------------------
-// Pre-normalize row FP32 -> L1-resident FP16 in [-1.0, +1.0] (10 KB for K=5120)
+// Row normalization from FP32 to FP16 in [-1.0, +1.0] (10 KB for K=5120) and the FP16 error evaluators
 // ---------------------------------------------------------------------------
 #if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && defined(__ARM_FEATURE_FP16_FML)
 inline void build_norm_f16(const float* wr, uint32_t K, float inv_amax, __fp16* dst) {
@@ -872,7 +872,7 @@ inline void build_norm_f16(const float* wr, uint32_t K, float inv_amax, __fp16* 
     }
 }
 
-// Ultra-fast 8-wide FP16 + FMLAL (FP32 accum) 2-candidate coarse evaluator for hf4/lut4!
+// Squared int4 error of a normalized FP16 row for two (scale, zero point) candidates; FMLAL accumulates in FP32.
 inline void eval_hf4_err_2p_f16(const __fp16* rn, uint32_t K,
                                 float sc0, float ratio0, float zp0,
                                 float sc1, float ratio1, float zp1,
@@ -913,7 +913,7 @@ inline void eval_hf4_err_2p_f16(const __fp16* rn, uint32_t K,
     e1 = s1 * (sc1 * sc1);
 }
 
-// Ultra-fast 8-wide FP16 + FMLAL single-pass 3-zero-point evaluator!
+// The same for one scale and three zero points in one pass.
 inline void eval_hf4_err_3zp_f16(const __fp16* rn, uint32_t K, float sc, float ratio,
                                  float z0, float z1, float z2, float& e0, float& e1, float& e2) {
     float16x8_t vr = vdupq_n_f16(static_cast<float16_t>(ratio));
@@ -955,7 +955,7 @@ inline void eval_hf4_err_3zp_f16(const __fp16* rn, uint32_t K, float sc, float r
 }
 #endif
 
-// Exact FP32 NEON fallback (simplified algebra: q - zp = clamp(round(w * inv_sc), -8 - zp, 7 - zp) + vfmsq_f32!)
+// FP32 fallback for one zero point: q - zp = clamp(round(w * inv_sc), -8 - zp, 7 - zp).
 inline float eval_hf4_err_1zp_f32(const float* wr, uint32_t K, float sc, float inv_sc, float zp) {
     float qlo = -8.0f - zp;
     float qhi =  7.0f - zp;
@@ -1038,7 +1038,7 @@ inline void eval_hf4_err_3zp_f32(const float* wr, uint32_t K, float sc, float in
 #endif
 }
 
-// Pure-NEON 16-weight -> 8-byte nibble packer (zero stack spills!)
+// Packs 16 weights into 8 bytes of int4 nibbles per iteration, low nibble first.
 inline void pack_int4_row_neon(const float* wr, uint32_t K, float inv_sc, float fzp, uint8_t* dst) {
 #if defined(__aarch64__) || defined(__ARM_NEON)
     float32x4_t vinv = vdupq_n_f32(inv_sc);
@@ -1072,9 +1072,9 @@ inline void pack_int4_row_neon(const float* wr, uint32_t K, float inv_sc, float 
 #endif
 }
 
-// Stream-quantize [O, K] -> hf4 asymmetric int4 directly from RawWeightRef (L1-resident row buffer!)
-// Enforces the int4 zp in [-8,7] zero-inclusion invariant (0 in [(-8-zp)*sc, (7-zp)*sc]) and uses
-// outlier-invariant sigma-anchored + range-anchored MSE search with strict FP16 ratio/range guards.
+// Quantizes an [O, K] slice row by row to hf4: asymmetric int4 with an FP16 scale and an int4 zero point per row.
+// The representable range [(-8-zp)*sc, (7-zp)*sc] always contains 0. With mse_clip, the scale is searched over
+// candidates anchored on the row RMS and on the row range.
 void quantize_slice_hf4_asym(const RawWeightRef& wref, uint32_t row0, uint32_t O,
                              uint32_t col0, uint32_t K,
                              const float* col_scale, const float* inv_row_scale,
@@ -1095,7 +1095,7 @@ void quantize_slice_hf4_asym(const RawWeightRef& wref, uint32_t row0, uint32_t O
         float wmin0 = 0.0f, wmax0 = 0.0f, wmean0 = 0.0f, wrms0 = 0.0f;
         dequant_row_slice_scaled(wref, gr, col0, K, col_scale, rsc, wr, wmin0, wmax0, wmean0, wrms0);
 
-        // Enforce 0 in [lo_z, hi_z] as required by int4 offset zp in [-8, 7] -> q-zp in [-8-zp, 7-zp].
+        // [lo_z, hi_z] must contain 0: with zp in [-8, 7], q - zp spans [-8 - zp, 7 - zp], which contains 0.
         const float lo_z = std::min(wmin0, 0.0f);
         const float hi_z = std::max(wmax0, 0.0f);
         const float span_z = hi_z - lo_z;
@@ -1154,7 +1154,7 @@ void quantize_slice_hf4_asym(const RawWeightRef& wref, uint32_t row0, uint32_t O
             auto pick_zp_center = [&](float sc) -> int {
                 if (wmin0 >= 0.0f) return -8;
                 if (wmax0 <= 0.0f) return 7;
-                // Midpoint of [-8 - zp, 7 - zp] is (-0.5 - zp); align to row mean (outlier-robust!)
+                // The midpoint of [-8 - zp, 7 - zp] is -0.5 - zp. Place it at the row mean.
                 return static_cast<int>(std::clamp(std::nearbyintf(-0.5f - wmean0 / sc), -8.0f, 7.0f));
             };
 
@@ -1171,7 +1171,7 @@ void quantize_slice_hf4_asym(const RawWeightRef& wref, uint32_t row0, uint32_t O
                 return true;
             };
 
-            // Stage 1: outlier-invariant sigma-anchored + zero-anchored full-span candidates
+            // Stage 1: six scales from the row RMS and two from the zero-inclusive span.
             for (int ci = 0; ci < 8; ++ci) {
                 uint16_t sc_h = scale_to_f16_bits(coarse_scales[ci]);
                 if (!is_new_sch(sc_h)) continue;
@@ -1179,7 +1179,7 @@ void quantize_slice_hf4_asym(const RawWeightRef& wref, uint32_t row0, uint32_t O
                 eval_cand_3zp(sc_h, sc, pick_zp_center(sc));
             }
 
-            // Stage 2: fine scale refinement around best_sc + zp neighborhood around best_zp
+            // Stage 2: two scales 8% either side of best_sc, with zero points around best_zp.
             const float fine_scales[2] = { best_sc * 0.92f, best_sc * 1.08f };
             const int fine_zp_c = best_zp;
             for (int fi = 0; fi < 2; ++fi) {
@@ -1188,7 +1188,7 @@ void quantize_slice_hf4_asym(const RawWeightRef& wref, uint32_t row0, uint32_t O
                 float sc = f16_bits_to_scale(sc_h);
                 eval_cand_3zp(sc_h, sc, fine_zp_c);
             }
-            // If Stage 1/2 winning zp hit an edge of its 3-zp window, check its adjacent zp once more
+            // If the winning zp is not the mean-aligned center for best_sc, evaluate its two neighbors once more.
             if (best_zp != pick_zp_center(best_sc) && best_zp > -8 && best_zp < 7) {
                 eval_cand_3zp(best_sc_h, best_sc, best_zp);
             }
@@ -1204,7 +1204,7 @@ void quantize_slice_hf4_asym(const RawWeightRef& wref, uint32_t row0, uint32_t O
     }
 }
 
-// Stream-quantize [O, K] -> universal M1-M5 lut4 (two's-complement uint4 indices + fp16 per-channel scales)
+// Quantizes an [O, K] slice row by row to lut4: two's-complement uint4 indices and an FP16 scale per row.
 void quantize_slice_lut4_sym(const RawWeightRef& wref, uint32_t row0, uint32_t O,
                              uint32_t col0, uint32_t K,
                              const float* col_scale, const float* inv_row_scale,
@@ -1224,7 +1224,7 @@ void quantize_slice_lut4_sym(const RawWeightRef& wref, uint32_t row0, uint32_t O
         float wmin0 = 0.0f, wmax0 = 0.0f, wmean0 = 0.0f, wrms0 = 0.0f;
         dequant_row_slice_scaled(wref, gr, col0, K, col_scale, rsc, wr, wmin0, wmax0, wmean0, wrms0);
         const float amax0 = std::max(std::fabs(wmin0), std::fabs(wmax0));
-        // Exact unclipped scale for signed int4 in [-8, 7] (avoids 6.7% positive clipping under --no-mse-clip!)
+        // Smallest scale that clips nothing: signed int4 has 8 steps below zero and 7 above.
         const float unclipped_sc = std::max(-wmin0 / 8.0f, wmax0 / 7.0f);
 
         uint16_t best_sc_h = scale_to_f16_bits(unclipped_sc);
@@ -1310,8 +1310,8 @@ void quantize_slice_lut4_sym(const RawWeightRef& wref, uint32_t row0, uint32_t O
 }
 
 // ---------------------------------------------------------------------------
-// Hardware-verified non-uniform 16-entry FP16 LUT (NF4 + Per-Linear Lloyd-Max)
-// + 8-wide ARM64 NEON branchless binary-tree + vqtbl quantizer!
+// Non-uniform 16-entry FP16 LUT (NF4 and per-linear Lloyd-Max)
+// and its 8-wide NEON quantizer (branchless binary search and vqtbl)
 // ---------------------------------------------------------------------------
 static constexpr float kNf4Raw[16] = {
     -1.0f, -0.6961928f, -0.52507305f, -0.39491749f,
@@ -1337,7 +1337,7 @@ struct Lut16Tables {
             float v = std::isfinite(raw[i]) ? std::clamp(raw[i], -1.0f, 1.0f) : 0.0f;
             if (std::fabs(v) < 1e-7f) v = 0.0f;
             uint16_t bits = f32_to_f16_bits(v);
-            if (bits == 0x8000u) bits = 0x0000u; // canonicalize -0.0h -> +0.0h for bit-exact ANECompiler memcmp
+            if (bits == 0x8000u) bits = 0x0000u; // -0.0 becomes +0.0: ane_share.mm compares the LUT bytes with memcmp
             lut_f16[i] = bits;
             lut_f32[i] = f16_bits_to_f32(bits);
         }
@@ -1361,9 +1361,9 @@ const Lut16Tables& nf4_tables() {
     return tbl;
 }
 
-// Fast O(N log N + I*16 log N) prefix-sum sorted 1D Lloyd-Max 16-entry FP16 LUT fitter per linear!
-// Strictly monotonic vs Dettmers NF4 (always evaluates NF4 baseline alongside NF4/SymQ/AsymQ Lloyd-Max).
-// Zero runtime overhead: ane_share.mm & common.metal already load a separate 16-entry FP16 LUT per linear!
+// Fits a 16-entry FP16 LUT for one linear by 1D Lloyd-Max over sorted samples with prefix sums,
+// O(N log N + I*16 log N). The NF4 table is always one of the candidates.
+// ane_share.mm and shaders/ane_mlp.metal load a separate 16-entry FP16 LUT per linear.
 void fit_lloyd_max_lut16(const RawWeightRef& wref, uint32_t row0, uint32_t O,
                          uint32_t col0, uint32_t K,
                          const float* col_scale, const float* inv_row_scale,
@@ -1458,7 +1458,7 @@ void fit_lloyd_max_lut16(const RawWeightRef& wref, uint32_t row0, uint32_t O,
             if (hb == 0x8000u) hb = 0x0000u;
             lut[j] = f16_bits_to_f32(hb);
         }
-        // Require strictly increasing FP16 LUT entries with safe midpoint separation
+        // Reject the candidate unless adjacent FP16 LUT entries increase by more than 1e-3.
         for (int j = 0; j < 15; ++j) {
             if (!(lut[j + 1] > lut[j] + 1e-3f)) return;
         }
@@ -1506,18 +1506,18 @@ void fit_lloyd_max_lut16(const RawWeightRef& wref, uint32_t row0, uint32_t O,
         }
     };
 
-    // Candidate 0: Uniterated Dettmers NF4 baseline (guarantees we never regress vs NF4!)
+    // Candidate 0: the NF4 table without iteration, so the result is never worse than NF4 on the samples.
     float c0[16];
     for (int j = 0; j < 16; ++j) c0[j] = kNf4Raw[j] * 2.86f;
     eval_candidate(c0);
 
-    // Candidate 1: Lloyd-Max initialized from NF4
+    // Candidate 1: Lloyd-Max initialized from NF4.
     float c1[16];
     std::memcpy(c1, c0, sizeof(c1));
     run_lloyd_max(c1, 32);
     eval_candidate(c1);
 
-    // Candidate 2: Lloyd-Max initialized from symmetric zero-free empirical quantiles
+    // Candidate 2: Lloyd-Max initialized from symmetrized empirical quantiles, with no zero entry.
     float c2[16];
     for (int j = 0; j < 8; ++j) {
         size_t i_hi = ((static_cast<size_t>(16 + 2 * j + 1) * N) / 32u);
@@ -1531,7 +1531,7 @@ void fit_lloyd_max_lut16(const RawWeightRef& wref, uint32_t row0, uint32_t O,
     run_lloyd_max(c2, 32);
     eval_candidate(c2);
 
-    // Candidate 3: Lloyd-Max initialized from unconstrained asymmetric empirical quantiles
+    // Candidate 3: Lloyd-Max initialized from the 16 empirical quantiles, not symmetrized.
     float c3[16];
     for (int j = 0; j < 16; ++j) {
         size_t idx = std::min(((static_cast<size_t>(2 * j + 1) * N) / 32u), N - 1u);
@@ -1564,7 +1564,7 @@ inline float eval_nf4_err_scalar(const float* wr, uint32_t K, float sc, float in
 }
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && defined(__ARM_FEATURE_FP16_FML)
-// Branchless 4-level binary search for 8 FP16 values simultaneously (100% NEON registers, zero spills!).
+// Branchless 4-level binary search over the 15 midpoints for 8 FP16 values at once.
 // Returns uint16x8_t where each 16-bit lane holds (2*idx) | ((2*idx) << 8) for idx in [0..15].
 inline uint16x8_t nf4_classify8_f16(float16x8_t wn,
                                     float16x8_t vm7, float16x8_t vm3, float16x8_t vm11,
@@ -1585,7 +1585,7 @@ inline uint16x8_t nf4_classify8_f16(float16x8_t wn,
     return vorrq_u16(vshlq_n_u16(idx, 1), vandq_u16(c3, v0202));
 }
 
-// 100% register-resident 2x-unrolled (16 weights/iter) FP16 + vqtbl2q_u8 + FMLAL LUT16 MSE evaluator!
+// Squared error of a normalized FP16 row against the LUT at one scale, 16 weights per iteration.
 inline float eval_nf4_err_f16(const __fp16* rn, uint32_t K, float sc, float ratio, const Lut16Tables& tbl) {
     float16x8_t vr = vdupq_n_f16(static_cast<float16_t>(ratio));
     float16x8_t vm7  = vdupq_n_f16(tbl.mid_h[7]);
@@ -1638,8 +1638,7 @@ inline float eval_nf4_err_f16(const __fp16* rn, uint32_t K, float sc, float rati
     return s * (sc * sc);
 }
 
-// 100% register-resident pairwise 2-candidate FP16 + vqtbl2q_u8 + FMLAL LUT16 MSE evaluator!
-// Halves L1 row loads and exposes 2x independent ILP with <=24 NEON regs (0 spills!).
+// eval_nf4_err_f16 for two scales in one pass, so the row is loaded once for both.
 inline void eval_nf4_err_2p_f16(const __fp16* rn, uint32_t K,
                                 float sc0, float ratio0,
                                 float sc1, float ratio1,
@@ -1693,7 +1692,7 @@ inline void eval_nf4_err_2p_f16(const __fp16* rn, uint32_t K,
     e1 = s1 * (sc1 * sc1);
 }
 
-// 100% register-resident 16-weight -> 8-byte LUT16 packer (zero stack spills!)
+// Packs 16 weights into 8 bytes of LUT indices per iteration, low nibble first.
 inline void pack_nf4_row_neon(const float* wr, uint32_t K, float inv_sc, const Lut16Tables& tbl, uint8_t* dst) {
     float32x4_t vinv = vdupq_n_f32(inv_sc);
     float16x8_t vm7  = vdupq_n_f16(tbl.mid_h[7]);
@@ -1715,7 +1714,7 @@ inline void pack_nf4_row_neon(const float* wr, uint32_t K, float inv_sc, const L
             vmulq_f32(vld1q_f32(wr + k + 12u), vinv));
         uint16x8_t idx0 = nf4_classify8_f16(wn0, vm7, vm3, vm11, lv2_tbl, lv3_tbl, v0100, v0202, v0404);
         uint16x8_t idx1 = nf4_classify8_f16(wn1, vm7, vm3, vm11, lv2_tbl, lv3_tbl, v0100, v0202, v0404);
-        // idx_bits low byte = 2*idx (even, bit 8 = 0) -> shrn #1 gives exact idx in [0..15]!
+        // Each lane's low byte is 2*idx and bit 8 is 0, so a narrowing shift right by 1 gives idx in [0..15].
         uint8x8_t b0 = vshrn_n_u16(idx0, 1);
         uint8x8_t b1 = vshrn_n_u16(idx1, 1);
         uint8x8_t even = vuzp1_u8(b0, b1);
@@ -1730,7 +1729,7 @@ inline void pack_nf4_row_neon(const float* wr, uint32_t K, float inv_sc, const L
 }
 #endif
 
-// Stream-quantize [O, K] -> hardware-verified non-uniform per-linear Lloyd-Max / NF4 lut4_a8!
+// Quantizes an [O, K] slice row by row to nf4: 4-bit indices into the fitted LUT (the NF4 table without mse_clip).
 void quantize_slice_nf4(const RawWeightRef& wref, uint32_t row0, uint32_t O,
                         uint32_t col0, uint32_t K,
                         const float* col_scale, const float* inv_row_scale,
@@ -1852,9 +1851,9 @@ void quantize_slice_nf4(const RawWeightRef& wref, uint32_t row0, uint32_t O,
     }
 }
 
-uint32_t choose_subblocks(uint32_t inter, int rows) {
+uint32_t choose_subblocks(uint32_t inter) {
     if (inter == 0u) return 0u;
-    const uint32_t min_sub = (rows <= 64) ? 512u : 256u;
+    const uint32_t min_sub = 256u;
     for (uint32_t n : {4u, 3u, 2u, 1u}) {
         if ((inter % n) == 0u) {
             uint32_t sub = inter / n;
@@ -1934,8 +1933,8 @@ float vec_median(const std::vector<float>& v, std::vector<float>& tmp) {
     return std::max(tmp[mid], 1e-5f);
 }
 
-// Emit complete, valid iOS18 MIL program + weight.bin + coremldata.bin for 1 MLP layer!
-// Uses zero-copy 2-pass L1-resident row streaming (20 KB/worker vs old 1.07 GB/worker!)
+// Writes the iOS18 MIL program, weight.bin, coremldata.bin and inv1 .npy for one MLP layer.
+// Makes two passes over the source weights and holds one dequantized row at a time.
 bool build_one_layer(const ShardPool& pool,
                      const std::unordered_map<std::string, std::string>& wmap,
                      const std::string& pfx,
@@ -1961,7 +1960,7 @@ bool build_one_layer(const ShardPool& pool,
     if (!resolve_weight_ref(pool, wmap, pre + "up_proj",   INTER, HID, ref_u)) return false;
     if (!resolve_weight_ref(pool, wmap, pre + "down_proj", HID, INTER, ref_d)) return false;
 
-    // Pass 1: Gentle clamped median-normalized weight-only SmoothQuant directly from 4-bit safetensors (0 DRAM writes!)
+    // Pass 1: weight-only SmoothQuant scales from column maxima, normalized by their median and clamped.
     const float exp_w = -(1.0f - alpha);
     const float s_hi = std::max(1.0f, max_sq_scale);
     const float s_lo = 1.0f / s_hi;
@@ -1982,7 +1981,7 @@ bool build_one_layer(const ShardPool& pool,
         for (uint32_t k = 0; k < HID; ++k) {
             float s1_raw = std::clamp(std::pow(ws.aw1[k] * inv_med1, exp_w), s_lo, s_hi);
             ws.inv1_f16[k] = f32_to_f16_bits(1.0f / s1_raw);
-            // Snap s1[k] to exact reciprocal of stored FP16 inv1[k] so s1 * inv1 == 1.0 on ANE!
+            // s1[k] is the reciprocal of the stored FP16 inv1[k], so the two cancel after rounding.
             float inv1_q = f16_bits_to_f32(ws.inv1_f16[k]);
             ws.s1[k] = (inv1_q > 1e-6f) ? (1.0f / inv1_q) : s1_raw;
         }
@@ -1992,7 +1991,7 @@ bool build_one_layer(const ShardPool& pool,
         float med2 = vec_median(ws.aw2, ws.tmp_med);
         float inv_med2 = 1.0f / med2;
         ws.s2.resize(INTER);
-        // Reuse ws.aw2 to store inv_s2[INTER] = 1.0f / s2[r] for up_proj row scaling!
+        // ws.aw2 is reused to hold 1.0f / s2[r], the row scale of up_proj.
         for (uint32_t k = 0; k < INTER; ++k) {
             float s2k = std::clamp(std::pow(ws.aw2[k] * inv_med2, exp_w), s_lo, s_hi);
             ws.s2[k] = s2k;
@@ -2006,7 +2005,7 @@ bool build_one_layer(const ShardPool& pool,
         std::fill(ws.inv1_f16.begin(), ws.inv1_f16.end(), one_h);
     }
 
-    // Pass 2: Row-streaming quantization directly into BlobWriter!
+    // Pass 2: quantize each linear row by row and append it to the BlobWriter.
     ws.bw.reset();
     std::ostringstream mil;
     const bool is_nf4  = (fmt == "nf4");
@@ -2099,7 +2098,7 @@ bool build_one_layer(const ShardPool& pool,
                 mil << "            tensor<fp16, " << y_sh << "> linear_" << li
                     << " = linear(bias = " << bias_var << ", weight = linear_" << li << "_weight_lut4, x = " << x_var << ")[name = string(\"linear_" << li << "\")];\n";
             }
-            // Combine scale * r_var FIRST so small dot products never underflow into FP16 subnormals!
+            // Multiply scale by r_var first, so a small dot product does not underflow into FP16 subnormals.
             mil << "            tensor<fp16, " << y_sh << "> linear_" << li << "_sr = mul(x = linear_" << li << "_scale, y = " << r_var << ")[name = string(\"linear_" << li << "_sr\")];\n";
             mil << "            tensor<fp16, " << y_sh << "> " << out_var << " = mul(x = linear_" << li << ", y = linear_" << li << "_sr)[name = string(\"" << out_var << "\")];\n";
         } else {
@@ -2164,8 +2163,8 @@ bool build_one_layer(const ShardPool& pool,
         << "        } -> (down_proj);\n"
         << "}\n";
 
-    // Crash-safe atomic pair staging: unique temp suffix, fsync all files, park any old mlc_path
-    // BEFORE installing inv1_path, then install mlc_path so mlc_path NEVER exists without its matching inv1!
+    // The bundle and its inv1 file are published as a pair: both are written under a unique temporary suffix
+    // and fsynced, then installed in the four steps below. mlc_path never exists without its matching inv1.
     const uint64_t seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
     const std::string uniq = std::to_string(static_cast<long long>(::getpid())) + "." + std::to_string(seq);
     std::string tmp_mlc  = mlc_path  + ".tmp." + uniq;
@@ -2193,7 +2192,7 @@ bool build_one_layer(const ShardPool& pool,
         return false;
     }
 
-    // Step 1: Move aside existing mlc_path (if any) so mlc_path never pairs with mismatched inv1
+    // Step 1: move any existing mlc_path aside, so that it is never paired with the new inv1.
     bool had_old_mlc = false;
     {
         std::error_code ec_ex;
@@ -2209,7 +2208,7 @@ bool build_one_layer(const ShardPool& pool,
         }
     }
 
-    // Step 2: Atomically replace inv1_path FIRST
+    // Step 2: rename the new inv1 into place.
     fs::rename(tmp_inv1, inv1_path, ec);
     if (ec) {
         std::error_code ec_rb;
@@ -2219,7 +2218,7 @@ bool build_one_layer(const ShardPool& pool,
         return false;
     }
 
-    // Step 3: Atomically publish mlc_path (now guaranteed paired with fresh inv1_path)
+    // Step 3: rename the new bundle into place. Its inv1 is already installed.
     fs::rename(tmp_mlc, mlc_path, ec);
     if (ec) {
         std::error_code ec_rm;
@@ -2229,7 +2228,7 @@ bool build_one_layer(const ShardPool& pool,
         return false;
     }
 
-    // Step 4: Clean up backup of replaced mlc_path
+    // Step 4: remove the backup of the replaced bundle.
     if (had_old_mlc) {
         std::error_code ec_rm;
         fs::remove_all(bak_mlc, ec_rm);
@@ -2422,12 +2421,15 @@ bool verify_ane_pack_matches_model(const std::string& model_dir,
             if (expected_rows > 0 && kv["rows"] != std::to_string(expected_rows)) {
                 return fail("rows mismatch (pack=" + kv["rows"] + " vs want=" + std::to_string(expected_rows) + ")");
             }
+            if (!kv["rows"].empty() && std::atoi(kv["rows"].c_str()) < 96) {
+                return fail("built for " + kv["rows"] + " rows; packs below 96 rows are no longer supported");
+            }
             if (expected_conv4d >= 0 && kv["conv4d"] != std::to_string(expected_conv4d ? 1 : 0)) {
                 return fail("layout conv4d mismatch in .ane_build_meta_" + tag);
             }
         }
 
-        // Verify ALL N layers exist (prevents adopting an interrupted/partial build that only finished L0!)
+        // Require every layer, so that an interrupted build is not adopted.
         for (int L = 0; L < n_layers; ++L) {
             const std::string mlc = pack_dir + "/L" + std::to_string(L) + "_mlp_p0_" + tag + ".mlmodelc";
             std::error_code ec_l;
@@ -2494,13 +2496,13 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
             res.error = "Model directory not found: " + opts.model_dir;
             return res;
         }
-        if (opts.rows <= 0 || (opts.rows % 16) != 0 || opts.rows > 512) {
-            res.error = "Invalid ANE rows (expected multiple of 16 in 16..512, e.g. 32, 64, or 256): " + std::to_string(opts.rows);
+        if (opts.rows < 96 || (opts.rows % 16) != 0 || opts.rows > 512) {
+            res.error = "Invalid ANE rows (expected multiple of 16 in 96..512, default 256): " + std::to_string(opts.rows);
             return res;
         }
-        if (opts.rows == 80 || (512 % opts.rows) != 0) {
+        if ((512 % opts.rows) != 0) {
             std::fprintf(stderr,
-                         "[ane-build] Warning: non-power-of-two --ane-rows=%d (recommended: 64, 256, or 32 for G=32/G=8 ANE-Share parity)\n",
+                         "[ane-build] Warning: non-power-of-two --ane-rows=%d (recommended: 256)\n",
                          opts.rows);
         }
         if (!opts.format.empty() && opts.format != "auto" &&
@@ -2562,13 +2564,10 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
         const uint32_t INTER = static_cast<uint32_t>(inter_i64);
         const int n_layers   = static_cast<int>(nl_i64);
 
-        const uint32_t n_sb = choose_subblocks(INTER, opts.rows);
-        if ((HID % 128u) != 0u || n_sb == 0u || (opts.rows <= 64 && HID < 512u)) {
+        const uint32_t n_sb = choose_subblocks(INTER);
+        if ((HID % 128u) != 0u || n_sb == 0u) {
             res.error = "Unsupported MLP dims for ANE-Share (rows=" + std::to_string(opts.rows) +
-                        "): HID=" + std::to_string(HID) + " INTER=" + std::to_string(INTER) +
-                        ((opts.rows <= 64 && (HID < 512u || INTER < 512u))
-                             ? " (G=32 rows<=64 requires HID>=512 and SUB>=512; try --ane-rows 256)"
-                             : "");
+                        "): HID=" + std::to_string(HID) + " INTER=" + std::to_string(INTER);
             return res;
         }
         if (fmt == "lut4" && HID >= 8192u) {
@@ -2678,13 +2677,13 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
         }
         const bool created_out_dir = !out_dir_existed;
 
-        // Serialize concurrent builds targeting the same (out_dir, tag) BEFORE scanning cache
-        // or opening safetensors shards so concurrent invalidations cannot race with ShardPool!
+        // Serialize builds that target the same (out_dir, tag). The lock is taken before the cache scan
+        // and before the shards are opened.
         AdvisoryFileLock build_lock;
         if (!build_lock.acquire(out_dir + "/.ane_build_lock_" + tag)) {
             if (created_out_dir) {
                 std::error_code ec_rm;
-                fs::remove(out_dir, ec_rm); // only removes if empty
+                fs::remove(out_dir, ec_rm); // removes it only if empty
             }
             res.error = "Failed acquiring build lock in " + out_dir;
             return res;
@@ -2707,13 +2706,13 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
             if (created_out_dir) {
                 cleanup_stale_tmp_entries(out_dir);
                 std::error_code ec_rm;
-                fs::remove_all(out_dir, ec_rm); // still holding build_lock!
+                fs::remove_all(out_dir, ec_rm); // build_lock is still held
             }
             res.error = "Failed opening safetensors shards in " + opts.model_dir;
             return res;
         }
 
-        // Invalidate stale metadata and .hwx_manifest_<tag> before emitting new layer bundles
+        // Remove mismatched metadata and the .hwx_manifest_<tag> before writing new layer bundles.
         if (!meta_match) {
             fs::remove(meta_path, ec);
         }
@@ -2733,7 +2732,7 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
                      opts.conv4d ? "conv4d" : "linear2d", opts.rows,
                      HID, INTER, n_sb, n_workers, todo.size(), res.total_layers, out_dir.c_str());
 
-        // Dynamic work-stealing queue with full exception safety & RAII thread join guard!
+        // Workers take layers from a shared atomic index. ThreadJoinGuard joins them if this scope unwinds.
         std::atomic<size_t> next_todo{0};
         std::atomic<int> done_cnt{0};
         std::atomic<bool> failed{false};
@@ -2788,8 +2787,8 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
         res.built_layers = done_cnt.load();
         res.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (failed.load()) {
-            // Clean up newly-created directory WHILE STILL HOLDING build_lock so no concurrent
-            // builder can race with removal; ~AdvisoryFileLock() releases the fd on return!
+            // Remove a directory this call created while build_lock is still held, so no other builder
+            // races with the removal. ~AdvisoryFileLock() releases the lock on return.
             cleanup_stale_tmp_entries(out_dir);
             if (created_out_dir) {
                 std::error_code ec_rm;
@@ -2799,8 +2798,8 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
             return res;
         }
 
-        // Atomically commit build metadata ONLY when every layer [0..n_layers-1] is certified valid
-        // (never certify stale unbuilt layers after a partial `--layers 0-7` build!).
+        // Write the build metadata only when every layer in [0, n_layers) is valid. A partial build such as
+        // `--layers 0-7` must not certify layers it did not build.
         bool all_layers_certified = (static_cast<int>(layers.size()) == n_layers);
         if (!all_layers_certified && meta_match) {
             all_layers_certified = true;

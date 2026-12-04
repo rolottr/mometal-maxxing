@@ -2,49 +2,25 @@
 #include <metal_simdgroup_matrix>
 #include "mometal_math.h"
 #include "mometal_abi.h"
+#include "mometal_q4.h"
 using namespace metal;
 
-// Unified kernel specialization function constants for common.metal (IDs 0..7; 10=FC_BS_D, 30=FC_Q4_ALIGNED16)
+// Function constants that specialize the kernels in common.metal (IDs 0..7; 10 = FC_BS_D, 30 = FC_Q4_ALIGNED16).
 constant bool FC_COMMON_F16X    [[function_constant(0)]]; // false=FP32 X, true=FP16 X
 constant bool FC_COMMON_SPLITK  [[function_constant(1)]]; // false=QmmParams, true=Split-K QmmSkParams
-constant uint FC_COMMON_NB      [[function_constant(2)]]; // Register-direct AMX M-blocks: 1 (BM=8), 2 (BM=16), 3 (BM=24)
+constant uint FC_COMMON_NB      [[function_constant(2)]]; // Number of 8-row M blocks: 1 (BM=8), 2 (BM=16), 3 (BM=24)
 constant bool FC_COMMON_OUT_F16 [[function_constant(3)]]; // false=FP32 output, true=FP16 output
 constant bool FC_COMMON_DUAL    [[function_constant(4)]]; // false=single output, true=dual FP32+FP16 output
 constant bool FC_COMMON_INDEXED [[function_constant(5)]]; // false=dense rows, true=row_map indexed rows
 constant uint FC_BS_NB          [[function_constant(6)]]; // BitScreen batch size: 1, 2, or 3
-constant uint FC_COMMON_MR      [[function_constant(7)]]; // QMV multi-row register batch: 1 (default), 2, 3, or 4
+constant uint FC_COMMON_MR      [[function_constant(7)]]; // QMV rows of X per dispatch: 1 (default), 2, 3, or 4
 
 constant bool FC_COMMON_NO_SPLITK = !FC_COMMON_SPLITK;
 
-// Optional 16-byte alignment PSO specialization constant for zero-copy safetensors Q4 buffers.
-// Host sets FC_Q4_ALIGNED16 = true ONLY when (tensor_byte_offset & 15) == 0 && (K & 31) == 0,
-// guaranteeing 16B-aligned uint4 / 8B-aligned uint2 / 4B-aligned uint / 2B-aligned ushort hardware LDGs.
-constant bool FC_Q4_ALIGNED16 [[function_constant(30)]];
-
-// Zero-copy byte-aligned safetensors Q4 weight/scale/bias loaders:
-// packed_uchar4 / packed_uchar2 have 1-byte alignment per MSL spec -> Apple AGX emits single unaligned
-// hardware LDG.32/LDG.16 loads with zero alignment branches, zero shifts, zero extra VGPRs, and zero over-reads!
-inline uint q4_load_u32(const device uchar* base, ulong word_idx) {
-    if (is_function_constant_defined(FC_Q4_ALIGNED16) && FC_Q4_ALIGNED16) {
-        return *(const device uint*)(base + (word_idx << 2));
-    }
-    return as_type<uint>(uchar4(*(const device packed_uchar4*)(base + (word_idx << 2))));
-}
-
-inline uint2 q4_load_u32x2(const device uchar* base, ulong word_idx) {
-    const device uchar* p = base + (word_idx << 2);
-    if (is_function_constant_defined(FC_Q4_ALIGNED16) && FC_Q4_ALIGNED16) {
-        return *(const device uint2*)p;
-    }
-    uint w0 = as_type<uint>(uchar4(*(const device packed_uchar4*)p));
-    uint w1 = as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 4)));
-    return uint2(w0, w1);
-}
-
 inline uint4 q4_load_u32x4(const device uchar* base, ulong word_idx) {
     const device uchar* p = base + (word_idx << 2);
-    // Pipelined 4x LDG.32 (packed_uchar4) avoids 4-reg aligned uint4 quad stalls on Apple9 M=1 QMV
-    // (empirically +4-7% faster on Qwen27B/small-qwen M=1 than *(const device uint4*)p, with zero alignment penalty).
+    // Four 32-bit loads even when FC_Q4_ALIGNED16 is set: they measured faster for M=1 QMV than one aligned
+    // uint4 load.
     uint w0 = as_type<uint>(uchar4(*(const device packed_uchar4*)p));
     uint w1 = as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 4)));
     uint w2 = as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 8)));
@@ -52,12 +28,8 @@ inline uint4 q4_load_u32x4(const device uchar* base, ulong word_idx) {
     return uint4(w0, w1, w2, w3);
 }
 
-inline ushort q4_load_u16(const device uchar* base, ulong elem_idx) {
-    return as_type<ushort>(uchar2(*(const device packed_uchar2*)(base + (elem_idx << 1))));
-}
-
 // ============================================================================
-// 1. Q4_AFFINE_G64 Decode QMV (M == 1) + Lean Zero-Spill Batch-4 (M = 2..4)
+// Q4_AFFINE_G64 QMV with FP32 X
 // ============================================================================
 
 kernel void qmm_q4_g64_f32(
@@ -150,49 +122,13 @@ kernel void qmm_q4_g64_f32(
     }
 }
 
-// Lean 1-row/simdgroup Q4 batch-2..4: ~18 regs total, ZERO spill, reads W ONCE across all tm tokens!
-// Grid: (ceil(N/4), ceil(M/4), 1), TG: (32, 4, 1)
-inline float q4_dot32_and_sum(uint u0, uint u1, uint u2, uint u3, const device float* xr, thread float& xs) {
-    float d = 0.0f;
-    float s = 0.0f;
-    float4 a, c;
-    a = *((const device float4*)(xr + 0u));  c = *((const device float4*)(xr + 4u));
-    s += (a.x + a.y) + (a.z + a.w) + (c.x + c.y) + (c.z + c.w);
-    d = fma(float(u0 & 15u), a.x, d);        d = fma(float((u0 >> 4)  & 15u), a.y, d);
-    d = fma(float((u0 >> 8)  & 15u), a.z, d); d = fma(float((u0 >> 12) & 15u), a.w, d);
-    d = fma(float((u0 >> 16) & 15u), c.x, d); d = fma(float((u0 >> 20) & 15u), c.y, d);
-    d = fma(float((u0 >> 24) & 15u), c.z, d); d = fma(float((u0 >> 28) & 15u), c.w, d);
-    a = *((const device float4*)(xr + 8u));  c = *((const device float4*)(xr + 12u));
-    s += (a.x + a.y) + (a.z + a.w) + (c.x + c.y) + (c.z + c.w);
-    d = fma(float(u1 & 15u), a.x, d);        d = fma(float((u1 >> 4)  & 15u), a.y, d);
-    d = fma(float((u1 >> 8)  & 15u), a.z, d); d = fma(float((u1 >> 12) & 15u), a.w, d);
-    d = fma(float((u1 >> 16) & 15u), c.x, d); d = fma(float((u1 >> 20) & 15u), c.y, d);
-    d = fma(float((u1 >> 24) & 15u), c.z, d); d = fma(float((u1 >> 28) & 15u), c.w, d);
-    a = *((const device float4*)(xr + 16u)); c = *((const device float4*)(xr + 20u));
-    s += (a.x + a.y) + (a.z + a.w) + (c.x + c.y) + (c.z + c.w);
-    d = fma(float(u2 & 15u), a.x, d);        d = fma(float((u2 >> 4)  & 15u), a.y, d);
-    d = fma(float((u2 >> 8)  & 15u), a.z, d); d = fma(float((u2 >> 12) & 15u), a.w, d);
-    d = fma(float((u2 >> 16) & 15u), c.x, d); d = fma(float((u2 >> 20) & 15u), c.y, d);
-    d = fma(float((u2 >> 24) & 15u), c.z, d); d = fma(float((u2 >> 28) & 15u), c.w, d);
-    a = *((const device float4*)(xr + 24u)); c = *((const device float4*)(xr + 28u));
-    s += (a.x + a.y) + (a.z + a.w) + (c.x + c.y) + (c.z + c.w);
-    d = fma(float(u3 & 15u), a.x, d);        d = fma(float((u3 >> 4)  & 15u), a.y, d);
-    d = fma(float((u3 >> 8)  & 15u), a.z, d); d = fma(float((u3 >> 12) & 15u), a.w, d);
-    d = fma(float((u3 >> 16) & 15u), c.x, d); d = fma(float((u3 >> 20) & 15u), c.y, d);
-    d = fma(float((u3 >> 24) & 15u), c.z, d); d = fma(float((u3 >> 28) & 15u), c.w, d);
-    xs = s;
-    return d;
-}
-
 // ============================================================================
-// 1b-f16. High-Bandwidth M=1 FP16-X Q4_AFFINE_G64 GEMV + Split-K + SwiGLU
-//         Uses uint4 128-bit weight loads, half4 X loads, and half-magic-trick FMA
-//         for ~450+ GB/s on M=1 MTP draft steps (fc, q/k/v/o, swiglu, down, draft_head)!
+// FP16-X Q4_AFFINE_G64 GEMV, Split-K and SwiGLU for M = 1..4
+//         128-bit weight loads, half4 X loads, and nibble-to-half conversion by bit pattern.
 // ============================================================================
 
 inline float q4_dot32_f16x_magic(uint4 uq, const thread half4* xv) {
-    // Accumulate sum(q_i * x_i) in FP32 to prevent FP16 overflow on SwiGLU spikes (|x|>4367)
-    // and maintain exact FP32 accumulation parity with M=2..8 MMA kernels.
+    // Accumulates sum(q_i * x_i) in FP32: with q up to 15, a product overflows FP16 once |x| > 4367.
     float4 acc0 = float4(0.0f);
     float4 acc1 = float4(0.0f);
     uint ws[4] = {uq.x, uq.y, uq.z, uq.w};
@@ -214,14 +150,6 @@ inline float q4_dot32_f16x_magic(uint4 uq, const thread half4* xv) {
 
 inline bool q4_is_full32(uint k0, uint K) {
     return (is_function_constant_defined(FC_Q4_ALIGNED16) && FC_Q4_ALIGNED16) || (k0 + 32u <= K);
-}
-
-inline uint4 q4_load_u32x4_tail(const device uchar* W, ulong w_row, uint wi, uint KW) {
-    return uint4(
-        (wi + 0u < KW) ? q4_load_u32(W, w_row + wi + 0u) : 0u,
-        (wi + 1u < KW) ? q4_load_u32(W, w_row + wi + 1u) : 0u,
-        (wi + 2u < KW) ? q4_load_u32(W, w_row + wi + 2u) : 0u,
-        (wi + 3u < KW) ? q4_load_u32(W, w_row + wi + 3u) : 0u);
 }
 
 inline float q4_load_x32_f16_tail(const device half* X, uint k0, uint K, thread half4* xv) {
@@ -259,9 +187,8 @@ inline void q4_unpack8_h4(uint u, thread half4& qlo, thread half4& qhi) {
     qhi = half4(h0.y, h1.y, h2.y, h3.y);
 }
 
-// Multi-row register-direct FP16-X Q4_AFFINE_G64 GEMV (MR = 2, 3; TN = 4 -> 16 rows/TG, 128 thr, 0 SRAM!)
-// Reuses every 128-bit uint4 X load across TN=4 coalesced 512B weight rows with full FP32 accumulation
-// (100% overflow-safe on SwiGLU spikes, ~440-465 GB/s on M4 Max vs ~375 GB/s mma_qmm8!).
+// Multi-row FP16-X Q4_AFFINE_G64 GEMV held in registers (MR = 2, 3; TN = 4, so 16 output rows per 128-thread
+// threadgroup and no threadgroup memory). Each uint4 X load is reused across the TN weight rows. Accumulation is FP32.
 template<uint MR, uint TN>
 inline void qmv_mr_linear_f16x_impl(
     const device uchar* W, const device uchar* S, const device uchar* B,
@@ -282,7 +209,7 @@ inline void qmv_mr_linear_f16x_impl(
         #pragma clang loop unroll(full)
         for (uint m = 0u; m < MR; ++m) acc[rr][m] = 0.0f;
 
-    // Contiguous K-slice per split keeps X L1-resident inside each split
+    // Each split covers a contiguous K slice, so it reads one contiguous range of X.
     const uint k_chunks = (KW + 127u) >> 7;
     const uint c_per    = FC_COMMON_SPLITK ? ((k_chunks + sk - 1u) / sk) : k_chunks;
     const uint c_lo     = FC_COMMON_SPLITK ? min(k_chunks, s_idx * c_per) : 0u;
@@ -362,9 +289,9 @@ inline void qmv_mr_linear_f16x_impl(
     }
 }
 
-// Multi-row register-direct FP16-X Q4_AFFINE_G64 Fused Gate+Up+SwiGLU (MR = 2, 3, 4; 0 SRAM!)
-//   - MR = 2, 3 (TN = 1, 4 rows/TG, FP32 inner dot): ~485 GB/s (~13.2 ms vs 16.3 ms mma_qmm8!)
-//   - MR = 4    (TN = 2, 8 rows/TG, FP16 inner dot on post-RMSNorm X): ~446 GB/s (~14.4 ms vs 16.3 ms!)
+// Multi-row FP16-X Q4_AFFINE_G64 fused gate + up + SwiGLU held in registers, with no threadgroup memory.
+//   - MR = 2, 3: TN = 1, 4 rows per threadgroup, FP32 inner dot.
+//   - MR = 4:    TN = 2, 8 rows per threadgroup, FP16 inner dot, which assumes post-RMSNorm X.
 template<uint MR, uint TN, bool F16_INNER>
 inline void qmv_mr_swiglu_f16x_impl(
     const device uchar* Wg, const device uchar* Sg, const device uchar* Bg,
@@ -467,7 +394,7 @@ inline void qmv_mr_swiglu_f16x_impl(
     }
 }
 
-// Unified M=1..3 FP16-X Q4_AFFINE_G64 GEMV (standard & Split-K via FC_COMMON_SPLITK=1, MR=1..3 via FC_COMMON_MR=7).
+// FP16-X Q4_AFFINE_G64 GEMV for M = 1..3. FC_COMMON_SPLITK selects Split-K and FC_COMMON_MR the number of X rows.
 kernel void qmv_q4_g64_f16x_unified(
     const device uchar*   W     [[buffer(0)]],
     const device uchar*   S     [[buffer(1)]],
@@ -602,10 +529,10 @@ kernel void qmv_q4_g64_swiglu_f16x(
 }
 
 // ============================================================================
-// 1c. High-Throughput BM=64, BN=64, BK=32 Hardware simdgroup_half8x8 Prefill GEMM
-//     128 threads (4 sgs, 2x2 -> 32x32/sg = 4x4 AMX = 2.0 MMAs/load!)
-//     Row-major sB[64][36] + hardware simdgroup_load transpose (ZERO bank conflicts!)
-//     Half-magic-trick FP16 dequant + Direct register epilogue (8.9 KB TG mem -> 13.1 TFLOPS!)
+// Prefill GEMM on simdgroup_half8x8 (BM=64, BN=64, BK=32, FP32 X)
+//     128 threads: 4 simdgroups in a 2x2 layout, each a 32x32 output block of 4x4 matrices.
+//     sB[64][36] is row-major and simdgroup_load transposes it.
+//     9,216 bytes of threadgroup memory. Results are written from registers.
 // ============================================================================
 
 kernel void qmm_q4_g64_tiled(
@@ -628,7 +555,7 @@ kernel void qmm_q4_g64_tiled(
     uint KG = (p.K + 63u) >> 6;
 
     threadgroup half sA[64][36];
-    threadgroup half sB[64][36]; // Row-major [n_loc][k_loc] -> coalesced writes + hw transpose!
+    threadgroup half sB[64][36]; // Row-major [n_loc][k_loc]; simdgroup_load transposes it.
 
     simdgroup_float8x8 acc[4][4];
     #pragma clang loop unroll(full)
@@ -642,7 +569,7 @@ kernel void qmm_q4_g64_tiled(
     uint sg_n = (sg & 1u) * 32u;  // 0, 32
 
     uint r_loc  = tid >> 1;       // 0..63
-    uint h_idx  = tid & 1u;       // 0 or 1 (2 threads/row x 16 elems = 32)
+    uint h_idx  = tid & 1u;       // 0 or 1 (2 threads per row, 16 elements each)
     uint c_blk  = h_idx * 16u;    // 0 or 16
 
     uint gm_ld = m0 + r_loc;
@@ -770,8 +697,8 @@ kernel void qmm_q4_g64_tiled(
     }
 }
 // ============================================================================
-// 1c-f16. Prefill AMX GEMM (BM=64, BN=64, BK=32, FP16 X):
-//         k0+=64 scale/bias hoisting + GROUP_M=8 L2 tile swizzling + double-buffered sA/sB (18 KB)!
+// Prefill GEMM on simdgroup_half8x8 (BM=64, BN=64, BK=32, FP16 X)
+//         One scale and bias load per 64-wide group, GROUP_M = 8 tile swizzle, double-buffered sA and sB.
 // ============================================================================
 
 kernel void qmm_q4_g64_tiled_f16x(
@@ -787,7 +714,7 @@ kernel void qmm_q4_g64_tiled_f16x(
     uint  lane                 [[thread_index_in_simdgroup]],
     uint  sg                   [[simdgroup_index_in_threadgroup]]
 ) {
-    // Column-blocked L2 tile swizzling (GROUP_M=8): keeps 184 KB W strips hot across M-tiles!
+    // Tile swizzle: GROUP_M = 8 consecutive threadgroups share one weight tile, for cache reuse.
     constexpr uint GROUP_M = 8u;
     uint linear_id       = tgid.y * n_tg.x + tgid.x;
     uint tiles_per_strip = n_tg.x * GROUP_M;
@@ -805,8 +732,7 @@ kernel void qmm_q4_g64_tiled_f16x(
     uint KW = (p.K + 7u) >> 3;
     uint KG = (p.K + 63u) >> 6;
 
-    // 16,384 bytes exact (STR=32) -> fits 2 TGs/core (8 SGs/core) on Apple9+ 32 KB TG SRAM!
-    // Benchmarks at 14.34 TFLOP/s on M4 Max (beats MPS FP16 GEMM 14.31 TFLOP/s)!
+    // 8,192 + 8,192 = 16,384 bytes of threadgroup memory (row stride 32).
     threadgroup half sA[2][64][32];
     threadgroup half sB[2][64][32];
 
@@ -821,7 +747,7 @@ kernel void qmm_q4_g64_tiled_f16x(
     uint sg_m  = (sg >> 1) * 32u;
     uint sg_n  = (sg & 1u) * 32u;
     uint r_loc = tid >> 1;       // 0..63
-    uint h_idx = tid & 1u;       // 0 or 1 (2 threads/row x 16 elems = 32)
+    uint h_idx = tid & 1u;       // 0 or 1 (2 threads per row, 16 elements each)
     uint c_blk = h_idx * 16u;    // 0 or 16
 
     uint gm_ld = m0 + r_loc;
@@ -833,7 +759,7 @@ kernel void qmm_q4_g64_tiled_f16x(
     const ulong s_row = (ulong)(gn_ok ? gn_ld : 0u) * KG;
     const device half*   x_base = X + (ulong)(gm_ok ? gm_ld : 0u) * p.K;
 
-    // Prologue: load first K=0..31 into buf 0 and hoist group-0 scale/bias across hg=0..1
+    // Prologue: load k = 0..31 into buffer 0 and read the group-0 scale and bias, which both half-groups use.
     half2 sc_h = half2(0.0h);
     half2 bi_h = half2(0.0h);
     {
@@ -898,7 +824,7 @@ kernel void qmm_q4_g64_tiled_f16x(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
-        // ---- Sub-step hg=0: compute on buf 0 while prefetching k0+32 (reuses hoisted sc_h/bi_h!) ----
+        // ---- Sub-step hg=0: compute on buffer 0 while loading k0+32 for buffer 1 (same sc_h and bi_h) ----
         const uint k_hg1 = k0 + 32u + c_blk;
         const bool has_hg1 = (k_hg1 < p.K);
         half4 px0 = half4(0.0h), px1 = half4(0.0h), px2 = half4(0.0h), px3 = half4(0.0h);
@@ -982,7 +908,7 @@ kernel void qmm_q4_g64_tiled_f16x(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // ---- Sub-step hg=1: compute on buf 1 while prefetching next group k0+64 ----
+        // ---- Sub-step hg=1: compute on buffer 1 while loading the next group, k0+64, for buffer 0 ----
         const uint k_nxt = k0 + 64u;
         const bool has_nxt = k_nxt < p.K;
         const uint k_nxt_c = k_nxt + c_blk;
@@ -1108,9 +1034,9 @@ kernel void qmm_q4_g64_tiled_f16x(
 }
 
 // ============================================================================
-// 1c-swiglu. Fused Prefill Gate + Up + SwiGLU -> FP16 (BM=64, BN=32, BK=32, 128 thr)
-//            16,384 B exact double-buffered sA+sBg+sBu -> 2 TGs/core on Apple9+!
-//            Shares sA across gate & up, eliminates 5.7 GB FP32 gate/up DRAM + 64 barriers + 64 SwiGLU launches!
+// Fused prefill gate + up + SwiGLU with FP16 output (BM=64, BN=32, BK=32, 128 threads)
+//            Double-buffered sA, sBg and sBu take 16,384 bytes of threadgroup memory.
+//            Gate and up share sA, and no FP32 gate or up tensor is written to device memory.
 //            Grid: (ceil_div(N, 32), ceil_div(M, 64), 1), TG: (128, 1, 1)
 // ============================================================================
 
@@ -1147,7 +1073,7 @@ kernel void qmm_q4_g64_swiglu_f16x(
     uint KW = (p.K + 7u) >> 3;
     uint KG = (p.K + 63u) >> 6;
 
-    // 16,384 bytes exact (8192 + 4096 + 4096) -> 2 TGs/core on Apple9+!
+    // 8,192 + 4,096 + 4,096 = 16,384 bytes of threadgroup memory.
     threadgroup half sA[2][64][32];
     threadgroup half sBg[2][32][32];
     threadgroup half sBu[2][32][32];
@@ -1440,8 +1366,8 @@ kernel void qmm_q4_g64_swiglu_f16x(
 }
 
 // ============================================================================
-// 1c-smalln. Small-N Prefill FP16-X AMX GEMM (BM=32, BN=16, BK=64, 64 threads)
-//            5.08x faster on GDN in_proj_a / in_proj_b (N=48, M=512: 48 TGs vs 8!)
+// Small-N prefill FP16-X GEMM on simdgroup_half8x8 (BM=32, BN=16, BK=64, 64 threads)
+//            Smaller tiles give more threadgroups when N is small: 48 instead of 8 for N=48, M=512.
 // ============================================================================
 
 kernel void qmm_q4_g64_smalln_f16x(
@@ -1585,14 +1511,12 @@ kernel void qmm_q4_g64_smalln_f16x(
 }
 
 // ============================================================================
-// 1c-smalln-ab. Fused Small-N Prefill in_proj_a + in_proj_b (BM=16, BN=16, BK=64, 64 thr)
-//               sg=0 computes Ya, sg=1 computes Yb, BOTH share sA[16][68] (6.5 KB -> 4 TGs/core)!
-//               Doubles TG occupancy (48 -> 96 TGs at M=512, N=48) + halves X reads -> 2.11x-2.31x faster!
-//               Grid: (ceil_div(N, 16), ceil_div(M, 16), 1), TG: (64, 1, 1)
+// Fused small-N prefill in_proj_a + in_proj_b (BM=16, BN=8)
 // ============================================================================
 
-// 12-TG/M-tile Register-Direct AMX in_proj_a + in_proj_b (M > 8)
-// Grid: (2 * ceil_div(N, 8), ceil_div(M, 16), 1), TG: (128, 1, 1) (KS=4, 2048 B SRAM)
+// Held in registers; the host uses it for M > 8. The first ceil_div(N, 8) threadgroups in x compute Ya,
+// the rest Yb.
+// Grid: (2 * ceil_div(N, 8), ceil_div(M, 16), 1), TG: (128, 1, 1). KS = 4; red[] takes 2,048 bytes.
 kernel void qmm_q4_g64_in_proj_ab16_f16x(
     const device uchar*  Wa    [[buffer(0)]],
     const device uchar*  Sa    [[buffer(1)]],
@@ -1692,12 +1616,11 @@ kernel void qmm_q4_g64_in_proj_ab16_f16x(
 }
 
 // ============================================================================
-// 1d. Register-Direct Hardware simdgroup_half8x8 Small-Batch Q4_AFFINE_G64
-//     Half-magic-trick dequant: ((wv >> 4t) & 0x000F000F) | 0x64006400 = half2(1024+q_t, 1024+q_{t+4})
+// Small-batch Q4_AFFINE_G64 GEMM on simdgroup_half8x8, held in registers
+//     Dequantization: ((wv >> 4t) & 0x000F000F) | 0x64006400 = half2(1024+q_t, 1024+q_{t+4})
 // ============================================================================
-// 1d. Unified Register-Direct AMX GEMM for Q4_AFFINE_G64 (BM=8/16/24 x FP32/FP16 X x Standard/Split-K)
-//     Replaces 6 entry points (mma_qmm8_{f32,f16x,f16x_sk}, mma_qmm16_{f32,f16x}, mma_qmm24_f16x)
-//     via FC_COMMON_F16X (0), FC_COMMON_SPLITK (1), and FC_COMMON_NB (2).
+// FC_COMMON_NB (2) selects BM = 8, 16 or 24, FC_COMMON_F16X (0) selects FP32 or FP16 X,
+// and FC_COMMON_SPLITK (1) selects Split-K.
 // ============================================================================
 template<uint TN, uint NB, bool F16_X, bool SPLIT_K>
 inline void mma_qmm_nb_q4_g64_impl(
@@ -1946,8 +1869,7 @@ inline float4 sk_reduce_f32x4(
     return acc;
 }
 
-// Unified Fused Split-K Reduce + Residual Add + RMSNorm (single FP16 & dual FP32+FP16).
-// Replaces mma_qmm8_sk_reduce_rmsnorm_f16 + mma_qmm8_sk_reduce_dual_norm_f16 via FC_COMMON_DUAL (4).
+// Fused Split-K reduce + residual add + RMSNorm. FC_COMMON_DUAL (4) adds an FP32 output to the FP16 one.
 kernel void mma_qmm8_sk_reduce_rmsnorm_f16_unified(
     const device float*       partY   [[buffer(0)]],
     device float*             hid     [[buffer(1)]],
@@ -2083,10 +2005,10 @@ kernel void mma_qmm8_sk_reduce_rmsnorm_f16_unified(
     }
 }
 
-// Multi-TG Parallel Split-K Reduce + Residual Add + Partial Sum-of-Squares (Pass 1)
-// Eliminates 1-TG-per-row GPU under-utilization at M=1..8 (e.g. N=5120, TG=128 -> 10 TGs/row -> 40 TGs @ M=4!).
-// Grid: (n_tiles, M, 1) where n_tiles = ceil_div(N, tg_size * 4u) (or ceil_div(N, tg_size) if N%4!=0), TG: (128, 1, 1)
-// part_sq buffer size: M * n_tiles floats (typically <= 8 * 20 = 160 floats = 640 B).
+// Pass 1 of the multi-threadgroup Split-K reduce + residual add + RMSNorm: writes the reduced row to hid and one
+// partial sum of squares per threadgroup. A row spans several threadgroups (10 for N=5120), not one.
+// Grid: (n_tiles, M, 1) with n_tiles = ceil_div(N, tg_size * 4) (ceil_div(N, tg_size) if N % 4 != 0), TG: (128, 1, 1)
+// part_sq holds M * n_tiles floats.
 kernel void mma_sk_reduce_rmsnorm_mt_p1(
     const device float*       partY   [[buffer(0)]],
     device float*             hid     [[buffer(1)]],
@@ -2139,8 +2061,8 @@ kernel void mma_sk_reduce_rmsnorm_mt_p1(
     }
 }
 
-// Unified Multi-TG Parallel RMSNorm Finalize (Pass 2: single FP16 & dual FP32+FP16).
-// Replaces mma_sk_reduce_rmsnorm_mt_p2 + mma_sk_reduce_dual_norm_mt_p2 via FC_COMMON_DUAL (4).
+// Pass 2: sums a row's partial squares and writes the normalized row. Same grid as pass 1.
+// FC_COMMON_DUAL (4) adds an FP32 output to the FP16 one.
 kernel void mma_sk_reduce_rmsnorm_mt_p2_unified(
     const device float*       hid     [[buffer(0)]],
     const device ushort*      norm_w  [[buffer(1)]],
@@ -2190,10 +2112,8 @@ kernel void mma_sk_reduce_rmsnorm_mt_p2_unified(
     }
 }
 
-// (rmsnorm_f32_bf16w_dual unified in rmsnorm_f32_bf16w_unified below; mma_qmm8_q4_g64_swiglu_f16 unified in mma_qmm_q4_g64_swiglu_f16_unified below.)
-
-// Dedicated Fused in_proj_a + in_proj_b (M=1..8, N=48+48=96, 12 TGs x 128 threads!)
-// Shares X across both a and b, saturates GPU cores instead of 2+2 TG tail stragglers (14 GB/s -> 150+ GB/s)!
+// Fused in_proj_a + in_proj_b for M = 1..8. One dispatch covers both projections, which read the same X.
+// Grid: (2 * ceil_div(N, 8), 1, 1), TG: (128, 1, 1).
 kernel void mma_qmm8_in_proj_ab_f16x(
     const device uchar*  Wa [[buffer(0)]], const device uchar*  Sa [[buffer(1)]], const device uchar*  Ba [[buffer(2)]],
     const device uchar*  Wb [[buffer(3)]], const device uchar*  Sb [[buffer(4)]], const device uchar*  Bb [[buffer(5)]],
@@ -2205,7 +2125,7 @@ kernel void mma_qmm8_in_proj_ab_f16x(
     uint  lane              [[thread_index_in_simdgroup]],
     uint  sg                [[simdgroup_index_in_threadgroup]]
 ) {
-    // 12 TGs total: tgid 0..5 -> Ya (8 rows/TG), tgid 6..11 -> Yb (8 rows/TG), KS=4 (128 threads/TG)
+    // The first ceil_div(N, 8) threadgroups compute Ya and the rest Yb, 8 rows each. One K split per simdgroup.
     constexpr uint KS = 4u;
     const uint n_tgs_half = (p.N + 7u) >> 3;
     const bool is_b = (tgid >= n_tgs_half);
@@ -2292,8 +2212,6 @@ kernel void mma_qmm8_in_proj_ab_f16x(
         }
     }
 }
-
-// (mma_qmm16_q4_g64_f32, mma_qmm16_q4_g64_f16x, and mma_qmm24_q4_g64_f16x are unified in mma_qmm_q4_g64_unified above.)
 
 template<uint TN, uint NB>
 inline void mma_qmm_nb_q4_g64_swiglu_f16_impl(
@@ -2478,8 +2396,7 @@ inline void mma_qmm_nb_q4_g64_swiglu_f16_impl(
     }
 }
 
-// Unified Fused Gate+Up+SwiGLU Register-Direct AMX (BM=8/16/24).
-// Replaces mma_qmm8/16/24_q4_g64_swiglu_f16 via FC_COMMON_NB (2).
+// Fused gate + up + SwiGLU held in registers. FC_COMMON_NB (2) selects BM = 8, 16 or 24.
 kernel void mma_qmm_q4_g64_swiglu_f16_unified(
     const device uchar* Wg [[buffer(0)]], const device uchar* Sg [[buffer(1)]], const device uchar* Bg [[buffer(2)]],
     const device uchar* Wu [[buffer(3)]], const device uchar* Su [[buffer(4)]], const device uchar* Bu [[buffer(5)]],
@@ -2499,7 +2416,7 @@ kernel void mma_qmm_q4_g64_swiglu_f16_unified(
 }
 
 // ============================================================================
-// 1e. Full-Cache-Line Hardware simdgroup_half8x8 Small-Batch GEMM for Q4_AFFINE_G64 (fallback)
+// Small-batch Q4_AFFINE_G64 GEMM on simdgroup_half8x8 with threadgroup tiles (BM=8, BN=32, BK=128)
 // ============================================================================
 
 kernel void qmm_q4_g64_m8(
@@ -2528,9 +2445,9 @@ kernel void qmm_q4_g64_m8(
 
     uint r_loc = tid >> 2;          // 0..31 (n_loc)
     uint lane4 = tid & 3u;          // 0..3
-    uint c_blk = lane4 * 32u;       // 0, 32, 64, 96 (32 nibbles = 16 bytes/thread -> 64B/row!)
+    uint c_blk = lane4 * 32u;       // 0, 32, 64, 96 (32 nibbles = 16 bytes per thread, 64 bytes per row)
     uint ab    = tid >> 4;          // 0..7 (m_loc)
-    uint ak    = (tid & 15u) * 8u;  // 0, 8, ..., 120 (8 floats/thread for sA[8][128])
+    uint ak    = (tid & 15u) * 8u;  // 0, 8, ..., 120 (8 floats per thread)
 
     for (uint k0 = 0; k0 < p.K; k0 += 128u) {
         uint gm = m0 + ab;
@@ -2631,7 +2548,7 @@ kernel void qmm_q4_g64_m8(
 }
 
 // ============================================================================
-// 2. Q8_AFFINE_G64 Decode QMV + Tiled Prefill GEMM
+// Q8_AFFINE_G64 QMV and tiled prefill GEMM
 // ============================================================================
 
 kernel void qmm_q8_g64_f32(
@@ -2851,11 +2768,11 @@ kernel void qmm_q8_g64_tiled(
 }
 
 // ============================================================================
-// 2b. Hardware simdgroup_half8x8 Small-Batch GEMM for Q8_AFFINE_G64 (M = 2..8)
+// Small-batch Q8_AFFINE_G64 GEMM on simdgroup_half8x8
 // ============================================================================
 
-// Full-Cache-Line Hardware simdgroup_half8x8 Small-Batch GEMM for Q8_AFFINE_G64 (M = 2..8)
-// BM=8, BN=32, BK=64: 1 uint4/thread x 4 threads = 64B FULL CACHE LINE, 1 S/B load/group!
+// BM=8, BN=32, BK=64. Each thread loads 16 weight bytes, so 4 threads cover 64 bytes of a row, with one
+// scale and bias load per group.
 kernel void qmm_q8_g64_m8(
     const device uint*   W     [[buffer(0)]],
     const device ushort* S     [[buffer(1)]],
@@ -2882,9 +2799,9 @@ kernel void qmm_q8_g64_m8(
 
     uint r_loc = tid >> 2;
     uint lane4 = tid & 3u;
-    uint c_blk = lane4 * 16u;      // 0, 16, 32, 48 (16 bytes/thread -> 64B/row!)
+    uint c_blk = lane4 * 16u;      // 0, 16, 32, 48 (16 bytes per thread, 64 bytes per row)
     uint ab    = tid >> 4;
-    uint ak    = (tid & 15u) * 4u; // 0..60 (4 floats/thread)
+    uint ak    = (tid & 15u) * 4u; // 0..60 (4 floats per thread)
 
     for (uint k0 = 0; k0 < p.K; k0 += 64u) {
         uint gm = m0 + ab;
@@ -2907,7 +2824,7 @@ kernel void qmm_q8_g64_m8(
         if (gn < p.N && k0 + c_blk < p.K) {
             uint wi = (k0 >> 2) + lane4 * 4u;
             uint g  = k0 >> 6;
-            // Safetensors buffers are 4B-aligned, never guaranteed 16B-aligned: use 4B uint loads.
+            // Safetensors buffers are 4-byte aligned but not always 16-byte aligned, so load uint, not uint4.
             const device uint* wp = W + (ulong)gn * KW + wi;
             float sc = bf16_to_f32(S[(ulong)gn * KG + g]);
             float bi = bf16_to_f32(B[(ulong)gn * KG + g]);
@@ -2986,7 +2903,7 @@ kernel void qmm_q8_g64_m8(
 }
 
 // ============================================================================
-// 4. Embedding Lookups
+// Embedding lookup
 // ============================================================================
 
 kernel void embed_q4_g64_f32(
@@ -3019,12 +2936,11 @@ kernel void embed_q4_g64_f32(
 }
 
 // ============================================================================
-// 5. RMSNorm, SwiGLU, Residual Add, Copy
+// RMSNorm, SwiGLU, Copy
 // ============================================================================
 
-// Unified RMSNorm (FP32 output, FP16 output, or Dual FP32+FP16 output).
-// Replaces rmsnorm_f32_bf16w + rmsnorm_f32_bf16w_to_f16 + rmsnorm_f32_bf16w_dual
-// via FC_COMMON_OUT_F16 (3) & FC_COMMON_DUAL (4).
+// RMSNorm with BF16 weights. FC_COMMON_OUT_F16 (3) selects FP16 output; FC_COMMON_DUAL (4) writes
+// FP32 to Y_raw and FP16 to Y_f16.
 kernel void rmsnorm_f32_bf16w_unified(
     const device float*  X     [[buffer(0)]],
     const device ushort* W     [[buffer(1)]],
@@ -3110,8 +3026,7 @@ kernel void rmsnorm_f32_bf16w_unified(
     }
 }
 
-// Unified elementwise SwiGLU (FP32 or FP16 output).
-// Replaces swiglu_f32 + swiglu_f32_to_f16 via FC_COMMON_OUT_F16 (3).
+// Elementwise SwiGLU. FC_COMMON_OUT_F16 (3) selects FP16 output.
 kernel void swiglu_f32_unified(
     const device float* gate    [[buffer(0)]],
     const device float* up      [[buffer(1)]],
@@ -3139,7 +3054,7 @@ kernel void vec_copy_f32(
 }
 
 // ============================================================================
-// 6. Fast 2-stage GPU Argmax over logits
+// Two-stage GPU argmax over logits
 // ============================================================================
 
 kernel void argmax_stage1(
@@ -3230,9 +3145,8 @@ kernel void argmax_stage2(
 }
 
 // ============================================================================
-// 6a. Single-Pass Fused Tiled Q4 LM-Head + Per-Tile Argmax (BM=64, BN=64)
-//     Replaces 2x-3x striped 715 MB lm_head passes + 175 MB logit write/read on
-//     greedy Wide-DAG (M=12..192) with ONE single GROUP_M=8 pass + 0 extra SRAM!
+// Tiled Q4 LM head fused with a per-tile argmax (BM=64, BN=64)
+//     One pass writes an ArgmaxOut per row and 64-column tile, and no logits.
 //     Grid: (ceil_div(N, 64), ceil_div(M, 64), 1), TG: (128, 1, 1)
 // ============================================================================
 kernel void qmm_q4_g64_tiled_lmhead_max_f16x(
@@ -3265,7 +3179,7 @@ kernel void qmm_q4_g64_tiled_lmhead_max_f16x(
     uint KW = (p.K + 7u) >> 3;
     uint KG = (p.K + 63u) >> 6;
 
-    // 16,384 bytes exact (fits 2 TGs/core on Apple9+); epilogue reuses sA[0] -> 0 extra SRAM!
+    // 16,384 bytes of threadgroup memory. The argmax epilogue reuses sA[0].
     threadgroup half sA[2][64][32];
     threadgroup half sB[2][64][32];
 
@@ -3523,7 +3437,7 @@ kernel void qmm_q4_g64_tiled_lmhead_max_f16x(
         }
     }
 
-    // Fused per-64-column row argmax reusing dead sA[0] (1,024 B of 4,096 B -> 0 extra TG SRAM!)
+    // Row argmax over the tile's 64 columns. s_red reuses 1,024 bytes of sA[0], which the GEMM no longer needs.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup ArgmaxOut* s_red = (threadgroup ArgmaxOut*)(&sA[0][0][0]);
     const uint qid    = lane >> 2;
@@ -3543,7 +3457,7 @@ kernel void qmm_q4_g64_tiled_lmhead_max_f16x(
             if (gn0 < p.N && is_finite_f32(v0) && (v0 > bv || (v0 == bv && gn0 < bi))) { bv = v0; bi = gn0; }
             if (gn0 + 1u < p.N && is_finite_f32(v1) && (v1 > bv || (v1 == bv && (gn0 + 1u) < bi))) { bv = v1; bi = gn0 + 1u; }
         }
-        // Reduce across the 4 lanes sharing the same row fm (toggling bit 0 & bit 3 covers fn = 0,2,4,6!)
+        // Reduce over the 4 lanes that share row fm. They differ in lane bits 0 and 3, which select fn = 0, 2, 4, 6.
         float ov = simd_shuffle_xor(bv, 1);
         uint  oi = simd_shuffle_xor(bi, 1);
         if (is_finite_f32(ov) && (ov > bv || (ov == bv && oi < bi))) { bv = ov; bi = oi; }
@@ -3570,14 +3484,13 @@ kernel void qmm_q4_g64_tiled_lmhead_max_f16x(
 }
 
 // ============================================================================
-// 6b. Fused lm_head (FP16-X M=2..8) + Per-TG Warp-Shuffle Row-Max!
-//     Remaps epilogue so simdgroup sg = row m (0..7) and lane = col (0..31):
-//     Computes exact per-TG (best_v, best_i) in 5 warp shuffles with ZERO extra
-//     TG memory or barriers -> completely eliminates argmax_stage1 (8 MB DRAM read)!
+// Fused LM head (FP16 X, M = 2..8) with a per-threadgroup row maximum
+//     In the epilogue simdgroup sg is row m (0..7) and lane is the column (0..31), so five
+//     simd_shuffle_down steps give each row's (best_v, best_i) with no further threadgroup
+//     memory or barrier. This takes the place of argmax_stage1.
 // ============================================================================
 
-// Unified M=2..8 FP16-X LM-Head + per-TG row-max (dense & row_map indexed).
-// Replaces mma_qmm8_lmhead_max_f16x + mma_qmm8_lmhead_max_f16x_indexed via FC_COMMON_INDEXED (5).
+// FC_COMMON_INDEXED (5) selects weight rows through row_map instead of dense rows.
 kernel void mma_qmm8_lmhead_max_f16x_unified(
     const device uchar*  W       [[buffer(0)]],
     const device uchar*  S       [[buffer(1)]],
@@ -3585,7 +3498,7 @@ kernel void mma_qmm8_lmhead_max_f16x_unified(
     const device half*   X       [[buffer(3)]],
     device float*        Y       [[buffer(4)]],
     device ArgmaxOut*    parts   [[buffer(5)]],
-    constant QmmParams&  p       [[buffer(6)]], // p.add_residual != 0 skips writing full Y logits (dense greedy fast path)
+    constant QmmParams&  p       [[buffer(6)]], // p.add_residual != 0 skips the Y logits write (dense rows only)
     const device uint*   row_map [[buffer(7), function_constant(FC_COMMON_INDEXED)]],
     uint2 tgid                   [[threadgroup_position_in_grid]],
     uint2 n_tg                   [[threadgroups_per_grid]],
@@ -3723,8 +3636,7 @@ kernel void mma_qmm8_lmhead_max_f16x_unified(
     }
 }
 
-// Unified M=1 FP16-X LM-Head + per-TG row-max (dense & row_map indexed).
-// Replaces qmv_q4_g64_f16x_max + qmv_q4_g64_f16x_indexed_max via FC_COMMON_INDEXED (5).
+// M=1 FP16-X LM head with a per-threadgroup maximum. FC_COMMON_INDEXED (5) selects weight rows through row_map.
 kernel void qmv_q4_g64_f16x_max_unified(
     const device uchar*  W       [[buffer(0)]],
     const device uchar*  S       [[buffer(1)]],
@@ -3798,10 +3710,10 @@ kernel void qmv_q4_g64_f16x_max_unified(
 }
 
 // ============================================================================
-// 7. GPU Logit Threshold Compaction + Single-CB GPU Sampled MTP Drafting
+// GPU logit threshold compaction and sampled MTP drafting
 // ============================================================================
 
-// Stage 2 for sampled verify: reduces argmax_stage1 partials -> row_max[row] and zeroes cand_cnt[row]
+// Stage 2 for sampled verify: reduces the argmax_stage1 partials to row_max[row] and zeroes cand_cnt[row].
 kernel void logit_max_stage2(
     const device ArgmaxOut* parts     [[buffer(0)]],
     device float*           row_max   [[buffer(1)]],
@@ -3839,8 +3751,8 @@ kernel void logit_max_stage2(
     }
 }
 
-// Compact all logits within [cut, row_max] into shared cands[row, max_cands]
-// TG-local SRAM aggregation cuts global atomics ~30x; exact lossless repeat_penalty cutoff!
+// Compacts all logits in [cut, row_max] into cands[row, max_cands]. cut allows for repeat_penalty lowering the maximum.
+// Each threadgroup gathers up to LOCAL_CAP candidates locally and reserves their slots with one atomic add.
 kernel void logit_compact_scan(
     const device float*        logits   [[buffer(0)]],
     const device float*        row_max  [[buffer(1)]],
@@ -3922,8 +3834,8 @@ struct DraftDistGpu {
     LogitCand cands[256];
 };
 
-// Single-TG GPU sampled MTP drafter with parallel 256-elem bitonic sort,
-// exact GPU top_k + top_p nucleus truncation, top-3 backup alternative extraction, and confidence q_top1!
+// Single-threadgroup sampled MTP drafter: 256-element bitonic sort, top_k and top_p truncation,
+// up to 3 backup alternatives, and the top-1 probability q_top1.
 kernel void mtp_sample_draft_gpu(
     const device float*       logits   [[buffer(0)]],
     const device ArgmaxOut*   parts    [[buffer(1)]],
@@ -3946,7 +3858,7 @@ kernel void mtp_sample_draft_gpu(
     threadgroup float s_sum;
     threadgroup uint  s_keep;
 
-    // 1. Exact global max + argmax from argmax_stage1 partials (bitwise finite check immune to fast-math)
+    // 1. Global maximum and argmax from the argmax_stage1 partials.
     float best_v = -INFINITY;
     uint  best_i = 0u;
     for (uint i = tid; i < p.n_parts; i += tg_size) {
@@ -3976,7 +3888,7 @@ kernel void mtp_sample_draft_gpu(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 2. Scan V logits and compact all within [s_max - margin, s_max] into TG memory
+    // 2. Scan the V logits and compact those within [s_max - margin, s_max] into threadgroup memory.
     float cut = s_max - p.margin;
     if (is_finite_f32(s_max)) {
         for (uint i = tid; i < p.V; i += tg_size) {
@@ -3993,8 +3905,8 @@ kernel void mtp_sample_draft_gpu(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint cnt = atomic_load_explicit(&c_cnt, memory_order_relaxed);
-    // 2b. When >256 logits clear the margin (flat / high-T distributions), refine to top-256 via 64-bin SRAM histogram
-    //     instead of collapsing to greedy argmax.
+    // 2b. When more than 256 logits clear the margin (flat or high-temperature distributions), keep the highest
+    //     256 by 64-bin histogram. The boundary bin fills the remaining slots in no particular order.
     if (is_finite_f32(s_max) && cnt > 256u) {
         float span = s_max - cut;
         bool has_span = is_finite_f32(span) && (span > 0.0f);
@@ -4031,7 +3943,7 @@ kernel void mtp_sample_draft_gpu(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             int chosen = s_chosen_bin;
-            // Pass A: emit all candidates strictly above boundary bin (guaranteed < 256)
+            // Pass A: emit every candidate above the boundary bin. The bin choice leaves fewer than 256 of them.
             for (uint i = tid; i < p.V; i += tg_size) {
                 float v = logits[i];
                 if (is_finite_f32(v) && v >= cut) {
@@ -4045,7 +3957,7 @@ kernel void mtp_sample_draft_gpu(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Pass B: fill remaining slots from boundary bin up to 256
+            // Pass B: fill the remaining slots, up to 256, from the boundary bin.
             for (uint i = tid; i < p.V; i += tg_size) {
                 if (atomic_load_explicit(&c_cnt, memory_order_relaxed) >= 256u) break;
                 float v = logits[i];
@@ -4074,7 +3986,7 @@ kernel void mtp_sample_draft_gpu(
     }
 
     if (!is_finite_f32(s_max) || cnt == 0u) {
-        // Fallback to deterministic argmax (still 100% mathematically exact in rejection sampling!)
+        // Fall back to the argmax, reported as a point mass (q = 1), which is a valid proposal for rejection sampling.
         if (tid == 0u) {
             uint b = s_best;
             tok_out[0] = b;
@@ -4092,7 +4004,7 @@ kernel void mtp_sample_draft_gpu(
         return;
     }
 
-    // 3. Parallel 256-element descending bitonic sort (0.001 ms!) -> exact ordering for top_k, top_p, and alt_id[3]
+    // 3. Parallel 256-element descending bitonic sort, which orders the candidates for top_k, top_p and alt_id.
     for (uint idx = tid; idx < 256u; idx += tg_size) {
         if (idx >= cnt) {
             c_val[idx] = -INFINITY;
@@ -4128,7 +4040,7 @@ kernel void mtp_sample_draft_gpu(
         cnt = p.top_k;
     }
 
-    // 4. Parallel softmax normalization over cnt <= 256 sorted candidates (use exact post-sort c_val[0] to prevent exp overflow)
+    // 4. Softmax over the cnt <= 256 sorted candidates. Subtracting c_val[0], the maximum, keeps exp from overflowing.
     float max_v = c_val[0];
     float w = (tid < cnt) ? exp((c_val[tid] - max_v) * p.inv_temp) : 0.0f;
     float sg_w = simd_sum(w);
@@ -4145,7 +4057,7 @@ kernel void mtp_sample_draft_gpu(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 5. Exact GPU top_p nucleus truncation + renormalization + sampling + top-3 alt extraction!
+    // 5. top_p truncation, renormalization, sampling, and up to 3 alternatives.
     if (tid == 0u) {
         uint keep = max(1u, cnt);
         if (p.top_p > 0.0f && p.top_p < 1.0f) {
@@ -4212,16 +4124,16 @@ kernel void mtp_sample_draft_gpu(
 }
 
 
-// Stage 3: Batched multi-branch GPU MTP drafter (B = 1..8 rows in parallel, 1 TG per row!)
-// Supports both exact sampled q(x) (top_k + top_p) and exact greedy top-1/top-2/top-3 extraction,
-// writing primary child + up to 2 backup alternative children directly into buf_token_ids_!
+// Batched MTP drafter: B = 1..8 rows, one threadgroup per row.
+// Either samples q(x) with top_k and top_p or, when p.greedy is set, takes the top 1. Writes the primary child
+// and up to 2 alternative children into tok_buf.
 kernel void mtp_sample_draft_batch_gpu(
     const device float*       logits    [[buffer(0)]], // [B, V]
     const device ArgmaxOut*   parts     [[buffer(1)]], // [B, n_parts]
     device uint*              tok_buf   [[buffer(2)]], // buf_token_ids_
     device DraftDistGpu*      dist_buf  [[buffer(3)]], // buf_draft_dists_
     constant DraftBatchParams& p        [[buffer(4)]],
-    const device uint*        row_map   [[buffer(5)]], // [V] -> real vocab ID
+    const device uint*        row_map   [[buffer(5)]], // logit index -> vocab id: [V], or [B, 256] when V == 256
     uint row                            [[threadgroup_position_in_grid]],
     uint tid                            [[thread_index_in_threadgroup]],
     uint tg_size                        [[threads_per_threadgroup]]
@@ -4291,8 +4203,7 @@ kernel void mtp_sample_draft_batch_gpu(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint cnt = atomic_load_explicit(&c_cnt, memory_order_relaxed);
-    // When >256 logits clear the margin (flat / high-T distributions), refine to top-256 via 64-bin SRAM histogram
-    // instead of collapsing to greedy argmax.
+    // When more than 256 logits clear the margin, keep the highest 256 by 64-bin histogram, as in mtp_sample_draft_gpu.
     if (is_finite_f32(s_max) && cnt > 256u) {
         float span = s_max - cut;
         bool has_span = is_finite_f32(span) && (span > 0.0f);
@@ -4329,7 +4240,7 @@ kernel void mtp_sample_draft_batch_gpu(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             int chosen = s_chosen_bin;
-            // Pass A: emit all candidates strictly above boundary bin (guaranteed < 256)
+            // Pass A: emit every candidate above the boundary bin. The bin choice leaves fewer than 256 of them.
             for (uint i = tid; i < p.V; i += tg_size) {
                 float v = r_logits[i];
                 if (is_finite_f32(v) && v >= cut) {
@@ -4344,7 +4255,7 @@ kernel void mtp_sample_draft_batch_gpu(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Pass B: fill remaining slots from boundary bin up to 256
+            // Pass B: fill the remaining slots, up to 256, from the boundary bin.
             for (uint i = tid; i < p.V; i += tg_size) {
                 if (atomic_load_explicit(&c_cnt, memory_order_relaxed) >= 256u) break;
                 float v = r_logits[i];
@@ -4485,7 +4396,7 @@ kernel void mtp_sample_draft_batch_gpu(
             }
         }
 
-        // Collect top-3 distinct backup alternatives from full sorted list (even if top_p kept only 1!)
+        // Up to 3 distinct alternatives from the full sorted list, which can hold more entries than top_p kept.
         uint ac = 0u;
         uint alt0 = chosen_id, alt1 = chosen_id, alt2 = chosen_id;
         for (uint i = 0u; i < full_cnt && ac < 3u; ++i) {
@@ -4523,18 +4434,17 @@ kernel void mtp_sample_draft_batch_gpu(
 
 
 // ============================================================================
-// 9. BitScreen: 1-Bit Sign(W) x 3-Bitplane(X) Hardware-Popcount Pre-Filter
-//    + Exact Q4_g64 Top-256 Rescore (0.15 ms for V=98,304 -> 3x larger draft
-//    vocab than Q4 32k, eliminates ~95% OOV misses, 100% lossless!)
+// BitScreen: popcount pre-filter over 1-bit sign(W) and 3 bitplanes of X,
+//    followed by a Q4_g64 rescore of at most 256 candidates per row.
 // ============================================================================
 
 // BitScreenParams is defined in mometal_abi.h
 
-// Optional hidden-dim specialization constant for BitScreen (default/undefined -> 5120u, supports D <= 8192!)
+// Hidden dimension for BitScreen. Undefined or 0 means 5120. D <= 8192.
 constant uint FC_BS_D [[function_constant(10)]];
 
-// Build 1-bit sign(W) [V, KW] + float2 W_meta [V] in STRIDE-2048 interleaved order once at startup (~2.5 ms).
-// Simdgroup s (0..2047) owns orig_row = r * 2048 + s (r = 0..R-1), stored contiguously at slot = s * R + r!
+// Builds 1-bit sign(W) [V, KW] and float2 W_meta [V], once at startup, interleaved with stride 2048.
+// Scoring simdgroup s (0..2047) owns orig_row = r * 2048 + s (r = 0..R-1), stored contiguously at slot = s * R + r.
 kernel void lmh_build_bitscreen(
     const device uchar*  W      [[buffer(0)]], // Q4_g64 [V, D/8]
     const device uchar*  S      [[buffer(1)]], // bf16 [V, D/64]
@@ -4565,7 +4475,7 @@ kernel void lmh_build_bitscreen(
     for (uint k = 0u; k < bs_nsg; ++k) {
         uint kw = k * 32u + lane;
         if (kw < bs_kw) {
-            uint g  = kw >> 1; // Q4 group-64
+            uint g  = kw >> 1; // 64-wide Q4 group
             uint4 uq = q4_load_u32x4(W, (ulong)row * q4_w + kw * 4u);
             float sc = bf16_to_f32(q4_load_u16(S, (ulong)row * q4_g + g));
             float bi = bf16_to_f32(q4_load_u16(B, (ulong)row * q4_g + g));
@@ -4592,8 +4502,8 @@ kernel void lmh_build_bitscreen(
     }
 }
 
-// Quantize X [B, D] FP16 -> 3 bitplanes X_bp [B, 3, KW] + weighted popcount X_pc [B] (<5 us!)
-// Grid: (B, 1, 1), TG: (KW, 1, 1) (1 thread per 32-element word; safe for any D % 64 == 0, D <= 8192!)
+// Quantizes X [B, D] FP16 to 3 bitplanes X_bp [B, 3, KW] and a weighted popcount X_pc [B].
+// Grid: (B, 1, 1), TG: (KW, 1, 1), one thread per 32-element word. Valid for D % 64 == 0, D <= 8192.
 kernel void bitscreen_quant_x(
     const device half* X    [[buffer(0)]],
     device uint*       X_bp [[buffer(1)]],
@@ -4630,7 +4540,7 @@ kernel void bitscreen_quant_x(
 
     float tot_sq = 0.0f;
     for (uint s = 0u; s < bs_nsg; ++s) tot_sq += smem[s];
-    // Prevent WAR hazard: all simdgroups must finish reading smem[] before any overwrites it with sg_pc below
+    // Every simdgroup must finish reading smem[] before any of them overwrites it with sg_pc below.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float rms = sqrt(tot_sq * (1.0f / float(bs_d))) + 1e-6f;
     float inv_clip = 1.0f / (3.5f * rms);
@@ -4667,8 +4577,8 @@ kernel void bitscreen_quant_x(
     }
 }
 
-// Register-resident X_bp BitScreen scoring + FUSED per-simdgroup Register Top-2 (NB = 1, 2, 3)!
-// Grid: (512, 1, 1), TG: (32, 4, 1) -> 2,048 simdgroups, parameterized by FC_BS_D (default 5120)!
+// BitScreen scoring with X_bp held in registers and a per-simdgroup top 2, for NB = 1, 2 or 3 rows of X.
+// Grid: (512, 1, 1), TG: (32, 4, 1), which is 2,048 simdgroups. FC_BS_D sets the hidden dimension (default 5120).
 template<uint NB>
 inline void bitscreen_score_impl(
     const device uint*       W_bits,
@@ -4754,7 +4664,7 @@ inline void bitscreen_score_impl(
     }
 }
 
-// Unified BitScreen Scorer (B=1/2/3). Replaces bitscreen_score_b1/b2/b3 via FC_BS_NB (6).
+// BitScreen scorer. FC_BS_NB (6) selects the batch size B = 1, 2 or 3.
 kernel void bitscreen_score_unified(
     const device uint* W_bits [[buffer(0)]], const device float2* W_meta [[buffer(1)]],
     const device uint* X_bp   [[buffer(2)]], const device float*  X_pc   [[buffer(3)]],
@@ -4770,8 +4680,8 @@ kernel void bitscreen_score_unified(
     }
 }
 
-// Single-pass REGISTER-ONLY 64-bin selector over 4,096 L2-resident top2 items -> <=256 cands (supports <=128 extra!)
-// Grid: (B, 1, 1), TG: (256, 1, 1) (each thread holds 16 items in registers -> ZERO repeat DRAM passes!)
+// 64-bin selector: narrows a row's 4,096 top2 items to at most 256 candidates, with up to 128 slots for extra_ids.
+// Grid: (B, 1, 1), TG: (256, 1, 1). Each thread holds 16 items in registers, so top2 is read from device memory once.
 kernel void bitscreen_select_cands(
     const device ArgmaxOut*  top2      [[buffer(0)]], // [B, 4096]
     const device uint*       extra_ids [[buffer(1)]], // [n_extra] (special + session IDs >= V)
@@ -4850,7 +4760,7 @@ kernel void bitscreen_select_cands(
         s_refine_above = 0u;
         s_refine_top_bin = 0u;
         if (gc > 0u && is_finite_f32(gm)) {
-            // Unconditionally preserve exact #1 argmax at cd_r[0] so it can never be dropped by bin ties/overflow
+            // The top-scoring item always goes to cd_r[0], so bin ties or overflow cannot drop it.
             cd_r[0] = tr[bs].idx;
             atomic_store_explicit(&out_n, 1u, memory_order_relaxed);
             float lo = gs / float(gc);
@@ -4909,7 +4819,7 @@ kernel void bitscreen_select_cands(
             float b_lo = lo + float(chosen) / inv;
             float b_hi = (chosen == 63) ? gm : min(gm, lo + float(chosen + 1) / inv);
             if (above + h_chosen > max_rem && (b_hi - b_lo) > 1e-6f) {
-                // Boundary bin overflows max_bs: run a 2nd register-only 64-bin refinement over [b_lo, b_hi]
+                // The boundary bin overflows max_bs: run a second 64-bin pass over [b_lo, b_hi].
                 s_need_refine = 1u;
                 s_refine_above = (chosen == 63) ? 0u : above;
                 s_refine_top_bin = (chosen == 63) ? 1u : 0u;
@@ -5000,18 +4910,18 @@ kernel void bitscreen_select_cands(
     }
 }
 
-// Stage 2: Exact Q4_g64 rescore on the <=256 candidates per batch row -> exact FP32 logits + ArgmaxOut parts!
-// Grid: (64, B, 1), TG: (32, 4, 1) (1 row/sg = 4 rows/TG -> 64 * 4 = 256 slots exact -> saturates all 40 M4 Max cores even at B=1!)
+// Q4_g64 rescore of the at most 256 candidates per batch row. Writes FP32 logits and ArgmaxOut parts.
+// Grid: (64, B, 1), TG: (32, 4, 1). One candidate per simdgroup, 4 per threadgroup, 64 * 4 = 256 slots.
 kernel void bitscreen_rescore_q4(
     const device uchar*  W        [[buffer(0)]],
     const device uchar*  S        [[buffer(1)]],
     const device uchar*  B        [[buffer(2)]],
-    const device half*   X        [[buffer(3)]], // [M, 5120]
+    const device half*   X        [[buffer(3)]], // [M, K]
     const device uint*   cands    [[buffer(4)]], // [M, 256]
     const device uint*   cand_cnt [[buffer(5)]], // [M]
     device float*        Y        [[buffer(6)]], // [M, 256]
     device ArgmaxOut*    parts    [[buffer(7)]], // [M, 64]
-    constant QmmParams&  p        [[buffer(8)]], // p.K=5120, p.M=batch
+    constant QmmParams&  p        [[buffer(8)]], // p.K = hidden dimension, p.M = batch rows
     uint2 tgid                    [[threadgroup_position_in_grid]],
     uint  lane                    [[thread_index_in_simdgroup]],
     uint  sg                      [[simdgroup_index_in_threadgroup]]

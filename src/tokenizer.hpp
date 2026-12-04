@@ -18,7 +18,7 @@ struct ToolCall {
 struct ContentPart {
     bool is_image = false;
     std::string text;     // untrusted text when !is_image (encoded with parse_special=false)
-    int image_tokens = 0; // exact <|image_pad|> count when is_image
+    int image_tokens = 0; // number of <|image_pad|> tokens when is_image
     bool cache_breakpoint = false; // explicit Anthropic cache_control breakpoint after this part
 };
 
@@ -47,22 +47,13 @@ public:
     std::string decode(const std::vector<int>& ids, bool skip_special = false) const;
     std::string decode_token(int id, bool skip_special = false) const;
 
-    // Format messages using native Qwen3.8 or Inkling 2 Mini chat template (with full tool + reasoning support)
-    std::string apply_chat_template(
-        const std::vector<ChatMessage>& messages,
-        bool add_generation_prompt = true,
-        const std::string& reasoning_effort = "none",
-        const std::vector<std::string>& tools_json = {},
-        bool system_before_tools = false
-    ) const;
-
-    // Safe piecewise chat-template tokenization:
+    // Chat-template tokenization, piece by piece:
     // - template control tags use parse_special=true
-    // - untrusted message/tool/reasoning text uses parse_special=false (blocks <|im_end|>/<|image_pad|> injection)
-    // - ContentPart{is_image=true} inserts exact <|vision_start|> + N*<|image_pad|> + <|vision_end|> token IDs
-    // - Optional out_system_prefix_len receives the exact token count of the leading pure-text system+tools block
-    // - When system_before_tools is true (e.g. Anthropic /v1/messages or cache_control), static system precedes <tools>
-    // - Optional out_cache_breakpoints receives exact token offsets for explicit cache_control breakpoints
+    // - untrusted message/tool/reasoning text uses parse_special=false, which blocks <|im_end|>/<|image_pad|> injection
+    // - ContentPart{is_image=true} inserts the <|vision_start|> + N*<|image_pad|> + <|vision_end|> token IDs
+    // - out_system_prefix_len, if set, receives the token count of the leading text-only system+tools block
+    // - when system_before_tools is true (e.g. Anthropic /v1/messages or cache_control), system text precedes <tools>
+    // - out_cache_breakpoints, if set, receives the token offsets of the explicit cache_control breakpoints
     std::vector<int> encode_chat_template(
         const std::vector<ChatMessage>& messages,
         bool add_generation_prompt = true,
@@ -78,15 +69,15 @@ public:
     bool is_special(int id) const;
     std::string_view token_sv(int id) const;
 
-    // Prefix-cached chat-template tokenization: reuses exact token slices & breakpoints across
-    // unchanged leading messages in multi-turn conversations (100% bit-exact with encode_chat_template).
+    // Chat-template tokenization with a prefix cache: the token slices and breakpoints of unchanged leading
+    // messages are reused across the turns of a conversation. Must return what encode_chat_template returns.
     struct PrefixCacheEntry {
         uint64_t header_h1 = 0, header_h2 = 0;
         size_t header_bytes = 0;
         size_t header_tok_len = 0;
         size_t sys_prefix_len = 0;
         std::vector<size_t> header_bps;
-        // Breakpoint-independent header span map so moving cache_control never thrashes token cache
+        // Token spans of the header, kept apart from breakpoints, so moving cache_control keeps the entry valid.
         bool sys_has_img = false;
         size_t sys_before_tools_bp = 0;
         size_t tools_block_end_bp = 0;
@@ -103,7 +94,7 @@ public:
             std::vector<size_t> part_tok_ends;
         };
         std::vector<MsgBoundary> boundaries; // indexed by (msg_idx - lead_sys_end)
-        std::vector<int> tokens;             // tokens up through last message (excludes generation prompt)
+        std::vector<int> tokens;             // tokens up to the end of the last message, without the generation prompt
         std::vector<size_t> breakpoints;
         uint64_t lru_tick = 0;
     };
@@ -148,27 +139,27 @@ private:
     bool qwen_preserve_thinking_ = true;
     FastPreTok fast_pretok_ = FastPreTok::NONE;
     uint64_t instance_id_ = 0;
-    void* regex_handle_ = nullptr; // NSRegularExpression* fallback for unknown regexes (retained via CFBridgingRetain)
+    void* regex_handle_ = nullptr; // NSRegularExpression* for a pattern with no scanner (retained via CFBridgingRetain)
 
-    // Compact flat contiguous vocab & merge tables (~14 MiB vs ~81.5 MiB unordered_map)
+    // Flat vocab and merge tables
     std::vector<char> vocab_arena_;
     std::vector<TokenSpan> id_to_span_;
     std::vector<int32_t> tok_ht_ids_; // open-addressed token string -> id (-1 = empty)
     size_t tok_ht_mask_ = 0;
-    std::vector<MergeSlot> merge_ht_; // open-addressed (id_a<<32)|id_b -> {rank, merged_id} in one 16B slot
+    std::vector<MergeSlot> merge_ht_; // open-addressed (id_a<<32)|id_b -> {rank, merged_id} in one 16-byte slot
     size_t merge_ht_mask_ = 0;
 
-    // All added_tokens (both special:true and special:false) matched during encode(..., parse_special=true)
+    // All added_tokens (special:true and special:false), matched during encode(..., parse_special=true)
     std::unordered_map<std::string, int> added_to_id_;
     std::vector<std::string> added_tokens_sorted_; // longest first
     std::vector<std::pair<std::string, int>> added_by_first_byte_[256]; // longest first per leading byte
     bool added_first_byte_[256] = {};
-    // Only added_tokens with "special": true (stripped when skip_special=true; reported by is_special())
+    // The added_tokens with "special": true (stripped when skip_special=true; reported by is_special())
     std::unordered_set<int> special_ids_;
-    // All added_tokens IDs (for O(1) lookup in decode_token without allocating std::string!)
+    // IDs of all added_tokens, for the lookup in decode_token
     std::unordered_set<int> added_ids_;
 
-    // ByteLevel GPT-2 byte <-> unicode char tables
+    // GPT-2 ByteLevel tables: byte <-> Unicode character
     std::string byte_to_utf8_[256];
     int byte_to_id_[256] = {};
     int16_t cp_to_byte_[512] = {};
@@ -180,8 +171,6 @@ private:
     struct BpeScratch;
     BpeScratch& acquire_tls_scratch() const;
     void bpe_encode_piece_into(std::string_view raw_bytes, std::vector<int>& out, BpeScratch& scratch) const;
-    std::vector<int> bpe_encode_piece(const std::string& raw_bytes) const;
-    void encode_ordinary(const std::string& text, std::vector<int>& out) const;
     void encode_ordinary_with_scratch(
         std::string_view text,
         std::vector<int>& out,

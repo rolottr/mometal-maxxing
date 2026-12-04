@@ -22,6 +22,7 @@
 namespace mi {
 
 struct FullAttnParams;
+struct Json;
 struct QuestParams;
 
 class Qwen38Model : public Model {
@@ -52,8 +53,8 @@ public:
 
     bool has_vision() const override { return vision_ && vision_->ready(); }
     int image_token_id() const override { return image_token_id_; }
-    EncodedImage encode_image_url(const std::string& url, int max_edge = 1280) override;
-    int count_image_tokens_url(const std::string& url, int max_edge = 1280) const override;
+    EncodedImage encode_image_url(const std::string& url) override;
+    int count_image_tokens_url(const std::string& url) const override;
     const float* forward_multimodal(
         const int* tokens, int n_tokens, const std::vector<EncodedImage>& images,
         int* out_argmax = nullptr, StepStats* stats = nullptr
@@ -85,8 +86,7 @@ public:
     bool was_prefill_cancelled() const override { return prefill_cancelled_; }
     void set_max_spec_tokens(int max_tokens) override { max_spec_tokens_ = max_tokens; }
     void add_suffix_corpus(const int* tokens, int n_tokens) override;
-    void init_suffix_delimiters(const Tokenizer& tok) override;
-    // Hardware-scaled target verification latency estimate T(M) in ms for tree DP planning
+    // Estimated target verification latency T(M) in milliseconds, used by the tree planners.
     double estimate_verify_ms(int M, bool is_wide = true) const;
 
 private:
@@ -141,14 +141,14 @@ private:
         // Linear attention state
         id conv_state = nil; // f32 [3, conv_dim]
         id ssm_state = nil;  // bf16 [Hv, Dv, Dk]
-        // Paged COW Radix KV slabs (<= 16 slabs, doubling exact-boundary schedule, 0 growth blits)
+        // Paged copy-on-write KV slabs, at most RadixKvPool::MAX_SLABS. Growth adds a slab and copies no pages.
         id k_slabs[RadixKvPool::MAX_SLABS]  = {};
         id v_slabs[RadixKvPool::MAX_SLABS]  = {};
         id ks_slabs[RadixKvPool::MAX_SLABS] = {};
         id vs_slabs[RadixKvPool::MAX_SLABS] = {};
         KvSlabTableHost slab_table{};
-        id buf_slab_table = nil; // shared 512B KvSlabTableHost buffer
-        // Optional Quest query-aware block-sparse K min/max bounds (allocated ONLY when sparse_kv_budget_ > 0)
+        id buf_slab_table = nil; // shared KvSlabTableHost buffer, 512 bytes
+        // Quest block-sparse K min/max bounds, allocated only when sparse_kv_budget_ > 0.
         id k_bounds = nil;   // half2 [max_pages, Hkv, D] (k_min, k_max) per logical 32-token page
         int quest_built_pages = 0;
     };
@@ -164,8 +164,8 @@ private:
     MetalContext& ctx_;
     SafetensorsStore store_;
     SafetensorsStore mtp_store_;
-    SafetensorsStore embed_store_; // Dedicated un-prefetched store for embed_tokens when MTP GPU drafting is active
-    CpuMmapQ4Weight cpu_embed_;    // Zero-Metal-wiring CPU Q4 mmap embedder when !mtp_loaded_ (-682 MiB wired RAM!)
+    SafetensorsStore embed_store_; // Separate store for embed_tokens, used when the table must be a Metal buffer
+    CpuMmapQ4Weight cpu_embed_;    // CPU lookup in the mmapped Q4 table, used when no GPU path needs embed_tokens
     bool use_cpu_embed_ = false;
     ModelInfo info_;
 
@@ -187,15 +187,15 @@ private:
     int lin_head_v_dim_ = 128;
     int lin_conv_dim_ = 10240;
     int max_seq_len_ = 8192;
-    int kv_cap_ = 0; // Lazy KV capacity grown on demand up to max_seq_len_
+    int kv_cap_ = 0; // KV capacity in tokens, grown on demand up to max_seq_len_
     int kv_bits_ = 8; // 16 (FP16), 8 (Q8_G64), or 4 (Q4_G64)
-    int mtp_kv_bits_ = 4; // Lossless KV4 for 1-layer MTP drafter (independent of target kv_bits_!)
-    int sparse_kv_budget_ = 0; // Optional Quest block-sparse decode budget (0 = exact dense)
+    int mtp_kv_bits_ = 4; // KV bits of the 1-layer MTP drafter, independent of kv_bits_
+    int sparse_kv_budget_ = 0; // Quest block-sparse decode budget in tokens (0 = dense attention)
     static constexpr uint32_t QUEST_PAGE_SIZE = 32u;
     static constexpr uint32_t QUEST_SINK_PAGES = 4u;        // 128 sink tokens
-    static constexpr uint32_t QUEST_RECENT_PAGES = 64u;     // 2048 recent tokens (always dense!)
+    static constexpr uint32_t QUEST_RECENT_PAGES = 64u;     // 2048 recent tokens, always attended
     static constexpr uint32_t QUEST_MAX_ACTIVE_PAGES = 1024u;
-    static constexpr uint32_t QUEST_SCORE_STRIDE = 8192u;   // up to 262k context pages
+    static constexpr uint32_t QUEST_SCORE_STRIDE = 8192u;   // pages per score row: 262k tokens of context
     int chunk_size_ = 512;
     int ane_min_ = 176;
     int pos_ = 0;
@@ -204,14 +204,14 @@ private:
     uint32_t special_tok_lo_ = 248000u;
     std::vector<uint32_t> special_tok_ids_;
 
-    // Model weights & state
+    // Model weights and state
     Q4Weight embed_tokens_;
     TensorView final_norm_;
     Q4Weight lm_head_;
     std::vector<LayerWeights> layers_;
     std::vector<LayerState> states_;
 
-    // MTP drafter state + Prompt-Lookup Drafting (PLD)
+    // MTP drafter state and prompt-lookup drafting (PLD)
     static constexpr int MAX_VERIFY = 8;
     static constexpr uint32_t FAST_DRAFT_VOCAB = 32768u;
     static constexpr uint32_t MED_DRAFT_VOCAB  = 65536u;
@@ -221,56 +221,56 @@ private:
     bool mtp_loaded_ = false;
     bool pld_enabled_ = true;
     int mtp_depth_ = 5;           // base draft depth (1..7)
-    float mtp_alpha_ema_ = 0.72f; // smooth EMA of MTP acceptance rate
+    float mtp_alpha_ema_ = 0.72f; // EMA of the MTP acceptance rate
     uint32_t draft_vocab_size_ = FAST_DRAFT_VOCAB;
     uint32_t draft_miss_mask_ = 0u; // 16-bit sliding window of out-of-range bonus tokens
-    // Dynamic compact row_map for MTP tree draft lm_head (0 MB weight duplication, zero CJK bloat!)
+    // Row map that restricts the draft lm_head to a subset of vocabulary rows; no weights are duplicated.
     uint32_t draft_vbase_ = 24576u;
     uint32_t draft_base_count_ = 0u;
     uint32_t draft_row_count_ = 0u;
-    id buf_draft_row_map_ = nil; // shared uint32 [MAX_DRAFT_ROW_MAP]
+    id buf_draft_row_map_ = nil; // shared uint32 [draft_row_map_cap_]
     std::vector<uint8_t> draft_in_map_;
-    // BitScreen 1-bit sign(W) x 3-bitplane(X) draft lm_head pre-filter + exact Q4 top-256 rescore!
+    // BitScreen draft lm_head: a 1-bit sign(W) x 3-bitplane(X) pre-filter, then a Q4 rescore of the top 256.
     bool     bs_enabled_ = false;
     uint32_t bs_vocab_ = 0u;
     uint32_t bs_extra_base_ = 0u;
     uint32_t bs_extra_count_ = 0u;
     std::vector<uint8_t> bs_in_extra_;
-    id buf_bs_w_        = nil; // private uint [bs_vocab, 160] (62.9 MB for 98,304; stride-2048 interleaved)
-    id buf_bs_meta_     = nil; // private float2 [bs_vocab] (0.78 MB)
-    id buf_bs_xbp_      = nil; // private uint [8, 3, 160]
+    id buf_bs_w_        = nil; // private uint [bs_vocab, hidden_size/32], rows interleaved with stride 2048
+    id buf_bs_meta_     = nil; // private float2 [bs_vocab]
+    id buf_bs_xbp_      = nil; // private uint [8, 3, hidden_size/32]
     id buf_bs_xpc_      = nil; // private float [8]
-    id buf_bs_top2_     = nil; // private ArgmaxOut [8, 4096] (256 KB L2-resident fused top-2!)
+    id buf_bs_top2_     = nil; // private ArgmaxOut [8, 4096]: top-2 of each of 2048 simdgroups per row
     id buf_bs_cands_    = nil; // private uint [8, 256]
     id buf_bs_cand_cnt_ = nil; // private uint [8]
-    id buf_bs_extra_    = nil; // shared uint [128] (special + session IDs >= bs_vocab)
+    id buf_bs_extra_    = nil; // shared uint [128]: special and session token IDs >= bs_vocab
     int mtp_pos_ = 0;
     bool mtp_seeded_ = false;
     std::vector<int> token_history_;
     std::vector<uint8_t> seen_tok_mask_;
-    id buf_seen_tok_mask_ = nil; // shared uint8 [vocab_size] mirrored with seen_tok_mask_ for 1-CB GPU DFlash selector
+    id buf_seen_tok_mask_ = nil; // shared uint8 [vocab_size], mirrors seen_tok_mask_ for the GPU DFlash selector
     static constexpr uint32_t HIER_MIN_M = 256u;
     size_t max_split_slots_ = 49152ull;
     SuffixCache suffix_cache_;
     MtpWeights mtp_;
-    id mtp_k_cache_ = nil;        // u4 / f16 [max_seq, Hkv, head_dim]
-    id mtp_v_cache_ = nil;        // u4 / f16 [max_seq, Hkv, head_dim]
-    id mtp_k_sb_ = nil;           // half2 [max_seq, Hkv, head_dim/64] when mtp_kv_bits_ < 16
-    id mtp_v_sb_ = nil;           // half2 [max_seq, Hkv, head_dim/64] when mtp_kv_bits_ < 16
-    id buf_mtp_seed_hid_ = nil;   // private f32 [hidden]
-    id buf_mtp_last_hid_ = nil;   // private f32 [hidden] (last target normed hidden from forward)
-    id buf_mtp_verify_hid_ = nil; // private f32 [MAX_VERIFY, hidden]
-    id buf_mtp_in_hid_ = nil;     // private f32 [chunk_size + 1, hidden]
-    id buf_mtp_logits_ = nil;     // shared f32 [MAX_VERIFY, vocab_size] (verify batch logits)
-    id buf_mtp_argmax_ = nil;     // shared uint32 [MAX_VERIFY]
-    id buf_mtp_sync_ids_ = nil;   // shared int [MAX_VERIFY + 2] for single-CB deferred sync
-    // GPU verify candidate compaction + GPU sampled MTP draft distributions
+    id mtp_k_cache_ = nil;        // [kv_cap_, Hkv, head_dim] at mtp_kv_bits_ per element
+    id mtp_v_cache_ = nil;        // [kv_cap_, Hkv, head_dim] at mtp_kv_bits_ per element
+    id mtp_k_sb_ = nil;           // half2 [kv_cap_, Hkv, head_dim/64] when mtp_kv_bits_ < 16
+    id mtp_v_sb_ = nil;           // half2 [kv_cap_, Hkv, head_dim/64] when mtp_kv_bits_ < 16
+    id buf_mtp_seed_hid_ = nil;   // private f32 [16, hidden]
+    id buf_mtp_last_hid_ = nil;   // private f32 [hidden]: last final-normed target hidden
+    id buf_mtp_verify_hid_ = nil; // private f32 [16, hidden]
+    id buf_mtp_in_hid_ = nil;     // private f32 [c_attn_ + 1, hidden]
+    id buf_mtp_logits_ = nil;     // shared f32 [16, vocab_size]: verify batch logits
+    id buf_mtp_argmax_ = nil;     // shared uint32 [16]
+    id buf_mtp_sync_ids_ = nil;   // shared int [MAX_VERIFY + 10]: token ids for the deferred sync
+    // GPU verify candidate compaction and sampled MTP draft distributions
     static constexpr uint32_t MAX_VERIFY_CANDS = 4096u;
-    id buf_verify_row_max_ = nil; // private f32 [MAX_VERIFY]
-    id buf_verify_cands_ = nil;   // shared LogitCand [MAX_VERIFY, MAX_VERIFY_CANDS]
-    id buf_verify_cnt_ = nil;     // shared uint32 [MAX_VERIFY]
-    id buf_draft_dists_ = nil;    // shared DraftDist [MAX_VERIFY]
-    // Deferred MTP sync state (merges CB #2 into next round's CB #1 -> 1 CB/round!)
+    id buf_verify_row_max_ = nil; // private f32 [16]
+    id buf_verify_cands_ = nil;   // shared LogitCand [16, MAX_VERIFY_CANDS]
+    id buf_verify_cnt_ = nil;     // shared uint32 [16]
+    id buf_draft_dists_ = nil;    // shared DraftDist [16]
+    // Deferred MTP sync state: a round's sync is encoded into the next round's command buffer.
     bool pending_sync_ = false;
     int  pending_replay_m_ = 0;
     bool pending_seed_first_ = false;
@@ -278,7 +278,7 @@ private:
     int  pending_feed_count_ = 0;
     int  pending_feed_off_ = 0;
     int  pending_feed_tokens_[MAX_VERIFY + 10] = {};
-    // Stage 2: Arbitrary speculative tree support (up to 16 nodes, 4 active GDN fork checkpoints)
+    // Speculative tree: up to 16 nodes and 4 simultaneous GDN fork checkpoints.
     struct TreeParams {
         uint32_t is_tree = 0;
         uint32_t n_nodes = 0;
@@ -296,30 +296,30 @@ private:
     uint32_t pending_path_[16] = {};
     int      pending_win_tokens_[16] = {};
     TreeParams cur_tree_{};
-    id buf_tree_params_        = nil; // shared 256B TreeParams buffer for pre-encoded CB #2b
-    id buf_gdn_tree_wy_params_ = nil; // shared 112B GdnTreeWyParams buffer for pre-encoded CB #2 Tree-WY verify
-    id buf_dag_masks_          = nil; // shared [192, 8] uint32 192-bit DAG masks for unified attention
-    float ema_cb2_ms_   = 0.0f;  // live GPU ms EMA (base non-attn) for MTP tree verify
+    id buf_tree_params_        = nil; // shared TreeParams buffer, filled after the verify pass that reads it is encoded
+    id buf_gdn_tree_wy_params_ = nil; // shared GdnTreeWyParams buffer (112 bytes), same use for the Tree-WY verify
+    id buf_dag_masks_          = nil; // shared uint32 [192, 8]: one mask row per DAG node, for the attention kernels
+    float ema_cb2_ms_   = 0.0f;  // EMA of GPU ms of the non-attention part of MTP tree verify
     int last_t7_m_ = 0;
     bool last_t7_tree_ = false;
     static TreeParams make_tree_params(const int* parents, int n_nodes, uint32_t mask_base_pos = 0);
-    // Ping-pong MAX_VERIFY-token record buffers for Lazy Fused GDN Replay & Tree-WY Rank-L Commit
+    // Two alternating sets of record buffers, read by the deferred GDN replay and the Tree-WY rank-L commit.
     std::vector<int> lin_layer_index_; // layer_idx -> compact linear layer index [0..num_lin_layers_-1] (or -1)
     int num_lin_layers_ = 0;
-    std::vector<id> rec_qkv_[2]; // f32 [MAX_VERIFY, conv_dim] per linear layer
-    std::vector<id> rec_a_[2];   // f32 [MAX_VERIFY, Hv] per linear layer
-    std::vector<id> rec_b_[2];   // f32 [MAX_VERIFY, Hv] per linear layer
-    id buf_rec_wy_k_[2]     = {nil, nil}; // packed private f32 [num_lin, 8, Hk, Dk] for Tree-WY m8 Rank-L commit
-    id buf_rec_wy_u_[2]     = {nil, nil}; // packed private f32 [num_lin, 8, Hv, Dv] for Tree-WY m8 Rank-L commit
-    id buf_rec_wy_gamma_[2] = {nil, nil}; // packed private float2 [num_lin, 8, Hv] for Tree-WY m8 Rank-L commit
+    std::vector<id> rec_qkv_[2]; // f32 [16, conv_dim] per linear layer
+    std::vector<id> rec_a_[2];   // f32 [16, Hv] per linear layer
+    std::vector<id> rec_b_[2];   // f32 [16, Hv] per linear layer
+    id buf_rec_wy_k_[2]     = {nil, nil}; // packed private f32 [num_lin, 8, Hk, Dk] for the Tree-WY rank-L commit
+    id buf_rec_wy_u_[2]     = {nil, nil}; // packed private f32 [num_lin, 8, Hv, Dv] for the Tree-WY rank-L commit
+    id buf_rec_wy_gamma_[2] = {nil, nil}; // packed private float2 [num_lin, 8, Hv] for the Tree-WY rank-L commit
     size_t rec_wy_k_stride_     = 0;
     size_t rec_wy_u_stride_     = 0;
     size_t rec_wy_gamma_stride_ = 0;
     bool rec_slot_used_wy_[2]   = {false, false};
-    int rec_slot_ = 0;           // slot holding LAST recorded verify round's projections
-    uint32_t gdn_sr_step_ = 0u;  // monotonic salt counter for unbiased BF16 SR WY commits
+    int rec_slot_ = 0;           // slot holding the last recorded verify round's projections
+    uint32_t gdn_sr_step_ = 0u;  // monotonic salt for stochastic rounding of BF16 state in WY commits
 
-    // Lazy Chunkwise Extended-WY GDN prefill scratch (allocated on first M >= 128 prefill)
+    // Scratch for the chunkwise WY GDN prefill, allocated on the first prefill with M >= 128.
     id buf_gdn_wy_scratch_ = nil;
     uint32_t gdn_wy_cap_chunks_ = 0u;
     size_t gdn_wy_off_W_      = 0;
@@ -327,13 +327,13 @@ private:
     size_t gdn_wy_off_M_      = 0;
     size_t gdn_wy_off_decay_  = 0;
 
-    // Native DFlash 2 block-diffusion speculative drafter (active when --dflash <dir> is provided)
+    // DFlash 2 block-diffusion speculative drafter, active when --dflash <dir> is given.
     std::unique_ptr<DFlashEngine> dflash_;
     bool dflash_loaded_ = false;
-    bool df_use_1cb_ = false;    // 1-CB GPU DFlash (bounded-V_eff lm_head + GPU CandidateSelector + verify)
-    uint32_t df_sel_top_k_ = 32u; // streaming LM-head top-K (32 captures 100% of bigram top-K mass!)
+    bool df_use_1cb_ = false;    // draft, candidate selection and verify run in one command buffer
+    uint32_t df_sel_top_k_ = 32u; // K of the streaming lm_head top-K
     int df_kv_len_ = 0;
-    int df_ring_valid_from_ = 0; // lowest seq pos with valid K/V in df_k_cache_/df_v_cache_ (passed in sink_tokens under mask_mode==2)
+    int df_ring_valid_from_ = 0; // lowest position with valid K/V in the DFlash rings (sink_tokens when mask_mode == 2)
     int df_pending_commit_ = 0;
     int df_pending_pos_ = 0;
     size_t c_attn_ = 512;
@@ -342,7 +342,7 @@ private:
     std::vector<id> df_v_cache_; // private half [Hkv, sliding_window, D] per DFlash layer
     id buf_df_capture_   = nil;  // private half [df_cap_rows_, num_targets * hidden_size]
     id buf_df_ids_       = nil;  // shared int [block_size]
-    id buf_df_h_         = nil;  // private float [block_size, hidden_size]
+    id buf_df_h_         = nil;  // shared float [block_size, hidden_size]
     id buf_df_x_         = nil;  // private half [block_size, hidden_size]
     id buf_df_x2_        = nil;  // private half [block_size, hidden_size]
     id buf_df_dyn_       = nil;  // private float [block_size, 2 * kernel_size * (H / group_size)]
@@ -354,12 +354,12 @@ private:
     id buf_df_topk_part_ = nil;  // private LogitCand [P, num_chunks, K]
     id buf_df_topk_out_  = nil;  // shared LogitCand [P * K]
     id buf_df_sel_h_     = nil;  // shared half [P * selector_rank]
-    std::vector<float> df_mask_embed_; // Pre-gathered MASK token embedding when use_cpu_embed_ is active (-682 MiB wired RAM!)
+    std::vector<float> df_mask_embed_; // MASK token embedding, gathered once when use_cpu_embed_ is set
 
-    // 32-token Content-Addressed COW Radix KV Pool + 6-slot RAM GDN Snapshot Ring
+    // Copy-on-write pool of 32-token KV pages, and the RAM snapshot list (at most MAX_RAM_SNAPSHOTS).
     RadixKvPool kv_pool_;
     std::vector<uint32_t> active_kv_pages_;   // logical page -> RadixKvPool slot
-    std::vector<uint32_t> synced_page_table_; // cached packed_ids synced to buf_kv_page_table_ (dirty-only updates)
+    std::vector<uint32_t> synced_page_table_; // packed ids last synced to buf_kv_page_table_; only changes are written
     id buf_kv_page_table_ = nil;              // shared uint32 [max_pages] packed (slab<<16 | page_in_slab)
     uint64_t active_img_sig_ = 0u;
     std::vector<uint64_t> active_image_hashes_;
@@ -368,7 +368,7 @@ private:
     struct RamSnapshot {
         std::vector<int> tokens;
         std::vector<uint64_t> image_hashes;
-        std::vector<uint32_t> page_slots; // retained RadixKvPool page slots (refcnt++ -> 0 B KV copy!)
+        std::vector<uint32_t> page_slots; // retained RadixKvPool page slots: references only, no KV copy
         uint64_t img_sig = 0u;
         int position = 0;
         int rope_delta = 0;
@@ -380,31 +380,31 @@ private:
         int pin_priority = 0;
         uint64_t last_used_seq = 0;
         bool kv_valid = false;
-        id gdn_buf = nil; // private MTLBuffer holding all linear layers' conv_state + ssm_state (+ mtp_last_hid / DFlash rings)
-        id save_cb = nil; // retained async save blit CB verified before restore so failed blits invalidate the slot
+        id gdn_buf = nil; // private buffer: all linear layers' conv_state and ssm_state (+ mtp_last_hid, DFlash rings)
+        id save_cb = nil; // command buffer of the save blit; restore checks it and a failed blit invalidates the slot
     };
     std::vector<RamSnapshot> ram_snapshots_;
     uint64_t ram_snap_seq_ = 0;
     uint64_t df_ring_epoch_ = 1;
     int df_ring_max_written_ = 0;
 
-    // Throttled ANE warmup timestamp (keep_warm_bufs_ declared after ane_share_/vision_ for safe destruction order)
+    // Time of the last ANE warm-up, used to throttle keep_warm().
     std::chrono::steady_clock::time_point last_ane_warm_{};
     bool has_ane_warm_ = false;
 
-    // Multi-round wide SuffixCache streaming + cost-calibrated adaptive DFlash throttle & live GPU EMAs
+    // Suffix-cache continuation carried across rounds, DFlash throttle state and GPU time EMAs.
     int   df_suffix_buf_[SuffixBranch::MAX_CONT] = {};
     int   df_suffix_pos_ = 0;
     int   df_suffix_len_ = 0;
     int   df_suffix_expect_anchor_ = -1;
     float df_ema_acc_ = 0.25f;
-    float df_ema_d0_hit_  = 0.65f; // online d=0 top-1 hit rate for self-calibrating OOD tree temperature
-    float df_ema_d0_pred_ = 0.65f; // online d=0 raw softmax(T=0.70) top-1 predicted prob
+    float df_ema_d0_hit_  = 0.65f; // EMA of the depth-0 top-1 hit rate, used to calibrate the tree temperature
+    float df_ema_d0_pred_ = 0.65f; // EMA of the depth-0 top-1 probability predicted by the drafter
     float df_round_ms_ = 0.0f;
     float df_m1_ms_ = 0.0f;
-    float ema_df_cb1_ms_ = 0.0f;             // live GPU ms EMA of DFlash CB #1
-    float ema_df_base_ms_[2] = {0.0f, 0.0f}; // live non-attention GPU ms EMA for [0]=M<=4, [1]=M=5..8
-    float ema_wide_scale_ = 1.0f;            // live multiplicative calibration ratio for Wide-DAG latency
+    float ema_df_cb1_ms_ = 0.0f;             // EMA of GPU ms of the DFlash draft command buffer
+    float ema_df_base_ms_[2] = {0.0f, 0.0f}; // EMA of non-attention GPU ms: [0] for M <= 4, [1] for M = 5..8
+    float ema_wide_scale_ = 1.0f;            // EMA of measured / estimated wide-DAG verify time
     int   df_zero_streak_ = 0;
     int   df_throttle_skip_ = 0;
     int   last_m8_chosen_ = 0;
@@ -412,12 +412,9 @@ private:
     int   max_spec_tokens_ = 0; // <= 0 means unlimited
     uint64_t last_suffix_compact_epoch_ = 0u;
 
-    // Preemptible chunked prefill cancel + Wide-DAG (M <= 192) & Patch-Suffix state
+    // Prefill cancellation and wide-DAG (M <= 192) state
     std::function<bool()> prefill_cancel_fn_;
     bool prefill_cancelled_ = false;
-    bool ane_prefill_thermal_throttled_ = false;
-    int  ane_thermal_over_streak_ = 0;
-    int  ane_thermal_under_streak_ = 0;
     BetaGeomHazardEstimator wide_hazard_est_{BetaGeomHazardEstimator::Config{
         /*init_fails=*/1.0f, /*init_trials=*/40.0f, /*decay=*/0.90f,
         /*min_trials=*/20.0f, /*lcb_z=*/0.40f, /*min_hazard=*/0.002f, /*max_hazard=*/0.15f
@@ -432,18 +429,17 @@ private:
     bool    last_suffix_from_sess_ = true;
     int     last_suffix_stale_steps_ = 0;
     int     wide_last_acc_ = 0;
-    int     wide_inpaint_cooldown_ = 0;
     int     wide_miss_cooldown_ = 0;
     static constexpr uint32_t WIDE_LM_STRIPE = 64u;
     uint32_t wide_rec_cap_ = 0u;
     std::vector<id> wide_rec_qkv_; // lazy private f32 [wide_rec_cap_, lin_conv_dim_] per linear layer
     std::vector<id> wide_rec_a_;   // lazy private f32 [wide_rec_cap_, Hv] per linear layer
     std::vector<id> wide_rec_b_;   // lazy private f32 [wide_rec_cap_, Hv] per linear layer
-    // Lazy Wide-DAG Tree-WY (M <= 64) buffers for FP32 MMA verify + Rank-L commit
+    // Wide-DAG Tree-WY (M <= 64) buffers for verify and the rank-L commit, allocated on first use.
     id buf_wide_wy_k_       = nil; // packed private f32 [num_lin, 64, Hk, Dk]
     id buf_wide_wy_u_       = nil; // packed private f32 [num_lin, 64, Hv, Dv]
     id buf_wide_wy_gamma_   = nil; // packed private float2 [num_lin, 64, Hv]
-    id buf_wide_wy_scratch_ = nil; // single-layer shared scratch for W, Utilde, M, decay_init (~3.8 MiB)
+    id buf_wide_wy_scratch_ = nil; // private scratch for one layer's W, Utilde, M and decay; every layer reuses it
     size_t wide_wy_k_stride_     = 0;
     size_t wide_wy_u_stride_     = 0;
     size_t wide_wy_gamma_stride_ = 0;
@@ -451,9 +447,8 @@ private:
     size_t wide_wy_off_Utilde_   = 0;
     size_t wide_wy_off_M_        = 0;
     size_t wide_wy_off_dec_      = 0;
-    id buf_wide_boundary_     = nil; // lazy private bf16 [8, Hv, Dv, Dk] (SubDAG-A -> SubDAG-B handoff)
     id buf_wide_logits_       = nil; // lazy shared f32 [WIDE_LM_STRIPE, vocab_size]
-    id buf_wide_am_parts_     = nil; // lazy private ArgmaxOut [WIDE_LM_STRIPE, max_am_parts]
+    id buf_wide_am_parts_     = nil; // lazy private ArgmaxOut [192, n_parts]
     id buf_wide_argmax_       = nil; // lazy shared uint32 [192]
     id buf_wide_row_max_      = nil; // lazy private f32 [192]
     id buf_wide_cands_        = nil; // lazy shared LogitCand [192, MAX_VERIFY_CANDS]
@@ -462,26 +457,26 @@ private:
     id buf_wide_quest_pages_  = nil; // lazy private uint32 [24 * Hkv, QUEST_MAX_ACTIVE_PAGES]
     id buf_wide_quest_counts_ = nil; // lazy private uint32 [24 * Hkv]
 
-    // Native CoreML/IOSurface ANE MLP accelerator for prefill (+ optional single-copy hf4 weight sharing!)
+    // ANE MLP engine for prefill (CoreML with IOSurface I/O). ane_share_ lets GPU kernels read the ANE's weight copy.
     std::unique_ptr<AneMlpEngine> ane_;
     std::unique_ptr<AneShareManager> ane_share_;
     bool metal4_nax_active_ = false; // Metal 4 mpp::tensor_ops::matmul2d backend (Apple10/M5 NAX)
-    id buf_hidden_alt_     = nil; // Half-B hidden buffer for 2-half GPU || ANE pipeline
-    id buf_gdn_cancel_bak_ = nil; // Lazy persistent GDN rollback buffer reused across preemptible ANE chunks
+    id buf_hidden_alt_     = nil; // hidden buffer of the second half when a chunk runs as two halves on GPU and ANE
+    id buf_gdn_cancel_bak_ = nil; // GDN state backup for rolling back a cancelled ANE chunk, allocated on first use
 
-    // Async background disk checkpoint writer thread
+    // Background thread that writes disk checkpoints
     std::thread save_thread_;
     std::atomic<bool> save_in_flight_{false};
     std::atomic<uint64_t> save_tmp_seq_{0};
 
-    // Native Metal Vision Tower + M-RoPE / multimodal scatter scratch (allocated lazily!)
+    // Vision tower, and the M-RoPE and embedding-scatter scratch buffers (allocated on first use).
     std::unique_ptr<QwenVisionTower> vision_;
-    // Cached keep_warm() / MTLResidencySet buffer list, destroyed BEFORE ane_share_/dflash_/vision_
+    // Buffers for keep_warm() and the MTLResidencySet; destroyed before ane_share_, dflash_ and vision_.
     std::vector<id> keep_warm_bufs_;
     std::vector<id> resident_slab_bufs_; // KV slab buffers registered with ctx_.residency_set()
-    id buf_mrope_pos_ = nil;    // shared int [2 * C_attn * 3]
-    id buf_vis_embeds_ = nil;   // shared float [2 * C_attn * hidden_size]
-    id buf_vis_rows_ = nil;     // shared uint32 [2 * C_attn]
+    id buf_mrope_pos_ = nil;    // shared int [rows + 1, 3]: 3D positions after one prefix row
+    id buf_vis_embeds_ = nil;   // shared float [rows, hidden_size]
+    id buf_vis_rows_ = nil;     // shared uint32 [rows]
     // Active per-chunk multimodal bindings (non-nil only during an image chunk)
     id cur_mrope_buf_ = nil;
     size_t cur_mrope_off_ = 0;
@@ -492,7 +487,7 @@ private:
     uint32_t cur_vis_count_ = 0;
     int cur_chunk_end_rope_delta_ = 0;
 
-    // Pre-allocated GPU scratch arena (placement heap aliases mutually-disjoint Attn/GDN, MLP, and MTP scratch!)
+    // GPU scratch arena. A placement heap aliases attention/GDN, MLP and MTP scratch that is never live together.
     id scratch_heap_ = nil;
     id buf_token_ids_ = nil;
     id buf_hidden_ = nil;
@@ -512,15 +507,15 @@ private:
     id buf_mlp_gate_ = nil;
     id buf_mlp_up_ = nil;
     id buf_split_o_ = nil;
-    id buf_mtp_concat_ = nil;     // heap-placed private f32 [chunk_size, 2*hidden]
-    id buf_mtp_emb_ = nil;        // heap-placed private f32 [chunk_size, hidden]
+    id buf_mtp_concat_ = nil;     // heap-placed private f32 [c_attn_, 2*hidden]
+    id buf_mtp_emb_ = nil;        // heap-placed private f32 [c_attn_, hidden]
     id buf_split_m_ = nil;
-    id buf_dummy_ = nil;        // 256B private placeholder for optional Metal buffer slots (MTL_DEBUG_LAYER=1 safe)
+    id buf_dummy_ = nil;        // 256-byte private placeholder for optional buffer slots, needed under the debug layer
     id buf_quest_scores_ = nil; // private float [Hkv*7, QUEST_SCORE_STRIDE] when sparse_kv_budget_ > 0
     id buf_quest_pages_ = nil;  // private uint32 [Hkv, QUEST_MAX_ACTIVE_PAGES]
     id buf_quest_counts_ = nil; // private uint32 [Hkv]
-    id buf_sk_part_ = nil; // Split-K partial buffer for decode down_proj / out_proj (640 KB, stays in L2!)
-    id buf_sk_part_sq_ = nil; // Multi-TG Split-K partial sum-of-squares scratch [M * n_tiles] (~2 KiB)
+    id buf_sk_part_ = nil; // Split-K partial sums for decode down_proj and out_proj
+    id buf_sk_part_sq_ = nil; // partial sums of squares for the multi-threadgroup Split-K reduce, [M * n_tiles]
     id buf_logits_ = nil;
     id buf_argmax_parts_ = nil;
     id buf_argmax_out_ = nil;
@@ -572,8 +567,8 @@ private:
     id pso_qmv_q4_f16x_sk_a16_ = nil;
     id pso_qmv_q4_swiglu_f16x_ = nil;
     id pso_qmv_q4_swiglu_f16x_a16_ = nil;
-    // Multi-row QMV specializations (FC_COMMON_MR = 2, 3 linear/Split-K; 2, 3, 4 SwiGLU; 16B-aligned)
-    id pso_qmv_q4_f16x_mr_[2] = {};        // [0]=M2, [1]=M3 (alignment-agnostic packed_uchar4)
+    // Multi-row QMV pipelines (FC_COMMON_MR): 2 or 3 rows for linear and Split-K, 2 to 4 rows for SwiGLU.
+    id pso_qmv_q4_f16x_mr_[2] = {};        // [0]=M2, [1]=M3; reads weights at any byte alignment
     id pso_qmv_q4_f16x_sk_mr_[2] = {};     // [0]=M2, [1]=M3
     id pso_qmv_q4_swiglu_f16x_mr_[3] = {}; // [0]=M2, [1]=M3, [2]=M4
     id pso_mtp_embed_concat_f16_ = nil;
@@ -604,29 +599,29 @@ private:
     id pso_gdn_tree_wy_verify_m64_ = nil;
     id pso_gdn_norm_f16_ = nil;
     id pso_gdn_norm_f16_in_ = nil;
-    // Unified Q-prep ([is_hier 0..1][pos_mode 0=seq,1=mrope,2=tree,3=wide])
+    // Q-prep, indexed [is_hier 0..1][pos_mode 0=seq, 1=mrope, 2=tree, 3=wide]
     id pso_fa_q_prep_[2][4] = {};
-    // Unified KV-prep (paged target [pos_mode 0..3], flat MTP [pos_mode 0..2])
+    // KV-prep: paged target [pos_mode 0..3], flat MTP [pos_mode 0..2]
     id pso_fa_kv_prep_paged_[4] = {};
     id pso_fa_kv_prep_mtp_[3] = {};
     id pso_scatter_embeds_ = nil;
-    // Unified Hierarchical FA-2 prefill (paged target / flat MTP)
+    // Hierarchical flash-attention prefill (paged target, flat MTP)
     id pso_fa_prefill_hier_paged_ = nil;
     id pso_fa_prefill_hier_mtp_ = nil;
-    // Paged COW Radix KV utilities
+    // Paged KV utilities
     id pso_kv_copy_page_ = nil;
     id pso_kv_compact_paged_ = nil;
     id pso_kv_paged_transfer_ = nil;
-    // Unified Quest bounds builders (paged target / flat MTP)
+    // Quest bounds builders (paged target, flat MTP)
     id pso_quest_build_bounds_paged_ = nil;
     id pso_quest_build_bounds_flat_ = nil;
-    // Unified bucket-free FlashAttention / Split-KV PSOs (function-constant specialized on D, GQA, KV_QUANT)
+    // Attention pipelines, specialized by function constants on head dim, GQA ratio and KV quantization
     id pso_unified_attn_p1_ = nil;
     id pso_unified_attn_p1_2d_ = nil;
     id pso_unified_attn_p1_2d_bq48_ = nil;
     id pso_unified_attn_p1_m1_reg_ = nil;
-    // Register-direct 1Q x 4D paged FlashDecoding PSOs (D=256, 128 thr, 0 sKV, full FP32 O_acc):
-    // [0]=NQ1 (M=1), [1]=NQ2 (M=2 & 2x for M=5), [2]=NQ3 (M=3..4 & 2x for M=6..8)
+    // Register-direct paged decode attention (D=256, threadgroup 128), indexed by Q tile rows:
+    // [0]=8, [1]=16, [2]=24. Batches of 25..48 Q rows use two tiles of [1] or [2].
     id pso_unified_attn_p1_reg4d_[3] = {};
     id pso_unified_attn_p2_ = nil;
     id pso_mtp_unified_attn_p1_ = nil;
@@ -636,7 +631,7 @@ private:
     id pso_mtp_unified_attn_p2_ = nil;
     id pso_df_unified_attn_p1_ = nil;
     id pso_df_unified_attn_p2_ = nil;
-    // Quest query-aware block-sparse decode pipelines (loaded ONLY when sparse_kv_budget_ > 0)
+    // Quest block-sparse decode pipelines, loaded only when sparse_kv_budget_ > 0
     id pso_quest_score_pages_ = nil;
     id pso_quest_select_topk_ = nil;
     id pso_copy_hid_path_ = nil;
@@ -676,7 +671,7 @@ private:
     id pso_bs_score_b3_ = nil;
     id pso_bs_select_cands_ = nil;
     id pso_bs_rescore_q4_ = nil;
-    // DFlash 2 block-diffusion drafter pipelines (loaded ONLY when --dflash <dir> is active)
+    // DFlash 2 drafter pipelines, loaded only when the drafter is active
     id pso_df_rmsnorm_f16_ = nil;
     id pso_df_sk_reduce_rmsnorm_f16_ = nil;
     id pso_df_conv_prep_f16_ = nil;
@@ -697,8 +692,7 @@ private:
     id pso_df_cand_select_ = nil;
     id pso_df_capture_hidden_ = nil;
     id pso_df_hidden_proj_f16_ = nil;
-    id pso_df_embed_inpaint_q4_ = nil;
-    // Wide-DAG (M <= 192) Heavy-Light Tree-GDN, Wide Tree Replay/Compact & Per-m_block8 Quest
+    // Wide-DAG (M <= 192): heavy-light tree GDN, wide replay and compaction, Quest per block of 8 rows
     id pso_gdn_prework_tree_wide_ = nil;
     id pso_gdn_rec_tree_hl_bf16_s4_ = nil;
     id pso_gdn_rec_tree_hl_bf16_ = nil;
@@ -722,7 +716,78 @@ private:
     id encode_draft_lm_head(id enc, uint32_t B, uint32_t& out_V, uint32_t& out_n_parts);
 
     static Q4Weight as_q4(const DFlashQ4Weight& w) { return Q4Weight{w.w, w.s, w.b, w.out_dim, w.in_dim}; }
-    Q4Weight load_q4(const SafetensorsStore& st, const std::string& prefix);
+    // expect_out / expect_in are the sizes config.json implies; 0 leaves that side unchecked.
+    Q4Weight load_q4(const SafetensorsStore& st, const std::string& prefix, int expect_out = 0, int expect_in = 0);
+
+    // Pipeline factories of the constructor phases. Each returns one function-constant variant of a kernel in the
+    // "common" or "qwen38" shader file, so load_base_pipelines loads both files before the first call.
+    id pso_q4_a16(const std::string& fn, bool is_swiglu = false);   // "common" kernel fn for 16-byte-aligned weights
+    id make_mma_q4(uint32_t nb, bool f16x, bool sk, bool a16);      // mma_qmm_q4_g64_unified, 8 * nb rows
+    id make_mma_swiglu(uint32_t nb, bool a16);                      // mma_qmm_q4_g64_swiglu_f16_unified, 8 * nb rows
+    id make_qmv_f16x(bool sk, bool a16, uint32_t mr = 1u);          // qmv_q4_g64_f16x_unified, mr rows
+    id make_qmv_swiglu_mr(uint32_t mr);                             // qmv_q4_g64_swiglu_f16x, mr rows
+    id make_lmh_max(const std::string& fn, bool indexed, bool a16); // lm_head max kernel fn of "common"
+    id make_q_prep(bool hier, uint32_t pos_mode);                   // qwen_full_attn_q_prep_unified
+    id make_kv_prep(uint32_t bits, uint32_t pos_mode, bool paged);  // qwen_full_attn_kv_prep_unified
+    id make_hier_prefill(uint32_t bits, bool paged);                // qwen_gqa_prefill_flash_hier_unified
+    id make_quest_bounds(uint32_t bits, bool paged);                // qwen_quest_build_bounds_unified
+
+    // Constructor phases, in call order. Each one reads members that the earlier ones set.
+    struct AneCtorState; // ANE arguments and the resolved pack; defined in qwen38.mm
+    // Loads the common, unified_attn and qwen38 shader files and compiles the pipelines that every model uses.
+    void load_base_pipelines(const std::string& shader_dir);
+    // Reads the hyperparameters from config.json (cfg) and its text_config (tc). Sets ane_min_ from the GPU core count.
+    void read_config(const Json& cfg, const Json& tc);
+    // Compiles the target attention pipelines. Runs after read_config, which sets head_dim_ and the head counts.
+    void compile_attn_pipelines();
+    // Loads the m4_matmul library where the Metal 4 backend is usable and sets metal4_nax_active_, which
+    // resolve_ane_pack and compile_weight_pipelines read.
+    void probe_metal4_backend();
+    // Fills st.resolved_ane and st.effective_tag from the ANE arguments, and builds a pack when no valid one
+    // exists. An empty directory selects GPU-only. Runs after read_config and probe_metal4_backend.
+    void resolve_ane_pack(const std::string& model_dir, AneCtorState& st);
+    // Creates the ANE engine and, for ane_share_layers > 0, the share manager, compiles their pipelines and starts
+    // the warm-up. Runs before load_weight_store: when every layer is shared it adds the MLP prefixes to skip_prefixes.
+    void init_ane(const std::string& resolved_ane, const std::string& effective_tag, int ane_share_layers,
+                  const std::string& shader_dir, std::vector<std::string>& skip_prefixes);
+    // Maps the main weight store without skip_prefixes and loads final_norm_, lm_head_ and, for a weight-tied
+    // model, embed_tokens_. Returns the tensor name prefix of the language model.
+    std::string load_weight_store(const std::string& model_dir, const std::vector<std::string>& skip_prefixes,
+                                  bool tie_word_embeddings);
+    // Loads the weights of every layer and allocates its GDN state or KV slab table. Runs after init_ane: a layer
+    // that ane_share_ covers loads no MLP weights. Returns the bytes of state allocated.
+    size_t load_layers(const std::string& model_pfx);
+    // Allocates the KV page table and slab 0. alloc_kv_slab registers the slab with the residency set, so the
+    // constructor declares its residency guard before this call.
+    void init_kv_pool(size_t& kv_bytes);
+    // Loads the DFlash 2 drafter with its pipelines and buffers when want_dflash is set. A failure is logged and
+    // leaves the drafter off. Runs before load_mtp, which loads nothing when dflash_loaded_ is set.
+    void load_dflash(bool want_dflash, const std::string& resolved_dflash, const std::string& shader_dir,
+                     size_t C_attn, size_t& kv_bytes);
+    // Loads the MTP drafter with its pipelines, flat KV cache and buffers, unless DFlash is loaded. Runs after
+    // compile_attn_pipelines, whose pipelines it reuses.
+    void load_mtp(const std::string& model_dir, const std::string& mtp_dir, size_t C_attn, size_t& kv_bytes);
+    // Compiles the Q4, SwiGLU, GDN-WY and wide-DAG pipelines that the loaded model uses. Runs after load_layers,
+    // load_dflash and load_mtp, because it scans the alignment of their weights.
+    void compile_weight_pipelines();
+    // Allocates the verification and GDN replay buffers when a drafter is loaded, so it runs after both drafter phases.
+    void alloc_verify_buffers(size_t& kv_bytes);
+    // Opens the embedding table unless load_weight_store loaded embed_tokens_: cpu_embed_ on the CPU, or
+    // embed_tokens_ as a Metal buffer. Runs after load_dflash and load_mtp, which decide between the two.
+    void load_embed_tokens(const std::string& model_dir, const std::string& model_pfx);
+    // Allocates scratch_heap_, the scratch buffers and the logit and argmax buffers. Runs after load_embed_tokens
+    // and both drafter phases: it reads use_cpu_embed_, mtp_loaded_ and dflash_loaded_.
+    void alloc_scratch_buffers(size_t C_mlp, size_t C_attn);
+    // Compiles the BitScreen pipelines and builds the sign table of lm_head_ on the GPU, when the MTP drafter is
+    // loaded and the vocabulary and hidden sizes allow it. Runs before init_draft_row_map, which reads bs_enabled_.
+    void init_bitscreen(size_t& kv_bytes);
+    // Reads the EOS ids into info_ and collects special_tok_ids_ and special_tok_lo_ from config.json and
+    // tokenizer_config.json. Runs before init_draft_row_map, which maps the special ids.
+    void load_special_tokens(const Json& cfg, const Json& tc, const std::string& model_dir);
+    // Waits for the ANE warm-up, then fills the rest of info_ except load_time_ms. Runs after every phase that adds
+    // to kv_bytes.
+    void fill_model_info(const std::string& model_dir, size_t kv_bytes);
+
     void ensure_kv_capacity(int needed);
     void shrink_kv_capacity(int target_cap);
     bool alloc_kv_slab(uint32_t slab_idx, uint32_t num_pages);
@@ -750,7 +815,6 @@ private:
     void push_history_tokens_batch(const int* tokens, size_t n, bool deduplicate_suffix = false);
     bool evict_lru_ram_snapshot_for_kv();
     void update_mtp_depth_ema(int accepted, int K);
-    void encode_qmm_q4(id enc, const Q4Weight& w, id x_buf, size_t x_off, id y_buf, size_t y_off, uint32_t M, bool add_res);
     void encode_qmm_q4_f16x(id enc, const Q4Weight& w, id x_buf, size_t x_off, id y_buf, size_t y_off, uint32_t M, bool add_res);
     void encode_qmm_q4_f16x_and_norm(id enc, const Q4Weight& w, id x_buf, size_t x_off, id y_buf, size_t y_off,
                                      uint32_t M, const TensorView& next_norm, id normed_buf);
@@ -794,14 +858,13 @@ private:
                                       int rope_offset_override = INT_MIN);
     void encode_dflash_context_commit_mrope(id enc, int cap_row_off, int n_rows, int pos_start,
                                             const int* pos3d_cap, int end_rope_delta);
-    void encode_dflash_draft_step(id enc, int start_pos, const DFlashInpaintArgs* inpaint = nullptr);
+    void encode_dflash_draft_step(id enc, int start_pos);
     void begin_decode_turn_if_needed();
     void forward_dflash_impl(int anchor_token, Sampler* sampler, std::vector<int>& out_tokens, StepStats* stats);
-    void ensure_wide_dag_buffers(uint32_t cap_m, bool need_cands, bool need_boundary, bool need_logits = true);
-    void encode_wide_dag_attn_gdn_subdag(id enc, int layer_idx, id hid_buf, const WideDag& dag,
-                                         const HlDfsPlan& hl_plan, uint32_t node_start, uint32_t node_count,
-                                         int pre_pos, uint32_t sub_min_q, uint32_t sub_max_kv, bool skip_input_norm);
-    void encode_wide_dag_lmhead_verify(id enc, id hid_buf_a, uint32_t mA, id hid_buf_b, uint32_t mB,
+    void ensure_wide_dag_buffers(uint32_t cap_m, bool need_cands, bool need_logits = true);
+    void encode_wide_dag_attn_gdn(id enc, int layer_idx, id hid_buf, const WideDag& dag,
+                                  const HlDfsPlan& hl_plan, int pre_pos, uint32_t min_q_pos, uint32_t max_kv_pos);
+    void encode_wide_dag_lmhead_verify(id enc, id hid_buf, uint32_t M,
                                        bool is_greedy, float compact_margin, float repeat_penalty = 1.0f);
     bool try_forward_wide_dag(int anchor_token, Sampler* sampler, std::vector<int>& out_tokens, StepStats* stats,
                               SuffixResult* out_sr = nullptr);

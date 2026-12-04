@@ -241,7 +241,7 @@ def parse_hwx_chunks(path):
 
 
 def pack_group0_bytes(wf, data_off, K, G=8, n_bytes=32):
-    """Exact mirror of ane_share.mm::pack_rows_nibbles for both G=8 and G=32."""
+    """Mirror of pack_rows_nibbles in src/ane_share.mm, for groups of 8 or 32 rows."""
     rb = K // 2
     stride_k = G // 2
     nk = n_bytes // stride_k
@@ -276,7 +276,8 @@ def check_ane_4bit_share():
         print(f"  [SKIP] coremltools/numpy not installed in {sys.executable} ({e})")
         return True
 
-    O, K, R2D, R4D = 4352, 5120, 256, 64
+    # 256 rows per Neural Engine call: the engine's default (--ane-rows).
+    O, K, R = 4352, 5120, 256
     # Unique per-run nonce so aned's content-addressed ModelAssetsCache always compiles fresh model.hwx
     run_nonce = time.time_ns() & 0xFFFFFFFFFFFFFFFF
     rng = np.random.default_rng(run_nonce)
@@ -315,7 +316,6 @@ def check_ane_4bit_share():
         for mode in modes:
             is_c4d = (mode == "nf4_c4d")
             is_nf4 = mode.startswith("nf4")
-            R = R4D if is_c4d else R2D
             if mode.startswith("lut4"):
                 use_a8 = mode == "lut4_a8"
                 @mb.program(input_specs=[mb.TensorSpec(shape=(R, K), dtype=types.fp16)], opset_version=ct.target.iOS18)
@@ -410,7 +410,7 @@ def check_ane_4bit_share():
                         32: pack_group0_bytes(wf, data_off, K, G=32, n_bytes=32),
                     }
                     for offs, cb in kts:
-                        for G in (32, 8) if is_c4d else (8, 32):
+                        for G in (8, 32):
                             fp0 = fp0_by_g[G]
                             for hpr in (2, 3, 0):
                                 hb = G * hpr
@@ -432,10 +432,12 @@ def check_ane_4bit_share():
 
             if not aned_readable:
                 status = "aned cache unreadable (SIP/ACL)"
-            elif bit_exact:
-                status = f"PASS (1-copy ready, G={g_found}!)"
+            elif bit_exact and g_found == 8:
+                status = "PASS (single copy ready, 8-row groups)"
                 if mode in ("lut4_a8", "nf4_a8", "nf4_c4d"):
                     any_universal_passed = True
+            elif bit_exact:
+                status = f"weights found in {g_found}-row groups: mometal has no GPU kernels for this layout and runs GPU only"
             elif hwx is None:
                 status = "FAIL (no model.hwx captured)"
             elif b_per_wt > 0.9:

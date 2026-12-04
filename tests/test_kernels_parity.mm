@@ -1,9 +1,10 @@
-// Wave 1 GPU Metal Kernel Regression & Roofline Parity Suite
-// Compiled directly to /tmp/test_wave1_gpu linking Metal & Foundation (zero external deps).
+// GPU tests: shader compilation, then Metal kernels against FP64 CPU references.
+// Built by CMake and run by ctest with the shader directory as its argument. No model weights.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "metal_bind.hpp"
 #include "metal_include.hpp"
 
 #include <algorithm>
@@ -174,7 +175,7 @@ MTLFunctionConstantValues* make_uattn_p2_fcv(uint32_t head_dim) {
 }
 
 // ============================================================================
-// Metal ABI Mirror Structs (exact match to shaders/common.metal, qwen38.metal, dflash.metal)
+// Mirrors of the shader parameter structs in shaders/mometal_abi.h, qwen38.metal and dflash.metal
 // ============================================================================
 enum UnifiedAttnFlags : uint32_t {
     UATTN_FLAG_HAS_GATE        = 1u << 0,
@@ -308,12 +309,12 @@ struct ArgmaxOut {
     float    val;
 };
 
-// Helper: pack FP32 KV [kv_len, Hkv, D=256] into KV_QUANT mode (0=FP16, 1=KV8, 2=KV4)
-// and also return exact dequantized FP64 values matching `unified_load_kv_tile`!
+// Packs FP32 KV [kv_len, Hkv, D=256] in a KV_QUANT mode (0 = FP16, 1 = KV8, 2 = KV4)
+// and returns the dequantized values as FP64, computed as unified_load_kv_tile computes them.
 struct QuantKvPack {
     std::vector<uint8_t>  bytes;
     std::vector<uint16_t> sb_half2; // [kv_len * Hkv * 4 * 2] halfs (scale, bias)
-    std::vector<double>   deq;      // [kv_len * Hkv * 256] exact dequantized FP64
+    std::vector<double>   deq;      // [kv_len * Hkv * 256] dequantized FP64
 };
 
 QuantKvPack pack_kv_d256(const std::vector<float>& src, uint32_t kv_len, uint32_t Hkv, uint32_t kv_quant) {
@@ -324,7 +325,7 @@ QuantKvPack pack_kv_d256(const std::vector<float>& src, uint32_t kv_len, uint32_
 
     if (kv_quant == 0u) {
         out.bytes.resize(n_heads_tot * D * 2u);
-        out.sb_half2.resize(8u, 0u); // dummy non-empty buffer
+        out.sb_half2.resize(8u, 0u); // not read in FP16 mode, but the buffer must not be empty
         uint16_t* dst = reinterpret_cast<uint16_t*>(out.bytes.data());
         for (size_t i = 0; i < n_heads_tot * D; ++i) {
             const uint16_t h = f32_to_f16(src[i]);
@@ -353,14 +354,14 @@ QuantKvPack pack_kv_d256(const std::vector<float>& src, uint32_t kv_len, uint32_
                     int q = static_cast<int>(std::lround((src[base + d] - bi) / sc));
                     q = std::clamp(q, 0, 255);
                     out.bytes[base + d] = static_cast<uint8_t>(q);
-                    // Exact match to fma(half(q), hs, hb) in shader
+                    // Mirrors fma(half(q), hs, hb) in the shader.
                     const float val = f16_to_f32(f32_to_f16(static_cast<float>(q) * sc + bi));
                     out.deq[base + d] = static_cast<double>(val);
                 }
             }
         }
     } else {
-        // KV4: 32 bytes per 64-dim group; byte j in 0..31 stores low=dim j, high=dim j+32!
+        // KV4: 32 bytes per 64-dim group. Byte j (0..31) holds dim j in its low nibble and dim j + 32 in its high one.
         out.bytes.resize(n_heads_tot * 128u);
         out.sb_half2.resize(n_heads_tot * 4u * 2u);
         for (size_t h = 0; h < n_heads_tot; ++h) {
@@ -396,7 +397,7 @@ QuantKvPack pack_kv_d256(const std::vector<float>& src, uint32_t kv_len, uint32_
     return out;
 }
 
-// Helper: exact FP64 attention reference for UnifiedAttnParams (causal / tree DAG / Quest page_table)
+// FP64 attention reference for UnifiedAttnParams: causal mask, tree DAG mask or Quest page table.
 std::vector<double> cpu_unified_attn_ref(
     const std::vector<float>& Q,
     const std::vector<double>& K_deq,
@@ -486,7 +487,7 @@ std::vector<double> cpu_unified_attn_ref(
     return out;
 }
 
-// Helper: pack synthetic Q4_AFFINE_G64 matrix [N, K] (K % 64 == 0) + exact FP64 weights
+// A random Q4_AFFINE_G64 matrix [N, K] (K % 64 == 0) and its weights in FP64.
 struct Q4MatrixPack {
     std::vector<uint32_t> W; // [N * (K/8)]
     std::vector<uint16_t> S; // [N * (K/64)] BF16
@@ -526,7 +527,7 @@ Q4MatrixPack make_q4_matrix(uint32_t N, uint32_t K, std::mt19937& rng) {
 }
 
 // ============================================================================
-// Test 1: Runtime Compile ALL 5 .metal Files (MTLMathModeRelaxed) + MTLBinaryArchive Warm Hit
+// Compile the .metal files (MTLMathModeRelaxed), specialize kernels, reload pipelines from an MTLBinaryArchive
 // ============================================================================
 bool test_compile_all_and_binary_archive(
     id<MTLDevice> dev,
@@ -569,40 +570,37 @@ bool test_compile_all_and_binary_archive(
     lib_qwen38  = libs[3];
     lib_dflash  = libs[4];
 
-    // Verify all 4 (IS_LUT, IS_G32) specializations of unified ane_mlp.metal compile and dead-strip unused SRAM!
+    // Both FC_ANE_IS_LUT specializations of the ane_mlp.metal kernels must compile.
     {
         const char* ane_names[4] = {
             "ane_mlp_swiglu_m1", "ane_mlp_swiglu_bf16", "ane_mlp_swiglu_tiled32", "ane_mlp_down_tiled32_sk"
         };
-        for (int is_g32 = 0; is_g32 <= 1; ++is_g32) {
-            for (int is_lut = 0; is_lut <= 1; ++is_lut) {
-                MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
-                uint32_t hid = 5120u, inter = 17408u, sub = 4352u, dk = 4352u, nsb = 4u, hdr = is_lut ? 16u : 24u;
-                bool b_lut = (is_lut != 0), b_g32 = (is_g32 != 0);
-                [fcv setConstantValue:&hid   type:MTLDataTypeUInt atIndex:0];
-                [fcv setConstantValue:&inter type:MTLDataTypeUInt atIndex:1];
-                [fcv setConstantValue:&sub   type:MTLDataTypeUInt atIndex:2];
-                [fcv setConstantValue:&dk    type:MTLDataTypeUInt atIndex:3];
-                [fcv setConstantValue:&nsb   type:MTLDataTypeUInt atIndex:4];
-                [fcv setConstantValue:&hdr   type:MTLDataTypeUInt atIndex:5];
-                [fcv setConstantValue:&b_lut type:MTLDataTypeBool atIndex:6];
-                [fcv setConstantValue:&b_g32 type:MTLDataTypeBool atIndex:7];
-                for (int k = 0; k < 4; ++k) {
-                    id<MTLComputePipelineState> pso = make_pso(dev, lib_ane_mlp, ane_names[k], fcv);
-                    CHECK(pso != nil, "Failed to specialize %s (g32=%d, lut=%d)", ane_names[k], is_g32, is_lut);
-                    const size_t sram = [pso staticThreadgroupMemoryLength];
-                    // G=8 hf4 swiglu_m1 must dead-strip all SRAM to 0 B; tiled32 must stay <= 16 KiB!
-                    if (k == 0 && !is_g32 && !is_lut) {
-                        CHECK(sram == 0u, "ane_mlp_swiglu_m1 (g8,hf4) leaked SRAM: %zu B (expected 0)", sram);
-                    }
-                    CHECK(sram <= 20480u, "ane_mlp %s (g32=%d,lut=%d) SRAM too large: %zu B", ane_names[k], is_g32, is_lut, sram);
+        for (int is_lut = 0; is_lut <= 1; ++is_lut) {
+            MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+            uint32_t hid = 5120u, inter = 17408u, sub = 4352u, dk = 4352u, nsb = 4u, hdr = is_lut ? 4u : 6u; // G=8 header words
+            bool b_lut = (is_lut != 0);
+            [fcv setConstantValue:&hid   type:MTLDataTypeUInt atIndex:0];
+            [fcv setConstantValue:&inter type:MTLDataTypeUInt atIndex:1];
+            [fcv setConstantValue:&sub   type:MTLDataTypeUInt atIndex:2];
+            [fcv setConstantValue:&dk    type:MTLDataTypeUInt atIndex:3];
+            [fcv setConstantValue:&nsb   type:MTLDataTypeUInt atIndex:4];
+            [fcv setConstantValue:&hdr   type:MTLDataTypeUInt atIndex:5];
+            [fcv setConstantValue:&b_lut type:MTLDataTypeBool atIndex:6];
+            for (int k = 0; k < 4; ++k) {
+                id<MTLComputePipelineState> pso = make_pso(dev, lib_ane_mlp, ane_names[k], fcv);
+                CHECK(pso != nil, "Failed to specialize %s (lut=%d)", ane_names[k], is_lut);
+                const size_t sram = [pso staticThreadgroupMemoryLength];
+                // hf4 ane_mlp_swiglu_m1 must use no threadgroup memory; every kernel must stay within 20,480 bytes.
+                if (k == 0 && !is_lut) {
+                    CHECK(sram == 0u, "ane_mlp_swiglu_m1 (hf4) leaked SRAM: %zu B (expected 0)", sram);
                 }
+                CHECK(sram <= 20480u, "ane_mlp %s (lut=%d) SRAM too large: %zu B", ane_names[k], is_lut, sram);
             }
         }
-        std::printf("    ane_mlp.metal FC specialization (4x4 lut/g32 combos): OK (g8/hf4 m1 SRAM=0 B verified)\n");
+        std::printf("    ane_mlp.metal FC specialization (hf4 / lut4): OK (hf4 m1 SRAM=0 B verified)\n");
     }
 
-    // Verify all vision.metal (both M3.0 & M3.1) and inkling2.metal unified FC specializations compile cleanly!
+    // The function-constant specializations of vision.metal (Metal 3.0 and 3.1) and inkling2.metal must compile.
     {
         for (int vi = 5; vi <= 6; ++vi) {
             if (vi == 6 && !has_apple9) continue;
@@ -619,6 +617,70 @@ bool test_compile_all_and_binary_archive(
                 [fcv setConstantValue:&b type:MTLDataTypeBool atIndex:1];
                 id<MTLComputePipelineState> pso = make_pso(dev, vlib, "vis_layernorm_f16_unified", fcv);
                 CHECK(pso != nil, "Failed to specialize vision vis_layernorm_f16_unified (vi=%d, pos=%d)", vi, add_pos);
+                if (add_pos != 0) continue;
+
+                // LayerNorm against an FP64 reference. The kernel reduces each row twice through threadgroup
+                // memory, the mean and then the variance, so the rows are run several times: a simdgroup that
+                // reads the mean after another one has stored its variance sum gives a row that is far off.
+                const uint32_t M = 4096u, D = 1152u;
+                struct { uint32_t M, D; float eps; } np{M, D, 1e-6f};
+                id<MTLBuffer> bx = [dev newBufferWithLength:static_cast<size_t>(M) * D * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bw = [dev newBufferWithLength:D * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bb = [dev newBufferWithLength:D * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bo = [dev newBufferWithLength:static_cast<size_t>(M) * D * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+                float* x = static_cast<float*>([bx contents]);
+                uint16_t* w = static_cast<uint16_t*>([bw contents]);
+                uint16_t* bias = static_cast<uint16_t*>([bb contents]);
+                for (uint32_t d = 0; d < D; ++d) { w[d] = 0x3F80u; bias[d] = 0u; } // BF16 1.0 and 0.0
+                uint64_t rng = 0x9E3779B97F4A7C15ull;
+                std::vector<double> mean(M), inv_std(M);
+                for (uint32_t r = 0; r < M; ++r) {
+                    const float offset = 3.0f + static_cast<float>(r % 7u);
+                    double s = 0.0;
+                    for (uint32_t d = 0; d < D; ++d) {
+                        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+                        const float v = offset + (static_cast<float>((rng >> 40) & 0xFFFFu) / 65535.0f - 0.5f) * 2.0f;
+                        x[static_cast<size_t>(r) * D + d] = v;
+                        s += v;
+                    }
+                    mean[r] = s / D;
+                    double var = 0.0;
+                    for (uint32_t d = 0; d < D; ++d) {
+                        const double diff = x[static_cast<size_t>(r) * D + d] - mean[r];
+                        var += diff * diff;
+                    }
+                    inv_std[r] = 1.0 / std::sqrt(var / D + static_cast<double>(np.eps));
+                }
+                id<MTLCommandQueue> vq = [dev newCommandQueue];
+                for (int rep = 0; rep < 8; ++rep) {
+                    id<MTLCommandBuffer> cb = [vq commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:pso];
+                    bind_buffers(enc, {bx, bw, bb, bo});
+                    [enc setBytes:&np length:sizeof(np) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    const uint16_t* out = static_cast<const uint16_t*>([bo contents]);
+                    uint32_t bad_rows = 0u;
+                    double worst = 0.0;
+                    for (uint32_t r = 0; r < M; ++r) {
+                        double row_err = 0.0;
+                        for (uint32_t d = 0; d < D; ++d) {
+                            const uint32_t bits = static_cast<uint32_t>(out[static_cast<size_t>(r) * D + d]) << 16;
+                            float got;
+                            std::memcpy(&got, &bits, sizeof(got));
+                            const double want = (x[static_cast<size_t>(r) * D + d] - mean[r]) * inv_std[r];
+                            row_err = std::max(row_err, std::abs(static_cast<double>(got) - want));
+                        }
+                        // BF16 keeps 8 significant bits; |want| stays under 2, so rounding is below 0.01.
+                        if (!(row_err <= 0.02)) ++bad_rows;
+                        worst = std::max(worst, row_err);
+                    }
+                    CHECK(bad_rows == 0u, "vis_layernorm_f16_unified (vi=%d): %u of %u rows differ from the FP64 reference "
+                          "(worst error %.4f, pass %d)", vi, bad_rows, M, worst, rep);
+                }
             }
         }
         id<MTLLibrary> ilib = libs[7];
@@ -652,11 +714,12 @@ bool test_compile_all_and_binary_archive(
             CHECK(make_pso(dev, ilib, "inkling_moe_w2_grouped_unified", fcv2) != nil,
                   "Failed to specialize inkling_moe_w2_grouped_unified (mxfp8=%d)", flg);
         }
-        std::printf("    vision.metal (M3.0+M3.1) & inkling2.metal unified FC specializations: OK (10+14 PSOs verified)\n");
+        std::printf("    vision.metal and inkling2.metal function-constant specializations: OK (10+14 PSOs verified); vis_layernorm parity vs FP64: OK\n");
     }
 
-    // MTLBinaryArchive serialize -> reload -> MTLPipelineOptionFailOnBinaryArchiveMiss warm hit check!
-    NSString* archive_path = @"/tmp/test_wave1_pso_archive.metallib";
+    // Serialize 3 pipelines to an MTLBinaryArchive file.
+    NSString* archive_path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"mometal_test_pso_archive_%d.metallib", (int)[[NSProcessInfo processInfo] processIdentifier]]];
     [[NSFileManager defaultManager] removeItemAtPath:archive_path error:nil];
     NSURL* archive_url = [NSURL fileURLWithPath:archive_path];
 
@@ -685,7 +748,7 @@ bool test_compile_all_and_binary_archive(
     CHECK(serialized, "MTLBinaryArchive serializeToURL failed: %s",
           err ? [[err localizedDescription] UTF8String] : "nil");
 
-    // Reload from disk and verify 3/3 strict warm hits with MTLPipelineOptionFailOnBinaryArchiveMiss!
+    // Reload from disk. With MTLPipelineOptionFailOnBinaryArchiveMiss, all 3 pipelines must come from the archive.
     MTLBinaryArchiveDescriptor* warm_bdesc = [MTLBinaryArchiveDescriptor new];
     warm_bdesc.url = archive_url;
     id<MTLBinaryArchive> warm_arch = [dev newBinaryArchiveWithDescriptor:warm_bdesc error:&err];
@@ -712,7 +775,7 @@ bool test_compile_all_and_binary_archive(
 }
 
 // ============================================================================
-// Test 2: mometal_unified_attn_p1_2d_bq48 (M=4, 8; KV16/KV8/KV4; causal/tree/Quest; sharp logits)
+// mometal_unified_attn_p1_2d_bq48 (M=4, 8; KV16/KV8/KV4; causal/tree/Quest; sharp logits)
 // ============================================================================
 bool test_unified_attn_p1_2d_bq48(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_common) {
     constexpr uint32_t D = 256u;
@@ -732,8 +795,8 @@ bool test_unified_attn_p1_2d_bq48(id<MTLDevice> dev, id<MTLCommandQueue> q, id<M
     for (float& x : K_f32) x = nd(rng);
     for (float& x : V_f32) x = nd(rng);
 
-    // Build realistic 8-node non-DFS tree DAG masks for mask_mode = 1
-    // parent[8] = {-1, 0, 0, 1, 2, 1, 4, 3} anchored at mask_base_pos = KV_LEN - 8 = 120
+    // DAG masks for mask_mode = 1: an 8-node tree that is not in DFS order,
+    // parent[8] = {-1, 0, 0, 1, 2, 1, 4, 3}, anchored at mask_base_pos = KV_LEN - 8 = 120.
     const int32_t tree_par[8] = {-1, 0, 0, 1, 2, 1, 4, 3};
     const uint32_t tree_base = KV_LEN - 8u;
     std::vector<uint32_t> dag_masks(8u * 8u, 0u);
@@ -752,7 +815,7 @@ bool test_unified_attn_p1_2d_bq48(id<MTLDevice> dev, id<MTLCommandQueue> q, id<M
         dag_masks[u * 8u + 2u] = anc_bits[u];
     }
 
-    // Quest sparse page table: 4 pages total; kv_h=0 -> {0, 2, 3} (3 pages), kv_h=1 -> {1, 3} (2 pages)
+    // Quest page table over 4 pages: kv_h = 0 keeps {0, 2, 3}, kv_h = 1 keeps {1, 3}.
     constexpr uint32_t PT_STRIDE = 4u;
     std::vector<uint32_t> page_table(Hkv * PT_STRIDE, 0u);
     page_table[0 * PT_STRIDE + 0] = 0u;
@@ -805,8 +868,8 @@ bool test_unified_attn_p1_2d_bq48(id<MTLDevice> dev, id<MTLCommandQueue> q, id<M
             std::vector<float> Q_f32(c.M * Hq * D);
             for (float& x : Q_f32) x = nd(rng);
             if (c.sharp) {
-                // Inject sharp logit peak (~+22 in natural log space) aligned with key token 73
-                // so lazy online softmax rescaling (rmax > mp + 4.0) is heavily exercised!
+                // Align one query head per token with a key (token 73 or 115) to make a sharp logit peak,
+                // so that the lazy softmax rescaling (rmax > mp + 4.0) runs.
                 for (uint32_t qt = 0; qt < c.M; ++qt) {
                     const uint32_t qh = (qt * 3u) % Hq;
                     const uint32_t kv_h = qh / GQA;
@@ -849,29 +912,15 @@ bool test_unified_attn_p1_2d_bq48(id<MTLDevice> dev, id<MTLCommandQueue> q, id<M
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:pso_p1];
-            [enc setBuffer:buf_q offset:0 atIndex:0];
-            [enc setBuffer:buf_k offset:0 atIndex:1];
-            [enc setBuffer:buf_v offset:0 atIndex:2];
-            [enc setBuffer:buf_ks offset:0 atIndex:3];
-            [enc setBuffer:buf_vs offset:0 atIndex:4];
-            [enc setBuffer:buf_z offset:0 atIndex:5];
-            [enc setBuffer:buf_part_o offset:0 atIndex:6];
-            [enc setBuffer:buf_part_lse offset:0 atIndex:7];
+            bind_buffers(enc, {buf_q, buf_k, buf_v, buf_ks, buf_vs, buf_z, buf_part_o, buf_part_lse});
             [enc setBytes:&p length:sizeof(p) atIndex:8];
-            [enc setBuffer:buf_dag offset:0 atIndex:9];
-            [enc setBuffer:buf_pt offset:0 atIndex:10];
-            [enc setBuffer:buf_pc offset:0 atIndex:11];
-            [enc setBuffer:buf_dummy offset:0 atIndex:12];
-            [enc setBuffer:buf_dummy offset:0 atIndex:13];
+            bind_buffers(enc, {buf_dag, buf_pt, buf_pc, buf_dummy, buf_dummy}, 9);
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(c.M * GQA, 48u), Hkv, c.splits)
                 threadsPerThreadgroup:MTLSizeMake(384, 1, 1)];
 
             if (c.splits > 1u) {
                 [enc setComputePipelineState:pso_p2];
-                [enc setBuffer:buf_part_o offset:0 atIndex:0];
-                [enc setBuffer:buf_part_lse offset:0 atIndex:1];
-                [enc setBuffer:buf_z offset:0 atIndex:2];
-                [enc setBuffer:buf_out offset:0 atIndex:3];
+                bind_buffers(enc, {buf_part_o, buf_part_lse, buf_z, buf_out});
                 [enc setBytes:&p length:sizeof(p) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(Hq, c.M, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -902,7 +951,7 @@ bool test_unified_attn_p1_2d_bq48(id<MTLDevice> dev, id<MTLCommandQueue> q, id<M
 }
 
 // ============================================================================
-// Test 3: mometal_unified_attn_p1_m1_reg (M=1, KV16/KV8/KV4) vs FP64 CPU ref
+// mometal_unified_attn_p1_m1_reg (M=1, KV16/KV8/KV4) against an FP64 CPU reference
 // ============================================================================
 bool test_unified_attn_p1_m1_reg(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_common) {
     constexpr uint32_t D = 256u;
@@ -943,7 +992,7 @@ bool test_unified_attn_p1_m1_reg(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MT
         const QuantKvPack kp = pack_kv_d256(K_f32, KV_LEN, Hkv, kvq);
         const QuantKvPack vp = pack_kv_d256(V_f32, KV_LEN, Hkv, kvq);
 
-        // Make head 2 sharp toward token 107 to verify lazy softmax stability at M=1
+        // Align query head 2 with key token 107 to make a sharp logit peak.
         std::vector<float> Q_cur = Q_f32;
         for (uint32_t d = 0; d < D; ++d) {
             Q_cur[2u * D + d] = 3.2f * static_cast<float>(kp.deq[(107u * Hkv + 0u) * D + d]);
@@ -981,29 +1030,15 @@ bool test_unified_attn_p1_m1_reg(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MT
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:pso_m1];
-            [enc setBuffer:buf_q offset:0 atIndex:0];
-            [enc setBuffer:buf_k offset:0 atIndex:1];
-            [enc setBuffer:buf_v offset:0 atIndex:2];
-            [enc setBuffer:buf_ks offset:0 atIndex:3];
-            [enc setBuffer:buf_vs offset:0 atIndex:4];
-            [enc setBuffer:buf_z offset:0 atIndex:5];
-            [enc setBuffer:buf_part_o offset:0 atIndex:6];
-            [enc setBuffer:buf_part_lse offset:0 atIndex:7];
+            bind_buffers(enc, {buf_q, buf_k, buf_v, buf_ks, buf_vs, buf_z, buf_part_o, buf_part_lse});
             [enc setBytes:&p length:sizeof(p) atIndex:8];
-            [enc setBuffer:buf_dummy offset:0 atIndex:9];
-            [enc setBuffer:buf_dummy offset:0 atIndex:10];
-            [enc setBuffer:buf_dummy offset:0 atIndex:11];
-            [enc setBuffer:buf_dummy offset:0 atIndex:12];
-            [enc setBuffer:buf_dummy offset:0 atIndex:13];
+            bind_buffers(enc, {buf_dummy, buf_dummy, buf_dummy, buf_dummy, buf_dummy}, 9);
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(GQA, 8u), Hkv, splits)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             if (splits > 1u) {
                 [enc setComputePipelineState:pso_p2];
-                [enc setBuffer:buf_part_o offset:0 atIndex:0];
-                [enc setBuffer:buf_part_lse offset:0 atIndex:1];
-                [enc setBuffer:buf_z offset:0 atIndex:2];
-                [enc setBuffer:buf_out offset:0 atIndex:3];
+                bind_buffers(enc, {buf_part_o, buf_part_lse, buf_z, buf_out});
                 [enc setBytes:&p length:sizeof(p) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(Hq, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -1034,7 +1069,7 @@ bool test_unified_attn_p1_m1_reg(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MT
 }
 
 // ============================================================================
-// Test 4: qwen_gdn_wy_chunk_factor + qwen_gdn_wy_chunk_recurrence (M=128, colinear beta=1.9, g=0)
+// qwen_gdn_wy_chunk_factor + qwen_gdn_wy_chunk_recurrence (M=128, colinear keys with beta=1.9, g=0)
 // ============================================================================
 bool test_gdn_wy_chunk_prefill_m128(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_qwen38) {
     id<MTLComputePipelineState> pso_fac = make_pso(dev, lib_qwen38, "qwen_gdn_wy_chunk_factor");
@@ -1063,7 +1098,7 @@ bool test_gdn_wy_chunk_prefill_m128(id<MTLDevice> dev, id<MTLCommandQueue> q, id
 
     for (uint16_t& s : st_in) s = f32_to_bf16(0.1f * nd(rng));
 
-    // Create a shared unit vector per hk for adversarial colinear beta=1.9 keys!
+    // One unit vector per key head. The nearly colinear keys with beta = 1.9 are built from it.
     std::vector<float> colin_k(Hk * Dk);
     for (uint32_t hk = 0; hk < Hk; ++hk) {
         double nrm = 0.0;
@@ -1124,28 +1159,12 @@ bool test_gdn_wy_chunk_prefill_m128(id<MTLDevice> dev, id<MTLCommandQueue> q, id
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:pso_fac];
-    [enc setBuffer:b_q offset:0 atIndex:0];
-    [enc setBuffer:b_k offset:0 atIndex:1];
-    [enc setBuffer:b_v offset:0 atIndex:2];
-    [enc setBuffer:b_g offset:0 atIndex:3];
-    [enc setBuffer:b_b offset:0 atIndex:4];
-    [enc setBuffer:b_W offset:0 atIndex:5];
-    [enc setBuffer:b_Ut offset:0 atIndex:6];
-    [enc setBuffer:b_M offset:0 atIndex:7];
-    [enc setBuffer:b_dec offset:0 atIndex:8];
+    bind_buffers(enc, {b_q, b_k, b_v, b_g, b_b, b_W, b_Ut, b_M, b_dec});
     [enc setBytes:&p length:sizeof(p) atIndex:9];
     [enc dispatchThreadgroups:MTLSizeMake(Hv, NUM_CHUNKS, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     [enc setComputePipelineState:pso_rec];
-    [enc setBuffer:b_q offset:0 atIndex:0];
-    [enc setBuffer:b_k offset:0 atIndex:1];
-    [enc setBuffer:b_W offset:0 atIndex:2];
-    [enc setBuffer:b_Ut offset:0 atIndex:3];
-    [enc setBuffer:b_M offset:0 atIndex:4];
-    [enc setBuffer:b_dec offset:0 atIndex:5];
-    [enc setBuffer:b_sin offset:0 atIndex:6];
-    [enc setBuffer:b_yout offset:0 atIndex:7];
-    [enc setBuffer:b_sout offset:0 atIndex:8];
+    bind_buffers(enc, {b_q, b_k, b_W, b_Ut, b_M, b_dec, b_sin, b_yout, b_sout});
     [enc setBytes:&p length:sizeof(p) atIndex:9];
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(Dv, 32u), Hv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [enc endEncoding];
@@ -1220,7 +1239,7 @@ bool test_gdn_wy_chunk_prefill_m128(id<MTLDevice> dev, id<MTLCommandQueue> q, id
     CHECK(rel_rmse_y < 1e-3, "GDN WY chunk y_out relRMSE=%.3e >= 1e-3", rel_rmse_y);
     CHECK(rel_rmse_s < 4e-3, "GDN WY chunk BF16 state_out relRMSE=%.3e >= 4e-3", rel_rmse_s);
 
-    // Verify 16-salt SR mean of state_out converges to < 1e-3 relRMSE vs serial FP64!
+    // The mean of state_out over 16 stochastic-rounding salts must be within 1e-3 relative RMSE of the FP64 reference.
     std::vector<double> avg_s(s_ref.size(), 0.0);
     constexpr int K_AVG = 16;
     for (int k = 0; k < K_AVG; ++k) {
@@ -1228,15 +1247,7 @@ bool test_gdn_wy_chunk_prefill_m128(id<MTLDevice> dev, id<MTLCommandQueue> q, id
         id<MTLCommandBuffer> cbk = [q commandBuffer];
         id<MTLComputeCommandEncoder> enck = [cbk computeCommandEncoder];
         [enck setComputePipelineState:pso_rec];
-        [enck setBuffer:b_q offset:0 atIndex:0];
-        [enck setBuffer:b_k offset:0 atIndex:1];
-        [enck setBuffer:b_W offset:0 atIndex:2];
-        [enck setBuffer:b_Ut offset:0 atIndex:3];
-        [enck setBuffer:b_M offset:0 atIndex:4];
-        [enck setBuffer:b_dec offset:0 atIndex:5];
-        [enck setBuffer:b_sin offset:0 atIndex:6];
-        [enck setBuffer:b_yout offset:0 atIndex:7];
-        [enck setBuffer:b_sout offset:0 atIndex:8];
+        bind_buffers(enck, {b_q, b_k, b_W, b_Ut, b_M, b_dec, b_sin, b_yout, b_sout});
         [enck setBytes:&p length:sizeof(p) atIndex:9];
         [enck dispatchThreadgroups:MTLSizeMake(ceil_div(Dv, 32u), Hv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enck endEncoding];
@@ -1259,7 +1270,7 @@ bool test_gdn_wy_chunk_prefill_m128(id<MTLDevice> dev, id<MTLCommandQueue> q, id
 }
 
 // ============================================================================
-// Test 5: qwen_gdn_tree_wy_verify_m8 + qwen_gdn_tree_wy_commit (non-DFS tree + g=0 + in-place!)
+// qwen_gdn_tree_wy_verify_m8 + qwen_gdn_tree_wy_commit (tree not in DFS order, g=0, in-place commit)
 // ============================================================================
 bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_qwen38) {
     id<MTLComputePipelineState> pso_ver = make_pso(dev, lib_qwen38, "qwen_gdn_tree_wy_verify_m8");
@@ -1271,7 +1282,7 @@ bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q
     constexpr uint32_t Hv = 6u;
     constexpr uint32_t Dk = 128u;
     constexpr uint32_t Dv = 128u;
-    // Non-DFS interleaved tree: paths 0->1->3->7, 0->2->4->6, 0->1->5
+    // A tree that is not in DFS order. Paths: 0->1->3->7, 0->2->4->6, 0->1->5.
     const int32_t par[8] = {-1, 0, 0, 1, 2, 1, 4, 3};
 
     std::mt19937 rng(505601u);
@@ -1301,7 +1312,7 @@ bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q
             }
         }
         for (uint32_t hv = 0; hv < Hv; ++hv) {
-            // Hard g=0 state resets on node 3 (hv 0..2) AND node 2 (hv 3..5)!
+            // g = 0 resets the state at node 3 (hv 0..2) and at node 2 (hv 3..5).
             const bool reset = (t == 3u && hv < 3u) || (t == 2u && hv >= 3u);
             g_f[t * Hv + hv] = reset ? 0.0f : g_dist(rng);
             beta_f[t * Hv + hv] = (t == 1u || t == 3u || t == 7u) ? 1.85f : b_dist(rng);
@@ -1314,7 +1325,7 @@ bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q
     GdnTreeWyParams vp{};
     vp.M = M; vp.Hk = Hk; vp.Hv = Hv; vp.Dk = Dk; vp.Dv = Dv;
     vp.v_stride = Hv * Dv; vp.v_offset = 0u; vp.slot_base = 0u; vp.out_base = 0u;
-    for (uint32_t i = 0; i < 8u; ++i) { vp.parent[i] = par[i]; vp.mask[i] = 0u; } // auto-build masks
+    for (uint32_t i = 0; i < 8u; ++i) { vp.parent[i] = par[i]; vp.mask[i] = 0u; } // mask 0: the kernel builds it
 
     id<MTLBuffer> b_q = [dev newBufferWithBytes:q_f.data() length:q_f.size() * 4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_k = [dev newBufferWithBytes:k_f.data() length:k_f.size() * 4 options:MTLResourceStorageModeShared];
@@ -1329,15 +1340,7 @@ bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:pso_ver];
-    [enc setBuffer:b_q offset:0 atIndex:0];
-    [enc setBuffer:b_k offset:0 atIndex:1];
-    [enc setBuffer:b_v offset:0 atIndex:2];
-    [enc setBuffer:b_g offset:0 atIndex:3];
-    [enc setBuffer:b_b offset:0 atIndex:4];
-    [enc setBuffer:b_sin offset:0 atIndex:5];
-    [enc setBuffer:b_y offset:0 atIndex:6];
-    [enc setBuffer:b_u offset:0 atIndex:7];
-    [enc setBuffer:b_gam offset:0 atIndex:8];
+    bind_buffers(enc, {b_q, b_k, b_v, b_g, b_b, b_sin, b_y, b_u, b_gam});
     [enc setBytes:&vp length:sizeof(vp) atIndex:9];
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(Dv, 32u), Hv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [enc endEncoding];
@@ -1345,7 +1348,7 @@ bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q
     [cb waitUntilCompleted];
     CHECK(cb.status == MTLCommandBufferStatusCompleted, "gdn_tree_wy_verify_m8 CB failed");
 
-    // Exact FP64 per-node tree recurrence reference
+    // FP64 reference: the tree recurrence, node by node
     std::vector<std::vector<double>> node_S(M, std::vector<double>(Hv * Dv * Dk, 0.0));
     std::vector<double> y_ref(M * Hv * Dv, 0.0);
     for (uint32_t u = 0; u < M; ++u) {
@@ -1390,14 +1393,14 @@ bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q
     CHECK(nans_y == 0u, "gdn_tree_wy_verify_m8 produced %u NaNs", nans_y);
     CHECK(rel_rmse_y < 1e-3, "gdn_tree_wy_verify_m8 y_out relRMSE=%.3e >= 1e-3", rel_rmse_y);
 
-    // Test qwen_gdn_tree_wy_commit on BOTH winning non-DFS paths (including in-place state_in == state_out!)
+    // qwen_gdn_tree_wy_commit on both length-4 paths, one of them in place (state_in == state_out).
     const uint16_t paths[2][4] = {
         {0, 1, 3, 7}, // g=0 at node 3 for hv 0..2
         {0, 2, 4, 6}, // g=0 at node 2 for hv 3..5
     };
     double worst_commit_rmse = 0.0;
     for (int pi = 0; pi < 2; ++pi) {
-        // Test in-place commit on pi==1 (state_in == state_out!) and out-of-place on pi==0
+        // pi == 1 commits in place (state_in == state_out); pi == 0 writes to a separate buffer.
         id<MTLBuffer> b_sc = [dev newBufferWithBytes:st_in.data() length:st_in.size() * 2 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_so = (pi == 1)
             ? b_sc
@@ -1411,11 +1414,7 @@ bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q
         id<MTLCommandBuffer> cbc = [q commandBuffer];
         id<MTLComputeCommandEncoder> encc = [cbc computeCommandEncoder];
         [encc setComputePipelineState:pso_com];
-        [encc setBuffer:b_k offset:0 atIndex:0];
-        [encc setBuffer:b_u offset:0 atIndex:1];
-        [encc setBuffer:b_gam offset:0 atIndex:2];
-        [encc setBuffer:b_sc offset:0 atIndex:3];
-        [encc setBuffer:b_so offset:0 atIndex:4];
+        bind_buffers(encc, {b_k, b_u, b_gam, b_sc, b_so});
         [encc setBytes:&cp length:sizeof(cp) atIndex:5];
         [encc dispatchThreadgroups:MTLSizeMake(ceil_div(Dv, 32u), Hv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [encc endEncoding];
@@ -1434,15 +1433,13 @@ bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q
             sq_e += d * d;
             sq_r += node_S[leaf][i] * node_S[leaf][i];
         }
-        // Note: state_out is BF16 stochastic rounding (single-draw quant noise ~0.3% relRMSE);
-        // verify exact < 1e-3 when checking unbiasedness (or compare against BF16 ULP tolerance)!
-        // Let's also check exact BF16 ULP bound: every element must be within 1 BF16 ULP + 1e-4 of exact FP64!
+        // state_out is BF16 with stochastic rounding, so a single draw gets the looser 4e-3 bound.
         const double rmse = std::sqrt(sq_e / std::max(sq_r, 1e-12));
         worst_commit_rmse = std::max(worst_commit_rmse, rmse);
         CHECK(nans_s == 0u, "gdn_tree_wy_commit produced %u NaNs (path %d)", nans_s, pi);
         CHECK(rmse < 4e-3, "gdn_tree_wy_commit BF16 relRMSE=%.3e >= 4e-3 (path %d)", rmse, pi);
 
-        // Verify average over 16 independent SR salts converges to < 1e-3 relRMSE vs FP64!
+        // The mean over 16 stochastic-rounding salts must be within 1e-3 relative RMSE of the FP64 reference.
         if (pi == 0) {
             std::vector<double> avg_s(node_S[leaf].size(), 0.0);
             constexpr int K_AVG = 16;
@@ -1451,11 +1448,7 @@ bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q
                 id<MTLCommandBuffer> cbk = [q commandBuffer];
                 id<MTLComputeCommandEncoder> enck = [cbk computeCommandEncoder];
                 [enck setComputePipelineState:pso_com];
-                [enck setBuffer:b_k offset:0 atIndex:0];
-                [enck setBuffer:b_u offset:0 atIndex:1];
-                [enck setBuffer:b_gam offset:0 atIndex:2];
-                [enck setBuffer:b_sc offset:0 atIndex:3];
-                [enck setBuffer:b_so offset:0 atIndex:4];
+                bind_buffers(enck, {b_k, b_u, b_gam, b_sc, b_so});
                 [enck setBytes:&cp length:sizeof(cp) atIndex:5];
                 [enck dispatchThreadgroups:MTLSizeMake(ceil_div(Dv, 32u), Hv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 [enck endEncoding];
@@ -1480,7 +1473,7 @@ bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q
 }
 
 // ============================================================================
-// Test 6: qwen_ane_add_rmsnorm_conv4d_buf + dflash_kernel_proj_conv_prep_f16 + dflash_qkv_fused_q4_f16x
+// qwen_ane_add_rmsnorm_conv4d_buf + dflash_kernel_proj_conv_prep_f16 + dflash_qkv_fused_q4_f16x
 // ============================================================================
 bool test_ane_buf_and_dflash_fused_parity(
     id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_qwen38, id<MTLLibrary> lib_dflash
@@ -1488,7 +1481,7 @@ bool test_ane_buf_and_dflash_fused_parity(
     std::mt19937 rng(606601u);
     std::normal_distribution<float> nd(0.0f, 0.7f);
 
-    // --- 6a. qwen_ane_add_rmsnorm_conv4d_buf (vec8 fast path + scalar tail path) ---
+    // --- qwen_ane_add_rmsnorm_conv4d_buf (vec8 path and scalar path) ---
     {
         id<MTLComputePipelineState> pso_ane = make_pso(dev, lib_qwen38, "qwen_ane_add_rmsnorm_conv4d_buf");
         CHECK(pso_ane != nil, "Failed to build qwen_ane_add_rmsnorm_conv4d_buf");
@@ -1533,11 +1526,7 @@ bool test_ane_buf_and_dflash_fused_parity(
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:pso_ane];
-            [enc setBuffer:b_o0 offset:0 atIndex:0];
-            [enc setBuffer:b_o1 offset:0 atIndex:1];
-            [enc setBuffer:b_hid offset:0 atIndex:2];
-            [enc setBuffer:b_nw offset:0 atIndex:3];
-            [enc setBuffer:b_nrm offset:0 atIndex:4];
+            bind_buffers(enc, {b_o0, b_o1, b_hid, b_nw, b_nrm});
             [enc setBytes:&p length:sizeof(p) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(c.M, 8u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc endEncoding];
@@ -1584,7 +1573,7 @@ bool test_ane_buf_and_dflash_fused_parity(
                     worst_hid_err, worst_norm_rmse);
     }
 
-    // --- 6b. dflash_kernel_proj_conv_prep_f16 (aligned=1 & aligned=0) ---
+    // --- dflash_kernel_proj_conv_prep_f16 (aligned_q4 = 1 and 0) ---
     {
         id<MTLComputePipelineState> pso_kp = make_pso(dev, lib_dflash, "dflash_kernel_proj_conv_prep_f16");
         CHECK(pso_kp != nil, "Failed to build dflash_kernel_proj_conv_prep_f16");
@@ -1600,7 +1589,7 @@ bool test_ane_buf_and_dflash_fused_parity(
         for (uint16_t& h : base_k) h = f32_to_f16(0.3f * nd(rng));
         for (uint16_t& h : X) h = f32_to_f16(0.5f * nd(rng));
 
-        // Exact FP64 reference
+        // FP64 reference
         std::vector<double> dyn_ref(M * 4u * G, 0.0);
         for (uint32_t m = 0; m < M; ++m) {
             for (uint32_t n = 0; n < 4u * G; ++n) {
@@ -1637,13 +1626,7 @@ bool test_ane_buf_and_dflash_fused_parity(
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:pso_kp];
-            [enc setBuffer:b_W offset:0 atIndex:0];
-            [enc setBuffer:b_S offset:0 atIndex:1];
-            [enc setBuffer:b_B offset:0 atIndex:2];
-            [enc setBuffer:b_bk offset:0 atIndex:3];
-            [enc setBuffer:b_X offset:0 atIndex:4];
-            [enc setBuffer:b_dyn offset:0 atIndex:5];
-            [enc setBuffer:b_Y offset:0 atIndex:6];
+            bind_buffers(enc, {b_W, b_S, b_B, b_bk, b_X, b_dyn, b_Y});
             [enc setBytes:&p length:sizeof(p) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(G, 2u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc endEncoding];
@@ -1674,7 +1657,7 @@ bool test_ane_buf_and_dflash_fused_parity(
                     worst_dyn_rmse, worst_y_rmse);
     }
 
-    // --- 6c. dflash_qkv_fused_q4_f16x (full Q+K+V and KV-only, aligned=7 & aligned=0) ---
+    // --- dflash_qkv_fused_q4_f16x (full QKV and KV-only, aligned_mask = 7 and 0) ---
     {
         id<MTLComputePipelineState> pso_qkv = make_pso(dev, lib_dflash, "dflash_qkv_fused_q4_f16x");
         CHECK(pso_qkv != nil, "Failed to build dflash_qkv_fused_q4_f16x");
@@ -1722,7 +1705,7 @@ bool test_ane_buf_and_dflash_fused_parity(
 
         double worst_rmse = 0.0;
         for (int mode = 0; mode < 3; ++mode) {
-            // mode 0: full QKV aligned=7, mode 1: full QKV aligned=0, mode 2: KV-only (N_q=0) aligned=7
+            // Modes: 0 = full QKV, aligned_mask 7; 1 = full QKV, aligned_mask 0; 2 = KV only (N_q = 0), aligned_mask 7.
             const bool kv_only = (mode == 2);
             const uint32_t nq = kv_only ? 0u : N_q;
             const uint32_t tq = ceil_div(nq, 32u);
@@ -1733,19 +1716,7 @@ bool test_ane_buf_and_dflash_fused_parity(
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:pso_qkv];
-            [enc setBuffer:b_Wq offset:0 atIndex:0];
-            [enc setBuffer:b_Sq offset:0 atIndex:1];
-            [enc setBuffer:b_Bq offset:0 atIndex:2];
-            [enc setBuffer:b_Wk offset:0 atIndex:3];
-            [enc setBuffer:b_Sk offset:0 atIndex:4];
-            [enc setBuffer:b_Bk offset:0 atIndex:5];
-            [enc setBuffer:b_Wv offset:0 atIndex:6];
-            [enc setBuffer:b_Sv offset:0 atIndex:7];
-            [enc setBuffer:b_Bv offset:0 atIndex:8];
-            [enc setBuffer:b_X  offset:0 atIndex:9];
-            [enc setBuffer:b_Yq offset:0 atIndex:10];
-            [enc setBuffer:b_Yk offset:0 atIndex:11];
-            [enc setBuffer:b_Yv offset:0 atIndex:12];
+            bind_buffers(enc, {b_Wq, b_Sq, b_Bq, b_Wk, b_Sk, b_Bk, b_Wv, b_Sv, b_Bv, b_X, b_Yq, b_Yk, b_Yv});
             [enc setBytes:&p length:sizeof(p) atIndex:13];
             [enc dispatchThreadgroups:MTLSizeMake(tq + tk + tv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc endEncoding];
@@ -1776,8 +1747,8 @@ bool test_ane_buf_and_dflash_fused_parity(
 }
 
 // ============================================================================
-// Test 7: Apple7/Apple8 Clamped-TG Parity (mma_qmm8_sk_reduce_rmsnorm_f16,
-//         mma_qmm8_sk_reduce_dual_norm_f16, rmsnorm_f32_bf16w_dual)
+// Parity across threadgroup sizes clamped to the pipeline maximum
+// (mma_qmm8_sk_reduce_rmsnorm_f16_unified with and without FC_COMMON_DUAL, rmsnorm_f32_bf16w_unified)
 // ============================================================================
 bool test_clamped_tg_sk_reduce_and_dual_norm(
     id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_common
@@ -1869,7 +1840,7 @@ bool test_clamped_tg_sk_reduce_and_dual_norm(
             for (float& v : hid_init) v = nd(rng);
             for (float& v : x_dual)   v = nd(rng);
 
-            // Exact FP64 references
+            // FP64 references
             std::vector<double> ref_hid(n_el, 0.0);
             std::vector<double> ref_sk_norm(n_el, 0.0);
             std::vector<double> ref_dual(n_el, 0.0);
@@ -1912,7 +1883,7 @@ bool test_clamped_tg_sk_reduce_and_dual_norm(
             QmmSkNormParams skp{M, D, D, 1u, SK, EPS};
             DualNormParams  dnp{M, D, EPS};
 
-            // (1) mma_qmm8_sk_reduce_rmsnorm_f16
+            // (1) mma_qmm8_sk_reduce_rmsnorm_f16_unified, FP16 output
             {
                 std::vector<float> base_hid(n_el), base_nrm(n_el);
                 for (int ti = 0; ti < 5; ++ti) {
@@ -1923,10 +1894,7 @@ bool test_clamped_tg_sk_reduce_and_dual_norm(
                     id<MTLCommandBuffer> cb = [q commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     [enc setComputePipelineState:pso_sk_norm];
-                    [enc setBuffer:b_partY offset:0 atIndex:0];
-                    [enc setBuffer:b_hid offset:0 atIndex:1];
-                    [enc setBuffer:b_nw offset:0 atIndex:2];
-                    [enc setBuffer:b_out16 offset:0 atIndex:3];
+                    bind_buffers(enc, {b_partY, b_hid, b_nw, b_out16});
                     [enc setBytes:&skp length:sizeof(skp) atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
@@ -1949,7 +1917,7 @@ bool test_clamped_tg_sk_reduce_and_dual_norm(
                 }
             }
 
-            // (2) mma_qmm8_sk_reduce_dual_norm_f16
+            // (2) mma_qmm8_sk_reduce_rmsnorm_f16_unified with FC_COMMON_DUAL: FP16 and FP32 outputs
             {
                 std::vector<float> base_hid(n_el), base_o32(n_el), base_o16(n_el);
                 for (int ti = 0; ti < 5; ++ti) {
@@ -1962,10 +1930,7 @@ bool test_clamped_tg_sk_reduce_and_dual_norm(
                     id<MTLCommandBuffer> cb = [q commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     [enc setComputePipelineState:pso_sk_dual];
-                    [enc setBuffer:b_partY offset:0 atIndex:0];
-                    [enc setBuffer:b_hid offset:0 atIndex:1];
-                    [enc setBuffer:b_nw offset:0 atIndex:2];
-                    [enc setBuffer:b_out16 offset:0 atIndex:3];
+                    bind_buffers(enc, {b_partY, b_hid, b_nw, b_out16});
                     [enc setBytes:&skp length:sizeof(skp) atIndex:4];
                     [enc setBuffer:b_out32 offset:0 atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
@@ -1993,7 +1958,7 @@ bool test_clamped_tg_sk_reduce_and_dual_norm(
                 }
             }
 
-            // (3) rmsnorm_f32_bf16w_dual
+            // (3) rmsnorm_f32_bf16w_unified with FC_COMMON_DUAL
             {
                 std::vector<float> base_o32(n_el), base_o16(n_el);
                 for (int ti = 0; ti < 5; ++ti) {
@@ -2005,9 +1970,7 @@ bool test_clamped_tg_sk_reduce_and_dual_norm(
                     id<MTLCommandBuffer> cb = [q commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     [enc setComputePipelineState:pso_rmsnorm];
-                    [enc setBuffer:b_x offset:0 atIndex:0];
-                    [enc setBuffer:b_nw offset:0 atIndex:1];
-                    [enc setBuffer:b_out32 offset:0 atIndex:2];
+                    bind_buffers(enc, {b_x, b_nw, b_out32});
                     [enc setBytes:&dnp length:sizeof(dnp) atIndex:3];
                     [enc setBuffer:b_out16 offset:0 atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
@@ -2040,7 +2003,7 @@ bool test_clamped_tg_sk_reduce_and_dual_norm(
 }
 
 // ============================================================================
-// Test 8: Metal 4 mpp::tensor_ops::matmul2d Q4 GEMM Parity (tiled, swiglu, lmhead_max)
+// Metal 4 mpp::tensor_ops::matmul2d Q4 GEMM parity (tiled, swiglu, lmhead_max)
 // ============================================================================
 bool test_metal4_matmul2d_q4_parity(
     id<MTLDevice> dev, id<MTLCommandQueue> q, const std::string& shader_dir
@@ -2056,7 +2019,7 @@ bool test_metal4_matmul2d_q4_parity(
         return true;
     }
 
-    // Compile shaders/m4_matmul.metal under MTLLanguageVersion4_0 + MTLMathModeRelaxed
+    // Compile shaders/m4_matmul.metal with MTLLanguageVersion4_0 and MTLMathModeRelaxed.
     const std::string m4_path = shader_dir + "/m4_matmul.metal";
     const std::string m4_src = read_text_file(m4_path);
     CHECK(!m4_src.empty(), "Failed to read Metal 4 shader: %s", m4_path.c_str());
@@ -2114,7 +2077,7 @@ bool test_metal4_matmul2d_q4_parity(
                 float bi = 0.0f;
                 if (include_huge_scales && (g == m.KG - 1u) && (n % 4u == 0u)) {
                     sc = 80.0f;
-                    bi = -600.0f; // 1024 * 80 = 81920 > 65504 FP16 max -> C-01 dequant stress!
+                    bi = -600.0f; // (1024 + q) * 80 overflows FP16: the kernel must subtract 1024 before it scales
                 } else if (g % 2u == 0u) {
                     sc = 0.002f + 0.001f * static_cast<float>(n % 5u);
                     bi = -7.5f * sc + 0.0005f * bdist(rng);
@@ -2186,7 +2149,7 @@ bool test_metal4_matmul2d_q4_parity(
             for (float& v : Y_init) v = 0.5f * xdist(rng);
         }
 
-        // Exact FP64 references
+        // FP64 references
         std::vector<double> Y1_raw(static_cast<size_t>(c.M) * c.N, 0.0);
         std::vector<double> Y1_tiled_ref(static_cast<size_t>(c.M) * c.N, 0.0);
         std::vector<double> Swi_ref(static_cast<size_t>(c.M) * c.N, 0.0);
@@ -2237,36 +2200,21 @@ bool test_metal4_matmul2d_q4_parity(
 
         // (a) qmm_q4_g64_tiled_f16x_m4
         [enc setComputePipelineState:pso_tiled];
-        [enc setBuffer:bW1 offset:0 atIndex:0];
-        [enc setBuffer:bS1 offset:0 atIndex:1];
-        [enc setBuffer:bB1 offset:0 atIndex:2];
-        [enc setBuffer:bX  offset:0 atIndex:3];
-        [enc setBuffer:bY_tiled offset:0 atIndex:4];
+        bind_buffers(enc, {bW1, bS1, bB1, bX, bY_tiled});
         [enc setBytes:&qp length:sizeof(qp) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(c.N, 64u), ceil_div(c.M, 64u), 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         // (b) qmm_q4_g64_swiglu_f16x_m4
         [enc setComputePipelineState:pso_swiglu];
-        [enc setBuffer:bW1 offset:0 atIndex:0];
-        [enc setBuffer:bS1 offset:0 atIndex:1];
-        [enc setBuffer:bB1 offset:0 atIndex:2];
-        [enc setBuffer:bW2 offset:0 atIndex:3];
-        [enc setBuffer:bS2 offset:0 atIndex:4];
-        [enc setBuffer:bB2 offset:0 atIndex:5];
-        [enc setBuffer:bX  offset:0 atIndex:6];
-        [enc setBuffer:bY_swiglu offset:0 atIndex:7];
+        bind_buffers(enc, {bW1, bS1, bB1, bW2, bS2, bB2, bX, bY_swiglu});
         [enc setBytes:&qp length:sizeof(qp) atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(c.N, 32u), ceil_div(c.M, 64u), 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         // (c) qmm_q4_g64_tiled_lmhead_max_f16x_m4
         [enc setComputePipelineState:pso_lmmax];
-        [enc setBuffer:bW1 offset:0 atIndex:0];
-        [enc setBuffer:bS1 offset:0 atIndex:1];
-        [enc setBuffer:bB1 offset:0 atIndex:2];
-        [enc setBuffer:bX  offset:0 atIndex:3];
-        [enc setBuffer:bParts offset:0 atIndex:4];
+        bind_buffers(enc, {bW1, bS1, bB1, bX, bParts});
         [enc setBytes:&qp length:sizeof(qp) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(n_tiles, ceil_div(c.M, 64u), 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -2342,8 +2290,8 @@ bool test_metal4_matmul2d_q4_parity(
 }
 
 // ============================================================================
-// Test 9: mometal_unified_attn_p1_reg4d (1Q x 4D, M=1..8, KV16/8/4, causal/DAG/Quest/overflow-guard)
-//       + Multi-Row QMV (FC_COMMON_MR = 2, 3 linear/Split-K; 2, 3, 4 SwiGLU) vs FP64 CPU ref
+// mometal_unified_attn_p1_reg4d (M=1..8, KV16/8/4, causal/DAG/Quest, overflow guard)
+// + multi-row QMV (FC_COMMON_MR = 2, 3 linear/Split-K; 2, 3, 4 SwiGLU) against an FP64 CPU reference
 // ============================================================================
 bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
                                   id<MTLLibrary> lib_uattn, id<MTLLibrary> lib_common) {
@@ -2354,7 +2302,7 @@ bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
         uint64_t vs_slab[16] = {};
     };
 
-    // Part A: mometal_unified_attn_p1_reg4d across KV16/KV8/KV4, M={1,2,4,5,6,8}, causal/DAG/Quest + S=1 overflow guard
+    // Part A: mometal_unified_attn_p1_reg4d for KV16/KV8/KV4, M in {1, 2, 4, 5, 6, 8}, causal/DAG/Quest, overflow guard
     constexpr uint32_t D = 256u, Hkv = 2u, GQA = 6u, Hq = Hkv * GQA;
     constexpr uint32_t KV_LEN = 160u; // 5 pages of 32 tokens = 10 BK=16 tiles
     constexpr uint32_t PAGES  = KV_LEN / 32u;
@@ -2529,7 +2477,7 @@ bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
         }
     }
 
-    // Overflow-guard stress test: HALF_O=true, KV_LEN=1024, S=1, uniform Q=0, K=0, V=+80.0 (80*1024 = 81920 > 65504!)
+    // Overflow guard: KV_LEN = 1024, one split, Q = 0, K = 0, V = 80. An FP16 sum of 80 * 1024 = 81,920 would overflow.
     {
         constexpr uint32_t KV_OVF = 1024u, P_OVF = KV_OVF / 32u;
         std::vector<float> k_zero(KV_OVF * Hkv * D, 0.0f), v_big(KV_OVF * Hkv * D, 80.0f);
@@ -2563,13 +2511,13 @@ bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
         const float* got = reinterpret_cast<const float*>(bo.contents);
         double ovf_err = 0.0;
         for (uint32_t i = 0; i < Hq * D; ++i) {
-            CHECK(std::isfinite(got[i]), "p1_reg4d HALF_O overflowed to Inf/NaN on uniform 1024x80 test!");
+            CHECK(std::isfinite(got[i]), "p1_reg4d HALF_O overflowed to Inf/NaN on uniform 1024x80 test");
             ovf_err = std::max(ovf_err, std::fabs(static_cast<double>(got[i]) - 80.0));
         }
         CHECK(ovf_err < 1e-3, "p1_reg4d FP32 uniform 1024x80 err=%.4e >= 1e-3", ovf_err);
     }
 
-    // Part B: Multi-row QMV (FC_COMMON_MR = 2, 3 linear & Split-K; FC_COMMON_MR = 2, 3, 4 SwiGLU) vs FP64 ref
+    // Part B: multi-row QMV (FC_COMMON_MR = 2, 3 linear and Split-K; 2, 3, 4 SwiGLU) against an FP64 reference
     constexpr uint32_t N_Q = 192u, K_Q = 512u;
     const Q4MatrixPack Wg = make_q4_matrix(N_Q, K_Q, rng);
     const Q4MatrixPack Wu = make_q4_matrix(N_Q, K_Q, rng);
@@ -2580,8 +2528,8 @@ bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
         uint16_t bits = 0; std::memcpy(&bits, &hv, 2);
         X_h[i] = bits; X_d[i] = static_cast<double>(hv);
     }
-    // Place Q4 weight/scale/bias payloads at an odd byte offset (5 B) matching unaligned safetensors
-    // shards (e.g. base_mod16 in {5, 6, 9, 10}) to prove alignment-agnostic qmv_mr has 0 GPU faults!
+    // The Q4 weight, scale and bias payloads start at byte offset 5, as in an unaligned safetensors shard.
+    // The multi-row QMV kernels must not depend on alignment.
     constexpr NSUInteger kUnalignOff = 5u;
     auto make_unaligned_buf = [&](const void* src, size_t nbytes) -> id<MTLBuffer> {
         id<MTLBuffer> b = [dev newBufferWithLength:(nbytes + kUnalignOff) options:MTLResourceStorageModeShared];
@@ -2716,7 +2664,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        std::printf("=== Wave 1 GPU Metal Kernel Regression Suite ===\n");
+        std::printf("=== GPU kernel tests: parity against FP64 references ===\n");
         std::printf("Device: %s\n", [[dev name] UTF8String]);
 
         id<MTLLibrary> lib_common  = nil;
@@ -2725,7 +2673,7 @@ int main(int argc, char** argv) {
         id<MTLLibrary> lib_qwen38  = nil;
         id<MTLLibrary> lib_dflash  = nil;
 
-        run_test("1. Compile ALL .metal shaders (MTLMathModeRelaxed) + ANE FC SRAM + MTLBinaryArchive warm hit", [&]() {
+        run_test("1. Compile every .metal shader (MTLMathModeRelaxed) + ANE FC SRAM + vision LayerNorm parity + MTLBinaryArchive warm hit", [&]() {
             return test_compile_all_and_binary_archive(dev, shader_dir, lib_common, lib_ane_mlp, lib_uattn, lib_qwen38, lib_dflash);
         });
 

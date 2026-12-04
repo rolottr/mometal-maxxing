@@ -123,7 +123,7 @@ std::string macos_build_version() {
     size_t sz = sizeof(buf);
     if (sysctlbyname("kern.osversion", buf, &sz, nullptr, 0) == 0 && sz > 0) {
         std::string s(buf);
-        // Strip whitespace/control chars so manifest token serialization stays single-token
+        // Strip whitespace and control characters: the manifest stores the build version as one token.
         s.erase(std::remove_if(s.begin(), s.end(), [](unsigned char ch) {
             return std::isspace(ch) || std::iscntrl(ch);
         }), s.end());
@@ -132,8 +132,8 @@ std::string macos_build_version() {
     return "";
 }
 
-// Parse Mach-O 64-bit ANE model.hwx header (magic 0xbeefface) via targeted pread of ONLY
-// header + full load commands + symtab + strtab (~32-80 KB instead of ~134 MB full-file read!)
+// Parses the Mach-O 64-bit header of an ANE model.hwx (magic 0xbeefface). Reads only the header, the load
+// commands, the symbol table and the string table with pread, not the whole file.
 bool parse_hwx_kernel_tensors_fd(int fd, size_t file_size, std::vector<KernelTensorInfo>& out) {
     if (fd < 0 || file_size < 32u) return false;
 
@@ -226,7 +226,7 @@ bool parse_hwx_kernel_tensors_fd(int fd, size_t file_size, std::vector<KernelTen
         const uint8_t* sp = sym_buf.data() + static_cast<size_t>(i) * 16u;
         const uint8_t ntype = sp[4];
         const uint8_t nsect = sp[5];
-        // Filter out N_STAB debug symbols (0xE0 mask) and NO_SECT (0) symbols
+        // Skip N_STAB debug symbols (mask 0xE0) and symbols with no section (n_sect == 0).
         if ((ntype & 0xE0u) != 0u || nsect == 0u) continue;
         uint32_t strx = 0;
         uint64_t nval = 0;
@@ -234,8 +234,8 @@ bool parse_hwx_kernel_tensors_fd(int fd, size_t file_size, std::vector<KernelTen
         std::memcpy(&nval, sp + 8, 8);
         if (strx < strsize) {
             SymInfo sym;
-            // Zero-copy bounded view into str_buf (max 128 B; kernel names are 70-71 B "K<64hex>_ne_<0..15>"),
-            // eliminating O(nsyms * strsize) heap amplification on malformed/unterminated Mach-O symtabs.
+            // A view into str_buf, bounded at 128 bytes (kernel names are 70 or 71 bytes, "K<64hex>_ne_<0..15>").
+            // The bound keeps a malformed or unterminated string table from costing O(nsyms * strsize).
             const size_t max_len = std::min<size_t>(static_cast<size_t>(strsize - strx), 128u);
             sym.name = std::string_view(strs + strx, strnlen(strs + strx, max_len));
             sym.nsect = nsect;
@@ -244,8 +244,8 @@ bool parse_hwx_kernel_tensors_fd(int fd, size_t file_size, std::vector<KernelTen
         }
     }
 
-    // Iterate ALL __KERN* sections (supports multi-segment __KERN_0 + __KERN_1 layouts).
-    // Cap at 255 because Mach-O nlist_64 n_sect is 1-based uint8_t (1..255).
+    // Visit every __KERN* section: a file can have several segments (__KERN_0, __KERN_1).
+    // Stop at 255 sections because n_sect in Mach-O nlist_64 is a 1-based uint8_t (1..255).
     out.clear();
     const size_t max_sects = std::min<size_t>(sects.size(), 255u);
     for (size_t ki = 0; ki < max_sects; ++ki) {
@@ -260,7 +260,7 @@ bool parse_hwx_kernel_tensors_fd(int fd, size_t file_size, std::vector<KernelTen
         std::unordered_map<std::string, std::array<std::pair<bool, uint64_t>, 16>> fam;
         for (const auto& sym : syms) {
             if (sym.nsect != target_nsect) continue;
-            // Strictly enforce symbol VM address inside [ks.addr, ks.addr + ks.size) (prevents nval - ks.addr underflow!)
+            // The symbol address must lie in [ks.addr, ks.addr + ks.size), so nval - ks.addr cannot underflow.
             if (sym.nval < ks.addr || sym.nval >= ks_end) continue;
             addrs.push_back(sym.nval);
             if (sym.name.size() >= 70 && sym.name[0] == 'K') {
@@ -305,12 +305,12 @@ bool parse_hwx_kernel_tensors_fd(int fd, size_t file_size, std::vector<KernelTen
             for (int c = 0; c < 16; ++c) {
                 const uint64_t ac = kv.second[c].second;
                 auto itc = nxt_addr.find(ac);
-                // Validate every chunk (especially chunk 15!) has at least chunk_bytes before next symbol / section end
+                // Every chunk, the last one included, needs chunk_bytes before the next symbol or the section end.
                 if (itc == nxt_addr.end() || itc->second < ac || (itc->second - ac) < kti.chunk_bytes) {
                     uniform = false;
                     break;
                 }
-                const uint64_t rel = ac - ks.addr; // safe: ac >= ks.addr guaranteed above
+                const uint64_t rel = ac - ks.addr; // ac >= ks.addr was checked above
                 const uint64_t foff = rel + static_cast<uint64_t>(ks.offset);
                 if (!range_in_bounds(foff, kti.chunk_bytes, file_size)) {
                     uniform = false;
@@ -342,7 +342,7 @@ struct SrcLinear {
     bool has_offset = false;
     bool is_lut4 = false;
     bool is_nonuniform_lut = false;
-    std::array<uint16_t, 16> lut_f16{}; // exact 16-entry FP16 LUT bits when is_lut4
+    std::array<uint16_t, 16> lut_f16{}; // the 16 FP16 LUT entries when is_lut4
     std::array<uint8_t, 32> fp0_g8{};   // G=8:  rows 0..7,  k=0..7 (32 B)
     std::array<uint8_t, 32> fp0_g32{};  // G=32: rows 0..31, k=0..1 (32 B)
 };
@@ -398,9 +398,9 @@ bool read_blob_data_offset(std::ifstream& wf, uint64_t meta_off, uint64_t& out_d
     return true;
 }
 
-// Pack `nrows` contiguous output rows starting at `row0` across `nk` input columns starting at `k0`
-// into ANE 4-bit layout: for each k in [0..nk), nrows/2 bytes with lo nibble = even row, hi nibble = odd row.
-// Identical to uint32 words when nrows == 8; handles G=8, G=16 (tail), and G=32 seamlessly!
+// Packs `nrows` consecutive output rows from `row0`, over `nk` input columns from `k0`, into the ANE 4-bit
+// layout: for each k in [0..nk), nrows/2 bytes with lo nibble = even row, hi nibble = odd row.
+// With nrows == 8 this is one uint32 word per column. Used for groups of 8, 16, 24 and 32 rows.
 bool pack_rows_nibbles(std::ifstream& wf, uint64_t w_data_off, uint32_t K,
                        uint32_t row0, uint32_t nrows, uint32_t k0, uint32_t nk,
                        uint8_t* out_bytes) {
@@ -472,7 +472,7 @@ bool read_and_classify_lut4(std::ifstream& wf, uint64_t lut_data_off,
     return true;
 }
 
-// Fast string_view integer helpers (replaces slow std::regex in parse_source_4bit -> ~50x faster!)
+// string_view parsing helpers for parse_source_4bit.
 bool parse_u64_at(std::string_view sv, size_t pos, uint64_t& val, size_t* end_pos = nullptr) {
     if (pos >= sv.size() || !std::isdigit(static_cast<unsigned char>(sv[pos]))) return false;
     uint64_t v = 0;
@@ -708,15 +708,15 @@ bool parse_source_4bit(const std::string& mlmodelc_dir,
 }
 
 uint64_t expected_chunk_bytes_hpr(uint32_t O, uint32_t K, uint32_t hdr_per_row) {
-    // Identical across G=8 and G=32 (+ tail G=16): O/16 rows per chunk, each row has hdr_per_row + K/2 bytes.
+    // The same for G=8 and G=32: O/16 rows per chunk, each row has hdr_per_row + K/2 bytes.
     uint64_t raw = LUT4_BYTES + static_cast<uint64_t>(O / 16u) * (static_cast<uint64_t>(hdr_per_row) + (K >> 1));
     return ((raw + 63ull) / 64ull) * 64ull;
 }
 
-// Verify ALL N/N linears bit-exact (group 0 + mid + last/tail group + 32B LUT check for NF4)
-// on an ALREADY-OPEN regular-file fd (zero stat/parse/mmap TOCTOU) and bind a zero-copy MTLBuffer
-// whose Metal deallocator block owns the RAII MmapRegion (zero use-after-unmap, zero throw leak!).
-// Supports both G=8 (rows=256) and G=32 with optional tail G=16 (rows=32/64)!
+// Matches every linear of `src` to a kernel tensor in the .hwx by chunk size, by 32-byte samples from the first,
+// a middle and the last group, and by the 32-byte LUT for NF4. Works on an fd that is already open, so the file
+// parsed is the file mapped. On success binds a no-copy MTLBuffer whose deallocator block owns the MmapRegion.
+// Recognizes G=8 (the layout the GPU kernels read) and G=32 with an optional tail group (detected, not shared).
 bool verify_and_bind_hwx_fd(id<MTLDevice> device, MetalContext& ctx, size_t page_sz,
                             const std::string& mdir, const ParsedMlpSource& src,
                             int fd, size_t fsz, const std::vector<KernelTensorInfo>& kts,
@@ -779,7 +779,7 @@ bool verify_and_bind_hwx_fd(id<MTLDevice> device, MetalContext& ctx, size_t page
                 if (!range_in_bounds(w0_off, 32ull, fsz)) continue;
                 if (std::memcmp(hbytes + w0_off, fp0_ref, 32) != 0) continue;
 
-                // For non-uniform LUT4 (e.g. NF4), require bit-exact 32B FP16 LUT match on ALL 16 chunks!
+                // A non-uniform LUT (e.g. NF4) must equal the first 32 bytes of each of the 16 chunks.
                 if (sl.is_lut4 && sl.is_nonuniform_lut) {
                     bool lut_ok = true;
                     for (int ch = 0; ch < 16; ++ch) {
@@ -792,12 +792,12 @@ bool verify_and_bind_hwx_fd(id<MTLDevice> device, MetalContext& ctx, size_t page
                     if (!lut_ok) continue;
                 }
 
-                // Bit-exact spot verification on mid-group & last/tail group!
+                // Compare one sample from a middle group and one from the last group with weight.bin.
                 const uint64_t g_bytes = static_cast<uint64_t>(hb) + static_cast<uint64_t>(G >> 1) * sl.K;
                 const uint32_t nk_full = (G == 32u) ? 2u : 8u; // 32 bytes
                 bool spot_ok = true;
 
-                // 1) Mid-group (full slot, ch=7)
+                // 1) Chunk 7 of the middle full slot.
                 {
                     const uint32_t mid_slot = full_slots / 2u;
                     const uint32_t mid_ch   = 7u;
@@ -819,12 +819,12 @@ bool verify_and_bind_hwx_fd(id<MTLDevice> device, MetalContext& ctx, size_t page
                     }
                 }
 
-                // 2) Last group (tail group when O % (16*G) != 0, else last full slot, ch=15)
+                // 2) Chunk 15 of the tail group when O % (16*G) != 0, otherwise of the last full slot.
                 if (spot_ok) {
                     const uint32_t last_ch = 15u;
                     if (tail_g > 0u) {
                         const uint32_t tail_hb = tail_g * hpr;
-                        const uint32_t nk_tail = (tail_g >= 16u) ? 2u : 4u; // 16-24 bytes
+                        const uint32_t nk_tail = (tail_g >= 16u) ? 2u : 4u; // 16 or 24 bytes
                         const uint32_t cmp_len = nk_tail * (tail_g >> 1);
                         const uint32_t last_row0 = full_slots * 16u * G + last_ch * tail_g;
                         uint8_t ref_b[32];
@@ -878,9 +878,8 @@ bool verify_and_bind_hwx_fd(id<MTLDevice> device, MetalContext& ctx, size_t page
 
     if (!all_ok) return false;
 
-    // Bind zero-copy MTLBuffer whose Metal deallocator captures the RAII MmapRegion owner:
-    // guarantees munmap runs strictly after Metal/IOGPU & all command buffers release hwx_buf,
-    // and automatically munmaps if alloc_shared() throws below!
+    // The buffer's deallocator block holds the MmapRegion, so munmap runs only after Metal releases hwx_buf,
+    // and also when alloc_shared() throws below.
     __block std::shared_ptr<MmapRegion> block_region = region;
     id<MTLBuffer> mbuf = [device newBufferWithBytesNoCopy:region->ptr
                                                    length:region->len
@@ -981,7 +980,7 @@ void scan_hwx_under_dir(const fs::path& dir, bool is_cur_osver,
 void sort_hwx_globally(std::vector<HwxFound>& found,
                        std::vector<std::string>& out_paths,
                        std::vector<uint64_t>& out_sizes) {
-    // Global sort across ALL owner dirs: prioritize current OS build first, then newest mtime!
+    // One sort across all owner directories: current OS build first, then newest mtime.
     std::sort(found.begin(), found.end(), [](const HwxFound& a, const HwxFound& b) {
         if (a.cur_osver != b.cur_osver) return a.cur_osver > b.cur_osver;
         if (a.mtime != b.mtime) return a.mtime > b.mtime;
@@ -1005,7 +1004,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
     if (num_layers <= 0) return;
     layers_.resize(static_cast<size_t>(num_layers));
 
-    // Probe L0 source MIL first to determine exact sub-block dimensions and format (hf4 / lut4 / nf4-lut4)
+    // Parse the L0 source MIL first to get the sub-block dimensions and the format (hf4, lut4 or nf4-lut4).
     ParsedMlpSource l0_probe;
     std::string l0_dir = ane_models_dir + "/L0_mlp_p0_" + tag + ".mlmodelc";
     if (!parse_source_4bit(l0_dir, hidden_size, intermediate_size, l0_probe)) {
@@ -1019,11 +1018,11 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
     int mil_block_rows = 256;
     bool mil_is_conv4d = false;
     detect_mil_layout_share(l0_dir, mil_block_rows, mil_is_conv4d);
-    // Preferred G from M4 tile cliff (S <= 64 -> G=32, S >= 96 -> G=8), with automatic alternate-G probing
-    // for M1/M2/M3/M5 or ANECompiler updates!
-    const uint32_t preferred_g = (mil_block_rows <= 64 && l0_probe.sub_size >= 512u) ? 32u : 8u;
-    const uint32_t alt_g       = (preferred_g == 32u) ? 8u : 32u;
-    const bool can_probe_alt   = (alt_g == 8u) || (l0_probe.sub_size >= 512u);
+    // Packs of 96+ rows store weights in 8-row groups on M4. The 32-row layout is also probed, so that a chip
+    // or compiler version that groups differently is detected and reported. The GPU kernels read only G=8.
+    const uint32_t preferred_g = 8u;
+    const uint32_t alt_g       = 32u;
+    const bool can_probe_alt   = (l0_probe.sub_size >= 512u);
     group_rows_ = preferred_g;
     bool group_locked = false;
 
@@ -1036,7 +1035,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
     std::vector<std::string> matched_hwx_paths(static_cast<size_t>(num_layers));
     std::vector<uint64_t> matched_hwx_sizes(static_cast<size_t>(num_layers), 0ull);
     std::vector<ParsedMlpSource> parsed_srcs(static_cast<size_t>(num_layers));
-    // Byte-per-layer flags (NEVER std::vector<bool>!) so 8 worker threads never race on shared bit-words!
+    // One byte per layer, not std::vector<bool>: worker threads would race on its shared bit words.
     std::vector<uint8_t> parsed_ok(static_cast<size_t>(num_layers), 0u);
 
     const uint32_t probe_sub = l0_probe.sub_size;
@@ -1045,7 +1044,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
     const uint32_t probe_hid = l0_probe.hidden_size;
     const uint32_t min_kts   = l0_probe.n_linears;
 
-    // Pre-parse all N source MILs in parallel (no regex -> ~2-4 ms total for 64 layers!)
+    // Parse the source MIL of the remaining layers in parallel.
     {
         parsed_srcs[0] = std::move(l0_probe);
         parsed_ok[0] = 1u;
@@ -1087,7 +1086,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
     std::atomic<bool> saw_eacces_atomic{false};
 
     // -----------------------------------------------------------------------
-    // TIER 1: O(1) .hwx_manifest cache (0 directory scans; single-fd pread+mmap; ALWAYS bit-exact verified!)
+    // Tier 1: .hwx_manifest cache (no directory scan; every entry is verified again before use)
     // -----------------------------------------------------------------------
     const std::string manifest_path = ane_models_dir + "/.hwx_manifest_" + tag;
     bool manifest_hit_all = false;
@@ -1143,7 +1142,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                         }
                         int L = static_cast<int>(L_u);
                         std::string hp = line.substr(t2 + 1);
-                        // Constrain manifest paths strictly to Apple's current-OS ANE compiled-model cache root
+                        // Accept a manifest path only under the ANE cache root for the current OS build.
                         bool path_ok = false;
                         if (hp.size() > os_prefix.size() &&
                             hp.rfind(os_prefix, 0) == 0 &&
@@ -1184,7 +1183,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                                         const ManifestHint& h = hints[idx];
                                         int L = h.L;
                                         if (!parsed_ok[L] || layers_[L].ready) continue;
-                                        // Single-fd open -> fstat -> pread Mach-O -> mmap (zero path TOCTOU!)
+                                        // open, fstat, pread and mmap use one fd, so the path is resolved once.
                                         ScopedFd sfd(::open(h.path.c_str(), O_RDONLY | O_NOFOLLOW));
                                         if (!sfd) {
                                             if (errno == EACCES) saw_eacces_atomic.store(true, std::memory_order_relaxed);
@@ -1226,7 +1225,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
     }
 
     // -----------------------------------------------------------------------
-    // TIER 2 (own-process owner dir) & TIER 3 (full ModelAssetsCache fallback)
+    // Tier 2 (this process's owner directories) and tier 3 (every ModelAssetsCache owner directory)
     // -----------------------------------------------------------------------
     if (!manifest_hit_all && !manifest_only) {
         const uint64_t raw_4bit_bytes = (3ull * hidden_size * intermediate_size) / 2ull;
@@ -1293,7 +1292,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                                 std::vector<uint64_t> keys_pri;
                                 std::vector<uint64_t> keys_alt;
                                 for (const auto& kt : hwx_entries[idx].kts) {
-                                    // Check all valid per-row header sizes without breaking early
+                                    // Try every per-row header size, without stopping at the first match.
                                     for (uint32_t hpr : {3u, 2u, 0u}) {
                                         if (kt.chunk_bytes == expected_chunk_bytes_hpr(probe_sub, probe_hid, hpr)) {
                                             auto read_fp = [&](uint32_t g, std::vector<uint64_t>& dst_keys) {
@@ -1326,7 +1325,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                     });
                 }
             }
-            // Restore deterministic global (current-OS, newest-mtime-first) ordering after parallel indexing
+            // Indexing ran in parallel. Sort the candidates back into the global order (current OS, then newest).
             for (auto& kv : fp_to_hwx_pri) std::sort(kv.second.begin(), kv.second.end());
             for (auto& kv : fp_to_hwx_alt) std::sort(kv.second.begin(), kv.second.end());
 
@@ -1380,7 +1379,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                                                 const size_t fsz = static_cast<size_t>(st.st_size);
                                                 std::vector<KernelTensorInfo> fresh_kts;
                                                 const std::vector<KernelTensorInfo>* kts_ptr = &entry.kts;
-                                                // Guard against TOCTOU file replacement between indexing and binding!
+                                                // If the file was replaced since indexing, parse it again.
                                                 if (st.st_dev != entry.dev || st.st_ino != entry.ino ||
                                                     static_cast<uint64_t>(fsz) != entry.size) {
                                                     if (!parse_hwx_kernel_tensors_fd(sfd.get(), fsz, fresh_kts) ||
@@ -1412,8 +1411,8 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
             const bool had_prior = (shared_count_ > 0);
             int matched_pri = match_with_group(primary_g, fp_to_hwx_pri);
             if (!had_prior && matched_pri < num_layers && index_alt && !fp_to_hwx_alt.empty()) {
-                // Automatic alternate-G fallback (G=8 <-> G=32) for M1/M2/M3/M5 & ANECompiler tile cliffs,
-                // resilient against a partial stale match on primary_g suppressing a complete alt_g match!
+                // Try the other group size. The primary result is set aside and restored unless alt_g matches
+                // more layers, so a partial match on primary_g cannot hide a complete match on alt_g.
                 std::vector<AneShareLayer> saved_layers;
                 std::vector<std::string> saved_paths;
                 std::vector<uint64_t> saved_sizes;
@@ -1447,7 +1446,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
             (void)hwx_sizes;
         };
 
-        // Tier 2: Scan ONLY own-process ModelAssetsCache/<proc>_* first (64 files vs 681+!)
+        // Tier 2: scan only this process's owner directories, ModelAssetsCache/<proc> and <proc>_*.
         const bool can_read_aned = (access(aned_root.c_str(), R_OK | X_OK) == 0);
         if (!can_read_aned) {
             std::fprintf(stderr,
@@ -1511,7 +1510,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
             run_tier(own_paths, own_sizes);
         }
 
-        // Tier 3: Full fallback scan across ALL ModelAssetsCache owner dirs if any layers remain unmatched
+        // Tier 3: scan every ModelAssetsCache owner directory if any layer is unmatched.
         if (can_read_aned && shared_count_ < num_layers && fs::exists(aned_root, ec_root) && !ec_root) {
             std::vector<HwxFound> all_found;
             std::error_code ec_ver;
@@ -1572,7 +1571,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
             }
         }
 
-        // Persist atomic .hwx_manifest on complete match so next startup skips all directory scans!
+        // On a complete match, write the .hwx_manifest by rename so the next start needs no directory scan.
         if (shared_count_ == num_layers) {
             static std::atomic<uint64_t> tmp_seq{0};
             std::string tmp_mf = manifest_path + ".tmp." + std::to_string(getpid()) +
@@ -1610,7 +1609,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
 }
 
 AneShareManager::~AneShareManager() {
-    // MmapRegion lifetime is owned by each hwx_buf's Metal deallocator block -> zero use-after-unmap!
+    // Each hwx_buf's deallocator block owns its MmapRegion, so releasing the buffer unmaps the file.
     @autoreleasepool {
         for (auto& l : layers_) {
             l.hwx_buf = nil;

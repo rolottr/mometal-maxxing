@@ -72,7 +72,7 @@ size_t Sampler::build_distribution(const float* logits, int vocab_size) {
         return v;
     };
 
-    // Fast pass 1: NaN-safe NEON-vectorized max scan across all logits (~0.04 ms vs 0.65 ms scalar!)
+    // Pass 1: NaN-safe max scan over all logits, vectorized with NEON where available.
     float max_v = -std::numeric_limits<float>::infinity();
     int best_id = 0;
     if (!has_pen) {
@@ -99,7 +99,7 @@ size_t Sampler::build_distribution(const float* logits, int vocab_size) {
         }
 #endif
     } else {
-        // Even with penalties: NaN-safe NEON max over raw logits, then exact pass over all possible winners
+        // With penalties: NaN-safe NEON max over raw logits, then a scalar pass over every logit above pre_cut.
 #if defined(__ARM_NEON)
         float32x4_t vm0 = vdupq_n_f32(-std::numeric_limits<float>::infinity());
         float32x4_t vm1 = vdupq_n_f32(-std::numeric_limits<float>::infinity());
@@ -118,7 +118,7 @@ size_t Sampler::build_distribution(const float* logits, int vocab_size) {
         }
         cands_.clear();
         if (!std::isfinite(raw_max)) {
-            // Handle +INFINITY or all-(-INF/NaN) rows safely without inf - inf NaNs
+            // Rows with +inf, or with only -inf and NaN, are handled here so inf - inf never occurs.
             if (raw_max > 0.0f) {
                 for (int j = 0; j < vocab_size; ++j) {
                     if (std::isinf(logits[j]) && logits[j] > 0.0f) {
@@ -135,7 +135,7 @@ size_t Sampler::build_distribution(const float* logits, int vocab_size) {
             }
             return finalize_candidates(max_v);
         }
-        // Exact lossless lower bound on raw logits matching GPU logit_compact_scan across all rp/pp/T
+        // Lower bound on raw logits, the same formula as the GPU kernel logit_compact_scan.
         const float margin = compact_margin();
         float pre_cut;
         if (rp > 1.0f) {
@@ -249,7 +249,7 @@ size_t Sampler::build_distribution(const float* logits, int vocab_size) {
             }
 #endif
         }
-        // When has_pen is true on non-NEON, best_id was already computed via adj() above!
+        // With has_pen on a non-NEON build, best_id was already computed through adj() above.
         cands_.clear();
         probs_.clear();
         cands_.emplace_back(max_v, best_id);
@@ -257,7 +257,7 @@ size_t Sampler::build_distribution(const float* logits, int vocab_size) {
         return 1;
     }
 
-    // Fast pass 2: NEON threshold filter (skips 99.9% of 16-float blocks in 4 instructions!)
+    // Pass 2: threshold filter. The NEON loop tests 16 floats at a time and skips blocks below the cutoff.
     {
         float cutoff = max_v - 18.5f * cfg_.temperature;
         cands_.clear();
@@ -370,8 +370,8 @@ int Sampler::sample(const float* logits, int vocab_size) {
 }
 
 float Sampler::compact_margin() const {
-    // Base logit window passed to GPU logit_compact_scan, which applies exact raw_max scaling
-    // for repeat_penalty != 1.0f -> 100% lossless superset across all temperatures and penalties!
+    // Base logit window passed to the GPU kernel logit_compact_scan, which scales raw_max for
+    // repeat_penalty != 1. The window is widened when penalties are active.
     const float t = std::max(cfg_.temperature, 0.01f);
     const float rp = (std::isfinite(cfg_.repeat_penalty) && cfg_.repeat_penalty > 0.0f)
         ? cfg_.repeat_penalty : 1.0f;
@@ -467,14 +467,14 @@ size_t Sampler::finalize_candidates(float max_v) {
 
     const float inv_t = 1.0f / cfg_.temperature;
     if (!std::isfinite(inv_t)) {
-        // Subnormal temperature overflowing 1/T to +inf -> exact greedy limit
+        // A subnormal temperature makes 1/T overflow to +inf: use the greedy limit.
         move_best_to_front();
         cands_.resize(1);
         probs_.assign(1, 1.0f);
         return 1;
     }
 
-    // Fast O(N) path: skip O(N log N) std::sort completely when neither top_k nor top_p truncates!
+    // No sort is needed when neither top_k nor top_p truncates.
     if (!need_top_k && !need_top_p) {
         move_best_to_front();
         probs_.resize(cands_.size());
@@ -504,7 +504,7 @@ size_t Sampler::finalize_candidates(float max_v) {
         cands_.resize(k);
         std::sort(cands_.begin(), cands_.end(), cand_desc);
     } else if (cands_.size() > 1024u) {
-        // O(N + k log k) progressive prefix selection for top_k == 0 && top_p < 1.0 (avoids O(V log V) sort!)
+        // top_p without top_k: grow a prefix with nth_element until it covers top_p, then sort only the prefix.
         double total_sum = 0.0;
         for (const auto& c : cands_) {
             if (!std::isfinite(c.first)) continue;
@@ -603,8 +603,8 @@ size_t Sampler::build_distribution_from_cands(const LogitCand* gpu_cands, uint32
         cands_.emplace_back(v, id);
     }
     if (cands_.empty()) return 0;
-    // Match build_distribution()'s exact post-penalty support cutoff so compacted GPU verify
-    // and full-logit decode produce identical target distributions p(x).
+    // Apply the same post-penalty support cutoff as build_distribution(), so the compacted and
+    // full-logit paths build the same target distribution p(x).
     if (cfg_.temperature > 0.0f && std::isfinite(max_v)) {
         const float cutoff = max_v - 18.5f * cfg_.temperature;
         cands_.erase(std::remove_if(cands_.begin(), cands_.end(),
@@ -639,9 +639,9 @@ int Sampler::sample_from_cands(const LogitCand* gpu_cands, uint32_t cand_cnt, ui
 }
 
 namespace {
-// Stack-allocated fast normalized DraftDist lookup (linear fast-path for tiny support, else 512-slot O(1) hash).
-// Merges duplicate token IDs, optionally folds in a missing sampled_q entry, filters non-finite/non-positive
-// entries, and normalizes to sum == 1.0 so accept and rejection residual use the exact same valid q(y).
+// Normalized DraftDist lookup on the stack: a linear scan for a small support, otherwise a 512-slot hash.
+// Merges duplicate token ids, folds in a sampled_q entry missing from cands, drops non-finite and
+// non-positive entries, and normalizes to sum 1, so the accept test and the residual use the same q(y).
 struct DraftDistLookup {
     static constexpr uint32_t CAP = 512u;
     static constexpr uint32_t MASK = CAP - 1u;
@@ -695,8 +695,8 @@ struct DraftDistLookup {
             }
         }
 
-        // If the drafted token was truncated outside d->cands but carried a valid sampled_q,
-        // fold it consistently into the same normalized distribution used by both accept & residual!
+        // If the drafted token was truncated out of d->cands but has a valid sampled_q, add it to the
+        // same normalized distribution, so the accept test and the residual agree.
         if (!saw_query && query_tok >= 0 &&
             query_tok == static_cast<int>(d->sampled_id) &&
             std::isfinite(d->sampled_q) && d->sampled_q > 0.0f) {
@@ -763,7 +763,7 @@ int Sampler::sample_or_accept_draft_dist(
         }
     }
 
-    // Validate normalized q(draft_tok) against draft_dist; if invalid/zero, fall back to exact deterministic delta!
+    // Look up the normalized q(draft_tok). If it is missing or not positive, treat the draft as deterministic.
     const bool has_q = (draft_dist != nullptr && draft_dist->count > 0 && draft_dist->count <= 256);
     DraftDistLookup qlut;
     if (has_q) qlut.init(draft_dist, keep, draft_tok);
@@ -773,7 +773,7 @@ int Sampler::sample_or_accept_draft_dist(
     if (use_q) {
         q_draft = qlut.get(draft_tok);
         if (!std::isfinite(q_draft) || !(q_draft > 0.0)) {
-            // Never clamp q<=0 to 1e-30 (which forces 100% accept!): fall back to exact deterministic q=delta(draft_tok).
+            // Clamping q <= 0 to a tiny value would force acceptance. Use q = delta(draft_tok) instead.
             use_q = false;
             q_draft = 1.0;
         }
@@ -786,7 +786,7 @@ int Sampler::sample_or_accept_draft_dist(
         return draft_tok;
     }
 
-    // Rejected: sample from exact Leviathan residual norm(max(0, p(y) - q(y)))!
+    // Rejected: sample from the Leviathan residual norm(max(0, p(y) - q(y))).
     accepted = false;
     auto lookup_q = [&](int tok) -> double {
         if (!use_q) return (tok == draft_tok) ? 1.0 : 0.0;
@@ -796,7 +796,7 @@ int Sampler::sample_or_accept_draft_dist(
     double rem_sum = 0.0;
     int fallback_tok = cands_[0].second;
     double fallback_p = -1.0;
-    // Reuse probs_ in-place to hold residual weights max(0, p(y) - q(y))
+    // Reuse probs_ in place to hold the residual weights max(0, p(y) - q(y)).
     for (size_t i = 0; i < keep; ++i) {
         const double pi = static_cast<double>(probs_[i]);
         if (cands_[i].second != draft_tok && pi > fallback_p) {
@@ -809,7 +809,7 @@ int Sampler::sample_or_accept_draft_dist(
         rem_sum += w;
     }
     if (rem_sum <= 1e-12) {
-        // Never force-accept an already-rejected draft token on FP cancellation!
+        // The residual cancelled to zero in floating point: return the most probable token other than the draft.
         return fallback_tok;
     }
     const double r = dist(rng_) * rem_sum;
@@ -855,7 +855,7 @@ int Sampler::verify_tree_node_dist(
         return last_tok;
     }
 
-    // 1. Test primary child 0 against normalized q0 = child0_dist (or deterministic delta(child_toks[0]) if nullptr/invalid)
+    // 1. Test child 0 against the normalized q0 = child0_dist, or delta(child_toks[0]) if it is null or invalid.
     const int c0 = child_toks[0];
     double p0 = 0.0;
     for (size_t i = 0; i < keep; ++i) {
@@ -882,7 +882,7 @@ int Sampler::verify_tree_node_dist(
         return c0;
     }
 
-    // Build exact residual r(x) = max(0, p(x) - q0(x)) in probs_[0..keep-1]
+    // Build the residual r(x) = max(0, p(x) - q0(x)) in probs_[0..keep-1].
     auto lookup_q0 = [&](int tok) -> double {
         if (!use_q0) return (tok == c0) ? 1.0 : 0.0;
         return qlut.get(tok);
@@ -903,11 +903,11 @@ int Sampler::verify_tree_node_dist(
         rem_sum += w;
     }
     if (rem_sum <= 1e-12) {
-        // Never force-accept rejected child 0 on FP cancellation!
+        // The residual cancelled to zero in floating point: return the most probable token other than child 0.
         return fallback_tok;
     }
 
-    // 2. Test distinct backup children b = 1..num_children-1 against exact normalized residual r(x)!
+    // 2. Test distinct backup children b = 1..num_children-1 against the normalized residual r(x).
     for (int b = 1; b < num_children; ++b) {
         int cb = child_toks[b];
         bool dup = false;
@@ -927,17 +927,17 @@ int Sampler::verify_tree_node_dist(
                 chosen_child = b;
                 return cb;
             }
-            // Rejected backup child: zero its mass in residual without replacement!
+            // Rejected backup child: remove its mass from the residual.
             probs_[idxb] = 0.0f;
             rem_sum -= wb;
             if (rem_sum <= 1e-12) {
-                // Never force-accept rejected backup child `b`!
+                // No residual mass is left: step 3 returns fallback_tok.
                 break;
             }
         }
     }
 
-    // 3. All children rejected: sample exact bonus token from final residual r(x)!
+    // 3. All children rejected: sample the bonus token from the final residual r(x).
     if (rem_sum <= 1e-12) {
         return fallback_tok;
     }
@@ -1069,7 +1069,7 @@ void Sampler::prepare_kh_proposals(
     const uint32_t qn = (q.count <= 256u) ? q.count : 256u;
     if (width_k <= 0) return;
 
-    // 1. Single-proposal case with no external deterministic sibling -> pure Leviathan
+    // 1. A single proposal with no external deterministic sibling is plain Leviathan sampling.
     if (width_k == 1 && (!extra_det_toks || num_extra_det <= 0)) {
         if (qn > 0u) {
             if (reuse_sampled_if_disjoint) {
@@ -1084,8 +1084,8 @@ void Sampler::prepare_kh_proposals(
         return;
     }
 
-    // 2. Collect up to (width_k - 1) deterministic modes S (or all extra_det_toks if larger):
-    //    external deterministic siblings first (e.g., SuffixCache), then top-prob modes of q.
+    // 2. Collect up to (width_k - 1) deterministic modes S, or all extra_det_toks if there are more:
+    //    external deterministic siblings first (e.g. from SuffixCache), then the top modes of q.
     const int max_det = std::max(width_k - 1, (extra_det_toks && num_extra_det > 0) ? num_extra_det : 0);
     auto already_in_det = [&](int tok) -> bool {
         for (int i = 0; i < out_num_det; ++i) {
@@ -1102,7 +1102,7 @@ void Sampler::prepare_kh_proposals(
         }
     }
 
-    // Fill remaining deterministic slots up to (width_k - 1) with highest-probability modes of q!
+    // Fill the remaining deterministic slots, up to (width_k - 1), with the most probable modes of q.
     const int target_det = std::max(out_num_det, width_k - 1);
     while (out_num_det < target_det && qn > 0u) {
         int best_tok = -1;
@@ -1120,7 +1120,7 @@ void Sampler::prepare_kh_proposals(
         out_det_toks[out_num_det++] = best_tok;
     }
 
-    // 3. Draw residual stochastic proposal X_K ~ q(. | not in S), reusing q.sampled_id iff allowed & disjoint!
+    // 3. Draw the stochastic proposal X_K ~ q(. | not in S), reusing q.sampled_id if allowed and not in S.
     if (qn > 0u) {
         const int sampled_id = static_cast<int>(q.sampled_id);
         const bool sampled_disjoint = !already_in_det(sampled_id);
@@ -1154,7 +1154,7 @@ int Sampler::verify_tree_node_kantorovich(
     }
 
     const int c0 = child_toks[0];
-    // Deterministic excluded sibling set S = {child_toks[1..num_children-1]}
+    // Deterministic sibling set S = {child_toks[1..num_children-1]}, excluded from q.
     auto in_det_set = [&](int tok) -> bool {
         for (int b = 1; b < num_children; ++b) {
             if (child_toks[b] == tok) return true;
@@ -1178,7 +1178,7 @@ int Sampler::verify_tree_node_kantorovich(
         q_ns[q_ns_n++] = QEntry{tok, w};
     }
 
-    // If c0 collided with S or q_{\setminus S}(c0) == 0, fall back cleanly to exact deterministic test!
+    // If c0 is in S or q_{\setminus S}(c0) == 0, step 1 is skipped. Step 2 then tests c0 as a deterministic child.
     std::uniform_real_distribution<double> dist(0.0, 1.0);
     double rem_sum = 0.0;
     for (size_t i = 0; i < keep; ++i) rem_sum += static_cast<double>(probs_[i]);
@@ -1200,7 +1200,7 @@ int Sampler::verify_tree_node_kantorovich(
             return c0;
         }
 
-        // Exact residual w_1(v) = max(0, p(v) - q_{\setminus S}(v)) using O(log q_ns_n) sorted lookup!
+        // Residual w_1(v) = max(0, p(v) - q_{\setminus S}(v)), with a binary search over q_ns sorted by id.
         std::sort(q_ns, q_ns + q_ns_n, [](const QEntry& a, const QEntry& b) { return a.id < b.id; });
         uint32_t q_merged = 0u;
         for (uint32_t j = 0; j < q_ns_n; ++j) {
@@ -1238,12 +1238,12 @@ int Sampler::verify_tree_node_kantorovich(
         }
         rem_sum = next_rem;
         if (rem_sum <= 1e-12) {
-            // Never force-accept rejected child 0 on FP cancellation!
+            // The residual cancelled to zero in floating point: return the top target candidate.
             return cands_[0].second;
         }
     }
 
-    // Step 2: Test every distinct deterministic sibling s in S (and c0 if Step 1 fell back!) sequentially without replacement!
+    // Step 2: test each distinct deterministic sibling s in S, and c0 if step 1 was skipped, without replacement.
     const int start_b = (!did_step1 && !c0_in_s) ? 0 : 1;
     for (int b = start_b; b < num_children; ++b) {
         const int cb = child_toks[b];
@@ -1267,13 +1267,13 @@ int Sampler::verify_tree_node_kantorovich(
             probs_[idxb] = 0.0f;
             rem_sum -= wb;
             if (rem_sum <= 1e-12) {
-                // Never force-accept rejected sibling `b`!
+                // No residual mass is left: step 3 returns the top target candidate.
                 break;
             }
         }
     }
 
-    // Step 3: All children rejected: sample exact bonus token from final residual!
+    // Step 3: all children rejected. Sample the bonus token from the final residual.
     if (rem_sum <= 1e-12) {
         return cands_[0].second;
     }
@@ -1385,12 +1385,12 @@ void Sampler::solve_canot2_marginal(
         out.ids[i] = items[i].id;
         q_norm[i] = items[i].w * inv_qsum;
         const double rem = 1.0 - q_norm[i];
-        if (rem <= 1e-12) return; // Degenerate singleton distribution
+        if (rem <= 1e-12) return; // Degenerate: one token holds all the mass.
         inv1mq[i] = 1.0 / rem;
         p_supp[i] = 0.0;
     }
 
-    // Map target distribution p onto support out.ids[0..K-1] in O(min(p_keep*log K, K + p_keep))
+    // Map the target distribution p onto the support out.ids[0..K-1].
     if (p_ids && p_vals && p_keep > 0u) {
         if (p_keep <= 256u) {
             const int min_id = out.ids[0];
@@ -1402,7 +1402,7 @@ void Sampler::solve_canot2_marginal(
                 if (idx >= 0) p_supp[idx] += p_vals[j];
             }
         } else {
-            // 512-slot stack open-addressing hash map for large unfiltered vocabularies
+            // 512-slot open-addressing hash map on the stack, for a target support above 256 tokens.
             constexpr uint32_t HMASK = 511u;
             int h_key[512];
             int16_t h_idx[512];
@@ -1432,8 +1432,8 @@ void Sampler::solve_canot2_marginal(
         out.w[i] = std::clamp(p_supp[i] / std::max(q_norm[i], 1e-12), 1e-12, 1e12);
     }
 
-    // Fast path for K <= 64 (covers DFlash K_sel = 32 with < 2 us total latency!):
-    // precompute upper-triangular P_pair[i,j] once and use hardware fsqrt (ratio^0.75) instead of libm pow().
+    // Path for K <= 64: precompute the upper-triangular P_pair[i,j] once, so each iteration only
+    // recomputes the selection ratios.
     if (K <= 64u) {
         double pair_p[64 * 63 / 2];
         uint32_t pi = 0u;
@@ -1467,13 +1467,13 @@ void Sampler::solve_canot2_marginal(
             for (uint32_t i = 0; i < K; ++i) {
                 const double qi = out.q_is[i];
                 const double ratio = (qi > 1e-15) ? (p_supp[i] / qi) : 1.0;
-                // ratio^0.75 via two 1-cycle hardware fsqrt ops (40x faster than libm pow!)
+                // ratio^0.75 as two square roots, which avoids a pow() call.
                 const double r075 = std::sqrt(ratio * std::sqrt(ratio));
                 const double next_w = out.w[i] * r075;
                 out.w[i] = std::clamp(std::isfinite(next_w) ? next_w : 1e-12, 1e-12, 1e12);
             }
         }
-        // Exact closed-form marginal from final w -> 0.0000 bias regardless of convergence!
+        // q_IS is evaluated in closed form from the final w, so it matches w even without convergence.
         eval_q_is_fast();
         out.valid = true;
         return;
@@ -1506,7 +1506,7 @@ void Sampler::solve_canot2_marginal(
             out.w[i] = std::clamp(std::isfinite(next_w) ? next_w : 1e-12, 1e-12, 1e12);
         }
     }
-    // Always evaluate exact closed-form marginal from final w -> 0.0000 bias regardless of convergence!
+    // q_IS is evaluated in closed form from the final w, so it matches w even without convergence.
     eval_q_is();
     out.valid = true;
 }
@@ -1557,7 +1557,7 @@ int Sampler::verify_tree_node_canot2(
     const int idx1 = marg.valid ? marg.find_index(child_toks[0]) : -1;
     const int idx2 = marg.valid ? marg.find_index(child_toks[1]) : -1;
     if (!marg.valid || idx1 < 0 || idx2 < 0) {
-        // Degenerate or collided pair -> exact deterministic fallback over target p!
+        // Degenerate or collided pair: sample directly from the target p.
         const int y = sample_from_dist(p_ids.data(), p_vals.data(), keep);
         for (int b = 0; b < num_children; ++b) {
             if (child_toks[b] == y) { chosen_child = b; break; }
@@ -1565,7 +1565,7 @@ int Sampler::verify_tree_node_canot2(
         return y;
     }
 
-    // Step 1: Canonical importance selection between (X_1, X_2)
+    // Step 1: select X_1 or X_2 with probability proportional to its weight w.
     std::uniform_real_distribution<double> u01(0.0, 1.0);
     const double w1 = marg.w[idx1];
     const double w2 = marg.w[idx2];
@@ -1574,7 +1574,7 @@ int Sampler::verify_tree_node_canot2(
     const int star_tok = child_toks[star_slot];
     const double q_star = marg.q_is[pick1 ? idx1 : idx2];
 
-    // Step 2: Maximal coupling accept/reject against exact q_IS
+    // Step 2: accept or reject the selected token against q_IS.
     double p_star = 0.0;
     for (size_t i = 0; i < keep; ++i) {
         if (p_ids[i] == star_tok) { p_star = p_vals[i]; break; }
@@ -1587,7 +1587,7 @@ int Sampler::verify_tree_node_canot2(
         }
     }
 
-    // Step 3: Exact residual norm(max(0, p(y) - q_IS(y))); deterministic siblings S have q_IS(s) == 0!
+    // Step 3: sample from the residual norm(max(0, p(y) - q_IS(y))). Deterministic siblings S have q_IS(s) == 0.
     double rem_sum = 0.0;
     std::vector<double> rem(keep, 0.0);
     for (size_t i = 0; i < keep; ++i) {
@@ -1642,7 +1642,7 @@ LinearBlockVerifyResult Sampler::verify_linear_block(
         return extract_target_distribution(gc, cnt, max_cands, lg, vocab_size, ids, probs);
     };
 
-    // Fast greedy path (exact argmax chain)
+    // Greedy path: compare each draft token with the argmax.
     if (is_greedy()) {
         int acc = 0;
         for (int i = 0; i < K; ++i) {
@@ -1679,7 +1679,7 @@ LinearBlockVerifyResult Sampler::verify_linear_block(
         return res;
     }
 
-    // Truncate chain at first draft EOS so we NEVER evaluate or emit post-EOS tokens!
+    // Cut the chain at the first draft EOS so tokens after EOS are not evaluated or emitted.
     int eos_pos = K;
     if (eos_token_id >= 0) {
         for (int i = 0; i < K; ++i) {
@@ -1692,12 +1692,12 @@ LinearBlockVerifyResult Sampler::verify_linear_block(
     const bool track_pen = observe_tokens && has_penalties();
     std::vector<bool> obs_added(static_cast<size_t>(L), false);
 
-    // Pre-extract target distributions p_0..p_{L-1} and compute forward budgets b_0..b_L
+    // Extract target distributions p_0..p_{L-1} and compute forward budgets b_0..b_L.
     std::vector<std::vector<int>> p_ids(static_cast<size_t>(L));
     std::vector<std::vector<double>> p_vals(static_cast<size_t>(L));
     std::vector<double> b(static_cast<size_t>(L + 1), 1.0);
 
-    // Merged normalized draft distributions per depth i in [0..L-1]
+    // Merged, normalized draft distribution for each depth i in [0..L-1].
     struct MergedQ {
         int ids[256];
         double probs[256];
@@ -1769,17 +1769,17 @@ LinearBlockVerifyResult Sampler::verify_linear_block(
             active_L = i + 1;
             break;
         }
-        // Observe xi before extracting row i+1 (unless xi is EOS at the last position)
+        // Observe xi before extracting row i+1, unless xi is EOS at the last position.
         if (track_pen && !(ends_with_eos && i == L - 1)) {
             obs_added[i] = observe_reversible(xi);
         }
     }
 
-    // Leaf acceptance test at depth `active_L` (with prob b[active_L])
+    // Leaf acceptance test with probability b[L], only if the forward pass reached depth L.
     std::uniform_real_distribution<double> u01(0.0, 1.0);
     if (active_L == L && b[L] > 0.0 && (b[L] >= 1.0 || u01(rng_) < b[L])) {
         if (ends_with_eos) {
-            // Accepted draft_toks[0..eos_pos-1] + final EOS bonus draft_toks[eos_pos]
+            // Accepted draft_toks[0..eos_pos-1]; the EOS at draft_toks[eos_pos] is returned as the bonus.
             res.accepted_count = eos_pos;
             res.bonus_token = eos_token_id;
             res.stopped_at_eos = true;
@@ -1797,7 +1797,7 @@ LinearBlockVerifyResult Sampler::verify_linear_block(
         return res;
     }
 
-    // Backward Block-Traversal rescue walk from j = active_L - 1 down to 0
+    // Backward walk from j = active_L - 1 down to 0.
     for (int j = active_L - 1; j >= 0; --j) {
         if (track_pen && obs_added[j]) {
             unobserve_reversible(draft_toks[j], true);

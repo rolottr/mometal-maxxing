@@ -25,17 +25,17 @@ inline bool qwen_is_finite_f32(float x) {
 }
 
 // ============================================================================
-// Function Constants & Forward Structs for Unified Q-Prep, KV-Prep, and Quest
+// Function constants and structs shared by the kernels below
 // ============================================================================
 constant uint FC_QWEN_KV_BITS     [[function_constant(0)]]; // 16, 8, or 4
 constant uint FC_QWEN_POS_MODE    [[function_constant(1)]]; // 0=seq, 1=mrope, 2=tree(<=16), 3=wide_tree(<=192)
 constant bool FC_QWEN_KV_PAGED    [[function_constant(2)]]; // false=flat, true=paged
 constant bool FC_QWEN_Q_HIER      [[function_constant(3)]]; // false=FP32 [M,Hq,D], true=FP16 pre-scaled [Hq,M_pad,D]
-constant uint FC_QWEN_GDN_SLOTS   [[function_constant(4)]]; // GDN tree SRAM stack slots (1/2/4 for lazy, 4/7 for HL)
+constant uint FC_QWEN_GDN_SLOTS   [[function_constant(4)]]; // GDN tree stack slots (1/2/4 lazy, 4/7 heavy-light)
 constant bool FC_QWEN_GDN_F16     [[function_constant(5)]]; // false=FP32 GDN intermediates, true=FP16 GDN intermediates
-constant bool FC_QWEN_GDN_PREFILL [[function_constant(6)]]; // false=decode (t=0..M, writes conv_state_out), true=prefill BT=8
+constant bool FC_QWEN_GDN_PREFILL [[function_constant(6)]]; // false=decode (writes conv_state_out), true=prefill BT=8
 constant bool FC_QWEN_GDN_WIDE      [[function_constant(7)]];  // false=narrow (<=16), true=wide (<=192)
-constant bool FC_QWEN_ANE_BUF       [[function_constant(8)]];  // false=texture2d ANE conv4d, true=direct MTLBuffer ANE conv4d
+constant bool FC_QWEN_ANE_BUF       [[function_constant(8)]];  // false=texture2d ANE conv4d, true=MTLBuffer ANE conv4d
 constant bool FC_QWEN_MTP_GATHER    [[function_constant(9)]];  // false=sequential MTP concat, true=indexed gather MTP concat
 constant bool FC_QWEN_QUEST_MBLOCK8 [[function_constant(10)]]; // false=single-slot Quest, true=per-m_block8 Quest
 
@@ -75,21 +75,20 @@ struct KvSlabTableRW {
     device half2* vs_slab[16];
 };
 
-// 400 bytes (fits < 4 KiB setBytes: limit; depth[192] matches WideDag::depth[192] uint16_t directly!)
+// 400 bytes, under the 4 KiB setBytes: limit. depth[192] has the type and length of WideDag::depth.
 struct WideTreeRoPEParams {
-    uint   depth_base_pos; // base sequence position added to depth[node_start + t]
-    uint   node_start;     // offset into depth[] (0 for full/SubDAG-A, mA for SubDAG-B)
+    uint   depth_base_pos; // base sequence position added to depth[t]
     uint   pad0;
     uint   pad1;
+    uint   pad2;
     ushort depth[192];
 };
 
 // ============================================================================
-// 1. GatedDeltaNet: Causal Depthwise Conv1d (K=4) + SiLU + Conv State Update
+// GatedDeltaNet: causal depthwise Conv1d (K=4), SiLU and conv state update
 //    conv_state: [3, C] (oldest at row 0, newest at row 2)
 //    conv_w:     bf16 [C, 4] (taps 0..3 chronological: 0=oldest, 3=current)
 //    qkv_in:     f32 [M, C]
-//    qkv_out:    f32 [M, C]
 // ============================================================================
 
 struct GdnConvParams {
@@ -123,9 +122,8 @@ kernel void qwen_gdn_conv_state_update(
 }
 
 // ============================================================================
-// 2. Unified GDN Prework (Decode M<=8 + Prefill BT=8 x FP32/FP16)
-//    Replaces 7 entry points (conv1d_silu[_prefill], qknorm, gates, prework_fused,
-//    conv_qknorm_gates_prefill[_f16]). Specialized via FC_QWEN_GDN_F16 (5) & FC_QWEN_GDN_PREFILL (6).
+// GDN prework: conv1d + SiLU, Q/K RMS norm and gates, for decode or prefill (BT=8)
+//    Specialized by FC_QWEN_GDN_F16 (FP32 or FP16 outputs) and FC_QWEN_GDN_PREFILL.
 //    Grid: (2*Hk + Hv, FC_QWEN_GDN_PREFILL ? ceil_div(M, 8) : 1, 1), TG: (128, 1, 1)
 // ============================================================================
 
@@ -223,7 +221,7 @@ kernel void qwen_gdn_prework_unified(
                 conv_state_out[2u * p.C + c] = s2;
             }
         } else {
-            // General fallback for 128 < Dk <= 256 (2 channels per thread).
+            // 128 < Dk <= 256: two channels per thread.
             uint d0 = tid;
             uint d1 = tid + 128u;
             bool act0 = (d0 < p.Dk);
@@ -362,11 +360,11 @@ kernel void qwen_gdn_prework_unified(
 }
 
 // ============================================================================
-// 3. GatedDeltaNet Recurrence Kernel (4x-dv Vectorized!)
-//    1 simdgroup (32 threads) handles 4 consecutive dv values -> 4x fewer q/k/g/beta
-//    reads, coalesced float4 v_val & y_out, 16 state floats/thread in registers!
-//    state: [Hv, Dv, Dk] (f32)
-//    y_out: [M, Hv, Dv] (f32)
+// GatedDeltaNet recurrence
+//    One simdgroup (32 threads) handles 4 consecutive dv rows, so q/k/g/beta are read
+//    once per 4 rows. Each thread keeps 16 state floats in registers.
+//    state: [Hv, Dv, Dk] (bf16)
+//    y_out: [M, Hv, Dv] (f32 or f16)
 // ============================================================================
 
 struct GdnRecParams {
@@ -407,8 +405,8 @@ inline uint qwen_sr_step_seed(float g, float beta, float4 kv, float4 vv) {
     return as_type<uint>(g) ^ (as_type<uint>(beta) * 0x9E3779B9u) ^ (kh * 0x165667B1u) ^ (vh * 0x9E3779B1u);
 }
 
-// Deterministic, step-varying unbiased stochastic rounding for persistent BF16 ssm_state commits:
-// prevents RNE decay freeze (g > 0.99805) while preserving exact BF16 values, zeros, Infs, and qNaNs.
+// Unbiased stochastic rounding to BF16 for ssm_state commits, deterministic in seed. Round-to-nearest-even
+// stops the state decaying when g > 0.99805. Exact BF16 values, zeros and Infs are kept; NaNs are quieted.
 inline ushort4 f32x4_to_bf16x4_sr(float4 v, uint seed) {
     uint4 u = as_type<uint4>(v);
     uint4 abs_u = u & 0x7FFFFFFFu;
@@ -424,9 +422,8 @@ inline ushort4 f32x4_to_bf16x4_sr(float4 v, uint seed) {
     return ushort4(select(sr, special, is_high) >> 16u);
 }
 
-// Unified GDN Recurrence (FP32 & FP16 intermediates, BF16 ssm_state with unbiased SR!).
-// Replaces qwen_gdn_recurrence + qwen_gdn_recurrence_f16 via FC_QWEN_GDN_F16 (5).
-// In FP32 mode, bit 31 of p.C (0x80000000u) enables state-only replay (skips q_in reads & y_out writes).
+// GDN recurrence with FP32 or FP16 intermediates (FC_QWEN_GDN_F16) and BF16 state committed by stochastic rounding.
+// In FP32 mode, bit 31 of p.C (0x80000000u) selects state-only replay: q_in is not read and y_out is not written.
 kernel void qwen_gdn_recurrence_unified(
     const device uchar*  q_in_raw  [[buffer(0)]],
     const device uchar*  k_in_raw  [[buffer(1)]],
@@ -524,9 +521,9 @@ kernel void qwen_gdn_recurrence_unified(
 }
 
 // ============================================================================
-// 4. GatedDeltaNet: Gated RMSNorm (rmsnorm(y, weight) * silu(z)) -> FP16
-//    Replaces qwen_gdn_rmsnorm_gated_f16 + _in via FC_QWEN_GDN_F16 (5).
-//    1 simdgroup (32 threads) per (hv, t), Dv=128 -> 4 elements/lane
+// GatedDeltaNet: gated RMSNorm (rmsnorm(y, weight) * silu(z)) -> FP16
+//    y is FP32 or FP16, selected by FC_QWEN_GDN_F16.
+//    One simdgroup (32 threads) per (hv, t), up to 8 elements per lane (Dv <= 256)
 // ============================================================================
 
 struct GdnNormParams {
@@ -577,16 +574,16 @@ kernel void qwen_gdn_rmsnorm_gated_f16_unified(
 }
 
 // ============================================================================
-// 5. Full Attention Prep:
+// Full attention prep:
 //    - Split q_proj [M, Hq, 2*D] into Q [M, Hq, D] + gate [M, Hq, D]
-//    - Apply q_norm + partial NeoX RoPE (rotary_dim=64) to Q
-//    - Apply k_norm + partial NeoX RoPE (rotary_dim=64) to K, write K & V (half) to KV cache
+//    - Apply q_norm + partial NeoX RoPE (p.rotary_dim) to Q
+//    - Apply k_norm + partial NeoX RoPE (p.rotary_dim) to K, write K and V to the KV cache
 // ============================================================================
 
 // FullAttnParams is defined in mometal_abi.h
 
-// General NeoX split-half RoPE over register array v[0..7] (32 lanes x up to 8 = 256 dims).
-// Exact for ANY even rotary_dim <= D <= 256 (0 shuffles for rotary_dim in {64, 128, 192, 256}).
+// NeoX split-half RoPE over the register array v[0..7] (32 lanes x up to 8 = 256 dims).
+// Handles any even rotary_dim <= D <= 256. A rotary_dim that is a multiple of 64 needs no simd_shuffle.
 inline void qwen_apply_rope_regs(
     thread float (&v)[8],
     uint D,
@@ -660,8 +657,8 @@ inline void qwen_apply_rope_regs(
     }
 }
 
-// Unified Q-prep (standard, hier FP16 pre-scaled, M-RoPE, tree <=16, wide-tree <=192).
-// Specialized via FC_QWEN_POS_MODE (1) and FC_QWEN_Q_HIER (3).
+// Q-prep for sequential, M-RoPE, tree (<= 16) and wide-tree (<= 192) positions, selected by FC_QWEN_POS_MODE.
+// With FC_QWEN_Q_HIER, Q is written as FP16 [Hq, M_pad, D], pre-scaled by p.scale * log2(e).
 kernel void qwen_full_attn_q_prep_unified(
     const device float*          q_proj   [[buffer(0)]],
     const device ushort*         q_norm   [[buffer(1)]],
@@ -696,7 +693,7 @@ kernel void qwen_full_attn_q_prep_unified(
             if (t >= 16u) return;
         }
         if (FC_QWEN_POS_WIDE) {
-            if ((rp.node_start + t) >= 192u) return;
+            if (t >= 192u) return;
         }
     }
 
@@ -726,7 +723,7 @@ kernel void qwen_full_attn_q_prep_unified(
     } else if (FC_QWEN_POS_TREE) {
         rope_pos = int(tp.mask_base_pos + tp.depth[t]) + p.rope_offset;
     } else if (FC_QWEN_POS_WIDE) {
-        rope_pos = int(rp.depth_base_pos + uint(rp.depth[rp.node_start + t])) + p.rope_offset;
+        rope_pos = int(rp.depth_base_pos + uint(rp.depth[t])) + p.rope_offset;
     }
     qwen_apply_rope_regs(v, p.D, p.rotary_dim, p.rope_theta, rope_pos, pos3d_row, FC_QWEN_POS_MROPE, lane);
 
@@ -746,9 +743,8 @@ kernel void qwen_full_attn_q_prep_unified(
     }
 }
 
-// Unified KV-prep (KV16/KV8/KV4 x flat/paged x seq/mrope/tree/wide-tree).
-// Replaces 21 copy-pasted KV-prep entry points; specialized via FC_QWEN_KV_BITS (0),
-// FC_QWEN_POS_MODE (1), and FC_QWEN_KV_PAGED (2).
+// KV-prep for KV16/KV8/KV4, flat or paged, with seq/mrope/tree/wide-tree positions.
+// Specialized by FC_QWEN_KV_BITS, FC_QWEN_POS_MODE and FC_QWEN_KV_PAGED.
 kernel void qwen_full_attn_kv_prep_unified(
     const device float*          k_proj          [[buffer(0)]],
     const device float*          v_proj          [[buffer(1)]],
@@ -773,7 +769,7 @@ kernel void qwen_full_attn_kv_prep_unified(
         if (t >= 16u) return;
     }
     if (FC_QWEN_POS_WIDE) {
-        if ((rp.node_start + t) >= 192u) return;
+        if (t >= 192u) return;
     }
 
     const device float* ksrc = k_proj + ((ulong)t * p.Hkv + h) * p.D;
@@ -804,7 +800,7 @@ kernel void qwen_full_attn_kv_prep_unified(
     } else if (FC_QWEN_POS_TREE) {
         rope_pos = int(tp.mask_base_pos + tp.depth[t]) + p.rope_offset;
     } else if (FC_QWEN_POS_WIDE) {
-        rope_pos = int(rp.depth_base_pos + uint(rp.depth[rp.node_start + t])) + p.rope_offset;
+        rope_pos = int(rp.depth_base_pos + uint(rp.depth[t])) + p.rope_offset;
     }
     qwen_apply_rope_regs(kv, p.D, p.rotary_dim, p.rope_theta, rope_pos, pos3d_row, FC_QWEN_POS_MROPE, lane);
 
@@ -853,7 +849,7 @@ kernel void qwen_full_attn_kv_prep_unified(
         const uint n_grp = min(p.D >> 6, 4u);
         const float QMAX = (FC_QWEN_KV_BITS == 8u) ? 255.0f : 15.0f;
         for (uint g = 0; g < n_grp; g++) {
-            // Quantize K group g (64 elements) against exact finite half2(scale, min)
+            // Quantize K group g (64 elements) against the half2(scale, min) values as stored.
             float ka = clamp_f16_f32(kv[2u * g]);
             float kb = clamp_f16_f32(kv[2u * g + 1u]);
             float kmn = simd_min(min(ka, kb));
@@ -903,7 +899,7 @@ struct ScatterEmbedParams {
     uint D;
 };
 
-// Scatter pre-encoded vision embeddings onto <|image_pad|> rows of hid [M, D]
+// Scatters pre-encoded vision embeddings onto the <|image_pad|> rows of hid [M, D].
 kernel void qwen_scatter_embeds(
     const device float*  vis_emb  [[buffer(0)]], // [count, D]
     const device uint*   row_ids  [[buffer(1)]], // [count]
@@ -918,7 +914,7 @@ kernel void qwen_scatter_embeds(
 }
 
 // ============================================================================
-// 7. MTP Drafter Input Fusion:
+// MTP drafter input fusion:
 //    out[row, 0..D-1]   = rmsnorm(embed[row], w_emb)
 //    out[row, D..2*D-1] = rmsnorm(hidden[row], w_hid)
 // ============================================================================
@@ -940,8 +936,8 @@ struct MtpGatherParams {
     uint  out_hid_idx[8];
 };
 
-// Unified Q4 Embed + Dual Pre-FC RMSNorm -> FP16 [M, 2*D] for FP16-X mtp.fc!
-// Replaces qwen_mtp_embed_concat_f16 + qwen_mtp_embed_concat_gather_f16 via FC_QWEN_MTP_GATHER (9).
+// Q4 embedding lookup and the two RMSNorms, written as FP16 [M, 2*D], the input of mtp.fc.
+// With FC_QWEN_MTP_GATHER, token and hidden rows are read through gp.in_tok_idx and gp.in_hid_idx (at most 8 rows).
 kernel void qwen_mtp_embed_concat_f16_unified(
     const device uchar*       emb_W [[buffer(0)]],
     const device uchar*       emb_S [[buffer(1)]],
@@ -1048,20 +1044,19 @@ kernel void qwen_mtp_embed_concat_f16_unified(
 }
 
 // ============================================================================
-// 8. Native Zero-Copy IOSurface ANE MLP Packing & Output Addition Kernels
-//    - qwen_rmsnorm_ane_pack: Fuses post_attn RMSNorm + optional inv1 SmoothQuant
-//      + per-row scale r = max|x'| + 1e-4 + [x'/r | r | 0] FP16 straight into
-//      the ANE CVPixelBuffer/IOSurface MTLTexture (ZERO CPU memcpy!)
-//    - qwen_ane_add_output: Adds ANE FP16 down_proj directly from output IOSurface
-//      onto buf_hidden_!
+// ANE MLP packing and output-add kernels over IOSurface-backed textures
+//    - qwen_rmsnorm_ane_pack: post_attn RMSNorm, optional inv1 SmoothQuant scale and
+//      per-row scale r = max|x'| + 1e-4. Writes [x'/r | r | 0] as FP16 into the
+//      ANE input texture, with no CPU copy.
+//    - qwen_ane_add_output: adds the ANE FP16 down_proj output texture onto hid.
 // ============================================================================
 
 struct AnePackParams {
-    uint  M;          // active rows in this sub-block (<= block_rows, e.g. 256)
+    uint  M;          // active rows in this sub-block (<= block_rows)
     uint  block_rows; // ANE IOSurface height (e.g. 256)
-    uint  D;          // hidden_size (5120)
-    uint  PW;         // packed width (5184)
-    uint  has_inv1;   // 0 if inv1 == 1.0 everywhere, 1 if inv1 buffer provided
+    uint  D;          // hidden_size (e.g. 5120)
+    uint  PW;         // packed width (e.g. 5184)
+    uint  has_inv1;   // 0 if inv1 == 1.0 everywhere, 1 if the inv1 buffer is provided
     float eps;
 };
 
@@ -1090,7 +1085,7 @@ kernel void qwen_rmsnorm_ane_pack(
     uint sg = tid >> 5, lane = tid & 31u, nsg = tg_size >> 5;
 
     if (p.D <= 5120u && tg_size == 256u) {
-        // Fast register-cached path for D <= 5120 (0.5B..27B, bounds-safe for any D!)
+        // D <= 5120: each thread keeps its values (up to 20) in registers.
         uint n_k = (p.D + 255u) >> 8;
         float vals[20];
         float sq = 0.0f;
@@ -1142,7 +1137,7 @@ kernel void qwen_rmsnorm_ane_pack(
             ane_in.write(half4(r_h, 0.0h, 0.0h, 0.0h), uint2(p.D, row));
         }
     } else {
-        // General path for D > 5120 (e.g. 32B/72B)
+        // General path: D > 5120 or a threadgroup size other than 256.
         float sq = 0.0f;
         for (uint idx = tid; idx < p.D; idx += tg_size) {
             float v = hp[idx];
@@ -1223,7 +1218,7 @@ struct AneAddNormParams {
     float eps;
 };
 
-// FP16-output variant: adds ANE output + writes FP16 normed directly for 13.5 TFLOPS qmm_q4_g64_tiled_f16x!
+// Adds the ANE output onto hid and writes the RMSNorm of the sum to normed as FP16.
 kernel void qwen_ane_add_and_rmsnorm_f16(
     texture2d<half, access::read> ane_out0 [[texture(0)]],
     texture2d<half, access::read> ane_out1 [[texture(1)]],
@@ -1299,27 +1294,26 @@ kernel void qwen_ane_add_and_rmsnorm_f16(
 }
 
 // ============================================================================
-// 8b. 4D conv1x1 Planar IOSurface ANE MLP Pack / Output-Add / Fused-Norm Kernels
-//     Drop-in ABI parity with Section 8 (identical buffers, params, and grids!).
+// ANE MLP pack and output-add kernels for the 4D conv1x1 planar layout
 //     CoreML 4D [1, C, 1, S] CVPixelBuffer / R16Float MTLTexture layout:
-//       - Input  texture: width = S (block_rows), height = PW (5184) -> uint2(row, ch)
-//       - Output texture: width = S (block_rows), height = D  (5120) -> uint2(row, col)
-//     Zero changes to existing 2D kernels above; host selects via ane_->is_conv4d().
+//       - Input  texture: width = S (block_rows), height = PW -> uint2(row, ch)
+//       - Output texture: width = S (block_rows), height = D  -> uint2(row, col)
+//     The host uses these instead of the 2D kernels above when ane_->is_conv4d().
 // ============================================================================
 
 struct AneBufPackParams {
     uint  M;           // active rows (<= block_rows)
-    uint  D;           // hidden_size (5120)
+    uint  D;           // hidden_size (e.g. 5120)
     uint  PW;          // packed width (e.g. 5184)
-    uint  block_rows;  // ANE IOSurface sequence width (e.g. 64 or 256)
+    uint  block_rows;  // ANE IOSurface sequence width (e.g. 256)
     uint  stride_half; // input_row_stride_elems(slot, sub) = bytes_per_row / 2
-    uint  has_inv1;    // 1 if inv1 != nullptr, else 0
+    uint  has_inv1;    // 1 if the inv1 buffer is provided, else 0
     float eps;         // RMSNorm epsilon
-    uint  tok_offset;  // optional token offset inside ane_in (0 default)
+    uint  tok_offset;  // token offset inside ane_in (0 by default)
 };
 
-// Unified ANE conv4d RMSNorm + per-row amax scale prep (texture2d & direct MTLBuffer).
-// Replaces qwen_rmsnorm_ane_prep_f16 + qwen_rmsnorm_ane_prep_buf_f16 via FC_QWEN_ANE_BUF (8).
+// ANE conv4d prep: RMSNorm and per-row scale r = max|x'| + 1e-4. Writes x'/r to normed as FP16 and r to channel D
+// of the ANE input, which is a texture2d or, with FC_QWEN_ANE_BUF, an MTLBuffer.
 // Grid: (M, 1, 1), TG: (256, 1, 1)
 kernel void qwen_rmsnorm_ane_prep_f16_unified(
     const device float*            hid        [[buffer(0)]],
@@ -1443,8 +1437,8 @@ kernel void qwen_rmsnorm_ane_prep_f16_unified(
     }
 }
 
-// Unified 32x32 SRAM-transpose ANE conv4d pack (texture2d & direct MTLBuffer with 16-byte uint4 stores).
-// Replaces qwen_ane_transpose_pack_conv4d + qwen_ane_pack_conv4d_buf via FC_QWEN_ANE_BUF (8).
+// ANE conv4d pack: transposes normed [M, D] through a 32x32 tile in threadgroup memory into the ANE input,
+// a texture2d or, with FC_QWEN_ANE_BUF, an MTLBuffer written with 16-byte uint4 stores.
 // Grid: (ceil_div(PW, 32), ceil_div(block_rows, 32), 1), TG: (256, 1, 1)
 kernel void qwen_ane_pack_conv4d_unified(
     const device half*             normed     [[buffer(0)]],
@@ -1564,7 +1558,7 @@ kernel void qwen_ane_pack_conv4d_unified(
     }
 }
 
-// Coalesced 32x32 SRAM-transpose ANE conv4d residual add
+// ANE conv4d residual add: transposes the output texture through a 32x32 tile in threadgroup memory onto hid.
 // Grid: (ceil_div(D, 32), ceil_div(M, 32), 1), TG: (256, 1, 1)
 kernel void qwen_ane_add_conv4d_tiled32(
     texture2d<half, access::read> ane_out0 [[texture(0)]],
@@ -1611,22 +1605,18 @@ kernel void qwen_ane_add_conv4d_tiled32(
 }
 
 // ============================================================================
-// 10. Quantized 8-bit & 4-bit Group-64 Affine KV Cache Kernels
-//     Cuts KV RAM 1.88x (Q8) to 3.56x (Q4), unlocking 64k-128k context on 48 GB
-//     and accelerating long-context decode attention bandwidth!
+// Quantized 8-bit and 4-bit group-64 affine KV cache layout
+//     Written by qwen_full_attn_kv_prep_unified above.
 //     Layout (D=256, 4 groups of 64):
 //       Q8: k_cache/v_cache [max_seq, Hkv, 256] uchar,  k_sb/v_sb [max_seq, Hkv, 4] half2(scale, min)
 //       Q4: k_cache/v_cache [max_seq, Hkv, 128] uchar,  k_sb/v_sb [max_seq, Hkv, 4] half2(scale, min)
-//           In group g (0..3), byte (g*32 + j) packs elem (64*g + j) in low nibble
-//           and elem (64*g + 32 + j) in high nibble -> zero-shuffle coalesced across all kernels!
+//           In group g (0..3), byte (g*32 + j) packs elem (64*g + j) in the low nibble
+//           and elem (64*g + 32 + j) in the high nibble, so lane j handles both without a shuffle.
 // ============================================================================
 
-// (Flat & paged Q8/Q4/F16 KV prep unified in qwen_full_attn_kv_prep_unified above.)
-// (TreeParams is forward-declared near top of file.)
-
-// Bitflags in PathReplayParams::pad0 and WidePathReplayParams::pad0 (100% ABI-compatible: pad0==0 preserves legacy behavior!)
-constexpr constant uint GDN_REPLAY_FLAG_SKIP_Q_OUT      = 1u << 0; // skip Q SiLU/RMSNorm/q_out write; shift conv_state_out in O(1)
-constexpr constant uint GDN_REPLAY_FLAG_CONV_STATE_ONLY = 1u << 1; // shift conv_state_out across all Q/K/V channels in O(1) (for Tree-WY Commit!)
+// Bit flags in PathReplayParams::pad0 and WidePathReplayParams::pad0. pad0 == 0 selects the full replay.
+constexpr constant uint GDN_REPLAY_FLAG_SKIP_Q_OUT      = 1u << 0; // Q heads only shift conv_state_out (no SiLU/RMSNorm/q_out)
+constexpr constant uint GDN_REPLAY_FLAG_CONV_STATE_ONLY = 1u << 1; // all Q/K/V channels only shift conv_state_out (for the Tree-WY commit)
 
 struct PathReplayParams {
     uint len;
@@ -1640,7 +1630,7 @@ struct PathReplayParams {
     uint path[16];
 };
 
-// 400 bytes (fits < 4 KiB setBytes: limit; matches src/wide_dag.hpp WideTreePreworkParams verbatim!)
+// 400 bytes, under the 4 KiB setBytes: limit. Must match WideTreePreworkParams in src/wide_dag.hpp.
 struct WideTreePreworkParams {
     uint  start_node;
     uint  num_nodes;
@@ -1649,7 +1639,7 @@ struct WideTreePreworkParams {
     short parent[192]; // global parent[0..total_nodes-1] (-1 = conv_state_in)
 };
 
-// 416 bytes (fits < 4 KiB setBytes: limit; matches src/wide_dag.hpp WidePathReplayParams verbatim!)
+// 416 bytes, under the 4 KiB setBytes: limit. Must match WidePathReplayParams in src/wide_dag.hpp.
 struct WidePathReplayParams {
     uint   len;     // winning path length (<= 192)
     uint   pre_pos; // base logical KV position before tree nodes
@@ -1662,8 +1652,8 @@ struct WidePathReplayParams {
     ushort path[192];
 };
 
-// Unified Tree GDN Prework (narrow <=16 via TreeParams@14 & wide <=192 BT=8 via WideTreePreworkParams@15).
-// Replaces qwen_gdn_prework_tree + qwen_gdn_prework_tree_wide via FC_QWEN_GDN_WIDE (7).
+// Tree GDN prework: the conv taps of a node come from its parent chain. Narrow (<= 16 nodes) uses TreeParams at
+// buffer 14. Wide (FC_QWEN_GDN_WIDE, <= 192 nodes, BT=8) uses WideTreePreworkParams at buffer 15.
 kernel void qwen_gdn_prework_tree_unified(
     const device float*             qkv_in         [[buffer(0)]],
     const device ushort*            conv_w         [[buffer(1)]],
@@ -1786,8 +1776,8 @@ kernel void qwen_gdn_prework_tree_unified(
     }
 }
 
-// Unified Winning-Path GDN Replay Prework (narrow <=16 via PathReplayParams@14 & wide <=192 via WidePathReplayParams@15).
-// Replaces qwen_gdn_prework_replay_path + qwen_gdn_prework_replay_wide via FC_QWEN_GDN_WIDE (7).
+// GDN prework replayed along the winning path. Narrow (<= 16 nodes) uses PathReplayParams at buffer 14.
+// Wide (FC_QWEN_GDN_WIDE, <= 192 nodes) uses WidePathReplayParams at buffer 15.
 kernel void qwen_gdn_prework_replay_unified(
     const device float*            qkv_in         [[buffer(0)]],
     const device ushort*           conv_w         [[buffer(1)]],
@@ -1943,7 +1933,7 @@ kernel void qwen_gdn_prework_replay_unified(
 #undef REPLAY_PATH_AT
 }
 
-// 4-slot on-chip BF16 checkpoint stack in threadgroup SRAM (16 KB -> 2 TGs/core, ZERO DRAM cost, ZERO barriers!)
+// 4-slot BF16 checkpoint stack in threadgroup memory (16,384 bytes). Each thread uses only its own entries.
 kernel void qwen_gdn_recurrence_tree(
     const device float*  q_in      [[buffer(0)]],
     const device float*  k_in      [[buffer(1)]],
@@ -2033,11 +2023,11 @@ kernel void qwen_gdn_recurrence_tree(
 }
 
 // ============================================================================
-// Lazy Fused GDN Replay + Speculative Verify (Zero CB #1 replay pass, Zero bak_ssm_state_!)
-//   Phase A: replay pr.len accepted tokens from prev_qkv/prev_a/prev_b (writing slots 0..pr.len-1)
-//            and commit exact conv_state_io / state_io ONCE in-place!
-//   Phase B: immediately verify p.M tokens from cur_qkv/cur_a/cur_b (linear OR tree, slots 8..8+M-1)
-//            keeping conv/ssm state hot in registers with ZERO speculative state writes!
+// Lazy GDN replay fused with speculative verify
+//   Phase A: replay pr.len accepted tokens from prev_qkv/prev_a/prev_b (writing rows 0..pr.len-1)
+//            and commit conv_state_io / state_io once, in place.
+//   Phase B: verify p.M tokens from cur_qkv/cur_a/cur_b (linear or tree, rows 16..16+M-1).
+//            The speculative conv and ssm state stays in registers and is not written back.
 // ============================================================================
 kernel void qwen_gdn_prework_lazy(
     const device float*        prev_qkv      [[buffer(0)]],
@@ -2085,7 +2075,7 @@ kernel void qwen_gdn_prework_lazy(
         device float* out_base = is_k ? k_out : q_out;
         threadgroup float smem[4];
 
-        // Phase A: Lazy replay of previous round's accepted tokens + commit conv_state_io
+        // Phase A: replay the previous round's accepted tokens and commit conv_state_io.
         if (n_pr > 0u) {
             if (is_k) {
                 for (uint t = 0u; t < n_pr; t++) {
@@ -2108,7 +2098,7 @@ kernel void qwen_gdn_prework_lazy(
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             } else {
-                // Q heads don't need replay q_out (recurrence replay skips y_out), only exact conv_state shift!
+                // Q heads: the recurrence replay writes no y_out, so q_out is not needed. Only shift the conv state.
                 if (active) {
                     for (uint t = 0u; t < n_pr; t++) {
                         uint src_t = pr.path[t];
@@ -2124,7 +2114,7 @@ kernel void qwen_gdn_prework_lazy(
             }
         }
 
-        // Phase B: Current round verify tokens -> slots [16 .. 16 + M - 1]
+        // Phase B: this round's verify tokens, written to rows [16 .. 16 + M - 1].
         if (tp.is_tree == 0u) {
             for (uint t = 0u; t < n_m; t++) {
                 float sv = 0.0f;
@@ -2274,7 +2264,7 @@ kernel void qwen_gdn_recurrence_lazy(
     float4 s2 = k_ok ? bf16x4_to_f32x4(*((const device ushort4*)(state_io + st_base + 2u * p.Dk))) : float4(0.0f);
     float4 s3 = k_ok ? bf16x4_to_f32x4(*((const device ushort4*)(state_io + st_base + 3u * p.Dk))) : float4(0.0f);
 
-    // Phase A: Replay pr.len accepted tokens -> commit ONCE to state_io (exact parity with qwen_gdn_recurrence SR!)
+    // Phase A: replay pr.len accepted tokens, commit once to state_io (same rounding as qwen_gdn_recurrence_unified).
     const uint n_pr = min(pr.len, 16u);
     if (n_pr > 0u) {
         uint sr_seed = 0u;
@@ -2313,7 +2303,7 @@ kernel void qwen_gdn_recurrence_lazy(
         }
     }
 
-    // Phase B: Linear verify on slots [16 .. 16 + M - 1] (zero speculative state write!)
+    // Phase B: linear verify on input rows [16 .. 16 + M - 1]. No state is written.
     for (uint t = 0u; t < p.M; t++) {
         uint st_t  = 16u + t;
         float g    = g_in[(ulong)st_t * p.Hv + hv];
@@ -2344,7 +2334,7 @@ kernel void qwen_gdn_recurrence_lazy(
     }
 }
 
-// Templated Lazy Fused GDN Tree Recurrence: 1 slot (4 KB -> 4 TGs/core!), 2 slots (8 KB -> 4 TGs/core!), 4 slots (16 KB)
+// Lazy GDN tree recurrence. The checkpoint stack in threadgroup memory takes 4,096 bytes per slot (1, 2 or 4 slots).
 template<uint MAX_SLOTS>
 inline void qwen_gdn_recurrence_tree_lazy_impl(
     const device float*        q_in,
@@ -2377,7 +2367,7 @@ inline void qwen_gdn_recurrence_tree_lazy_impl(
     float4 s2 = k_ok ? bf16x4_to_f32x4(*((const device ushort4*)(state_io + st_base + 2u * p.Dk))) : float4(0.0f);
     float4 s3 = k_ok ? bf16x4_to_f32x4(*((const device ushort4*)(state_io + st_base + 3u * p.Dk))) : float4(0.0f);
 
-    // Phase A: Replay pr.len accepted tokens -> commit ONCE to state_io (exact parity with qwen_gdn_recurrence SR!)
+    // Phase A: replay pr.len accepted tokens, commit once to state_io (same rounding as qwen_gdn_recurrence_unified).
     const uint n_pr = min(pr.len, 16u);
     if (n_pr > 0u) {
         uint sr_seed = 0u;
@@ -2416,7 +2406,7 @@ inline void qwen_gdn_recurrence_tree_lazy_impl(
         }
     }
 
-    // Phase B: Tree verify on slots [16 .. 16 + M - 1]
+    // Phase B: tree verify on input rows [16 .. 16 + M - 1].
     const uint n_m = min(p.M, 16u);
     for (uint t = 0u; t < n_m; t++) {
         int ld = tp.gdn_load[t];
@@ -2466,7 +2456,7 @@ inline void qwen_gdn_recurrence_tree_lazy_impl(
     }
 }
 
-// Unified lazy tree-GDN recurrence specialized via FC_QWEN_GDN_SLOTS in {1, 2, 4} (replaces 3 wrappers).
+// Lazy tree GDN recurrence, specialized by FC_QWEN_GDN_SLOTS in {1, 2, 4}.
 kernel void qwen_gdn_recurrence_tree_lazy_unified(
     const device float* q_in [[buffer(0)]], const device float* k_in [[buffer(1)]],
     const device float* qkv_conv [[buffer(2)]], const device float* g_in [[buffer(3)]],
@@ -2488,9 +2478,7 @@ kernel void qwen_gdn_recurrence_tree_lazy_unified(
     }
 }
 
-// (Tree Q/KV prep unified in qwen_full_attn_q_prep_unified & qwen_full_attn_kv_prep_unified above.)
-
-// Gather winning path hidden rows src_hid[path[j]] -> dst_hid[j] for exact MTP KV sync
+// Gathers the hidden rows of the winning path, dst_hid[j] = src_hid[path[j]], as input for the MTP drafter.
 kernel void qwen_copy_hid_path(
     const device float* src_hid [[buffer(0)]],
     device float*       dst_hid [[buffer(1)]],
@@ -2504,9 +2492,7 @@ kernel void qwen_copy_hid_path(
 }
 
 
-// (MtpGatherParams & gather concat unified in qwen_mtp_embed_concat_f16_unified above.)
-
-// Stage 3: Batched dual RMSNorm scattering FP32 hidden rows to dst_f32[out_hid_idx[row]] AND contiguous FP16 dst_f16[row]
+// RMSNorm of up to 8 rows, written as FP32 to dst_f32[out_hid_idx[row]] and as FP16 to dst_f16[row].
 kernel void qwen_rmsnorm_dual_scatter_f16(
     const device float*  x       [[buffer(0)]],
     const device ushort* w       [[buffer(1)]],
@@ -2546,11 +2532,11 @@ kernel void qwen_rmsnorm_dual_scatter_f16(
 }
 
 // ============================================================================
-// 2-Level Hierarchical FP16-AMX + Periodic FP32 Flush FlashAttention-2 (Long-Context Prefill!)
-// - BQ=64, BK=32, 256 thr (8 SGs), bank-conflict-free sKV[32][264], L2-GQA grid
-// - Inner 512-token chunks (16 tiles): 100% simdgroup_half8x8 (32 FP32 regs -> 11.20 TFLOPs!)
-// - Periodic FP32 flush every 512 tokens into o_f32 (reuses 24 MB buf_split_o_ -> 0 extra RAM,
-//   mean_err = 6.7e-5 vs FP32 even at 64k-128k!)
+// Two-level FlashAttention-2 for long-context prefill (D = 256)
+// - BQ=64, BK=32, 256 threads (8 simdgroups), K/V tile sKV[32][264]
+// - Inside a 512-token chunk (16 tiles) the output accumulates in simdgroup_half8x8.
+// - After each chunk the partial output is merged into o_f32 in FP32, which limits
+//   FP16 accumulation to one chunk. o_f32 reuses buf_split_o_.
 // ============================================================================
 
 template<int KV_BITS>
@@ -2568,7 +2554,7 @@ __attribute__((always_inline)) inline void qwen_hier_ld256(
             threadgroup uint4* dst_u4 = (threadgroup uint4*)(&sKV[kr][ch * 32u]);
             dst_u4[0] = hp[0]; dst_u4[1] = hp[1]; dst_u4[2] = hp[2]; dst_u4[3] = hp[3];
         } else if (KV_BITS == 8) {
-            // Native half4 FMA affine KV8 dequant (uchar 0..255 exact in FP16, max_err=8.9e-5 vs FP64 at 32k!)
+            // Affine KV8 dequant in half4 with fma. The uchar values 0..255 are exact in FP16.
             half2 s = sb[row * 4ul + (ch >> 1)];
             half4 hs = half4(s.x), hb = half4(s.y);
             const device uint4* qp = (const device uint4*)(kv + row * 256ul + ch * 32u);
@@ -2705,8 +2691,9 @@ __attribute__((always_inline)) inline void qwen_hier_ld256_paged(
     }
 }
 
-// Unified GQA-2 Grouped Hierarchical FP16-AMX FlashAttention-2 Prefill (replaces 6 flat/paged x KV16/8/4 kernels).
-// Specialized via FC_QWEN_KV_BITS (0) and FC_QWEN_KV_PAGED (2).
+// Two-level FlashAttention-2 prefill. With an even GQA ratio a threadgroup covers 2 Q heads x 32 rows, otherwise
+// 1 head x 64 rows. Specialized by FC_QWEN_KV_BITS and FC_QWEN_KV_PAGED.
+// Grid: (gqa, Hkv * ceil_div(M, 64), 1), TG: (256, 1, 1)
 kernel void qwen_gqa_prefill_flash_hier_unified(
     const device half*      q_h             [[buffer(0)]],
     const device float*     gate            [[buffer(1)]],
@@ -2750,7 +2737,7 @@ kernel void qwen_gqa_prefill_flash_hier_unified(
     if (tid < 64u) { sMg[tid] = -INFINITY; sLg[tid] = 0.0f; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Each SG owns 8 Q-rows x 32 K-cols in QK^T + 4-lane in-register online softmax!
+    // Each simdgroup owns 8 Q rows x 32 K columns of QK^T and runs the online softmax for them in registers.
     uint my_h  = use_gqa2 ? (h0 + qh) : h0;
     uint my_qt = use_gqa2 ? (dq * 8u) : (sg * 8u);
     uint my_r  = sg * 8u + fm;
@@ -2778,7 +2765,7 @@ kernel void qwen_gqa_prefill_flash_hier_unified(
         for (uint kb = kb_c; kb < kb_c_end; kb += BK) {
             uint tile_k = min(BK, kb_c_end - kb);
             uint sidx = 0u, pg_s = 0u;
-            // Phase 1: Load K tile into sKV
+            // Phase 1: load the K tile into sKV.
             if (FC_QWEN_KV_PAGED) {
                 uint pt_entry = phys_page_table[kb >> 5];
                 sidx = (pt_entry >> 16) & 15u;
@@ -2801,7 +2788,7 @@ kernel void qwen_gqa_prefill_flash_hier_unified(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier #1
 
-            // Phase 2: 1x4 QK^T -> s0..s3 accumulated in FP32 (q_h pre-scaled by scale_log2 -> zero FP16 QK^T overflow!)
+            // Phase 2: QK^T into s0..s3, accumulated in FP32. q_h is pre-scaled by scale * log2(e) for exp2 below.
             simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float,8,8>(0.0f), s1 = s0, s2 = s0, s3 = s0;
             #pragma clang loop unroll(full)
             for (uint kk = 0; kk < 256u; kk += 8u) {
@@ -2818,7 +2805,7 @@ kernel void qwen_gqa_prefill_flash_hier_unified(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier #2 (syncs K reads)
 
-            // Phase 3: Load V into sKV CONCURRENT with 100% in-register 4-lane online softmax!
+            // Phase 3: load V into sKV and run the online softmax in registers, between the same two barriers.
             if (FC_QWEN_KV_PAGED) {
                 if (FC_QWEN_KV_BITS == 16u) {
                     qwen_hier_ld256_paged<16>(sKV, slabs.v_slab[sidx], nullptr, pg_s, tile_k, kr, ch, p.Hkv, hkv);
@@ -2909,7 +2896,7 @@ kernel void qwen_gqa_prefill_flash_hier_unified(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier #3 (syncs V load + sP/sA writes)
 
-            // Phase 4: Exact FP32 rescale of O (skip when all 4 rows in SG have alpha == 1.0f; zero-guard a == 0.0f!) + PV
+            // Phase 4: rescale O by alpha in FP32 (skipped when all alphas are 1; alpha == 0 writes zero), then add PV.
             uint rb = qh * 32u;
             float a0 = sA[rb+0u+fm], a1 = sA[rb+8u+fm], a2 = sA[rb+16u+fm], a3 = sA[rb+24u+fm];
             if (simd_any((a0 != 1.0f) || (a1 != 1.0f) || (a2 != 1.0f) || (a3 != 1.0f))) {
@@ -2969,16 +2956,16 @@ kernel void qwen_gqa_prefill_flash_hier_unified(
 }
 
 // ============================================================================
-// Quest Query-Aware Block-Sparse Decode Attention (Opt-in via --sparse-kv-budget N)
-// - Maintains exact per-32-token page (k_min, k_max) bounds in half2 (~1% KV RAM)
-// - Scores all middle pages using exact mathematical Quest upper bound over all 6 GQA heads x M tokens,
-//   normalized in log-softmax space (score_h - max_h) so every retrieval head is scale-invariant!
-// - Always keeps sinks [0..127] + recent [kv_len-2048..kv_len-1] + exact top-K middle pages!
+// Quest query-aware block-sparse decode attention (enabled by --sparse-kv-budget N)
+// - Keeps per-dimension (k_min, k_max) bounds of each 32-token page as half2.
+// - Scores every middle page with the Quest upper bound, per Q head (up to 6 per KV head) over the M query
+//   tokens. Scores are normalized per head (score_h - max_h) before the best head is taken.
+// - Always keeps the sink pages, the recent pages and the top-K middle pages.
 // ============================================================================
 // QuestParams is defined in mometal_abi.h
 
-// Unified Quest Bounds Builder (KV16/KV8/KV4 x flat/paged).
-// Replaces 6 entry points; specialized via FC_QWEN_KV_BITS (0) and FC_QWEN_KV_PAGED (2).
+// Quest bounds builder for KV16/KV8/KV4, flat or paged: per-dimension (min, max) of K over one page.
+// Specialized by FC_QWEN_KV_BITS and FC_QWEN_KV_PAGED.
 kernel void qwen_quest_build_bounds_unified(
     device half2*           k_bounds        [[buffer(0)]],
     constant QuestParams&   p               [[buffer(1)]],
@@ -3042,7 +3029,7 @@ kernel void qwen_quest_build_bounds_unified(
     k_bounds[((ulong)pg * p.Hkv + hkv) * 256ul + d] = half2(f32_to_f16_clamped(mn), f32_to_f16_clamped(mx));
 }
 
-// Shared Quest page-scoring body (MBLOCK8=false: 1 qblock, 6 KiB SRAM; MBLOCK8=true: 2 qblocks, 12 KiB SRAM).
+// Quest page-scoring body. MBLOCK8=false: one query block, 6 KiB of threadgroup memory. MBLOCK8=true: 2 blocks, 12 KiB.
 template<bool MBLOCK8, uint N_SLOTS>
 inline void qwen_quest_score_pages_impl(
     const device float*   q_in,
@@ -3125,7 +3112,7 @@ inline void qwen_quest_score_pages_impl(
     }
 }
 
-// Unified Quest Page Scorer (single-slot & per-m_block8). Replaces 2 entry points via FC_QWEN_QUEST_MBLOCK8 (10).
+// Quest page scorer. With FC_QWEN_QUEST_MBLOCK8, each block of 8 query tokens is scored into its own slot.
 kernel void qwen_quest_score_pages_unified(
     const device float*   q_in        [[buffer(0)]], // [M, Hq, 256]
     const device half2*   k_bounds    [[buffer(1)]], // [max_pages, Hkv, 256]
@@ -3146,9 +3133,9 @@ kernel void qwen_quest_score_pages_unified(
     }
 }
 
-// Exact IEEE-754 order-preserving descending uint key for Quest Radix Top-K:
-//   larger finite float -> strictly smaller uint key; +/-0.0f canonicalized to 0x7FFFFFFFu;
-//   non-finite (-INF, +INF, NaN) -> 0xFFFFFFFFu (strictly worst key, never stalls selection).
+// Maps a float to a uint key whose ascending order is the float's descending order, for the Quest radix top-K:
+//   a larger finite float gives a smaller key; +/-0.0f both map to 0x7FFFFFFFu;
+//   non-finite values (-INF, +INF, NaN) map to 0xFFFFFFFFu, the worst key.
 inline uint qwen_float_to_desc_key(float x) {
     if (!qwen_is_finite_f32(x)) return 0xFFFFFFFFu;
     uint u = as_type<uint>(x);
@@ -3156,9 +3143,8 @@ inline uint qwen_float_to_desc_key(float x) {
     return ((u & 0x80000000u) != 0u) ? u : (u ^ 0x7FFFFFFFu);
 }
 
-// Adaptive 1-to-4-pass 256-bin IEEE-754 radix-histogram Top-K selection (shared by Quest & Quest mblock8).
-// Eliminates 20-step binary search (40 barriers -> 6-12 barriers; 5-10x fewer DRAM passes when n_mid > 4096)
-// while strictly preserving exact 1-ULP ordering, 100% top-1 needle survival, 400-tie & -INF/NaN safety.
+// Top-K selection over the middle pages: a 256-bin radix histogram on the uint keys, 1 to 4 passes of 8 bits.
+// Ties at the cutoff key are filled until exactly K_mid pages are marked.
 inline void qwen_quest_select_topk_radix_impl(
     device float*         page_scores,
     device uint*          active_pages,
@@ -3184,7 +3170,7 @@ inline void qwen_quest_select_topk_radix_impl(
     uint n_mid = (pg_hi > pg_lo) ? (pg_hi - pg_lo) : 0u;
     if (K_mid > n_mid) K_mid = n_mid;
 
-    // 1. Fused per-head finite max over middle pages (ignores -INF/NaN)
+    // 1. Per-head max of the finite scores over the middle pages.
     float mx[6] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
     for (uint pg = pg_lo + tid; pg < pg_hi; pg += 256u) {
         for (uint hl = 0u; hl < gqa; hl++) {
@@ -3205,7 +3191,7 @@ inline void qwen_quest_select_topk_radix_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 2. Combined scale-invariant score -> order-preserving descending uint key (<= 4096 pages in regs!)
+    // 2. Combined score, the max over heads of (score_h - max_h), as a uint key. Up to 4096 keys stay in registers.
     const bool use_reg = (n_mid <= 4096u);
     uint  k_reg[16];
     uint  n_own = 0u;
@@ -3232,7 +3218,7 @@ inline void qwen_quest_select_topk_radix_impl(
         }
     }
 
-    // 3. Adaptive 1-to-4-pass 256-bin radix histogram selection (exact down to 1 ULP, zero overflow!)
+    // 3. Radix histogram selection: 256 bins, 1 to 4 passes from the most significant byte.
     uint strict_lt    = 0u;
     uint tie_hi       = 0xFFFFFFFFu;
     bool exact_no_tie = false;
@@ -3262,7 +3248,7 @@ inline void qwen_quest_select_topk_radix_impl(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Parallel 256-bin prefix sum across 8 SGs (1 bin per thread)
+            // Prefix sum over the 256 bins across 8 simdgroups, one bin per thread.
             const uint h  = atomic_load_explicit(&sBits[tid], memory_order_relaxed);
             const uint ex = simd_prefix_exclusive_sum(h);
             const uint st = simd_sum(h);
@@ -3283,14 +3269,14 @@ inline void qwen_quest_select_topk_radix_impl(
             const uint next_rem    = sCut[1];
             const uint done_mode   = sCut[2];
             if (done_mode == 2u) {
-                // Exact bin boundary: count(kv <= tie_hi) == K_mid exactly!
+                // The cutoff falls on a bin boundary: count(kv <= tie_hi) == K_mid.
                 const uint low_mask = (shift == 0u) ? 0u : ((1u << shift) - 1u);
                 strict_lt    = next_prefix;
                 tie_hi       = next_prefix | low_mask;
                 exact_no_tie = true;
                 break;
             } else if (done_mode == 1u) {
-                // Exact 32-bit key with ties: count(kv < strict_lt) < K_mid, Pass 2 fills from kv == strict_lt!
+                // Full 32-bit cutoff key with ties: count(kv < strict_lt) < K_mid. Pass 2 fills from kv == strict_lt.
                 strict_lt    = next_prefix;
                 tie_hi       = next_prefix;
                 exact_no_tie = false;
@@ -3303,7 +3289,7 @@ inline void qwen_quest_select_topk_radix_impl(
         }
     }
 
-    // 4. Mark sinks + recent + exact top-K_mid middle pages into 8192-bit SRAM bitmask
+    // 4. Mark the sink, recent and top-K_mid middle pages in the 8192-bit bitmask sBits.
     atomic_store_explicit(&sBits[tid], 0u, memory_order_relaxed);
     if (tid == 0u) atomic_store_explicit(&sTaken, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3324,7 +3310,7 @@ inline void qwen_quest_select_topk_radix_impl(
                 }
             }
         } else if (exact_no_tie) {
-            // Exact bin boundary: count(kv <= tie_hi) == K_mid -> single race-free pass!
+            // Bin boundary: count(kv <= tie_hi) == K_mid, so one pass marks them without the shared counter.
             if (use_reg) {
                 for (uint j = 0u; j < n_own; ++j) {
                     if (k_reg[j] <= tie_hi) {
@@ -3342,7 +3328,7 @@ inline void qwen_quest_select_topk_radix_impl(
                 }
             }
         } else {
-            // Pass 1: strictly better than cutoff (kv < strict_lt): guaranteed count < K_mid -> 100% needle survival!
+            // Pass 1: keys better than the cutoff (kv < strict_lt). There are fewer than K_mid, so all are kept.
             if (use_reg) {
                 for (uint j = 0u; j < n_own; ++j) {
                     if (k_reg[j] < strict_lt) {
@@ -3364,7 +3350,7 @@ inline void qwen_quest_select_topk_radix_impl(
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            // Pass 2: fill exact remaining K_mid slots from ties (kv == strict_lt)
+            // Pass 2: fill the remaining slots from the ties (kv == strict_lt).
             if (atomic_load_explicit(&sTaken, memory_order_relaxed) < K_mid) {
                 if (use_reg) {
                     for (uint j = 0u; j < n_own; ++j) {
@@ -3393,7 +3379,7 @@ inline void qwen_quest_select_topk_radix_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 5. Parallel prefix-sum stream compaction into strictly ascending active_pages[slot][0..cnt-1]
+    // 5. Compact the bitmask by prefix sum into ascending active_pages[slot][0..cnt-1].
     uint w = atomic_load_explicit(&sBits[tid], memory_order_relaxed);
     uint c = popcount(w);
     uint sg_ex = simd_prefix_exclusive_sum(c);
@@ -3416,7 +3402,7 @@ inline void qwen_quest_select_topk_radix_impl(
     }
 }
 
-// Unified Quest Radix Top-K Selector (single-slot & per-m_block8). Replaces 2 entry points via FC_QWEN_QUEST_MBLOCK8 (10).
+// Quest radix top-K selector. With FC_QWEN_QUEST_MBLOCK8, tgid.y selects the block of 8 query tokens.
 kernel void qwen_quest_select_topk_unified(
     device float*        page_scores   [[buffer(0)]], // [(num_qblocks*)Hkv*7, score_stride]
     device uint*         active_pages  [[buffer(1)]], // [(num_qblocks*)Hkv, max_active_pages]
@@ -3444,19 +3430,18 @@ kernel void qwen_quest_select_topk_unified(
 }
 
 // ============================================================================
-// 12. 32-Token COW Radix KV Page-Table Kernels
+// 32-token COW radix KV page-table kernels
 //     Up to 16 slabs per layer; page-major physical layout inside each slab s:
 //       k_slab[s],  v_slab[s] : [pages_in_slab, Hkv, 32, D_bytes]
 //       ks_slab[s], vs_slab[s]: [pages_in_slab, Hkv, 32, D/64] half2(scale, min)
 //     phys_page_table[logical_pg] = (slab_idx << 16) | page_in_slab
 // ============================================================================
 
-// (KvSlabTableRO/RW are forward-declared near top of file; paged KV prep is unified in qwen_full_attn_kv_prep_unified.)
-// KvCopyPageParams & KvPagedTransferParams are defined in mometal_abi.h
+// KvCopyPageParams and KvPagedTransferParams are defined in mometal_abi.h
 
 // ----------------------------------------------------------------------------
-// 12b. COW Partial/Full Page Copy (across any two (slab, page_in_slab) entries)
-//      Grid: (Hkv, num_tokens, 1), TG: (32, 1, 1) (any TG 32..256 works)
+// COW partial or full page copy between any two (slab, page_in_slab) entries
+//      Grid: (Hkv, num_tokens, 1), TG: (32, 1, 1) (any TG width works)
 // ----------------------------------------------------------------------------
 kernel void qwen_kv_copy_page(
     constant KvSlabTableRW&    slabs [[buffer(0)]],
@@ -3503,10 +3488,9 @@ kernel void qwen_kv_copy_page(
 }
 
 // ----------------------------------------------------------------------------
-// 12c. Unified Paged Tree Winning-Path KV Compaction (KV16/KV8/KV4, narrow <=16 & wide <=192)
-//      Replaces qwen_kv_compact_paged + qwen_kv_compact_paged_wide via FC_QWEN_GDN_WIDE (7).
-//      Grid: (Hkv, 1, 1), TG: (32, 1, 1) (any TG 32..256 works)
-//      Safe in-place because DFS path[j] >= j is strictly increasing.
+// Paged winning-path KV compaction (KV16/KV8/KV4; narrow <= 16, or wide <= 192 with FC_QWEN_GDN_WIDE)
+//      Grid: (Hkv, 1, 1), TG: (32, 1, 1) (any TG width works)
+//      In-place copy is safe because path[] is strictly increasing with path[j] >= j.
 // ----------------------------------------------------------------------------
 kernel void qwen_kv_compact_paged_unified(
     constant KvSlabTableRW&        slabs           [[buffer(0)]],
@@ -3563,13 +3547,10 @@ kernel void qwen_kv_compact_paged_unified(
     }
 }
 
-// (Paged Hierarchical Prefill FA-2 unified in qwen_gqa_prefill_flash_hier_unified above.)
-// (Paged Quest Bounds Builder unified in qwen_quest_build_bounds_unified above.)
-
 // ----------------------------------------------------------------------------
-// 12f. Bidirectional Paged <-> Flat Staging Transfer (for .micache Save/Load)
+// Paged <-> flat staging transfer (for .micache save and load)
 //      dir == 0: paged -> flat (save), dir == 1: flat -> paged (load)
-//      Grid: (Hkv, num_tokens, 1), TG: (32, 1, 1) (any TG 32..256 works)
+//      Grid: (Hkv, num_tokens, 1), TG: (32, 1, 1) (any TG width works)
 // ----------------------------------------------------------------------------
 kernel void qwen_kv_paged_transfer(
     constant KvSlabTableRW&         slabs           [[buffer(0)]],
@@ -3641,47 +3622,39 @@ kernel void qwen_kv_paged_transfer(
 }
 
 // ============================================================================
-// 13. <=7-Slot Heavy-Light SRAM Tree-GDN (M <= 192),
-//     Wide Tree Prework / Q+KV Prep / Paged Compaction (2-Sub-DAG Ready),
-//     and Per-m_block8 Quest-4k Scoring & Top-K
+// Heavy-light tree GDN recurrence (M <= 192) with a stack of up to 7 slots
+// in threadgroup memory
 // ============================================================================
 
 enum HlDfsFlags : uint {
     HL_FLAG_LOAD_STACK = 1u << 0, // read s_stack[src_slot] pre-step
     HL_FLAG_SAVE_STACK = 1u << 1, // write s_stack[dst_slot] post-step
-    HL_FLAG_LOAD_BND   = 1u << 2, // read boundary_io[bnd_slot] pre-step (SubDAG-B root)
-    HL_FLAG_EXPORT_BND = 1u << 3, // write boundary_io[bnd_slot] post-step (SubDAG-A boundary parent)
-    HL_FLAG_LOAD_BASE  = 1u << 4, // reload state_in pre-step (multi-root attached to pre-tree state)
-    HL_FLAG_COMMIT_OUT = 1u << 5  // optional: write post-step BF16 state directly to state_out
+    HL_FLAG_LOAD_BASE  = 1u << 4  // reload state_in pre-step (a root attached to the pre-tree state)
 };
 
-// 8 bytes, naturally aligned (matches src/wide_dag.hpp HlDfsStep verbatim!)
+// 8 bytes, naturally aligned. Must match HlDfsStep in src/wide_dag.hpp.
 struct HlDfsStep {
     ushort node_idx; // reads q/k/qkv_conv/g/beta at input_base + node_idx
-    uchar  src_slot; // SRAM stack slot 0..6 (when HL_FLAG_LOAD_STACK)
-    uchar  dst_slot; // SRAM stack slot 0..6 (when HL_FLAG_SAVE_STACK; dst_slot == src_slot safe!)
+    uchar  src_slot; // stack slot 0..6 (when HL_FLAG_LOAD_STACK)
+    uchar  dst_slot; // stack slot 0..6 (when HL_FLAG_SAVE_STACK); may equal src_slot
     uchar  flags;    // HlDfsFlags bitmask (0 = keep registers from previous step)
-    uchar  bnd_slot; // boundary_io slot 0..7 (when HL_FLAG_LOAD_BND or HL_FLAG_EXPORT_BND)
-    ushort out_idx;  // output row in y_out (supports SubDAG-local OR global y_out indexing!)
+    uchar  pad;      // keeps the 8-byte ABI
+    ushort out_idx;  // output row in y_out
 };
 
-// 1,568 bytes (fits < 4 KiB setBytes: limit; matches src/wide_dag.hpp TreeGdnHlParams verbatim!)
+// 1,568 bytes, under the 4 KiB setBytes: limit. Must match TreeGdnHlParams in src/wide_dag.hpp.
 struct TreeGdnHlParams {
     uint num_steps;
     uint input_base;
     uint max_slots;
-    uint num_boundary;
-    uint is_subdag_b;
-    uint pad[3];
+    uint pad[5];
     HlDfsStep steps[192];
 };
 
-// (WideTreePreworkParams, WideTreeRoPEParams, and WidePathReplayParams are declared above.)
-
 // ----------------------------------------------------------------------------
-// 13. Heavy-Light SRAM Tree-GDN — Exact BF16 Stack (ZERO quantization error!)
-//      - hl_bf16    : 7 slots x 2 SGs (TG=(32,2,1)=64 thr)  -> 14,336 B <= 16 KiB (2 TGs/core!)
-//      - hl_bf16_s4 : 4 slots x 4 SGs (TG=(32,4,1)=128 thr) -> 16,384 B <= 16 KiB (2 TGs/core!)
+// Heavy-light tree GDN recurrence body, BF16 checkpoint stack in threadgroup memory
+//      - FC_QWEN_GDN_SLOTS == 7: 7 slots x 2 SGs (TG=(32,2,1)=64 thr)  -> 14,336 bytes <= 16 KiB
+//      - FC_QWEN_GDN_SLOTS == 4: 4 slots x 4 SGs (TG=(32,4,1)=128 thr) -> 16,384 bytes <= 16 KiB
 // ----------------------------------------------------------------------------
 template<uint MAX_SLOTS, uint TG_THR>
 inline void qwen_gdn_recurrence_tree_hl_bf16_impl(
@@ -3694,8 +3667,6 @@ inline void qwen_gdn_recurrence_tree_hl_bf16_impl(
     device float*             y_out,
     constant GdnRecParams&    p,
     constant TreeGdnHlParams& hp,
-    device ushort*            boundary_io,
-    device ushort*            state_out,
     uint3 gid,
     uint  tid,
     uint  lane,
@@ -3711,10 +3682,9 @@ inline void qwen_gdn_recurrence_tree_hl_bf16_impl(
     const bool k_ok = (base_k + 3u < p.Dk);
 
     ulong st_base = ((ulong)hv * p.Dv + dv0) * p.Dk + base_k;
-    ulong state_stride = (ulong)p.Hv * p.Dv * p.Dk;
 
     float4 s0 = float4(0.0f), s1 = float4(0.0f), s2 = float4(0.0f), s3 = float4(0.0f);
-    if (hp.is_subdag_b == 0u && k_ok) {
+    if (k_ok) {
         s0 = bf16x4_to_f32x4(*((const device ushort4*)(state_in + st_base + 0u * p.Dk)));
         s1 = bf16x4_to_f32x4(*((const device ushort4*)(state_in + st_base + 1u * p.Dk)));
         s2 = bf16x4_to_f32x4(*((const device ushort4*)(state_in + st_base + 2u * p.Dk)));
@@ -3732,14 +3702,6 @@ inline void qwen_gdn_recurrence_tree_hl_bf16_impl(
             s1 = bf16x4_to_f32x4(s_stack[ld][1][tid]);
             s2 = bf16x4_to_f32x4(s_stack[ld][2][tid]);
             s3 = bf16x4_to_f32x4(s_stack[ld][3][tid]);
-        } else if ((fl & HL_FLAG_LOAD_BND) != 0u) {
-            if (k_ok) {
-                ulong b_base = (ulong)st.bnd_slot * state_stride + st_base;
-                s0 = bf16x4_to_f32x4(*((const device ushort4*)(boundary_io + b_base + 0u * p.Dk)));
-                s1 = bf16x4_to_f32x4(*((const device ushort4*)(boundary_io + b_base + 1u * p.Dk)));
-                s2 = bf16x4_to_f32x4(*((const device ushort4*)(boundary_io + b_base + 2u * p.Dk)));
-                s3 = bf16x4_to_f32x4(*((const device ushort4*)(boundary_io + b_base + 3u * p.Dk)));
-            }
         } else if ((fl & HL_FLAG_LOAD_BASE) != 0u) {
             if (k_ok) {
                 s0 = bf16x4_to_f32x4(*((const device ushort4*)(state_in + st_base + 0u * p.Dk)));
@@ -3786,25 +3748,10 @@ inline void qwen_gdn_recurrence_tree_hl_bf16_impl(
             s_stack[sv][2][tid] = f32x4_to_bf16x4(s2);
             s_stack[sv][3][tid] = f32x4_to_bf16x4(s3);
         }
-        if ((fl & HL_FLAG_EXPORT_BND) != 0u && k_ok) {
-            ulong b_base = (ulong)st.bnd_slot * state_stride + st_base;
-            *((device ushort4*)(boundary_io + b_base + 0u * p.Dk)) = f32x4_to_bf16x4(s0);
-            *((device ushort4*)(boundary_io + b_base + 1u * p.Dk)) = f32x4_to_bf16x4(s1);
-            *((device ushort4*)(boundary_io + b_base + 2u * p.Dk)) = f32x4_to_bf16x4(s2);
-            *((device ushort4*)(boundary_io + b_base + 3u * p.Dk)) = f32x4_to_bf16x4(s3);
-        }
-        if ((fl & HL_FLAG_COMMIT_OUT) != 0u && k_ok) {
-            uint sr_seed = qwen_sr_step_seed(g, beta, kv, vv);
-            uint row_seed = sr_seed ^ (((hv * 131u + dv0) * 257u + base_k) << 2u);
-            *((device ushort4*)(state_out + st_base + 0u * p.Dk)) = f32x4_to_bf16x4_sr(s0, row_seed ^ 0u);
-            *((device ushort4*)(state_out + st_base + 1u * p.Dk)) = f32x4_to_bf16x4_sr(s1, row_seed ^ 1u);
-            *((device ushort4*)(state_out + st_base + 2u * p.Dk)) = f32x4_to_bf16x4_sr(s2, row_seed ^ 2u);
-            *((device ushort4*)(state_out + st_base + 3u * p.Dk)) = f32x4_to_bf16x4_sr(s3, row_seed ^ 3u);
-        }
     }
 }
 
-// Unified Heavy-Light tree-GDN recurrence specialized via FC_QWEN_GDN_SLOTS in {4, 7} (replaces 2 wrappers).
+// Heavy-light tree GDN recurrence, specialized by FC_QWEN_GDN_SLOTS in {4, 7}.
 kernel void qwen_gdn_recurrence_tree_hl_bf16_unified(
     const device float*       q_in        [[buffer(0)]],
     const device float*       k_in        [[buffer(1)]],
@@ -3815,59 +3762,53 @@ kernel void qwen_gdn_recurrence_tree_hl_bf16_unified(
     device float*             y_out       [[buffer(6)]],
     constant GdnRecParams&    p           [[buffer(7)]],
     constant TreeGdnHlParams& hp          [[buffer(8)]],
-    device ushort*            boundary_io [[buffer(9)]],
-    device ushort*            state_out   [[buffer(10)]],
     uint3 gid                             [[thread_position_in_grid]],
     uint  tid                             [[thread_index_in_threadgroup]],
     uint  lane                            [[thread_index_in_simdgroup]]
 ) {
     if (FC_QWEN_GDN_SLOTS == 4u) {
-        // 4 * 4 * 128 * 8 = 16,384 B <= 16,384 B (TG = (32, 4, 1) -> 2 TGs/core = 256 thr/core, EXACT BF16!)
+        // 4 * 4 * 128 * 8 = 16,384 bytes, the whole 16 KiB threadgroup memory budget. Threadgroup (32, 4, 1).
         threadgroup ushort4 s_stack[4][4][128];
         qwen_gdn_recurrence_tree_hl_bf16_impl<4u, 128u>(
-            q_in, k_in, qkv_conv, g_in, beta_in, state_in, y_out, p, hp, boundary_io, state_out, gid, tid, lane, s_stack);
+            q_in, k_in, qkv_conv, g_in, beta_in, state_in, y_out, p, hp, gid, tid, lane, s_stack);
     } else {
-        // 7 * 4 * 64 * 8 = 14,336 B <= 16,384 B (TG = (32, 2, 1) -> 2 TGs/core, EXACT BF16!)
+        // 7 * 4 * 64 * 8 = 14,336 bytes <= 16,384 bytes. Threadgroup (32, 2, 1).
         threadgroup ushort4 s_stack[7][4][64];
         qwen_gdn_recurrence_tree_hl_bf16_impl<7u, 64u>(
-            q_in, k_in, qkv_conv, g_in, beta_in, state_in, y_out, p, hp, boundary_io, state_out, gid, tid, lane, s_stack);
+            q_in, k_in, qkv_conv, g_in, beta_in, state_in, y_out, p, hp, gid, tid, lane, s_stack);
     }
 }
 
-// (Wide-tree GDN prework, replay, KV compaction, and per-m_block8 Quest unified above.)
-
 // ============================================================================
-// 14. Wave 1A High-Throughput Numerical Linear Algebra & Fusion Kernels
-//     14a. Chunkwise Extended-WY + Recursive Block-Triangular UT GDN Prefill (BT=64)
-//     14b. Tree-WY / DAG-WY Speculative GDN Verify (M<=8 & WideDag M<=64) + Rank-L Commit
-//     14c. 16 KiB Q-Register-Pinned Prefill FlashAttention (Hier16, 2 TGs/core)
-//     14d. Fused ANE Conv4D Direct MTLBuffer Vectorized Kernels (zero texture2d!)
+// WY-form GDN kernels and the ANE conv4d MTLBuffer add kernel
+//     - Chunkwise extended-WY GDN prefill with recursive block-triangular inversion (BT=64)
+//     - Tree-WY speculative GDN verify (M <= 8, and WideDag M <= 64) and rank-L commit
+//     - ANE conv4d residual add + RMSNorm that reads the output MTLBuffer directly
 // ============================================================================
 
 // ----------------------------------------------------------------------------
-// 14a. Chunkwise Extended-WY + Recursive Block-Triangular UT GDN Prefill (BT=64)
-//      - Stage 1 (qwen_gdn_wy_chunk_factor): Grid=(Hk, ceil_div(M,64), 1), TG=(128,1,1), 15,360 B <= 16 KiB
-//          * 3:1 Hv/Hk Gram-matrix sharing (GK = K*K^T and GQK = Q*K^T kept in FP32 SG registers!)
-//          * Exact epoch-aware log-decay prefix scan (handles g==0 resets without NaN or precision loss)
-//          * Unconditionally stable FP32 Recursive Block-Triangular UT Inversion (4x16 -> 2x32 -> 64)
-//            with ||T||_1 bounded even for adversarial beta=1.9, colinear keys k_t == k_0!
-//      - Stage 2 (qwen_gdn_wy_chunk_recurrence): Grid=(ceil_div(Dv,32), Hv, 1), TG=(128,1,1), 9,744 B <= 16 KiB
-//          * S_c stays in FP32 SG registers across all chunks (0 inter-chunk DRAM round-trips!)
-//          * Block-scaled FP16->FP32 MMA (zero underflow/overflow) + exact Wave-0 BF16 SR final commit!
+// Chunkwise extended-WY GDN prefill with recursive block-triangular inversion (BT=64)
+//      - Stage 1 (qwen_gdn_wy_chunk_factor): Grid=(Hv, ceil_div(M,64), 1), TG=(128,1,1), 15,360 bytes <= 16 KiB
+//          * GK = K*K^T and GQK = Q*K^T are accumulated in FP32 simdgroup registers.
+//          * Log-decay prefix scan with epochs: a step with g <= 1e-30 starts an epoch, so log(0) is never taken.
+//          * FP32 recursive block-triangular inversion of the unit lower-triangular matrix (4x16 -> 2x32 -> 64).
+//      - Stage 2 (qwen_gdn_wy_chunk_recurrence): Grid=(ceil_div(Dv,32), Hv, 1), TG=(128,1,1), 9,744 bytes <= 16 KiB
+//          * S_c stays in FP32 simdgroup registers across all chunks.
+//          * All matrix products are FP32. The final state is committed to BF16 with stochastic rounding.
 // ----------------------------------------------------------------------------
 
 struct GdnWyParams {
     uint M;          // total tokens
-    uint Hk;         // key/query heads (16)
-    uint Hv;         // value heads (48)
-    uint Dk;         // key dim (128, supports <= 128)
-    uint Dv;         // value dim (128)
+    uint Hk;         // key/query heads (e.g. 16)
+    uint Hv;         // value heads (e.g. 48)
+    uint Dk;         // key dim (<= 128)
+    uint Dv;         // value dim (e.g. 128)
     uint num_chunks; // ceil_div(M, 64)
-    uint sr_salt;    // step/layer salt for unbiased BF16 SR final commit
+    uint sr_salt;    // step/layer salt for the stochastic-rounding BF16 commit
     uint flags;      // reserved (0)
 };
 
-// Multiply 8 rows (row_off = 0 or 8) of 16x16 A by 16x16 B -> 8x16 C (all FP32, stride 16)
+// Multiplies 8 rows (row_off = 0 or 8) of 16x16 A by 16x16 B into 8x16 C. All FP32, stride 16.
 __attribute__((always_inline)) inline void qwen_wy_mm8x16_f32(
     const threadgroup float* A,
     const threadgroup float* B,
@@ -3896,7 +3837,7 @@ __attribute__((always_inline)) inline void qwen_wy_mm8x16_f32(
     simdgroup_store(c1, C + row_off * 16u + 8u, 16u);
 }
 
-// Multiply 16x16 A by 16x16 B (optional second term A2*B2) -> 16x16 C (all FP32, stride 16)
+// C = A0 * B0, plus A1 * B1 when has_second. All matrices are 16x16 FP32, stride 16.
 __attribute__((always_inline)) inline void qwen_wy_mm16x16_f32(
     const threadgroup float* A0,
     const threadgroup float* B0,
@@ -3950,16 +3891,16 @@ __attribute__((always_inline)) inline void qwen_wy_mm16x16_f32(
     simdgroup_store(c11, C + 8u * 16u + 8u, 16u);
 }
 
-// In-place Recursive Block-Triangular Inversion of 64x64 unit lower-triangular (I + A) in FP32.
-// sBlk[10][16][16] holds lower-triangular blocks: 0:(0,0), 1:(1,0), 2:(1,1), 3:(2,0), 4:(2,1),
-// 5:(2,2), 6:(3,0), 7:(3,1), 8:(3,2), 9:(3,3). sTmp[4][16][16] is scratch. 4 SGs (128 thr).
+// In-place recursive block-triangular inversion of a 64x64 unit lower-triangular (I + A) in FP32.
+// sBlk[10][16][16] holds the lower-triangular blocks: 0:(0,0), 1:(1,0), 2:(1,1), 3:(2,0), 4:(2,1),
+// 5:(2,2), 6:(3,0), 7:(3,1), 8:(3,2), 9:(3,3). sTmp[4][16][16] is scratch. 4 SGs (128 threads).
 __attribute__((always_inline)) inline void qwen_gdn_wy_invert_ut64_f32(
     threadgroup float* sBlk,
     threadgroup float* sTmp,
     uint sg,
     uint lane
 ) {
-    // Step 1: 4 parallel SGs invert the four 16x16 diagonal blocks via exact FP32 forward-sub
+    // Step 1: each of the 4 SGs inverts one 16x16 diagonal block by forward substitution in FP32.
     const uint diag_ids[4] = {0u, 2u, 5u, 9u};
     threadgroup float* diag_blk = sBlk + diag_ids[sg] * 256u;
     const uint c = lane & 15u;
@@ -3983,7 +3924,7 @@ __attribute__((always_inline)) inline void qwen_gdn_wy_invert_ut64_f32(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Step 2: Merge 16 -> 32: T_{1,0} = -T_{1,1} B_{1,0} T_{0,0} and T_{3,2} = -T_{3,3} B_{3,2} T_{2,2}
+    // Step 2: merge 16 -> 32: T_{1,0} = -T_{1,1} B_{1,0} T_{0,0} and T_{3,2} = -T_{3,3} B_{3,2} T_{2,2}.
     if (sg < 2u) {
         qwen_wy_mm8x16_f32(sBlk + 1u * 256u, sBlk + 0u * 256u, sTmp + 0u * 256u, (sg & 1u) * 8u, false);
     } else {
@@ -3998,7 +3939,7 @@ __attribute__((always_inline)) inline void qwen_gdn_wy_invert_ut64_f32(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Step 3a: Merge 32 -> 64: X = B_BL * T_TL into sTmp[0..3] (1 SG per 16x16 block)
+    // Step 3a: merge 32 -> 64: X = B_BL * T_TL into sTmp[0..3] (one SG per 16x16 block).
     if (sg == 0u) {
         qwen_wy_mm16x16_f32(sBlk + 3u * 256u, sBlk + 0u * 256u, sBlk + 4u * 256u, sBlk + 1u * 256u, sTmp + 0u * 256u, true,  false);
     } else if (sg == 1u) {
@@ -4010,7 +3951,7 @@ __attribute__((always_inline)) inline void qwen_gdn_wy_invert_ut64_f32(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Step 3b: T_BL = -T_BR * X directly into sBlk[{3, 4, 6, 7}]
+    // Step 3b: T_BL = -T_BR * X, written into sBlk[{3, 4, 6, 7}].
     if (sg == 0u) {
         qwen_wy_mm16x16_f32(sBlk + 5u * 256u, sTmp + 0u * 256u, nullptr,          nullptr,          sBlk + 3u * 256u, false, true);
     } else if (sg == 1u) {
@@ -4023,9 +3964,8 @@ __attribute__((always_inline)) inline void qwen_gdn_wy_invert_ut64_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-// Stage 1: Chunkwise Extended-WY Factorizer (Prefill FP16 I/O, 100% FP32 UT & workspace!)
-// Grid: (Hv, num_chunks, 1), TG: (128, 1, 1), Static TG SRAM: 15,360 B <= 16 KiB (2 TGs/core!)
-// 1 TG per (hv, chunk) eliminates cross-head GK/GQK register live ranges -> zero register spill during UT inversion!
+// Stage 1: chunkwise extended-WY factorizer. FP16 q/k/v inputs, FP32 workspace and outputs.
+// Grid: (Hv, num_chunks, 1), TG: (128, 1, 1), threadgroup memory: 15,360 bytes <= 16 KiB.
 kernel void qwen_gdn_wy_chunk_factor(
     const device half*    q_in       [[buffer(0)]], // [M, Hk, Dk] FP16
     const device half*    k_in       [[buffer(1)]], // [M, Hk, Dk] FP16
@@ -4053,7 +3993,7 @@ kernel void qwen_gdn_wy_chunk_factor(
     const uint hk = hv / ratio;
     const ulong chunk_hv = (ulong)c_idx * p.Hv + hv;
 
-    // 14,336 B + 1,024 B = 15,360 B <= 16,384 B (2 TGs/core on Apple Silicon!)
+    // 14,336 + 1,024 = 15,360 bytes <= 16,384 bytes.
     threadgroup float sBuf[3584];
     threadgroup float sGamma[64];
     threadgroup float sBeta[64];
@@ -4064,7 +4004,7 @@ kernel void qwen_gdn_wy_chunk_factor(
     const uint fm  = (qid & 4u) + ((lane >> 1) & 3u);
     const uint fn  = (qid & 2u) * 2u + (lane & 1u) * 2u;
 
-    // Exact associative prefix scan of (epoch, gamma) across 64 tokens in SG 0 (32 lanes x 2 elems)
+    // Associative prefix scan of (epoch, gamma) over the 64 tokens, in SG 0 (32 lanes x 2 elements).
     if (sg == 0u) {
         uint i0 = lane * 2u;
         uint i1 = i0 + 1u;
@@ -4122,7 +4062,7 @@ kernel void qwen_gdn_wy_chunk_factor(
     threadgroup float* sTmp   = sBuf + 10u * 256u; //  4 * 256 = 1,024 floats ( 4,096 B)
     threadgroup float* sStrip = sTmp;              // 64 * 16  = 1,024 floats ( 4,096 B)
 
-    // Phase A + B.2 scoped so GK[2][8] & GQK[2][8] die BEFORE UT inversion -> ZERO register spill!
+    // This block scopes GK[2][8] and GQK[2][8] so their registers are free before the inversion.
     {
         simdgroup_float8x8 GK[2][8];
         simdgroup_float8x8 GQK[2][8];
@@ -4136,7 +4076,7 @@ kernel void qwen_gdn_wy_chunk_factor(
         }
 
         threadgroup half* sK = (threadgroup half*)(sBuf);
-        threadgroup half* sQ = sK + 64u * 36u; // 4,608 + 4,608 = 9,216 B <= 14,336 B
+        threadgroup half* sQ = sK + 64u * 36u; // 4,608 + 4,608 = 9,216 bytes <= 14,336 bytes
 
         for (uint dk0 = 0u; dk0 < p.Dk; dk0 += 32u) {
             if (ld_row < L) {
@@ -4237,10 +4177,10 @@ kernel void qwen_gdn_wy_chunk_factor(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Exact FP32 Recursive Block-Triangular UT Inversion: sBlk <- T = (I + A)^{-1}
+    // Block-triangular inversion in FP32: sBlk <- T = (I + A)^{-1}
     qwen_gdn_wy_invert_ut64_f32(sBlk, sTmp, sg, lane);
 
-    // Compute FP32 W_out = T * diag(beta * decay_init) * K
+    // W_out = T * diag(beta * decay_init) * K, in FP32
     device float* w_base = W_out + chunk_hv * (64ul * p.Dk);
     const uint st_row = tid >> 1;
     const uint st_c0  = (tid & 1u) * 8u;
@@ -4291,7 +4231,7 @@ kernel void qwen_gdn_wy_chunk_factor(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Compute FP32 Utilde_out = T * diag(beta) * V
+    // Utilde_out = T * diag(beta) * V, in FP32
     device float* ut_base = Utilde_out + chunk_hv * (64ul * p.Dv);
     for (uint d0 = 0u; d0 < p.Dv; d0 += 16u) {
         const float sc = (st_row < L) ? sBeta[st_row] : 0.0f;
@@ -4341,9 +4281,9 @@ kernel void qwen_gdn_wy_chunk_factor(
     }
 }
 
-// Stage 2: Chunkwise Inter-Chunk 100% FP32 MMA State Update & Intra-Chunk Output (ZERO spill, ZERO transpose!)
-// Grid: (ceil_div(Dv, 32), Hv, 1), TG: (128, 1, 1) (4 SGs), Static TG SRAM: 9,744 B <= 16 KiB (2+ TGs/core!)
-// Safe for in-place state_in == state_out! Every simdgroup_load uses transpose=false!
+// Stage 2: chunkwise recurrence. Writes each chunk's outputs and carries the state across chunks, all in FP32.
+// Grid: (ceil_div(Dv, 32), Hv, 1), TG: (128, 1, 1) (4 SGs), threadgroup memory: 9,744 bytes <= 16 KiB.
+// state_in and state_out may be the same buffer: the state is read once at the start and written once at the end.
 kernel void qwen_gdn_wy_chunk_recurrence(
     const device half*    q_in       [[buffer(0)]], // [M, Hk, Dk] FP16
     const device half*    k_in       [[buffer(1)]], // [M, Hk, Dk] FP16
@@ -4372,12 +4312,12 @@ kernel void qwen_gdn_wy_chunk_recurrence(
     const uint dv_r  = dv_sg + fm;
     const bool dv_ok = (dv_r < p.Dv);
 
-    // 2,304 * 4 = 9,216 B + 528 B = 9,744 B <= 16,384 B (2+ TGs/core!)
-    // Aliased as pre-transposed sBT[32][68] (2,176 floats) for Steps 1-4 AND sB[64][36] (2,304 floats) for Step 5!
+    // 2,304 * 4 + 528 = 9,744 bytes <= 16,384 bytes. sBuf holds operands already transposed, as [32][68]
+    // (2,176 floats) in steps 1-4, and is reused as [64][36] (2,304 floats) for the y_out transpose and step 5.
     threadgroup float sBuf[2304];
     threadgroup float sDec[132];
 
-    // Load 8 x Dk (Dk <= 128) slice of S_0 into persistent FP32 SG registers (100% compile-time indexed -> ZERO spill!)
+    // Load this SG's 8 x Dk slice of S_0 (Dk <= 128) into FP32 registers that persist across chunks.
     simdgroup_float8x8 S_reg[16];
     const ulong st_row = ((ulong)hv * p.Dv + dv_r) * p.Dk;
     #pragma clang loop unroll(full)
@@ -4409,7 +4349,7 @@ kernel void qwen_gdn_wy_chunk_recurrence(
         sDec[tid] = decay_in[chunk_hv * 132ul + tid];
         if (tid == 0u) sDec[128u] = decay_in[chunk_hv * 132ul + 128u];
 
-        // 1. SW = S_c @ W^T (pre-transposed into sBT[32][68] -> transpose=false!)
+        // 1. SW = S_c @ W^T (W is stored transposed in sBuf as [32][68])
         simdgroup_float8x8 U_reg[8];
         #pragma clang loop unroll(full)
         for (uint tb = 0u; tb < 8u; ++tb) U_reg[tb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -4449,7 +4389,7 @@ kernel void qwen_gdn_wy_chunk_recurrence(
             }
         }
 
-        // 2. U^T = Utilde^T - SW (pre-transposed into sBT[32][68])
+        // 2. U^T = Utilde^T - SW (Utilde is stored transposed in sBuf as [32][68])
         const device float* ut_base = Utilde_in + chunk_hv * (64ul * p.Dv);
         {
             const uint col_base = dv_tg + ld_c16;
@@ -4580,7 +4520,7 @@ kernel void qwen_gdn_wy_chunk_recurrence(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Transpose Y_reg[8] via sB[64][36] (inside sBuf) and write coalesced FP16 y_out
+            // Transpose Y_reg[8] through sBuf as [64][36] and write y_out as FP16.
             #pragma clang loop unroll(full)
             for (uint tb = 0u; tb < 8u; ++tb) {
                 sBuf[(tb * 8u + fn) * 36u + sg * 8u + fm]      = Y_reg[tb].thread_elements()[0];
@@ -4610,7 +4550,7 @@ kernel void qwen_gdn_wy_chunk_recurrence(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        // 5. Inter-chunk state update: S_reg = decay_chunk * S_reg + U^T @ K_scaled (sB[64][36] -> transpose=false!)
+        // 5. Inter-chunk state update: S_reg = decay_chunk * S_reg + U^T @ K_scaled (K_scaled in sBuf as [64][36])
         const float decay_chunk = sDec[128u];
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < 16u; ++j) {
@@ -4662,7 +4602,7 @@ kernel void qwen_gdn_wy_chunk_recurrence(
         }
     }
 
-    // Commit final S_reg to BF16 state_out using unbiased stochastic rounding (Wave-0 parity!)
+    // Commit the final S_reg to BF16 state_out with stochastic rounding.
     uint sr_seed = p.sr_salt ^ (p.M * 0x9E3779B9u) ^ (hv * 0x85EBCA6Bu);
     if (p.M > 0u && p.Dk > 0u) {
         const ulong last_c = (ulong)(p.num_chunks - 1u) * p.Hv + hv;
@@ -4690,24 +4630,24 @@ kernel void qwen_gdn_wy_chunk_recurrence(
 }
 
 // ----------------------------------------------------------------------------
-// 14b. Tree-WY / DAG-WY Speculative GDN Verify & Zero-Replay Rank-L Commit
-//      - qwen_gdn_tree_wy_verify_m8: Single-dispatch 100% FP32 Tree-WY verify (M <= 8)
-//          * Grid=(ceil_div(Dv,32), Hv, 1), TG=(128,1,1), Static TG SRAM=12,960 B <= 16 KiB (2 TGs/core!)
-//          * Reads state_in ONCE (read-only), zero s_stack, zero BF16 fork drift, immune to non-DFS order!
-//          * Emits FP32 y_out, u_out, and float2 gamma_out=(gamma, as_float(epoch)) for direct Rank-L commit!
-//      - qwen_gdn_tree_wy_commit: Zero-replay Rank-L state commit (L <= 192, works for m8 & m64!)
-//          * Grid=(ceil_div(Dv,32), Hv, 1), TG=(128,1,1), Static TG SRAM=5,120 B (4 TGs/core!)
-//          * 100% FP32 MMA update + Wave-0 unbiased BF16 SR commit (in-place state_in == state_out safe!)
-//      - qwen_gdn_tree_wy_factor_m64 + qwen_gdn_tree_wy_verify_m64: WideDag::mask64 support (M <= 64)
-//          * Grid factor=(Hk,1,1) [15,360 B], verify=(ceil_div(Dv,32), Hv, 1) [9,744 B]
+// Tree-WY speculative GDN verify and rank-L commit
+//      - qwen_gdn_tree_wy_verify_m8: single-dispatch FP32 tree-WY verify (M <= 8)
+//          * Grid=(ceil_div(Dv,32), Hv, 1), TG=(128,1,1), threadgroup memory 12,960 bytes <= 16 KiB
+//          * Reads state_in once and does not write it. Needs no checkpoint stack, only parent[i] < i.
+//          * Writes FP32 y_out, u_out, and float2 gamma_out=(gamma, as_float(epoch)) for the rank-L commit.
+//      - qwen_gdn_tree_wy_commit: rank-L state commit along the winning path, with no replay (L <= 192)
+//          * Grid=(ceil_div(Dv,32), Hv, 1), TG=(128,1,1), threadgroup memory 5,120 bytes
+//          * FP32 update, then a stochastic-rounding BF16 commit. state_out may be the same buffer as state_in.
+//      - qwen_gdn_tree_wy_factor_m64 + qwen_gdn_tree_wy_verify_m64: the verify for WideDag::mask64 trees (M <= 64)
+//          * Grid factor=(Hv,1,1) [15,360 bytes], verify=(ceil_div(Dv,32), Hv, 1) [8,960 bytes]
 // ----------------------------------------------------------------------------
 
 struct GdnTreeWyParams {
     uint M;          // number of tree nodes (1..8)
-    uint Hk;         // key/query heads (16)
-    uint Hv;         // value heads (48)
+    uint Hk;         // key/query heads (e.g. 16)
+    uint Hv;         // value heads (e.g. 48)
     uint Dk;         // key dim (<= 128)
-    uint Dv;         // value dim (128)
+    uint Dv;         // value dim (e.g. 128)
     uint v_stride;   // row stride of v_in in floats (C for qkv_conv, Hv*Dv for contiguous v)
     uint v_offset;   // base float offset of V in v_in (2*Hk*Dk for qkv_conv, 0 for contiguous v)
     uint slot_base;  // input row offset in q_in/k_in/v_in/g_in/beta_in (0 or 16)
@@ -4716,27 +4656,27 @@ struct GdnTreeWyParams {
     uint pad1;
     uint pad2;
     int  parent[8];  // parent[i] in {-1, 0..i-1} (topological order, -1 = root attached to state_in)
-    uint mask[8];    // ancestor bitmask (bit j set iff j <=_T i); if mask[0]==0, auto-built from parent[]
+    uint mask[8];    // ancestor bitmask (bit j set iff j <=_T i); built from parent[] when mask[0] == 0
 };
 
 struct GdnTreeWyCommitParams {
     uint   len;         // winning path length (0..192)
-    uint   Hk;          // 16
-    uint   Hv;          // 48
-    uint   Dk;          // <= 128
-    uint   Dv;          // 128
+    uint   Hk;          // key/query heads
+    uint   Hv;          // value heads
+    uint   Dk;          // key dim (<= 128)
+    uint   Dv;          // value dim
     uint   k_slot_base; // offset added to path[r] when reading k_in
-    uint   u_slot_base; // offset added to path[r] when reading u_in & gamma_in
-    uint   sr_salt;     // step/layer salt for unbiased BF16 SR commit
-    ushort path[192];   // winning node indices [0..len-1], path[len-1] is winning leaf w
+    uint   u_slot_base; // offset added to path[r] when reading u_in and gamma_in
+    uint   sr_salt;     // step/layer salt for the stochastic-rounding BF16 commit
+    ushort path[192];   // winning node indices [0..len-1], path[len-1] is the winning leaf w
 };
 
 struct GdnTreeWy64Params {
     uint   M;          // number of tree nodes (1..64)
-    uint   Hk;         // 16
-    uint   Hv;         // 48
-    uint   Dk;         // <= 128
-    uint   Dv;         // 128
+    uint   Hk;         // key/query heads
+    uint   Hv;         // value heads
+    uint   Dk;         // key dim (<= 128)
+    uint   Dv;         // value dim
     uint   v_stride;   // C (for qkv_conv) or Hv*Dv (for contiguous v)
     uint   v_offset;   // 2*Hk*Dk (for qkv_conv) or 0 (for contiguous v)
     uint   slot_base;  // input row offset (usually 0)
@@ -4754,9 +4694,9 @@ kernel void qwen_gdn_tree_wy_verify_m8(
     const device float*       v_in      [[buffer(2)]], // qkv_conv [M_tot, C] or contiguous [M_tot, Hv, Dv] FP32
     const device float*       g_in      [[buffer(3)]], // [M_tot, Hv] FP32
     const device float*       beta_in   [[buffer(4)]], // [M_tot, Hv] FP32
-    const device ushort*      state_in  [[buffer(5)]], // [Hv, Dv, Dk] BF16 (read-only!)
+    const device ushort*      state_in  [[buffer(5)]], // [Hv, Dv, Dk] BF16
     device float*             y_out     [[buffer(6)]], // [M_out, Hv, Dv] FP32
-    device float*             u_out     [[buffer(7)]], // [M_out, Hv, Dv] FP32 (for Rank-L commit)
+    device float*             u_out     [[buffer(7)]], // [M_out, Hv, Dv] FP32 (for the rank-L commit)
     device float2*            gamma_out [[buffer(8)]], // [M_out, Hv] (gamma, as_float(epoch))
     constant GdnTreeWyParams& p         [[buffer(9)]],
     uint2 tgid                          [[threadgroup_position_in_grid]],
@@ -4777,7 +4717,7 @@ kernel void qwen_gdn_tree_wy_verify_m8(
     const uint dv_r  = dv_sg + fm;
     const bool dv_ok = (dv_r < p.Dv);
 
-    // 4096*3 + 256*2 + 32*5 = 12,960 B <= 16,384 B (2 TGs/core!)
+    // 4096*3 + 256*2 + 32*5 = 12,960 bytes <= 16,384 bytes.
     threadgroup float sK[8][128];
     threadgroup float sQ[8][128];
     threadgroup float sW[8][128];
@@ -4789,7 +4729,7 @@ kernel void qwen_gdn_tree_wy_verify_m8(
     threadgroup uint  sEpoch[8];
     threadgroup uint  sMask[8];
 
-    // 1. Load K[0..7, 0..Dk-1] and Q[0..7, 0..Dk-1] (128 threads -> 1 column per thread across 8 nodes!)
+    // 1. Load K[0..7, 0..Dk-1] and Q[0..7, 0..Dk-1]: one column per thread, across the 8 nodes.
     const uint dk = tid; // 0..127
     #pragma clang loop unroll(full)
     for (uint t = 0u; t < 8u; ++t) {
@@ -4803,7 +4743,7 @@ kernel void qwen_gdn_tree_wy_verify_m8(
         }
     }
 
-    // Compute exact tree path cumulative (gamma, epoch, decay_init, mask) in tid == 0 (<= 8 steps!)
+    // Thread 0 accumulates (gamma, epoch, decay_init, mask) for each node along its path from the root.
     if (tid == 0u) {
         const bool build_mask = (p.mask[0] == 0u);
         for (uint i = 0u; i < 8u; ++i) {
@@ -4842,7 +4782,7 @@ kernel void qwen_gdn_tree_wy_verify_m8(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 2. SG 0 computes 8x8 GK = K*K^T into sT; SG 1 computes 8x8 GQK = Q*K^T into sM (100% FP32 MMA!)
+    // 2. SG 0 computes the 8x8 GK = K*K^T into sT; SG 1 computes the 8x8 GQK = Q*K^T into sM.
     if (sg == 0u) {
         simdgroup_float8x8 gk = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         for (uint k0 = 0u; k0 < p.Dk; k0 += 8u) {
@@ -4864,7 +4804,7 @@ kernel void qwen_gdn_tree_wy_verify_m8(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 3. SG 0 builds tree-masked M^T = Gamma^T (*) GQK in sM AND solves exact 8x8 T^T = (I + A^T)^{-1} in sT!
+    // 3. SG 0 builds the tree-masked M^T = Gamma^T (*) GQK in sM and solves the 8x8 T^T = (I + A^T)^{-1} in sT.
     if (sg == 0u) {
         const uint c = lane & 7u;
         float t_col[8];
@@ -4902,7 +4842,7 @@ kernel void qwen_gdn_tree_wy_verify_m8(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 4. All 128 threads compute W = T^T * diag(beta * decay_init) * K into sW[8][128] (1 col/thread!)
+    // 4. W = T^T * diag(beta * decay_init) * K into sW[8][128], one column per thread.
     {
         float ksc[8];
         #pragma clang loop unroll(full)
@@ -4921,7 +4861,7 @@ kernel void qwen_gdn_tree_wy_verify_m8(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 5. Stream read-only BF16 state_in ONCE through FP32 MMA to compute SW = S_0 W^T and SQ = S_0 Q^T!
+    // 5. Read BF16 state_in once and accumulate SW = S_0 W^T and SQ = S_0 Q^T in FP32.
     simdgroup_float8x8 SW = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 SQ = SW;
     const ulong st_row = ((ulong)hv * p.Dv + dv_r) * p.Dk;
@@ -4946,7 +4886,7 @@ kernel void qwen_gdn_tree_wy_verify_m8(
         simdgroup_multiply_accumulate(SQ, s_tile, q_t, SQ);
     }
 
-    // 6. In-register 100% FP32 U^T = V^T diag(beta) (T^T)^T - SW and Y^T = SQ diag(decay_init) + U^T (M^T)^T
+    // 6. In registers: U^T = V^T diag(beta) (T^T)^T - SW and Y^T = SQ diag(decay_init) + U^T (M^T)^T
     const uint t0 = fn;
     const uint t1 = fn + 1u;
     const ulong v_ch = (ulong)p.v_offset + (ulong)hv * p.Dv + dv_r;
@@ -4960,7 +4900,7 @@ kernel void qwen_gdn_tree_wy_verify_m8(
     simdgroup_load(t_t, &sT[0][0], 8u, ulong2(0, 0), true);
     simdgroup_multiply_accumulate(U_tile, Vbeta_T, t_t, U_tile);
 
-    // Emit u_out[out_base + t, hv, dv]
+    // Write u_out[out_base + t, hv, dv].
     if (dv_ok) {
         if (t0 < n_m) u_out[((ulong)(p.out_base + t0) * p.Hv + hv) * p.Dv + dv_r] = U_tile.thread_elements()[0];
         if (t1 < n_m) u_out[((ulong)(p.out_base + t1) * p.Hv + hv) * p.Dv + dv_r] = U_tile.thread_elements()[1];
@@ -4979,9 +4919,9 @@ kernel void qwen_gdn_tree_wy_verify_m8(
     }
 }
 
-// Zero-Replay Rank-L GDN Commit: S_w = decay_w * S_0 + sum_{r=0..L-1} exp(gamma_w - gamma_{p_r}) * u_{p_r} * k_{p_r}^T
-// Grid: (ceil_div(Dv, 32), Hv, 1), TG: (128, 1, 1), Static TG SRAM: 5,120 B (4 TGs/core!)
-// Safe for in-place commit (state_in == state_out) and arbitrary L in [0, 192]!
+// Rank-L GDN commit, no replay: S_w = decay_w * S_0 + sum_{r=0..L-1} exp(gamma_w - gamma_{p_r}) * u_{p_r} * k_{p_r}^T
+// Grid: (ceil_div(Dv, 32), Hv, 1), TG: (128, 1, 1), threadgroup memory: 5,120 bytes.
+// state_out may be the same buffer as state_in. L is clamped to 192; L == 0 leaves the state unchanged.
 kernel void qwen_gdn_tree_wy_commit(
     const device float*             k_in      [[buffer(0)]], // [M_k, Hk, Dk] FP32
     const device float*             u_in      [[buffer(1)]], // [M_u, Hv, Dv] FP32 (from verify_m8 or verify_m64)
@@ -5023,7 +4963,7 @@ kernel void qwen_gdn_tree_wy_commit(
         return;
     }
 
-    // 4,096 B + 1,024 B = 5,120 B (4 TGs/core!)
+    // 4,096 + 1,024 = 5,120 bytes.
     threadgroup float sK[8][128];
     threadgroup float sU[32][8];
 
@@ -5033,7 +4973,7 @@ kernel void qwen_gdn_tree_wy_commit(
     const uint  epoch_w = as_type<uint>(gw.y);
     const float decay_base = (epoch_w == 0u) ? exp(gamma_w) : 0.0f;
 
-    // Load S_0 into FP32 SG registers and apply base decay
+    // Load S_0 into FP32 SG registers and apply the base decay.
     simdgroup_float8x8 S_reg[16];
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < 16u; ++j) {
@@ -5052,7 +4992,7 @@ kernel void qwen_gdn_tree_wy_commit(
         S_reg[j].thread_elements()[1] = e1;
     }
 
-    // Accumulate winning path in parallel rank-8 FP32 MMA strips
+    // Accumulate the winning path in rank-8 strips, in FP32.
     const uint dk = tid; // 0..127
     for (uint r0 = 0u; r0 < L; r0 += 8u) {
         const uint nr = min(8u, L - r0);
@@ -5068,7 +5008,7 @@ kernel void qwen_gdn_tree_wy_commit(
                 sK[r][dk] = 0.0f;
             }
         }
-        // Load sU[0..31][0..7] = u_{path[r0+r]} (128 threads x 2 elems = 256 elems)
+        // Load sU[0..31][0..7] = u_{path[r0+r]} (128 threads x 2 elements = 256 elements)
         #pragma clang loop unroll(full)
         for (uint idx = tid; idx < 256u; idx += 128u) {
             const uint dv_l = idx >> 3;  // 0..31
@@ -5096,7 +5036,7 @@ kernel void qwen_gdn_tree_wy_commit(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Commit final S_reg to BF16 state_out using Wave-0 unbiased stochastic rounding
+    // Commit the final S_reg to BF16 state_out with stochastic rounding.
     uint sr_seed = p.sr_salt ^ (L * 0x9E3779B9u) ^ (w_node * 0x165667B1u) ^ (as_type<uint>(gamma_w) * 0xC2B2AE35u);
     if (p.Dk > 0u) {
         const uint k_probe = min(lane, p.Dk - 1u);
@@ -5122,9 +5062,8 @@ kernel void qwen_gdn_tree_wy_commit(
     }
 }
 
-// WideDag::mask64 Tree-WY Stage 1 Factorizer (M <= 64, 100% FP32 inputs & workspace!)
-// Grid: (Hv, 1, 1), TG: (128, 1, 1), Static TG SRAM: 15,360 B <= 16 KiB (2 TGs/core!)
-// 1 TG per Hv head fills ALL 40 M4 Max cores (48 TGs vs 16 TGs) and scopes GK/GQK -> ZERO register spill!
+// Tree-WY stage 1 factorizer for WideDag::mask64 trees (M <= 64). FP32 inputs and workspace.
+// Grid: (Hv, 1, 1), TG: (128, 1, 1), threadgroup memory: 15,360 bytes <= 16 KiB.
 kernel void qwen_gdn_tree_wy_factor_m64(
     const device float*         q_in           [[buffer(0)]], // [M_tot, Hk, Dk] FP32
     const device float*         k_in           [[buffer(1)]], // [M_tot, Hk, Dk] FP32
@@ -5148,7 +5087,7 @@ kernel void qwen_gdn_tree_wy_factor_m64(
     const uint ratio = p.Hv / p.Hk;
     const uint hk    = hv / ratio;
 
-    // 14,336 B + 1,024 B = 15,360 B <= 16,384 B (2 TGs/core!)
+    // 14,336 + 1,024 = 15,360 bytes <= 16,384 bytes.
     threadgroup float sBuf[3584];
     threadgroup float sGamma[64];
     threadgroup float sBeta[64];
@@ -5168,7 +5107,7 @@ kernel void qwen_gdn_tree_wy_factor_m64(
     threadgroup float* sTmp   = sBuf + 10u * 256u;
     threadgroup float* sStrip = sTmp;
 
-    // Tree path cumulative (gamma, epoch, decay_init) for this hv head
+    // Thread 0 accumulates (gamma, epoch, decay_init) for each node along its path from the root, for this hv head.
     if (tid == 0u) {
         device float* di_out = decay_init_out + (ulong)hv * 64ul;
         for (uint i = 0u; i < 64u; ++i) {
@@ -5200,7 +5139,7 @@ kernel void qwen_gdn_tree_wy_factor_m64(
         }
     }
 
-    // Scoped GK/GQK + tree-masked matrix assembly so GK/GQK die BEFORE UT inversion -> ZERO register spill!
+    // GK and GQK are scoped to the matrix assembly, so their registers are free before the inversion.
     {
         simdgroup_float8x8 GK[2][8];
         simdgroup_float8x8 GQK[2][8];
@@ -5213,7 +5152,7 @@ kernel void qwen_gdn_tree_wy_factor_m64(
             }
         }
 
-        // Bank-conflict-free stride 20: 64*20*2 = 2,560 floats <= 3,584 floats!
+        // Row stride 20: 64 * 20 * 2 = 2,560 floats <= 3,584 floats.
         threadgroup float* sKf = sBuf;
         threadgroup float* sQf = sBuf + 64u * 20u;
 
@@ -5257,7 +5196,7 @@ kernel void qwen_gdn_tree_wy_factor_m64(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        // Fill tree-masked 10 lower-triangular blocks of (I + A^T) and write FP32 M_out[hv, 64, 64]
+        // Fill the 10 tree-masked lower-triangular blocks of (I + A^T) and write M_out[hv, 64, 64] in FP32.
         device float* m_base = M_out + (ulong)hv * 4096ul;
         #pragma clang loop unroll(full)
         for (uint r8 = 0u; r8 < 2u; ++r8) {
@@ -5298,10 +5237,10 @@ kernel void qwen_gdn_tree_wy_factor_m64(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Exact FP32 Recursive Block-Triangular UT Inversion
+    // Block-triangular inversion in FP32
     qwen_gdn_wy_invert_ut64_f32(sBlk, sTmp, sg, lane);
 
-    // Compute FP32 W_out = T^T * diag(beta * decay_init) * K
+    // W_out = T^T * diag(beta * decay_init) * K, in FP32
     device float* w_base = W_out + (ulong)hv * (64ul * p.Dk);
     for (uint d0 = 0u; d0 < p.Dk; d0 += 16u) {
         const float sc = (ld_row < n_m) ? (sBeta[ld_row] * sDecayInit[ld_row]) : 0.0f;
@@ -5350,7 +5289,7 @@ kernel void qwen_gdn_tree_wy_factor_m64(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Compute FP32 Utilde_out = T^T * diag(beta) * V
+    // Utilde_out = T^T * diag(beta) * V, in FP32
     device float* ut_base = Utilde_out + (ulong)hv * (64ul * p.Dv);
     const ulong v_hv_off = (ulong)p.v_offset + (ulong)hv * p.Dv;
     for (uint d0 = 0u; d0 < p.Dv; d0 += 16u) {
@@ -5401,17 +5340,17 @@ kernel void qwen_gdn_tree_wy_factor_m64(
     }
 }
 
-// WideDag::mask64 Tree-WY Stage 2 Verify (M <= 64, 100% FP32 MMA, ZERO spill, ZERO transpose!)
-// Grid: (ceil_div(Dv, 32), Hv, 1), TG: (128, 1, 1), Static TG SRAM: 8,960 B <= 16 KiB (2+ TGs/core!)
+// Tree-WY stage 2 verify for WideDag::mask64 trees (M <= 64), in FP32.
+// Grid: (ceil_div(Dv, 32), Hv, 1), TG: (128, 1, 1), threadgroup memory: 8,960 bytes <= 16 KiB.
 kernel void qwen_gdn_tree_wy_verify_m64(
     const device float*         q_in          [[buffer(0)]], // [M_tot, Hk, Dk] FP32
     const device float*         W_in          [[buffer(1)]], // [Hv, 64, Dk] FP32
     const device float*         Utilde_in     [[buffer(2)]], // [Hv, 64, Dv] FP32
     const device float*         M_in          [[buffer(3)]], // [Hv, 64, 64] FP32
     const device float*         decay_init_in [[buffer(4)]], // [Hv, 64] FP32
-    const device ushort*        state_in      [[buffer(5)]], // [Hv, Dv, Dk] BF16 (read-only!)
+    const device ushort*        state_in      [[buffer(5)]], // [Hv, Dv, Dk] BF16
     device float*               y_out         [[buffer(6)]], // [M_out, Hv, Dv] FP32
-    device float*               u_out         [[buffer(7)]], // [M_out, Hv, Dv] FP32 (for Rank-L commit!)
+    device float*               u_out         [[buffer(7)]], // [M_out, Hv, Dv] FP32 (for the rank-L commit)
     constant GdnTreeWy64Params& p             [[buffer(8)]],
     uint2 tgid                                [[threadgroup_position_in_grid]],
     uint  tid                                 [[thread_index_in_threadgroup]],
@@ -5431,7 +5370,7 @@ kernel void qwen_gdn_tree_wy_verify_m64(
     const uint dv_r  = dv_sg + fm;
     const bool dv_ok = (dv_r < p.Dv);
 
-    // 32 * 68 * 4 = 8,704 B + 256 B = 8,960 B <= 16,384 B (pre-transposed -> ZERO transpose=true!)
+    // 32 * 68 * 4 = 8,704 bytes + 256 bytes = 8,960 bytes <= 16,384 bytes. sBT holds operands already transposed.
     threadgroup float sBT[32][68];
     threadgroup float sDec[64];
 
@@ -5499,7 +5438,7 @@ kernel void qwen_gdn_tree_wy_verify_m64(
         }
     }
 
-    // 2. U^T = Utilde^T - SW -> store FP32 u_out
+    // 2. U^T = Utilde^T - SW, written to u_out in FP32
     const device float* ut_base = Utilde_in + (ulong)hv * (64ul * p.Dv);
     {
         const uint col_base = dv_tg + ld_c16;
@@ -5588,7 +5527,7 @@ kernel void qwen_gdn_tree_wy_verify_m64(
         Y_reg[tb].thread_elements()[1] *= sDec[tb * 8u + fn + 1u];
     }
 
-    // 4. Add tree-masked intra-tree output: Y^T += U^T @ M^T
+    // 4. Add the tree-masked intra-tree output: Y^T += U^T @ M^T
     const device float* m_base = M_in + (ulong)hv * 4096ul;
     {
         const device float4* m4 = (const device float4*)(m_base + (ulong)ld_row * 64ul + ld_c16);
@@ -5649,18 +5588,13 @@ kernel void qwen_gdn_tree_wy_verify_m64(
 }
 
 // ----------------------------------------------------------------------------
-// 14d. Fused ANE Conv4D Direct MTLBuffer Vectorized Kernels (Zero texture2d!)
-//      Matches AneMlpEngine::output_mtl_buffer / input_mtl_buffer layout (src/ane_mlp.hpp):
-//        conv4d=true: elem(tok, ch) = buf[ch * row_stride_elems + tok]  (row_stride_elems % 32 == 0)
+// ANE conv4d residual add + RMSNorm that reads the output MTLBuffer directly
+//      Layout of AneMlpEngine::output_mtl_buffer (src/ane_mlp.hpp):
+//        conv4d=true: elem(tok, ch) = buf[ch * row_stride_elems + tok]
 //      - qwen_ane_add_rmsnorm_conv4d_buf:
-//          Grid=(ceil_div(M, 8), 1, 1), TG=(256, 1, 1), Static TG SRAM=256 B
-//          Fuses 16B uint4 (half8) vectorized conv4d read + residual add + RMSNorm -> FP16 normed!
-//          Eliminates 2B texture2d copies, 8x norm_w reloads, and 126 barriers/chunk!
-//      - qwen_ane_pack_conv4d_buf:
-//          Grid=(ceil_div(PW, 32), ceil_div(block_rows, 32), 1), TG=(256, 1, 1), Static TG SRAM=2,112 B
-//          32x32 SRAM transpose + 16B uint4 (half8) vectorized stores into IOSurface MTLBuffer!
-//      - qwen_rmsnorm_ane_prep_buf_f16:
-//          Grid=(M, 1, 1), TG=(256, 1, 1) — drop-in buffer replacement for qwen_rmsnorm_ane_prep_f16!
+//          Grid=(ceil_div(M, 8), 1, 1), TG=(256, 1, 1), threadgroup memory 256 bytes
+//          Reads 8 tokens of a channel as one 16-byte uint4 (half8), adds them to hid
+//          and writes the RMSNorm of the sum to normed as FP16.
 // ----------------------------------------------------------------------------
 
 struct AneBufAddNormParams {
@@ -5670,17 +5604,14 @@ struct AneBufAddNormParams {
     uint  stride_half0; // output_row_stride_elems(slot, sub, 0) = bytes_per_row0 / 2
     uint  stride_half1; // output_row_stride_elems(slot, sub, 1) = bytes_per_row1 / 2
     float eps;          // RMSNorm epsilon
-    uint  tok_offset;   // optional token offset inside ane_out (0 default)
+    uint  tok_offset;   // token offset inside ane_out (0 by default)
     uint  pad0;
 };
-
-// (AneBufPackParams & direct-buffer ANE prep/pack are unified in qwen_rmsnorm_ane_prep_f16_unified
-//  and qwen_ane_pack_conv4d_unified above.)
 
 kernel void qwen_ane_add_rmsnorm_conv4d_buf(
     const device half*            ane_out0 [[buffer(0)]], // IOSurface-backed conv4d [D, stride_half0]
     const device half*            ane_out1 [[buffer(1)]], // optional piece 1 (unused if num_pieces <= 1)
-    device float*                 hid      [[buffer(2)]], // [M, D] FP32 (updated in-place!)
+    device float*                 hid      [[buffer(2)]], // [M, D] FP32 (updated in place)
     const device ushort*          norm_w   [[buffer(3)]], // [D] BF16
     device half*                  normed   [[buffer(4)]], // [M, D] FP16
     constant AneBufAddNormParams& p        [[buffer(5)]],
@@ -5699,11 +5630,11 @@ kernel void qwen_ane_add_rmsnorm_conv4d_buf(
                       && ((p.stride_half0 & 7u) == 0u)
                       && (p.num_pieces <= 1u || (p.stride_half1 & 7u) == 0u);
 
-    threadgroup float sRed[8][8]; // [row 0..7][sg 0..7] = 256 B
+    threadgroup float sRed[8][8]; // [row 0..7][sg 0..7] = 256 bytes
     float sq[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     if (vec8_ok) {
-        // Fast path: 16-byte uint4 (half8) vectorized IOSurface loads + coalesced hid updates!
+        // Fast path: one 16-byte uint4 load (8 halves) per channel covers the 8 rows.
         for (uint c = tid; c < p.D; c += 256u) {
             const uint4 raw0 = *(const device uint4*)(ane_out0 + (ulong)c * p.stride_half0 + tok0);
             half2 h0 = as_type<half2>(raw0.x), h1 = as_type<half2>(raw0.y);
@@ -5730,7 +5661,7 @@ kernel void qwen_ane_add_rmsnorm_conv4d_buf(
             float v7 = hp[7ul * p.D] + a7; hp[7ul * p.D] = v7; sq[7] = fma(v7, v7, sq[7]);
         }
     } else {
-        // Exact scalar tail path (handles non-multiple-of-8 M or arbitrary tok_offset/stride)
+        // Scalar path: fewer than 8 rows, or a token offset or stride that is not a multiple of 8.
         for (uint c = tid; c < p.D; c += 256u) {
             const device half* p0 = ane_out0 + (ulong)c * p.stride_half0 + tok0;
             const device half* p1 = (p.num_pieces > 1u) ? (ane_out1 + (ulong)c * p.stride_half1 + tok0) : nullptr;
@@ -5745,7 +5676,7 @@ kernel void qwen_ane_add_rmsnorm_conv4d_buf(
         }
     }
 
-    // Reduce sq[0..n_rows-1] across 8 SGs (2 barriers total)
+    // Reduce sq[0..n_rows-1] across the 8 SGs.
     for (uint r = 0u; r < n_rows; ++r) {
         float s = simd_sum(sq[r]);
         if (lane == 0u) sRed[r][sg] = s;
@@ -5763,7 +5694,7 @@ kernel void qwen_ane_add_rmsnorm_conv4d_buf(
     #pragma clang loop unroll(full)
     for (uint r = 0u; r < 8u; ++r) inv_rms[r] = (r < n_rows) ? sRed[r][0] : 0.0f;
 
-    // Pass 2: Load norm_w[c] ONCE per 8 rows + L2-hot hid -> coalesced FP16 normed!
+    // Pass 2: read norm_w[c] once per 8 rows and write normed as FP16.
     if (n_rows == 8u) {
         for (uint c = tid; c < p.D; c += 256u) {
             const float w = bf16_to_f32(norm_w[c]);
@@ -5789,5 +5720,3 @@ kernel void qwen_ane_add_rmsnorm_conv4d_buf(
         }
     }
 }
-
-// (Direct MTLBuffer ANE prep & conv4d pack are unified in qwen_rmsnorm_ane_prep_f16_unified & qwen_ane_pack_conv4d_unified above.)

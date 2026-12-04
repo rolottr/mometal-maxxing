@@ -4,15 +4,15 @@
 using namespace metal;
 
 // ============================================================================
-// DFlash 2 Metal 3.0 Kernels (incoai/Qwen3.8-27B-DFlash2 & z-lab/dflash)
-//   - Standard Qwen3 RMSNorm (NO +1.0! FP16 norm weights)
-//   - GroupedDynamicCausalConv (group_size=16, kernel_size=2, prepare + finish)
-//   - Context KV ring commit (k_norm + full-dim D=128 RoPE -> [Hkv, window, D])
-//   - Draft QKV prep (q_norm/k_norm + full-dim D=128 RoPE, 8-row padded Q)
-//   - Unified bidirectional sliding-window GQA-4 AMX attention (common.metal)
-//   - Exact 2-pass Top-16 over FP32 lm_head logits (ABI-exact mi::LogitCand)
+// DFlash 2 Metal 3.0 kernels (drafter checkpoints such as incoai/Qwen3.8-27B-DFlash2)
+//   - RMSNorm with the weight applied directly (no +1.0), FP16 norm weights
+//   - GroupedDynamicCausalConv (group_size=16, kernel_size=2, prepare and finish)
+//   - Context KV ring commit (k_norm and full-dimension RoPE -> [Hkv, window, D])
+//   - Draft QKV prep (q_norm / k_norm and full-dimension RoPE, Q padded to 8 rows)
+//   - lm_head and two-pass top-K over its logits (K <= 32, mi::LogitCand layout)
 //   - Target hidden capture (FP32 -> FP16 [cap_M, num_targets * D])
-//   - CandidateSelector hidden projection ([M, D] x [R, D]^T -> FP16 [M, R])
+//   - CandidateSelector hidden projection ([M, D] x [R, D]^T -> FP16 [M, R]) and selection
+//   Attention runs in unified_attn.metal (mometal_unified_attn_p1).
 // ============================================================================
 
 struct DFlashNormParams {
@@ -55,41 +55,41 @@ struct DFlashSkConvNormParams {
 };
 
 struct DFlashKvWriteParams {
-    uint  M;           // rows to commit (prefill <=512, decode <=8)
-    uint  Hkv;         // 8
-    uint  D;           // 128
+    uint  M;           // rows to commit in this dispatch
+    uint  Hkv;         // num_kv_heads (8)
+    uint  D;           // head_dim (128)
     uint  pos_start;   // sequence position of row 0
     uint  window;      // sliding_window (2048)
-    float rope_theta;  // 10000000.0f
-    float eps;         // 1e-6f
-    int   rope_offset; // multimodal M-RoPE rope_delta_ (decouples ring slot from RoPE angle!)
+    float rope_theta;  // rope_theta (10000000.0f)
+    float eps;         // rms_eps (1e-6f)
+    int   rope_offset; // M-RoPE offset (rope_delta_): added to the RoPE position, not to the ring slot
 };
 
 struct DFlashQkvPrepParams {
     uint  M;           // block_size (<= 8)
-    uint  Hq;          // 32
-    uint  Hkv;         // 8
-    uint  D;           // 128
+    uint  Hq;          // num_heads (32)
+    uint  Hkv;         // num_kv_heads (8)
+    uint  D;           // head_dim (128)
     uint  pos_start;   // sequence position of anchor (row 0)
-    float rope_theta;  // 10000000.0f
-    float eps;         // 1e-6f
-    int   rope_offset; // multimodal M-RoPE rope_delta_
+    float rope_theta;  // rope_theta (10000000.0f)
+    float eps;         // rms_eps (1e-6f)
+    int   rope_offset; // M-RoPE offset (rope_delta_), added to the RoPE position
 };
 
 struct DFlashTopKParams {
     uint M;          // proposal rows (7)
-    uint V;          // vocab_size (248320)
+    uint V;          // V_eff (not read by dflash_lmhead_topk16_p2)
     uint K;          // selector_top_k (16, max 32)
-    uint num_chunks; // ceil_div(V, 2048) = 122
+    uint num_chunks; // partial lists per row: ceil_div(V_eff, 2048) or num_tgs, depending on pass 1
 };
 
 struct DFlashCaptureParams {
     uint M;           // rows to copy
     uint D;           // hidden_size (5120)
-    uint num_targets; // 5
-    uint slot_idx;    // 0..4
-    uint src_row_off; // starting row offset in src (buf_hidden_)
-    uint dst_row_off; // starting row offset in dst (buf_df_capture_)
+    uint num_targets; // number of target layers (5)
+    uint slot_idx;    // capture slot, 0..num_targets-1
+    uint src_row_off; // first row in src
+    uint dst_row_off; // first row in dst (buf_df_capture_)
 };
 
 struct DFlashHiddenProjParams {
@@ -98,13 +98,13 @@ struct DFlashHiddenProjParams {
     uint D; // hidden_size (5120)
 };
 
-// ABI-identical to mi::LogitCand in src/sampler.hpp
+// Must match mi::LogitCand in shaders/mometal_abi.h.
 struct DFlashLogitCand {
     float val;
     uint  id;
 };
 
-// ABI-identical to mi::DraftDist in src/sampler.hpp (2080 bytes)
+// Must match mi::DraftDist in src/sampler.hpp (2080 bytes).
 struct DFlashDraftDist {
     uint            count;
     uint            sampled_id;
@@ -120,7 +120,7 @@ struct DFlashLmHeadQ4Params {
     uint N;           // V_eff (number of vocab rows to score, e.g. 32768..248320)
     uint K_in;        // hidden_size (5120, multiple of 64)
     uint use_row_map; // 0 = contiguous [0..N-1], 1 = row_map[0..N-1]
-    uint vocab_size;  // full vocab_size clamp for OOB safety
+    uint vocab_size;  // full vocab size; a row_map entry >= it is not scored
     uint _pad;
 };
 
@@ -130,7 +130,7 @@ struct DFlashTopKIndexedParams {
     uint K;           // selector_top_k (16, max 32)
     uint num_chunks;  // ceil_div(V, 2048)
     uint use_row_map; // 0 = local index is token ID, 1 = remap via row_map[idx]
-    uint vocab_size;  // full vocab_size clamp for OOB safety
+    uint vocab_size;  // full vocab size; a token ID >= it is dropped
 };
 
 struct DFlashLmHeadTopKParams {
@@ -138,9 +138,9 @@ struct DFlashLmHeadTopKParams {
     uint N;           // V_eff (number of vocab rows to score, e.g. 32768..248320)
     uint K_in;        // hidden_size (5120, multiple of 64)
     uint top_k;       // selector_top_k (16 or 32, max 32)
-    uint num_tgs;     // active grid.x (unlimited via streaming topk16_p2!)
+    uint num_tgs;     // threadgroups dispatched (grid.x)
     uint use_row_map; // 0 = contiguous [0..N-1], 1 = row_map[0..N-1]
-    uint vocab_size;  // full vocab_size clamp for OOB safety
+    uint vocab_size;  // full vocab size; a row_map entry >= it is not scored
     uint _pad;
 };
 
@@ -149,7 +149,7 @@ struct DFlashKernelProjConvParams {
     uint D;          // hidden_size (5120, multiple of 64)
     uint group_size; // conv_group_size (16)
     uint G;          // D / group_size (320)
-    uint aligned_q4; // bit 0: W 8B-aligned, S/B 2B-aligned
+    uint aligned_q4; // bit 0: W is 8-byte aligned and S, B are 2-byte aligned
     uint _pad;
 };
 
@@ -173,7 +173,7 @@ struct DFlashOProjConvParams {
     uint group_size; // conv_group_size (16)
     uint stage;      // 1 (finish)
     uint num_tiles;  // ceil_div(D, 32) (160)
-    uint aligned_q4; // bit 0: W 8B-aligned, S/B 2B-aligned
+    uint aligned_q4; // bit 0: W is 8-byte aligned and S, B are 2-byte aligned
     uint _pad;
 };
 
@@ -202,22 +202,13 @@ struct DFlashRmsNormApplyParams {
     uint  _pad;
 };
 
-struct DFlashShortlistTopKParams {
-    uint M;           // proposal rows P (1..8)
-    uint stride;      // row stride in logits/cand_ids (e.g. 256, max 2048)
-    uint K;           // selector_top_k (16, max 32)
-    uint vocab_size;  // full vocab_size clamp for OOB safety
-    uint has_cand_cnt; // 1 = clamp row count via cand_cnt[row], 0 = use full stride
-    uint _pad;
-};
-
 struct DFlashSelectorParams {
     uint  P;                // proposal positions = block_size - 1 (7, max 32)
     uint  K;                // selector_top_k (16, max 256)
     uint  R;                // selector_rank (256)
     uint  V;                // vocab_size (248320)
     int   anchor_token;     // anchor token ID
-    uint  flags;            // bit 0: sampled; bit 1: write_anchor_at_0; bit 2: write_draft_dists; bit 3: has_seen_mask; bit 4: has_fixed_mask
+    uint  flags;            // bit 0: sampled; bit 1: write_anchor_at_0; bit 2: write_draft_dists; bit 3: has_seen_mask
     float temperature;      // sampling temperature (<= 0 -> greedy)
     uint  top_k;            // sampling top_k (0 = disabled)
     float top_p;            // sampling top_p (1.0 = disabled)
@@ -226,24 +217,9 @@ struct DFlashSelectorParams {
     uint  seen_mask_len;    // length of seen_mask buffer in bytes
     uint  seed_lo;          // low 32 bits of uint64_t seed
     uint  seed_hi;          // high 32 bits of uint64_t seed
-    uint  fixed_mask;       // bitmask of clamped block positions b in [0..B-1]: bit (pos+1) clamps proposal pos
-    uint  _pad_fixed;       // 4B pad
-    int   fixed_tokens[32]; // clamped token IDs indexed by block position b = pos + 1 in [0..31]
 };
 
-struct DFlashInpaintIdsParams {
-    uint B;                 // block_size (8, max 32)
-    uint D;                 // hidden_size (5120; ignored by dflash_prepare_inpaint_ids)
-    uint V;                 // vocab_size clamp
-    int  anchor_token;      // block position 0 token ID
-    int  mask_token_id;     // MASK token ID for unfixed positions
-    uint fixed_mask;        // bit b in [0..B-1]: bit 0 always anchor; bit b>=1 clamps pos b to fixed_tokens[b]
-    uint write_ids;         // 1 = also write resolved token IDs to out_ids[0..B-1]
-    uint _pad0;
-    int  fixed_tokens[32];  // clamped token IDs indexed by block position b in [0..31]
-};
-
-// Fast-math-immune IEEE-754 float classifiers + unaligned-safe safetensors loaders
+// Float classifiers that test the bit pattern, so they hold under fast-math, and loaders for unaligned weights.
 inline bool df_is_finite_bits(float x) {
     return is_finite_f32(x);
 }
@@ -254,11 +230,6 @@ inline bool df_is_nan_bits(float x) {
 
 inline float df_bf16_to_f32(ushort bits) {
     return bf16_to_f32(bits);
-}
-
-inline uint df_q4_load_u32(const device uchar* base, ulong word_idx) {
-    const device uchar* p = base + (word_idx << 2);
-    return as_type<uint>(uchar4(*(const device packed_uchar4*)p));
 }
 
 inline uint2 df_q4_load_u32x2(const device uchar* base, ulong word_idx) {
@@ -286,8 +257,8 @@ inline float df_splitmix64_next_f32(thread ulong& state) {
     return float(uint(z >> 40u)) * (1.0f / 16777216.0f);
 }
 
-// Strict total order on candidates: valid > invalid (id != 0xFFFFFFFFu), higher val > lower val, smaller id > larger id.
-// Fast-math safe: never relies on -INFINITY comparisons; uses id != 0xFFFFFFFFu as validity bit.
+// Candidate order: valid before invalid (id == 0xFFFFFFFFu), then higher val, then smaller id.
+// Validity is read from the id, never from a comparison with -INFINITY, so the order holds under fast-math.
 inline bool df_cand_better(float av, uint aid, float bv, uint bid) {
     const bool a_ok = (aid != 0xFFFFFFFFu);
     const bool b_ok = (bid != 0xFFFFFFFFu);
@@ -309,7 +280,7 @@ inline void df_bitonic_cas(thread float& v, thread uint& id, uint lane, uint str
     }
 }
 
-// 10-stage branch-free warp bitonic sort for lanes 0..15 descending (when K <= 16 and lanes 16..31 are invalid).
+// 10-stage simdgroup bitonic sort that leaves lanes 0..15 descending. For K <= 16, with lanes 16..31 invalid.
 inline void df_warp_bitonic_sort16_desc(thread float& v, thread uint& id, uint lane) {
     df_bitonic_cas(v, id, lane, 1u, (lane & 2u) == 0u);
 
@@ -329,7 +300,7 @@ inline void df_warp_bitonic_sort16_desc(thread float& v, thread uint& id, uint l
     df_bitonic_cas(v, id, lane, 1u, dir16);
 }
 
-// 15-stage branch-free warp bitonic sort across all 32 lanes (descending or ascending).
+// 15-stage simdgroup bitonic sort across all 32 lanes, descending or ascending.
 inline void df_warp_bitonic_sort32(thread float& v, thread uint& id, uint lane, bool descending) {
     df_bitonic_cas(v, id, lane, 1u, descending ? ((lane & 2u) == 0u) : ((lane & 2u) != 0u));
 
@@ -365,8 +336,8 @@ inline void df_warp_bitonic_merge32_desc(thread float& v, thread uint& id, uint 
 }
 
 // ============================================================================
-// 1. Standard Qwen3 RMSNorm (NO +1.0): float [M, D] * half [D] -> half [M, D]
-//    Grid: (M, 1, 1), TG: (256, 1, 1)
+// RMSNorm, weight applied directly (no +1.0): float [M, D] * half [D] -> half [M, D]
+//    Grid: (M, 1, 1). Threadgroup: (256, 1, 1).
 // ============================================================================
 kernel void dflash_rmsnorm_f16(
     const device float*        X [[buffer(0)]],
@@ -382,7 +353,7 @@ kernel void dflash_rmsnorm_f16(
     const device float* xr = X + (ulong)row * p.D;
     device half*        yr = Y + (ulong)row * p.D;
 
-    // Fast register-cached path (D=5120 -> 5 float4s/thread, up to D=8192): eliminates 2nd DRAM read of X!
+    // For D <= 8192 each thread keeps its X values in registers (at most 8 float4), so X is read once.
     if ((p.D & 3u) == 0u && p.D <= 8192u && tg_size == 256u) {
         const uint d4 = p.D >> 2;
         const device float4* xr4 = (const device float4*)xr;
@@ -469,10 +440,10 @@ kernel void dflash_rmsnorm_f16(
 }
 
 // ============================================================================
-// 1b. Fused Split-K Reduce + Standard Qwen3 RMSNorm (NO +1.0):
+// Split-K reduce fused with RMSNorm (no +1.0):
 //     partY: float [sk, M, D] -> Y: half [M, D]
-//     Eliminates mma_qmm8_sk_reduce + barrier + buf_qkv_ round-trip on DFlash fc!
-//     Grid: (M, 1, 1), TG: (256, 1, 1)
+//     Sums the sk partials itself, so the DFlash fc needs no separate mma_qmm8_sk_reduce pass.
+//     Grid: (M, 1, 1). Threadgroup: (256, 1, 1).
 // ============================================================================
 kernel void dflash_sk_reduce_rmsnorm_f16(
     const device float*          partY  [[buffer(0)]],
@@ -561,12 +532,12 @@ kernel void dflash_sk_reduce_rmsnorm_f16(
 }
 
 // ============================================================================
-// 2. GroupedDynamicCausalConv (group_size=16, kernel_size=2)
+// GroupedDynamicCausalConv (group_size=16, kernel_size=2)
 //    base_k: half  [2_stages, 2_taps, D]
 //    dyn:    float [M, 2_stages, 2_taps, D / group_size]
 //    Stage 0 (prepare):    y[r,c]  = x[r,c]*k0 + (r>0 ? x[r-1,c]*k1 : 0)  (half -> half)
 //    Stage 1 (finish+add): h[r,c] += x[r,c]*k0 + (r>0 ? x[r-1,c]*k1 : 0)  (float -> float+=)
-//    DispatchThreads: (D/4, M, 1) when D%4==0 && gs%4==0 (or (D, M, 1) scalar), TG: (256, 1, 1)
+//    dispatchThreads: (D/4, M, 1) when D%4==0 && gs%4==0, else (D, M, 1). Threadgroup: (256, 1, 1).
 // ============================================================================
 kernel void dflash_conv_prepare_f16(
     const device half*         x      [[buffer(0)]],
@@ -610,18 +581,17 @@ kernel void dflash_conv_prepare_f16(
 }
 
 // ============================================================================
-// 2b. Fused GroupedDynamicCausalConv Finish+ResidualAdd + Standard Qwen3 RMSNorm
-//     Eliminates 10 kernel launches, 10 barriers, and 10 full FP32 h re-reads/round!
-//     Updates h[r, :] in-place for all r in [0..M-1], and for r >= norm_row_start
+// Fused GroupedDynamicCausalConv finish, residual add and RMSNorm
+//     Updates h[r, :] in place for all r in [0..M-1], and for r >= norm_row_start
 //     writes RMSNorm(h[r, :]) * norm_w -> y[r - norm_row_start, :] (FP16).
-//     Grid: (M, 1, 1), TG: (256, 1, 1)
+//     Grid: (M, 1, 1). Threadgroup: (256, 1, 1).
 // ============================================================================
 kernel void dflash_conv_finish_add_rmsnorm_f16(
     const device float*            x      [[buffer(0)]], // [M, D]
     const device float*            dyn    [[buffer(1)]], // [M, 2_stages, 2_taps, D / group_size]
     const device half*             base_k [[buffer(2)]], // [2_stages, 2_taps, D]
     device float*                  h      [[buffer(3)]], // [M, D] in-place residual +=
-    const device half*             norm_w [[buffer(4)]], // [D] FP16 (NO +1.0!)
+    const device half*             norm_w [[buffer(4)]], // [D] FP16 (no +1.0)
     device half*                   y      [[buffer(5)]], // [M - norm_row_start, D] FP16
     constant DFlashConvNormParams& p      [[buffer(6)]],
     uint row                              [[threadgroup_position_in_grid]],
@@ -639,7 +609,7 @@ kernel void dflash_conv_finish_add_rmsnorm_f16(
 
     const bool do_norm = (row >= p.norm_row_start);
 
-    // Fast vectorized register-cached path (covers D=5120 -> 5 float4s/thread, up to D=8192)
+    // Vectorized path for D <= 8192: each thread keeps its new h values in registers (at most 8 float4).
     if ((p.D & 3u) == 0u && (p.group_size & 3u) == 0u && p.D <= 8192u && tg_size == 256u) {
         const uint d4 = p.D >> 2;
         const uint gs4 = p.group_size >> 2;
@@ -694,7 +664,7 @@ kernel void dflash_conv_finish_add_rmsnorm_f16(
         return;
     }
 
-    // General fallback for arbitrary D / group_size / tg_size
+    // Fallback for any D, group_size and threadgroup size.
     float sq = 0.0f;
     for (uint c = tid; c < p.D; c += tg_size) {
         const uint g = c / p.group_size;
@@ -730,17 +700,17 @@ kernel void dflash_conv_finish_add_rmsnorm_f16(
 }
 
 // ============================================================================
-// 2c. Fused Split-K Reduce + GroupedDynamicCausalConv Finish+ResidualAdd + Qwen3 RMSNorm
-//     Reads L2-resident Split-K partials [sk, M, D] directly -> eliminates 5 mma_sk_reduce
-//     dispatches, 5 full barriers, and 5 buf_df_o_ FP32 DRAM R+W round-trips/round!
-//     Grid: (M, 1, 1), TG: (256, 1, 1)
+// Fused Split-K reduce, GroupedDynamicCausalConv finish, residual add and RMSNorm
+//     Sums the Split-K partials [sk, M, D] itself, so the MLP output needs no separate
+//     reduce pass and no trip through buf_df_o_.
+//     Grid: (M, 1, 1). Threadgroup: (256, 1, 1).
 // ============================================================================
 kernel void dflash_sk_reduce_conv_fin_norm_f16(
     const device float*              partY  [[buffer(0)]], // [sk, M, D]
     const device float*              dyn    [[buffer(1)]], // [M, 2_stages, 2_taps, D / group_size]
     const device half*               base_k [[buffer(2)]], // [2_stages, 2_taps, D]
     device float*                    h      [[buffer(3)]], // [M, D] in-place residual +=
-    const device half*               norm_w [[buffer(4)]], // [D] FP16 (NO +1.0!)
+    const device half*               norm_w [[buffer(4)]], // [D] FP16 (no +1.0)
     device half*                     y      [[buffer(5)]], // [M - norm_row_start, D] FP16
     constant DFlashSkConvNormParams& p      [[buffer(6)]],
     uint row                                [[threadgroup_position_in_grid]],
@@ -859,8 +829,8 @@ kernel void dflash_sk_reduce_conv_fin_norm_f16(
 }
 
 // ============================================================================
-// Helper: Standard Qwen3 Head RMSNorm (NO +1.0) + Full-Dim Rotate-Half RoPE
-//         1 simdgroup (32 lanes) per (head, row), specialized for D=128
+// Helper: per-head RMSNorm (no +1.0) followed by full-dimension rotate-half RoPE
+//         One simdgroup (32 lanes) per (head, row). D must be 128.
 // ============================================================================
 inline void dflash_norm_rope_128(
     const device float* src,
@@ -909,11 +879,11 @@ inline void dflash_norm_rope_128(
 }
 
 // ============================================================================
-// 3. Context KV Ring Commit:
+// Context KV ring commit:
 //    k_proj, v_proj: float [M, Hkv, D]
 //    k_norm:         half  [D]
-//    k_ring, v_ring: half  [Hkv, window, D]  (contiguous per KV head!)
-//    Grid: (Hkv, M, 1), TG: (32, 1, 1)
+//    k_ring, v_ring: half  [Hkv, window, D]  (one contiguous ring per KV head)
+//    Grid: (Hkv, M, 1). Threadgroup: (32, 1, 1).
 // ============================================================================
 kernel void dflash_context_kv_write(
     const device float*           k_proj [[buffer(0)]],
@@ -973,11 +943,11 @@ kernel void dflash_context_kv_write(
 }
 
 // ============================================================================
-// 4. Draft Block QKV Prep (M <= 8):
-//    q_proj:  float [M, Hq, D]    -> q_out:   half [Hq, 8, D]  (rows M..7 zero-padded!)
+// Draft block QKV prep (M <= 8):
+//    q_proj:  float [M, Hq, D]    -> q_out:   half [Hq, 8, D]  (rows M..7 are zero)
 //    k_proj:  float [M, Hkv, D]   -> k_noise: half [Hkv, M, D]
 //    v_proj:  float [M, Hkv, D]   -> v_noise: half [Hkv, M, D]
-//    Grid: (Hq + Hkv, 8, 1), TG: (32, 1, 1)
+//    Grid: (Hq + Hkv, 8, 1). Threadgroup: (32, 1, 1).
 // ============================================================================
 kernel void dflash_qkv_prep(
     const device float*           q_proj  [[buffer(0)]],
@@ -1062,14 +1032,11 @@ kernel void dflash_qkv_prep(
 }
 
 // ============================================================================
-// 5. Exact 2-Pass Top-K (K <= 32, typically 16) over FP32 lm_head Logits [M, V]
-//    Deterministic tie-breaking by smallest token ID.
-//    1-barrier per-SG reduction + packed_float4 coalesced loads (32 barriers -> 1).
-//    Pass 1 (dflash_lmhead_topk16_p1):
-//      num_chunks = ceil_div(V, 2048) (= 122 for V=248077/248320)
-//      Grid: (num_chunks, M, 1), TG: (256, 1, 1)
-//    Pass 2 (dflash_lmhead_topk16_p2):
-//      Grid: (1, M, 1), TG: (256, 1, 1) -> outputs flat [M * K] DFlashLogitCand
+// Top-K pass 2 (K <= 32): merges the partial lists that pass 1 wrote for each row
+//    (dflash_lmhead_topk16_p1_indexed or dflash_lmhead_q4_topk16_p1) into the row's top K.
+//    Ties go to the smaller token ID.
+//    part_cands: DFlashLogitCand [M, num_chunks, K] -> out_cands: DFlashLogitCand [M, K]
+//    Grid: (1, M, 1). Threadgroup: (256, 1, 1).
 // ============================================================================
 kernel void dflash_lmhead_topk16_p2(
     const device DFlashLogitCand* part_cands [[buffer(0)]],
@@ -1083,7 +1050,7 @@ kernel void dflash_lmhead_topk16_p2(
     const uint row = tgid.y;
     if (row >= p.M || p.K == 0u || p.K > 32u) return;
 
-    const uint total = p.num_chunks * p.K; // supports arbitrary total (<=4096 register path, >4096 streaming bitonic path!)
+    const uint total = p.num_chunks * p.K; // <= 4096: held in registers; larger: streamed through a bitonic merge
     const device DFlashLogitCand* src = part_cands + (ulong)row * total;
 
     threadgroup float sm_v[8][32];
@@ -1146,8 +1113,8 @@ kernel void dflash_lmhead_topk16_p2(
             }
         }
     } else {
-        // Streaming exact Top-K for arbitrary total > 4096 (e.g. wide Ultra GPUs / K_sel=32):
-        // Each SG maintains its running sorted descending Top-32 in 1 register/lane with 0 extra SRAM!
+        // total > 4096: each simdgroup streams its share of the lists and keeps a running top 32,
+        // sorted descending, one entry per lane.
         float run_v  = -FLT_MAX;
         uint  run_id = 0xFFFFFFFFu;
         for (uint base = sg * 32u; base < total; base += 256u) {
@@ -1248,11 +1215,11 @@ kernel void dflash_lmhead_topk16_p2(
 }
 
 // ============================================================================
-// 7. Target Hidden State Capture:
-//    Copies M rows of buf_hidden_ (float [src_M, D]) starting at src_row_off
+// Target hidden state capture:
+//    Copies M rows of a hidden-state buffer (float [src_M, D]) starting at src_row_off
 //    into slot_idx of buf_df_capture_ (half [cap_M, num_targets * D]) at dst_row_off.
-//    DispatchThreads: (D / 4, M, 1) when D%4==0 (or (D, M, 1) via scalar fallback), TG: (256, 1, 1)
-//    Note: uses gid.x in [0 .. D/4 - 1] (1280 for D=5120) for 128-bit float4 -> half4 copy!
+//    dispatchThreads: (ceil_div(D, 4), M, 1). Threadgroup: (256, 1, 1). gid.x indexes groups of 4 columns.
+//    Values are clamped to the finite FP16 range and NaN becomes 0.
 // ============================================================================
 kernel void dflash_capture_hidden(
     const device float*           src [[buffer(0)]],
@@ -1286,10 +1253,10 @@ kernel void dflash_capture_hidden(
 }
 
 // ============================================================================
-// 8. CandidateSelector Hidden Projection:
-//    Y[M, R] = X[M, D] @ W[R, D]^T  (half x half -> FP32 accum -> half)
-//    Reads W[R, D] ONCE across up to 8 rows of X in registers (~8 us total!).
-//    Grid: (ceil_div(R, 4), ceil_div(M, 8), 1), TG: (128, 1, 1)  (4 SGs = 4 output rows/TG)
+// CandidateSelector hidden projection:
+//    Y[M, R] = X[M, D] @ W[R, D]^T  (half x half, FP32 accumulation, half result)
+//    Each W row is read once and applied to up to 8 rows of X.
+//    Grid: (ceil_div(R, 4), ceil_div(M, 8), 1). Threadgroup: (128, 1, 1), one simdgroup per W row.
 // ============================================================================
 kernel void dflash_hidden_proj_f16(
     const device half*               X [[buffer(0)]], // [M, D]
@@ -1346,12 +1313,10 @@ kernel void dflash_hidden_proj_f16(
 }
 
 // ============================================================================
-// 9a. Zero-Spill Bounded-V_eff / Compact row_map Q4_AFFINE_G64 lm_head (M <= 8)
-//     Launches ceil_div(V_eff, 32) TGs -> full 385-400 GB/s M4 Max DRAM BW across
-//     all V_eff tiers (32k: ~0.29 ms total w/ topk16 -> saves ~1.53 ms/round;
-//     248k: 1.82 ms = 0 regression vs baseline!).
-//     Supports contiguous [0..V_eff-1] AND dynamic row_map[0..V_eff-1] w/ OOB clamp.
-//     Grid: (ceil_div(N, 32), 1, 1), TG: (256, 1, 1)
+// Q4_AFFINE_G64 lm_head over the first N = V_eff vocab rows, or over a row_map (M <= 8)
+//     Scores rows [0..N-1], or rows row_map[0..N-1] when use_row_map != 0.
+//     A row_map entry >= vocab_size gets the logit -INFINITY.
+//     Grid: (ceil_div(N, 32), 1, 1). Threadgroup: (256, 1, 1).
 // ============================================================================
 kernel void dflash_lmhead_q4_f16x(
     const device uchar*             W       [[buffer(0)]],
@@ -1498,8 +1463,8 @@ kernel void dflash_lmhead_q4_f16x(
 }
 
 // ============================================================================
-// 9b. Pass-1 Top-K over Bounded [M, V_eff] Logits with Optional row_map Remap
-//     Grid: (ceil_div(V_eff, 2048), M, 1), TG: (256, 1, 1) -> feeds topk16_p2!
+// Top-K pass 1 over logits [M, V_eff], with an optional row_map from column to token ID
+//     Grid: (ceil_div(V_eff, 2048), M, 1). Threadgroup: (256, 1, 1). Feeds dflash_lmhead_topk16_p2.
 // ============================================================================
 kernel void dflash_lmhead_topk16_p1_indexed(
     const device float*              logits     [[buffer(0)]],
@@ -1652,10 +1617,10 @@ kernel void dflash_lmhead_topk16_p1_indexed(
 }
 
 // ============================================================================
-// 9c. Zero-Scratch Fused Bounded-V_eff / Compact row_map Q4_AFFINE_G64 lm_head + Exact Top-K
-//     (For callers without a logits scratch buffer; spills running Top-K to TG SRAM
-//      so inner AMX GEMM keeps zero register spill: 10 KiB SRAM <= 16 KiB -> 2 TGs/core!)
-//     Grid: (num_tgs, 1, 1), TG: (256, 1, 1)
+// Fused Q4_AFFINE_G64 lm_head and top-K pass 1, with no logits buffer
+//     Each threadgroup scores a contiguous run of 32-row tiles and keeps a running top K per row in
+//     threadgroup memory, so the GEMM loop does not hold it in registers.
+//     Grid: (num_tgs, 1, 1). Threadgroup: (256, 1, 1). Feeds dflash_lmhead_topk16_p2.
 // ============================================================================
 kernel void dflash_lmhead_q4_topk16_p1(
     const device uchar*               W          [[buffer(0)]],
@@ -1670,7 +1635,7 @@ kernel void dflash_lmhead_q4_topk16_p1(
     uint  sg                                     [[simdgroup_index_in_threadgroup]]
 ) {
     constexpr uint TN = 4u; // 32 vocab rows per tile
-    constexpr uint KS = 8u; // 8 simdgroups = 256 threads/TG
+    constexpr uint KS = 8u; // 8 simdgroups, 256 threads per threadgroup
 
     if (tgid >= p.num_tgs || p.M == 0u || p.M > 8u || p.top_k == 0u || p.top_k > 32u) return;
 
@@ -1704,8 +1669,8 @@ kernel void dflash_lmhead_q4_topk16_p1(
     const device half* xr0 = X + (ulong)(m0ok ? fn : 0u) * K_in;
     const device half* xr1 = X + (ulong)(m1ok ? (fn + 1u) : 0u) * K_in;
 
-    // Stride-9 padded row layout: (t_col*72 + r_col*9 + sg) mod 32 hits all 32 banks uniquely -> 0 bank conflicts!
-    // Total TG SRAM: 9,216 + 2,048 = 11,264 B (11.0 KiB <= 16 KiB -> full 2 TGs/core residency).
+    // red rows are padded to 9 floats so that (t_col * 72 + r_col * 9 + sg) mod 32 differs for all 32 lanes.
+    // Threadgroup memory: 9,216 + 2,048 = 11,264 bytes.
     threadgroup float red[KS][TN][8][9];
     threadgroup float tg_tv[8][32];
     threadgroup uint  tg_ti[8][32];
@@ -1859,156 +1824,14 @@ kernel void dflash_lmhead_q4_topk16_p1(
 }
 
 // ============================================================================
-// 10. 1-Pass Exact Top-K over Per-Row Rescored Shortlist (e.g. BitScreen [P, 256])
-//     Converts [M, stride] FP32 logits + uint32 cand_ids + optional cand_cnt[M]
-//     directly into sorted [M, K] DFlashLogitCand with smallest-ID tie-breaking.
-//     Grid: (1, M, 1), TG: (256, 1, 1)  (supports stride <= 2048, K <= 32)
-// ============================================================================
-kernel void dflash_lmhead_shortlist_topk16(
-    const device float*                 logits    [[buffer(0)]], // [M, stride]
-    const device uint*                  cand_ids  [[buffer(1)]], // [M, stride]
-    const device uint*                  cand_cnt  [[buffer(2)]], // optional [M] when has_cand_cnt != 0
-    device DFlashLogitCand*             out_cands [[buffer(3)]], // [M, K]
-    constant DFlashShortlistTopKParams& p         [[buffer(4)]],
-    uint2 tgid                                    [[threadgroup_position_in_grid]],
-    uint  tid                                     [[thread_index_in_threadgroup]],
-    uint  lane                                    [[thread_index_in_simdgroup]],
-    uint  sg                                      [[simdgroup_index_in_threadgroup]]
-) {
-    const uint row = tgid.y;
-    if (row >= p.M || p.K == 0u || p.K > 32u) return;
-
-    const uint row_lim = min(p.stride, 2048u);
-    const uint cnt = (p.has_cand_cnt != 0u) ? min(cand_cnt[row], row_lim) : row_lim;
-    const device float* lrow = logits   + (ulong)row * p.stride;
-    const device uint*  irow = cand_ids + (ulong)row * p.stride;
-
-    float vals[8];
-    uint  ids[8];
-    float my_v    = -INFINITY;
-    uint  my_slot = 0u;
-    uint  my_id   = 0xFFFFFFFFu;
-
-    #pragma clang loop unroll(full)
-    for (uint i = 0u; i < 8u; ++i) {
-        const uint pos = i * 256u + tid;
-        float v  = -INFINITY;
-        uint  id = 0xFFFFFFFFu;
-        if (pos < cnt) {
-            const uint  rid = irow[pos];
-            const float lv  = lrow[pos];
-            if (rid < p.vocab_size && df_is_finite_bits(lv)) {
-                v  = lv;
-                id = rid;
-            }
-        }
-        vals[i] = v;
-        ids[i]  = id;
-        if (v > my_v || (v == my_v && id < my_id && id != 0xFFFFFFFFu)) {
-            my_v    = v;
-            my_slot = i;
-            my_id   = id;
-        }
-    }
-
-    threadgroup float sm_v[8][32];
-    threadgroup uint  sm_id[8][32];
-
-    for (uint k = 0u; k < p.K; ++k) {
-        const float sg_v    = simd_max(my_v);
-        const uint  sg_id   = simd_min((my_v == sg_v) ? my_id : 0xFFFFFFFFu);
-        const uint  sg_lane = simd_min((my_v == sg_v && my_id == sg_id) ? lane : 32u);
-        if (lane == 0u) {
-            sm_v[sg][k]  = sg_v;
-            sm_id[sg][k] = sg_id;
-        }
-        if (lane == sg_lane && sg_id != 0xFFFFFFFFu) {
-            vals[my_slot] = -INFINITY;
-            ids[my_slot]  = 0xFFFFFFFFu;
-            my_v    = -INFINITY;
-            my_slot = 0u;
-            my_id   = 0xFFFFFFFFu;
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 8u; ++i) {
-                const float v  = vals[i];
-                const uint  id = ids[i];
-                if (v > my_v || (v == my_v && id < my_id && id != 0xFFFFFFFFu)) {
-                    my_v    = v;
-                    my_slot = i;
-                    my_id   = id;
-                }
-            }
-        }
-    }
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg == 0u) {
-        const uint total_c = 8u * p.K;
-        float mv_a[8];
-        uint  mi_a[8];
-        float b_v = -INFINITY;
-        uint  b_s = 0u;
-        uint  b_i = 0xFFFFFFFFu;
-
-        #pragma clang loop unroll(full)
-        for (uint i = 0u; i < 8u; ++i) {
-            const uint pos = i * 32u + lane;
-            float v  = -INFINITY;
-            uint  id = 0xFFFFFFFFu;
-            if (pos < total_c) {
-                const uint s_idx = pos / p.K;
-                const uint k_idx = pos - s_idx * p.K;
-                v  = sm_v[s_idx][k_idx];
-                id = sm_id[s_idx][k_idx];
-            }
-            mv_a[i] = v;
-            mi_a[i] = id;
-            if (v > b_v || (v == b_v && id < b_i && id != 0xFFFFFFFFu)) {
-                b_v = v;
-                b_s = i;
-                b_i = id;
-            }
-        }
-
-        device DFlashLogitCand* dst = out_cands + (ulong)row * p.K;
-        for (uint k = 0u; k < p.K; ++k) {
-            const float wv    = simd_max(b_v);
-            const uint  wid   = simd_min((b_v == wv) ? b_i : 0xFFFFFFFFu);
-            const uint  wlane = simd_min((b_v == wv && b_i == wid) ? lane : 32u);
-            if (lane == 0u) {
-                dst[k] = DFlashLogitCand{ wv, wid };
-            }
-            if (lane == wlane && wid != 0xFFFFFFFFu) {
-                mv_a[b_s] = -INFINITY;
-                mi_a[b_s] = 0xFFFFFFFFu;
-                b_v = -INFINITY;
-                b_s = 0u;
-                b_i = 0xFFFFFFFFu;
-                #pragma clang loop unroll(full)
-                for (uint i = 0u; i < 8u; ++i) {
-                    const float v  = mv_a[i];
-                    const uint  id = mi_a[i];
-                    if (v > b_v || (v == b_v && id < b_i && id != 0xFFFFFFFFu)) {
-                        b_v = v;
-                        b_s = i;
-                        b_i = id;
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ============================================================================
-// 11. 1-CB GPU-Resident DFlash 2 CandidateSelector (Greedy & Sampled!)
-//     Executes all P=7 autoregressive codebook steps inside a single Metal CB:
-//       - 1 simdgroup per candidate (TG=512 = 16 SGs -> all K=16 candidates in parallel!)
-//       - Coalesced 1-byte-aligned packed_uchar4 BF16 codebook reads (zero-copy MAP_SHARED)
-//       - Exact parity with CPU run_candidate_selector: repeat/presence penalties, seen_mask,
-//         NaN/Inf/sentinel clamping, deterministic smallest-ID tie-breaking, top_k/top_p/0.85xT
-//         sampling via bit-exact SplitMix64, and ABI-exact DFlashDraftDist output!
-//     Grid: (1, 1, 1), TG: (512, 1, 1) (adapts dynamically to any multiple-of-32 tg_size)
+// DFlash 2 CandidateSelector on the GPU, greedy and sampled
+//     Runs all P autoregressive codebook steps in one dispatch:
+//       - one simdgroup per candidate (16 simdgroups at 512 threads score K=16 in parallel)
+//       - the BF16 codebooks are read through packed_uchar types, so they need no alignment
+//       - follows the CPU run_candidate_selector in src/dflash.mm: penalties, seen_mask, invalid
+//         candidates, smallest-ID tie-break, top_k / top_p sampling at 0.85 x temperature from the
+//         same SplitMix64 stream, and the DFlashDraftDist layout
+//     Grid: (1, 1, 1). Threadgroup: a multiple of 32 threads; the host asks for 512 (K <= 16) or 1024.
 // ============================================================================
 kernel void dflash_candidate_select(
     const device uchar*           pred_cb         [[buffer(0)]], // BF16 [V, R]
@@ -2032,7 +1855,6 @@ kernel void dflash_candidate_select(
     const bool write_anchor_at_0 = ((p.flags & 2u) != 0u);
     const bool write_draft_dists = ((p.flags & 4u) != 0u);
     const bool has_seen_mask     = ((p.flags & 8u) != 0u);
-    const bool has_fixed_mask    = ((p.flags & 16u) != 0u);
 
     const float rp = (df_is_finite_bits(p.repeat_penalty) && p.repeat_penalty > 0.0f) ? p.repeat_penalty : 1.0f;
     const float pp = df_is_finite_bits(p.presence_penalty) ? p.presence_penalty : 0.0f;
@@ -2040,7 +1862,7 @@ kernel void dflash_candidate_select(
 
     const uint nsg = max(1u, tg_size >> 5);
 
-    // 8.13 KiB total TG SRAM (0 thread-local spill arrays, 0 bank conflicts on s_v_e/s_v_o!)
+    // Threadgroup memory: 8,324 bytes.
     threadgroup float s_v_e[512];
     threadgroup float s_v_o[512];
     threadgroup float s_scores[256];
@@ -2061,40 +1883,12 @@ kernel void dflash_candidate_select(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint pos = 0u; pos < P_clamped; ++pos) {
-        // Bidirectional Inpainting: clamped positions pass fixed_tokens[pos+1] through unchanged
-        // with exact q=1.0 point-mass DraftDist and update s_pred/s_chosen for downstream positions!
-        const bool is_fixed = has_fixed_mask && (pos < 31u) && (((p.fixed_mask >> (pos + 1u)) & 1u) != 0u);
-        if (is_fixed) {
-            if (tid == 0u) {
-                const int raw_ft = p.fixed_tokens[pos + 1u];
-                const uint clamped_id = (raw_ft >= 0 && uint(raw_ft) < p.V) ? uint(raw_ft) : 0u;
-                const uint dst_idx = write_anchor_at_0 ? (1u + pos) : pos;
-                s_pred        = int(clamped_id);
-                s_chosen[pos] = clamped_id;
-                out_token_ids[dst_idx] = int(clamped_id);
-                if (write_draft_dists) {
-                    device DFlashDraftDist& dd = out_draft_dists[pos];
-                    dd.count      = 1u;
-                    dd.sampled_id = clamped_id;
-                    dd.sampled_q  = 1.0f;
-                    dd.q_top1     = 1.0f;
-                    dd.alt_id[0]  = 0u;
-                    dd.alt_id[1]  = 0u;
-                    dd.alt_id[2]  = 0u;
-                    dd.alt_count  = 0u;
-                    dd.cands[0]   = DFlashLogitCand{ 1.0f, clamped_id };
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            continue;
-        }
-
         const int  pred = s_pred;
         const uint pred_u = (pred >= 0 && uint(pred) < p.V) ? uint(pred) : 0u;
         const ulong pred_row_elem = (ulong)pred_u * p.R;
         const ulong sh_row_off    = (ulong)pos * p.R;
 
-        // 1. Precompute v[r] = pred_cb[pred, r] * sel_h[pos, r] into conflict-free even/odd TG SRAM (R <= 1024)
+        // 1. v[r] = pred_cb[pred, r] * sel_h[pos, r], stored as even and odd halves in threadgroup memory (R <= 1024).
         if (p.R <= 1024u) {
             const uint r_half = p.R >> 1;
             for (uint r2 = tid; r2 < r_half; r2 += tg_size) {
@@ -2111,7 +1905,7 @@ kernel void dflash_candidate_select(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        // 2. Score all K candidates in parallel (1 simdgroup per candidate, 0 bank conflicts on s_v_e/s_v_o!)
+        // 2. Score the K candidates, one simdgroup per candidate. For R > 1024, v is recomputed per candidate.
         const device DFlashLogitCand* row_cands = topk_cands + (ulong)pos * p.K;
         for (uint k = sg; k < K_clamped; k += nsg) {
             const DFlashLogitCand cand = row_cands[k];
@@ -2167,9 +1961,9 @@ kernel void dflash_candidate_select(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 3. NaN/Inf/sentinel-safe greedy or top_k/top_p/0.85xT sampled selection + DraftDist
-        //    Fast warp-parallel path in SG 0 for K <= 32 (parallel exp, softmax, prefix-sum top_p,
-        //    and coalesced DraftDist.cands[lane] writes -> ~3x faster sampled selector!).
+        // 3. Pick the best candidate or sample one (top_k, top_p, 0.85 x temperature), skipping invalid ids
+        //    and non-finite scores, and write the DraftDist. For K <= 32 simdgroup 0 does this with one
+        //    candidate per lane; for larger K thread 0 does it serially.
         if (K_clamped <= 32u) {
             if (sg == 0u) {
                 const uint dst_idx = write_anchor_at_0 ? (1u + pos) : pos;
@@ -2373,7 +2167,7 @@ kernel void dflash_candidate_select(
                     const float inv_sum = 1.0f / sum_q;
                     for (uint i = 0u; i < keep; ++i) s_probs[i] *= inv_sum;
 
-                    if (p.top_p > 0.0f && p.top_p < 1.0f && keep > 1u) {
+                    if (p.top_p >= 0.0f && p.top_p < 1.0f && keep > 1u) {
                         float cum = 0.0f;
                         uint keep_p = keep;
                         for (uint i = 0u; i < keep; ++i) {
@@ -2436,52 +2230,10 @@ kernel void dflash_candidate_select(
 }
 
 // ============================================================================
-// 12. 1-CB DFlash-2 Bidirectional Inpainting Q4 Embed
-//     Clamps positions b in [0..B-1] where ((fixed_mask >> b) & 1u) != 0u to
-//     fixed_tokens[b] (position 0 is always anchor_token; unfixed positions use
-//     mask_token_id) -> feeds 5L bidirectional DFlash layers -> dflash_candidate_select!
-// ============================================================================
-// Fused 1-CB Q4_AFFINE_G64 Inpainting Embed: resolves [anchor, MASK x k, suffix_B[0..r-1]]
-// and embeds directly into FP32 out_h [B, D] (bit-exact with embed_q4_g64_f32!) + optional out_ids.
-// DispatchThreads: (D, B, 1), TG: (256, 1, 1)
-kernel void dflash_embed_inpaint_q4(
-    const device uchar*               W       [[buffer(0)]],
-    const device uchar*               S       [[buffer(1)]],
-    const device uchar*               B_bias  [[buffer(2)]],
-    device float*                     out_h   [[buffer(3)]],
-    device int*                       out_ids [[buffer(4)]],
-    constant DFlashInpaintIdsParams&  p       [[buffer(5)]],
-    uint2 gid                                 [[thread_position_in_grid]]
-) {
-    const uint col = gid.x;
-    const uint row = gid.y;
-    if (col >= p.D || row >= p.B || row >= 32u) return;
-
-    int raw = (row == 0u) ? p.anchor_token
-            : ((((p.fixed_mask >> row) & 1u) != 0u) ? p.fixed_tokens[row] : p.mask_token_id);
-    const uint tok = (raw >= 0 && uint(raw) < p.V) ? uint(raw) : 0u;
-    if (col == 0u && p.write_ids != 0u) {
-        out_ids[row] = int(tok);
-    }
-
-    const uint KW        = p.D >> 3;
-    const uint KG        = p.D >> 6;
-    const uint w_idx     = col >> 3;
-    const uint nib_shift = (col & 7u) * 4u;
-    const uint g_idx     = col >> 6;
-
-    const uint  word = df_q4_load_u32(W, (ulong)tok * KW + w_idx);
-    const float q    = float((word >> nib_shift) & 15u);
-    const float sc   = df_bf16_to_f32(df_q4_load_u16(S,      (ulong)tok * KG + g_idx));
-    const float bi   = df_bf16_to_f32(df_q4_load_u16(B_bias, (ulong)tok * KG + g_idx));
-    out_h[(ulong)row * p.D + col] = fma(q, sc, bi);
-}
-
-// ============================================================================
-// 13. Fused kernel_projection (Q4_AFFINE_G64 [4*G, D]) + Stage-0 conv_prepare
-//     Each TG owns 2 conv groups (8 rows: 4 stage/tap x 2 groups -> TN=1, KS=8, 2.4 KiB SRAM).
-//     Grid: (ceil_div(G, 2), 1, 1) = 160 TGs (4x occupancy vs old 40-TG QMM!), TG: (256, 1, 1)
-//     Eliminates 10 dispatches + 10 full barriers per DFlash draft round!
+// Fused kernel_projection (Q4_AFFINE_G64 [4*G, D]) and stage-0 conv prepare
+//     Each threadgroup owns 2 conv groups, which is 8 weight rows (4 stage/tap rows per group).
+//     Threadgroup memory: 2,304 + 128 = 2,432 bytes.
+//     Grid: (ceil_div(G, 2), 1, 1), 160 threadgroups for G=320. Threadgroup: (256, 1, 1).
 // ============================================================================
 kernel void dflash_kernel_proj_conv_prep_f16(
     const device uchar*                  W       [[buffer(0)]],
@@ -2640,10 +2392,10 @@ kernel void dflash_kernel_proj_conv_prep_f16(
 }
 
 // ============================================================================
-// 14. Unified 1-Grid Fused Q4_AFFINE_G64 Q+K+V (or KV-only when N_q == 0) GEMM
-//     Shares single X [M, K_in] across Q, K, V in one dispatch -> eliminates 10
-//     QMM dispatches/round & 32-TG K/V tail waves! (9.0 KiB SRAM -> 2 TGs/core)
-//     Grid: (tiles_q + tiles_k + tiles_v, 1, 1), TG: (256, 1, 1)
+// Fused Q4_AFFINE_G64 Q, K and V GEMM in one grid (K and V only when N_q == 0)
+//     All three read the same X [M, K_in]. The threadgroup index selects the projection and the tile.
+//     Threadgroup memory: 9,216 bytes.
+//     Grid: (tiles_q + tiles_k + tiles_v, 1, 1). Threadgroup: (256, 1, 1).
 // ============================================================================
 kernel void dflash_qkv_fused_q4_f16x(
     const device uchar*          Wq [[buffer(0)]],
@@ -2819,10 +2571,10 @@ kernel void dflash_qkv_fused_q4_f16x(
 }
 
 // ============================================================================
-// 15. Fused o_proj (Q4_AFFINE_G64) + Stage-1 conv_finish + Residual Add + part_sq
-//     Eliminates buf_df_o_ DRAM round-trip completely! Feeds dflash_rmsnorm_apply_f16.
-//     Total TG SRAM: 9,216 + 1,056 = 10,272 B (10.03 KiB <= 16 KiB -> 2 TGs/core!)
-//     Grid: (ceil_div(D, 32), 1, 1) = 160 TGs, TG: (256, 1, 1)
+// Fused o_proj (Q4_AFFINE_G64), stage-1 conv finish, residual add and part_sq
+//     The o_proj output stays in threadgroup memory instead of going through buf_df_o_.
+//     part_sq feeds dflash_rmsnorm_apply_f16. Threadgroup memory: 9,216 + 1,056 = 10,272 bytes.
+//     Grid: (ceil_div(D, 32), 1, 1), 160 threadgroups for D=5120. Threadgroup: (256, 1, 1).
 // ============================================================================
 kernel void dflash_o_proj_conv_fin_add_f16x(
     const device uchar*             W       [[buffer(0)]],
@@ -2991,9 +2743,10 @@ kernel void dflash_o_proj_conv_fin_add_f16x(
 }
 
 // ============================================================================
-// 16. High-Occupancy (160-TG) Split-K Reduce (1x partY read!) + Conv Finish + Residual Add
-//     Eliminates 8-TG core starvation AND cuts partY reads 2x vs dflash_sk_reduce_conv_fin_norm_f16!
-//     Feeds dflash_rmsnorm_apply_f16. Grid: (ceil_div(D, 32), 1, 1), TG: (256, 1, 1)
+// Split-K reduce, conv finish, residual add and part_sq, one threadgroup per 32 columns
+//     Reads each partial once: the previous row comes from threadgroup memory, where
+//     dflash_sk_reduce_conv_fin_norm_f16 reads it again from partY.
+//     Feeds dflash_rmsnorm_apply_f16. Grid: (ceil_div(D, 32), 1, 1). Threadgroup: (256, 1, 1).
 // ============================================================================
 kernel void dflash_sk_reduce_conv_fin_add_p1(
     const device float*             partY   [[buffer(0)]], // [sk, M, D]
@@ -3049,9 +2802,9 @@ kernel void dflash_sk_reduce_conv_fin_add_p1(
 }
 
 // ============================================================================
-// 17. High-Occupancy (160-TG even at M=1!) Split-K Reduce + part_sq for fc Context Commit
-//     Replaces 1..8-TG dflash_sk_reduce_rmsnorm_f16; feeds dflash_rmsnorm_apply_f16!
-//     Grid: (ceil_div(D, 32), ceil_div(M, 8), 1), TG: (256, 1, 1)
+// Split-K reduce and part_sq for the fc context commit, one threadgroup per 32 columns
+//     Writes the reduced rows to tmp_h. Feeds dflash_rmsnorm_apply_f16.
+//     Grid: (ceil_div(D, 32), ceil_div(M, 8), 1). Threadgroup: (256, 1, 1).
 // ============================================================================
 kernel void dflash_sk_reduce_sq_p1(
     const device float*        partY   [[buffer(0)]], // [sk, M, D]
@@ -3084,14 +2837,15 @@ kernel void dflash_sk_reduce_sq_p1(
 }
 
 // ============================================================================
-// 18. High-Occupancy Parallel Standard Qwen3 RMSNorm Apply (NO +1.0!)
-//     Consumes L2-hot part_sq [M, num_tiles] from Kernels 15/16/17 -> 140..160 TGs (20x occupancy!).
-//     Grid: (ceil_div(D, 256), M - norm_row_start, 1), TG: (256, 1, 1)
+// RMSNorm apply (no +1.0) from per-tile sums of squares
+//     Sums part_sq [M, num_tiles] as written by dflash_o_proj_conv_fin_add_f16x,
+//     dflash_sk_reduce_conv_fin_add_p1 or dflash_sk_reduce_sq_p1, then scales H into Y.
+//     Grid: (ceil_div(D, 256), M - norm_row_start, 1). Threadgroup: (256, 1, 1).
 // ============================================================================
 kernel void dflash_rmsnorm_apply_f16(
     const device float*              H       [[buffer(0)]], // [M, D]
     const device float*              part_sq [[buffer(1)]], // [M, num_tiles]
-    const device half*               W       [[buffer(2)]], // [D] FP16 (NO +1.0!)
+    const device half*               W       [[buffer(2)]], // [D] FP16 (no +1.0)
     device half*                     Y       [[buffer(3)]], // [M - norm_row_start, D] FP16
     constant DFlashRmsNormApplyParams& p     [[buffer(4)]],
     uint2 tgid                               [[threadgroup_position_in_grid]],

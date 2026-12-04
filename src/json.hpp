@@ -456,7 +456,7 @@ private:
         if (p_ >= end_ || *p_ != '"') throw std::runtime_error("JSON: expected '\"'");
         ++p_;
         const char* seg_start = p_;
-        // Fast path: scan to first '"' or '\\' using memchr so unescaped strings allocate exactly once!
+        // A string with no backslash before its closing quote is returned with a single allocation.
         const char* q = static_cast<const char*>(std::memchr(p_, '"', static_cast<size_t>(end_ - p_)));
         if (!q) throw std::runtime_error("JSON: unterminated string");
         const char* bs = static_cast<const char*>(std::memchr(p_, '\\', static_cast<size_t>(q - p_)));
@@ -506,7 +506,7 @@ private:
                                 if (low >= 0xDC00 && low <= 0xDFFF) {
                                     cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
                                 } else {
-                                    // Lone high surrogate followed by non-low \uXXXX: rewind so next escape isn't dropped
+                                    // High surrogate, then a non-low \uXXXX: rewind so that escape is parsed next.
                                     p_ = saved_p;
                                     cp = 0xFFFD;
                                 }
@@ -523,8 +523,8 @@ private:
                         throw std::runtime_error("JSON: invalid escape character");
                 }
                 seg_start = p_;
-                // Re-scan for next '"' ONLY when p_ has advanced past cached `q` (i.e. after an escaped `\"`);
-                // otherwise `q` is still the exact next quote, keeping scanning strictly O(N) instead of O(N^2)!
+                // Search for the next '"' only when p_ has passed the cached `q`, i.e. after an escaped `\"`.
+                // Otherwise `q` is still the next quote. This keeps the scan linear in the string length.
                 if (p_ > q) {
                     q = static_cast<const char*>(std::memchr(p_, '"', static_cast<size_t>(end_ - p_)));
                     if (!q) throw std::runtime_error("JSON: unterminated string");

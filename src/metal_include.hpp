@@ -9,10 +9,10 @@
 
 namespace mi {
 
-// Recursively expands local `#include "relative.h"` directives in a Metal source file
-// so runtime `[MTLDevice newLibraryWithSource:]` matches offline `xcrun metal -I shaders`.
-// Tracks `#pragma once` via canonical visited paths and optionally records the newest
-// mtime across the root file and all transitively included headers (for .metallib freshness).
+// Recursively expands local `#include "relative.h"` directives in a Metal source file, so that
+// `[MTLDevice newLibraryWithSource:]` at run time sees what offline `xcrun metal -I shaders` sees.
+// Each header is included once, keyed by canonical path. Optionally records the newest mtime of
+// the root file and every included header, which decides whether a .metallib is stale.
 inline std::string expand_metal_includes_impl(
     const std::string& path,
     std::unordered_set<std::string>& included,
@@ -62,7 +62,7 @@ inline std::string expand_metal_includes_impl(
                 }
             }
         }
-        // Strip `#pragma once` inside inlined headers so Metal never warns on the root TU
+        // Drop `#pragma once` from inlined headers: in the main file it draws a compiler warning.
         if (depth > 0 && line.compare(pos, 12, "#pragma once") == 0) {
             out.push_back('\n');
             continue;

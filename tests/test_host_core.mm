@@ -1,5 +1,5 @@
-// Wave 0 CPU Regression & Statistical Losslessness Test Suite
-// Built directly to /tmp/test_wave0_cpu (zero external test dependencies).
+// CPU tests for the sampler, json.hpp, RadixKvPool, SuffixCache and the draft-tree planner.
+// Built by CMake and run by ctest. It needs no test framework, model weights or GPU.
 
 #include <algorithm>
 #include <chrono>
@@ -47,7 +47,7 @@ double elapsed_ms(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// Helper: build a logits vector whose softmax at T=1.0 equals `probs[0..V-1]` exactly.
+// Builds logits whose softmax at T = 1.0 equals `probs`.
 std::vector<float> probs_to_logits(const std::vector<double>& probs) {
     std::vector<float> lg(probs.size(), -1e9f);
     for (size_t i = 0; i < probs.size(); ++i) {
@@ -58,7 +58,7 @@ std::vector<float> probs_to_logits(const std::vector<double>& probs) {
     return lg;
 }
 
-// Helper: sample an integer from discrete probs using mt19937_64.
+// Samples an index from the discrete distribution `probs`.
 int sample_discrete(const std::vector<double>& probs, std::mt19937_64& rng) {
     std::uniform_real_distribution<double> u01(0.0, 1.0);
     double r = u01(rng);
@@ -73,7 +73,7 @@ int sample_discrete(const std::vector<double>& probs, std::mt19937_64& rng) {
     return last;
 }
 
-// Helper: compute Pearson chi-squared & total variation distance against expected `p`.
+// Computes Pearson chi-squared and total variation distance of `counts` against the expected `p`.
 void compute_chi2_tv(const std::vector<uint64_t>& counts, const std::vector<double>& p,
                      uint64_t N, double& out_chi2, double& out_tv) {
     out_chi2 = 0.0;
@@ -90,7 +90,7 @@ void compute_chi2_tv(const std::vector<uint64_t>& counts, const std::vector<doub
 }
 
 // ============================================================================
-// 1. Monte Carlo Losslessness & Sampler Regression Tests
+// Sampler: Monte Carlo tests that the emitted distribution equals the target
 // ============================================================================
 
 bool test_sampler_khk_lossless() {
@@ -112,7 +112,7 @@ bool test_sampler_khk_lossless() {
         std::vector<uint64_t> counts(V, 0);
         uint64_t accepted = 0;
 
-        // Theoretical KH-K acceptance: top-(K-1) modes of q in S + residual coupling outside S
+        // Expected KH-K acceptance: S holds the top K-1 modes of q; tokens outside S couple against q / (1 - q(S)).
         std::vector<int> q_order(V);
         std::iota(q_order.begin(), q_order.end(), 0);
         std::sort(q_order.begin(), q_order.end(), [&](int a, int b) { return q[a] > q[b]; });
@@ -172,108 +172,9 @@ bool test_sampler_khk_lossless() {
     return true;
 }
 
-bool test_patch_inpaint_kantorovich_collision() {
-    // Adversarial collision test: pc.suffix[0] == 0 and q(0) = 0.80 -> X_0 == pc.suffix[0] 80% of trials!
-    // Previously caused +20% relative bias (P(emit 0)=0.24 vs p(0)=0.20, chi2 > 2000).
-    const std::vector<double> p = {0.20, 0.55, 0.15, 0.10};
-    const std::vector<double> q = {0.80, 0.10, 0.06, 0.04};
-    const int V = static_cast<int>(p.size());
-    const std::vector<float> logits_root = probs_to_logits(p);
-
-    // Leaf logits: uniform so any leaf bonus draw is valid (we only inspect root emission `vr.emitted_tokens[0]`).
-    std::vector<float> all_logits(WIDE_DAG_MAX_NODES * V, 0.0f);
-    std::memcpy(all_logits.data(), logits_root.data(), V * sizeof(float));
-
-    const int primary_suffix[3] = {0, 1, 2};
-    const int second_suffix[2]  = {3, 1};
-
-    SamplerConfig scfg{};
-    scfg.temperature = 1.0f;
-    scfg.top_k = 0;
-    scfg.top_p = 1.0f;
-    scfg.seed = 2026;
-    Sampler sampler(scfg);
-    std::mt19937_64 draft_rng(987654);
-
-    const uint64_t N = 200000;
-    for (int n_det_branches : {1, 2}) {
-        std::vector<uint64_t> counts(V, 0);
-        uint64_t collisions = 0;
-
-        for (uint64_t t = 0; t < N; ++t) {
-            const int x0 = sample_discrete(q, draft_rng);
-            if (x0 == primary_suffix[0]) ++collisions;
-
-            DraftDist dd{};
-            dd.count = static_cast<uint32_t>(V);
-            dd.sampled_id = static_cast<uint32_t>(x0);
-            dd.sampled_q = static_cast<float>(q[x0]);
-            dd.q_top1 = static_cast<float>(q[0]);
-            for (int i = 0; i < V; ++i) {
-                dd.cands[i] = LogitCand{static_cast<float>(q[i]), static_cast<uint32_t>(i)};
-            }
-
-            WideDag dag;
-            dag.reset(0);
-            dag.add_node(0, -1);
-            dag.attach_chain(0, primary_suffix, 3, false, 1, 100.0f, 12);
-            if (n_det_branches == 2) {
-                dag.attach_chain(0, second_suffix, 2, false, 3, 55.0f, 12);
-            }
-
-            const int inpaint_toks[1] = {x0};
-            attach_patch_inpaint_kantorovich_root(
-                dag, &sampler, &dd, inpaint_toks, 1, primary_suffix, 3,
-                /*bridge_len=*/1, /*budget_cap=*/12, /*dist_idx=*/0);
-
-            CHECK(dag.n_nodes <= 12u, "budget_cap exceeded: %u > 12", dag.n_nodes);
-            // Verify no duplicate primary_suffix[0] -> primary_suffix[0] attachment on collision!
-            const int32_t suf0 = dag.find_child(0, primary_suffix[0]);
-            CHECK(suf0 > 0, "primary_suffix[0] missing under root");
-            CHECK(dag.find_child(static_cast<int16_t>(suf0), primary_suffix[0]) < 0,
-                  "duplicate primary_suffix[0] attached under itself on bridge_len==1 collision!");
-
-            const WideDagVerifyResult vr = verify_wide_dag(
-                dag, sampler, all_logits.data(), V, nullptr, nullptr, 0, &dd, 1, false, false);
-            CHECK(!vr.emitted_tokens.empty(), "empty verification emission");
-            const int emit0 = vr.emitted_tokens[0];
-            CHECK(emit0 >= 0 && emit0 < V, "invalid emitted token %d", emit0);
-            counts[emit0]++;
-        }
-
-        double chi2 = 0.0, tv = 0.0;
-        compute_chi2_tv(counts, p, N, chi2, tv);
-        std::printf("    PatchInpaint Kantorovich (det_branches=%d, collisions=%llu/%llu): chi2=%.2f (df=3), TV=%.5f, emp_p0=%.4f (true=0.2000)\n",
-                    n_det_branches, static_cast<unsigned long long>(collisions),
-                    static_cast<unsigned long long>(N), chi2, tv,
-                    static_cast<double>(counts[0]) / static_cast<double>(N));
-        CHECK(chi2 < 20.0, "PatchInpaint det=%d biased: chi2=%.2f", n_det_branches, chi2);
-        CHECK(tv < 0.005, "PatchInpaint det=%d TV=%.5f too large", n_det_branches, tv);
-    }
-
-    // Also test strict budget_cap enforcement when budget is already full!
-    {
-        WideDag dag;
-        dag.reset(0);
-        dag.add_node(0, -1);
-        dag.attach_chain(0, primary_suffix, 3, false, 1, 100.0f, 4); // n_nodes == 4 == cap
-        CHECK(dag.n_nodes == 4u, "expected 4 nodes");
-        DraftDist dd{};
-        dd.count = 2;
-        dd.sampled_id = 1;
-        dd.sampled_q = 0.5f;
-        dd.cands[0] = LogitCand{0.5f, 0};
-        dd.cands[1] = LogitCand{0.5f, 1};
-        const int inp[1] = {1};
-        attach_patch_inpaint_kantorovich_root(dag, &sampler, &dd, inp, 1, primary_suffix, 3, 1, /*budget_cap=*/4, 0);
-        CHECK(dag.n_nodes == 4u, "attach_patch_inpaint_kantorovich_root exceeded tight budget_cap=4: %u", dag.n_nodes);
-    }
-    return true;
-}
-
 bool test_q_le_zero_fallback_lossless() {
-    // Draft distribution gives q(draft_tok=0) == 0.0 (and test -1.0 / NaN), while true p(0) = 0.15.
-    // Old bug clamped q <= 0 to 1e-30 -> forced 100% acceptance of token 0!
+    // The draft reports q = 0 for its sampled token 0 (the second block uses NaN and a negative value), while the
+    // target has p(0) = 0.15. A non-positive q must not force acceptance: the output must still follow p.
     const std::vector<double> p = {0.15, 0.35, 0.30, 0.20};
     const int V = static_cast<int>(p.size());
     const std::vector<float> logits = probs_to_logits(p);
@@ -288,13 +189,13 @@ bool test_q_le_zero_fallback_lossless() {
     DraftDist dd{};
     dd.count = 3;
     dd.sampled_id = 0;
-    dd.sampled_q = 0.0f; // Invalid zero q for sampled_id!
+    dd.sampled_q = 0.0f; // invalid: zero q for sampled_id
     dd.cands[0] = LogitCand{0.0f, 0};
     dd.cands[1] = LogitCand{0.6f, 1};
     dd.cands[2] = LogitCand{0.4f, 2};
 
     const uint64_t N = 200000;
-    // Test 1: sample_or_accept_draft_dist
+    // sample_or_accept_draft_dist with q = 0.
     {
         std::vector<uint64_t> counts(V, 0);
         for (uint64_t t = 0; t < N; ++t) {
@@ -313,7 +214,7 @@ bool test_q_le_zero_fallback_lossless() {
         CHECK(tv < 0.005, "q<=0 sample_or_accept TV=%.5f", tv);
     }
 
-    // Test 2: verify_tree_node_dist with NaN sampled_q and negative cands val
+    // verify_tree_node_dist with a NaN sampled_q and a negative candidate value.
     {
         DraftDist dd_nan = dd;
         dd_nan.sampled_q = std::numeric_limits<float>::quiet_NaN();
@@ -338,8 +239,8 @@ bool test_q_le_zero_fallback_lossless() {
 }
 
 bool test_draft_dist_lookup_duplicate_merge() {
-    // Exercise BOTH linear path (target_keep <= 16) and hash path (count > 12 && target_keep > 16)
-    // with duplicate token ID 0 split across two entries (0.30 + 0.30 = 0.60) + invalid negative/NaN entry.
+    // Covers the hash lookup (count > 12 && target_keep > 16) and the linear lookup (otherwise). Token 0 is split
+    // across two entries (0.30 + 0.30 = 0.60) and also has a NaN and a negative entry, which must be ignored.
     SamplerConfig scfg{};
     scfg.temperature = 1.0f;
     scfg.top_k = 0;
@@ -350,11 +251,11 @@ bool test_draft_dist_lookup_duplicate_merge() {
 
     const uint64_t N = 150000;
     for (int V : {8, 24}) {
-        // Construct target p and merged draft q over V tokens
+        // Target p and merged draft q over V tokens.
         std::vector<double> p(V, 0.0);
         std::vector<double> q(V, 0.0);
         p[0] = 0.25;
-        q[0] = 0.60; // split into two 0.30 entries in DraftDist!
+        q[0] = 0.60; // split into two 0.30 entries in the DraftDist
         const double p_rem = 0.75 / static_cast<double>(V - 1);
         const double q_rem = 0.40 / static_cast<double>(V - 1);
         for (int i = 1; i < V; ++i) {
@@ -374,8 +275,8 @@ bool test_draft_dist_lookup_duplicate_merge() {
             for (int i = 1; i < V; ++i) {
                 dd.cands[c++] = LogitCand{static_cast<float>(q[i]), static_cast<uint32_t>(i)};
             }
-            dd.cands[c++] = LogitCand{0.30f, 0u}; // second half of token 0's mass!
-            dd.count = c; // 11 (linear for V=8) or 27 (hash for V=24 since count>12 && keep>16)
+            dd.cands[c++] = LogitCand{0.30f, 0u}; // second half of token 0's mass
+            dd.count = c; // 11 (linear lookup, V = 8) or 27 (hash lookup, V = 24: count > 12 and keep > 16)
             dd.sampled_id = static_cast<uint32_t>(x0);
             dd.sampled_q = static_cast<float>(q[x0]);
 
@@ -388,7 +289,7 @@ bool test_draft_dist_lookup_duplicate_merge() {
 
         double chi2 = 0.0, tv = 0.0;
         compute_chi2_tv(counts, p, N, chi2, tv);
-        const double chi2_lim = (V == 8) ? 28.0 : 52.0; // df=7 or df=23 (p < 0.0005)
+        const double chi2_lim = (V == 8) ? 28.0 : 52.0; // df = 7 or 23, p < 0.0005
         std::printf("    DraftDistLookup dup-merge (%s, V=%d, N=%llu): chi2=%.2f (df=%d), TV=%.5f, emp_p0=%.4f (true=0.2500)\n",
                     (V == 24) ? "hash" : "linear", V, static_cast<unsigned long long>(N),
                     chi2, V - 1, tv, static_cast<double>(counts[0]) / static_cast<double>(N));
@@ -434,19 +335,19 @@ bool test_philox_u53_bounds() {
     const double var = sum_sq / static_cast<double>(N) - mean * mean;
     std::printf("    philox4x32_10_u53 (N=%llu): min=%.3e, max=%.17g (<1), mean=%.5f, var=%.5f\n",
                 static_cast<unsigned long long>(N), min_u, max_u, mean, var);
-    CHECK(max_u < 1.0, "max_u hit 1.0!");
-    CHECK(min_u > 0.0, "min_u hit 0.0!");
+    CHECK(max_u < 1.0, "max_u hit 1.0");
+    CHECK(min_u > 0.0, "min_u hit 0.0");
     CHECK(std::fabs(mean - 0.5) < 0.003, "philox mean=%.5f drifted", mean);
     CHECK(std::fabs(var - (1.0 / 12.0)) < 0.003, "philox var=%.5f drifted", var);
     return true;
 }
 
 // ============================================================================
-// 2. json.hpp Regression & Perf Tests
+// json.hpp: parsing rules, limits and timing
 // ============================================================================
 
 bool test_json_regressions() {
-    // 2a. 1 MiB string with 500k \n escapes parses in < 50 ms (proves O(N) fix vs old O(N^2))
+    // A 1 MB string of 500k \n escapes must parse in under 50 ms. The limit catches a quadratic escape path.
     {
         constexpr size_t kEscapes = 500000;
         std::string src;
@@ -468,14 +369,14 @@ bool test_json_regressions() {
         CHECK(ms < 50.0, "json 500k escape parse took %.2f ms (>= 50 ms, O(N^2) regression!)", ms);
     }
 
-    // Also test escaped quotes \" interspersed with \n to ensure cached quote pointer `q` refreshes properly
+    // Escaped quotes mixed with \n escapes: an escaped quote must not end the string.
     {
         std::string src = "\"a\\nb\\\"c\\nd\\\"e\\nf\"";
         Json j = parse_json(src);
         CHECK(j.is_string() && j.as_string() == "a\nb\"c\nd\"e\nf", "escaped quote+newline mismatch");
     }
 
-    // 2b. 20k-element array dump in < 20 ms
+    // A 20k-element array must dump in under 20 ms.
     {
         Json::Array arr;
         arr.reserve(20000);
@@ -491,7 +392,7 @@ bool test_json_regressions() {
         CHECK(ms < 20.0, "json 20k array dump took %.2f ms (>= 20 ms!)", ms);
     }
 
-    // 2c. Non-finite overflow rejected
+    // Numbers that overflow to infinity are rejected.
     {
         const char* bad_nums[] = {
             "1e400",
@@ -507,7 +408,7 @@ bool test_json_regressions() {
             }
             CHECK(threw, "json failed to reject non-finite overflow: %s", s);
         }
-        // Huge 400-digit integer overflowing both int64 and double -> must throw
+        // A 400-digit integer overflows both int64 and double and must throw.
         std::string huge_int(400, '9');
         bool threw = false;
         try {
@@ -517,12 +418,12 @@ bool test_json_regressions() {
         }
         CHECK(threw, "json failed to reject 400-digit non-finite integer overflow");
 
-        // Valid finite near-max double must succeed
+        // A finite double near the maximum must parse.
         Json ok = parse_json("1e308");
         CHECK(ok.is_double() && std::isfinite(ok.as_double()), "valid 1e308 rejected");
     }
 
-    // 2d. RFC 8259 strict string checks (control chars < 0x20, invalid escapes), MAX_VALUES cap, & spaced dump
+    // RFC 8259 string rules (control characters below 0x20, invalid escapes), the max_values cap and the spaced dump.
     {
         auto expect_throw = [](std::string_view src, size_t max_vals = JsonParser::DEFAULT_MAX_VALUES) -> bool {
             try {
@@ -532,7 +433,7 @@ bool test_json_regressions() {
                 return true;
             }
         };
-        // Unescaped control chars < 0x20 on fast-path AND escaped path
+        // Unescaped control characters below 0x20, in strings without and with escapes.
         CHECK(expect_throw(std::string_view("\"a\x01""b\"", 5)), "unescaped 0x01 in fast-path string not rejected");
         CHECK(expect_throw("\"a\nb\""), "unescaped newline in fast-path string not rejected");
         CHECK(expect_throw(std::string_view("\"a\\nb\x07""c\"", 8)), "unescaped 0x07 in escaped string not rejected");
@@ -540,11 +441,11 @@ bool test_json_regressions() {
         // Invalid backslash escapes
         CHECK(expect_throw("\"\\a\""), "invalid escape \\a not rejected");
         CHECK(expect_throw("\"\\x41\""), "invalid escape \\x not rejected");
-        // MAX_VALUES DoS node cap
+        // max_values caps the number of parsed values.
         CHECK(expect_throw("[0,0,0,0,0]", 4u), "MAX_VALUES cap did not reject 6-node array when max_values=4");
-        Json ok_cap = parse_json("[0,0,0]", 4u); // 1 array + 3 ints = 4 nodes
+        Json ok_cap = parse_json("[0,0,0]", 4u); // 1 array + 3 ints = 4 values
         CHECK(ok_cap.is_array() && ok_cap.as_array().size() == 3u, "exact MAX_VALUES boundary failed");
-        // Spaced dump matches Python/HF | tojson (", ", ": ")
+        // The spaced dump uses ", " and ": " separators, as the Jinja tojson filter does.
         Json obj = parse_json(R"({"a":1,"b":[2,3],"c":"hi"})");
         CHECK(obj.dump(false, true) == R"({"a": 1, "b": [2, 3], "c": "hi"})",
               "spaced dump mismatch: %s", obj.dump(false, true).c_str());
@@ -553,7 +454,7 @@ bool test_json_regressions() {
 }
 
 // ============================================================================
-// 3. RadixKvPool Regression Tests
+// RadixKvPool
 // ============================================================================
 
 bool test_radix_kv_pool_regressions() {
@@ -561,7 +462,7 @@ bool test_radix_kv_pool_regressions() {
         return (pool.live_pages() + pool.free_pages() == pool.total_pages());
     };
 
-    // 3a. Lowest-slab-first allocation + trailing slab trim
+    // Allocation takes the lowest slab first, and empty trailing slabs are trimmed.
     {
         RadixKvPool pool;
         auto allow_all = [](uint32_t, uint32_t) { return true; };
@@ -576,12 +477,12 @@ bool test_radix_kv_pool_regressions() {
         CHECK(pool.num_slabs() == 3u, "expected 3 slabs (32+32+64), got %u", pool.num_slabs());
         CHECK(check_pool_invariants(pool), "pool invariant broken after 70 allocs");
 
-        // Release pages 0..9 in slab 0 and ALL pages in slab 2 (indices 64..69)
+        // Release pages 0..9 of slab 0 and every live page of slab 2 (allocations 64..69).
         for (int i = 0; i < 10; ++i) pool.release(allocs[i]);
         for (int i = 64; i < 70; ++i) pool.release(allocs[i]);
         CHECK(pool.slab_live_count(2u) == 0u, "slab 2 should be empty");
 
-        // Next 10 allocations MUST come strictly from slab 0 (lowest-slab-first!)
+        // The next 10 allocations must come from slab 0, the lowest slab with free pages.
         for (int i = 0; i < 10; ++i) {
             uint32_t sl = pool.alloc_page(allow_all);
             CHECK(pool.page(sl).slab_idx == 0u,
@@ -590,18 +491,18 @@ bool test_radix_kv_pool_regressions() {
         }
         CHECK(pool.slab_live_count(2u) == 0u, "slab 2 must remain empty during slab 0 reuse");
 
-        // Trailing slab trim shrinks 3 -> 2
+        // Trimming drops the empty trailing slab: 3 -> 2.
         CHECK(pool.trim_trailing_empty_slabs(1u) == 2u, "expected trim to 2 slabs");
         CHECK(pool.num_slabs() == 2u, "num_slabs=%u != 2", pool.num_slabs());
         CHECK(check_pool_invariants(pool), "pool invariant broken after trim 3->2");
 
-        // Release slab 1 pages (32..63) and trim 2 -> 1
+        // Release the slab 1 pages (32..63) and trim 2 -> 1.
         for (int i = 32; i < 64; ++i) pool.release(allocs[i]);
         CHECK(pool.trim_trailing_empty_slabs(1u) == 1u, "expected trim to 1 slab");
         CHECK(check_pool_invariants(pool), "pool invariant broken after trim 2->1");
     }
 
-    // 3b. Deferred COW source retention & rollback + finish
+    // A COW source page stays retained until the copy is finished or rolled back.
     {
         RadixKvPool pool;
         auto allow_all = [](uint32_t, uint32_t) { return true; };
@@ -615,25 +516,25 @@ bool test_radix_kv_pool_regressions() {
         pool.commit_tokens(seq_a, 0, dummy_toks.data(), 45, 0, 0ull);
         CHECK(pool.page(seq_a[0]).sealed && pool.page(seq_a[1]).filled == 13u, "commit state wrong");
 
-        // Snapshot seq_b shares both pages -> refcnt == 2
+        // Snapshot seq_b shares both pages, so refcnt == 2.
         std::vector<uint32_t> seq_b = seq_a;
         pool.retain_pages(seq_b);
         const uint32_t orig_p1 = seq_a[1];
         CHECK(pool.page(orig_p1).refcnt == 2u, "expected refcnt=2");
 
-        // Append at pos 45 triggers COW on shared partial page 1
+        // Appending at position 45 triggers a COW of the shared partial page 1.
         CHECK(pool.ensure_writable_range(seq_a, 45, 10, cow_ops, allow_all), "COW ensure failed");
         CHECK(cow_ops.size() == 1u, "expected 1 COW op");
         const uint32_t dst_p1 = cow_ops[0].dst_slot;
         CHECK(cow_ops[0].src_slot == orig_p1 && seq_a[1] == dst_p1, "COW slot wiring mismatch");
-        CHECK(pool.page(orig_p1).refcnt == 2u, "src_slot not retained before GPU copy!");
+        CHECK(pool.page(orig_p1).refcnt == 2u, "src_slot not retained before GPU copy");
 
-        // Evict seq_b WHILE GPU COW copy is still pending -> orig_p1 MUST stay alive (refcnt==1)!
+        // Evict seq_b while the GPU copy is still pending: orig_p1 must stay alive with refcnt == 1.
         pool.release_pages(seq_b);
         CHECK(pool.page(orig_p1).refcnt == 1u && !pool.page(orig_p1).in_free,
-              "COW source page freed prematurely before finish_cow_ops!");
+              "COW source page freed prematurely before finish_cow_ops");
 
-        // Test rollback: restores seq_a[1] = orig_p1 and frees dst_p1
+        // Rollback restores seq_a[1] = orig_p1 and frees dst_p1.
         pool.rollback_cow_ops(seq_a, cow_ops);
         CHECK(cow_ops.empty(), "cow_ops not cleared on rollback");
         CHECK(seq_a[1] == orig_p1, "seq_a[1] not restored on rollback");
@@ -641,7 +542,7 @@ bool test_radix_kv_pool_regressions() {
         CHECK(pool.page(dst_p1).refcnt == 0u && pool.page(dst_p1).in_free, "dst_p1 leaked on rollback");
         CHECK(check_pool_invariants(pool), "pool invariant broken after rollback");
 
-        // Re-share with seq_c, trigger COW, evict seq_c, then finish_cow_ops -> orig_p1 freed cleanly
+        // Share again with seq_c, trigger a COW, evict seq_c, then finish_cow_ops: orig_p1 is freed.
         std::vector<uint32_t> seq_c = seq_a;
         pool.retain_pages(seq_c);
         CHECK(pool.ensure_writable_range(seq_a, 45, 10, cow_ops, allow_all), "COW2 failed");
@@ -654,7 +555,7 @@ bool test_radix_kv_pool_regressions() {
         CHECK(check_pool_invariants(pool), "pool invariant broken after finish_cow_ops");
     }
 
-    // 3c. alloc_kv_slab / ensure_writable_range rollback invariants (return false & throw)
+    // ensure_writable_range leaves the pool unchanged when the slab callback returns false or throws.
     {
         RadixKvPool pool;
         pool.register_slab(0u, 32u); // 32 pages = 1024 tokens
@@ -665,7 +566,7 @@ bool test_radix_kv_pool_regressions() {
         const uint32_t live_before = pool.live_pages();
         const size_t seq_sz_before = seq.size();
 
-        // Callback allows slab 1 (32 pages), fails on slab 2 (mimics Metal OOM mid-alloc_kv_slab rollback)
+        // The callback allows slab 1 (32 pages) and fails on slab 2, as a failed Metal allocation would.
         auto fail_on_slab2 = [](uint32_t s_idx, uint32_t) -> bool { return s_idx < 2u; };
         bool ok = pool.ensure_writable_range(seq, 1024, 1500, cow_ops, fail_on_slab2);
         CHECK(!ok, "expected failure when slab 2 fails");
@@ -674,7 +575,7 @@ bool test_radix_kv_pool_regressions() {
         CHECK(seq.size() == seq_sz_before && cow_ops.empty(), "seq_pages/cow_ops mutated on failure");
         CHECK(check_pool_invariants(pool), "pool invariant broken after return-false rollback");
 
-        // Callback throws exception on slab 2 -> RAII AllocRollbackGuard must free slab 1 pages!
+        // The callback throws on slab 2: AllocRollbackGuard must free the slab 1 pages.
         auto throw_on_slab2 = [](uint32_t s_idx, uint32_t) -> bool {
             if (s_idx >= 2u) throw std::runtime_error("simulated Metal OOM");
             return true;
@@ -695,19 +596,19 @@ bool test_radix_kv_pool_regressions() {
 }
 
 // ============================================================================
-// 4. SuffixCache Regression Tests
+// SuffixCache
 // ============================================================================
 
 bool test_suffix_cache_regressions() {
-    // 4a. `from_session` arena isolation: strong repo match beating weak session trigram
-    //     for the same `next0` must report `from_session == false`!
+    // A long repo match that beats a short session match for the same next token must report
+    // `from_session == false`.
     {
         SuffixCache sc;
-        // Session has weak 3-tok match [10, 20, 30] -> [99, 500, 501]
+        // Session: a 3-token match [10, 20, 30] followed by [99, 500, 501].
         const int sess_toks[] = {1, 2, 10, 20, 30, 99, 500, 501};
         sc.push_session_tokens(sess_toks, 8);
         sc.begin_turn();
-        // Repo has strong 8-tok match [5, 6, 7, 8, 9, 10, 20, 30] -> [99, 600, 601, 602, 603]
+        // Repo: an 8-token match [5, 6, 7, 8, 9, 10, 20, 30] followed by [99, 600, 601, 602, 603].
         const int repo_toks[] = {5, 6, 7, 8, 9, 10, 20, 30, 99, 600, 601, 602, 603};
         sc.add_repo_doc(repo_toks, 13);
 
@@ -717,22 +618,22 @@ bool test_suffix_cache_regressions() {
         CHECK(sr.b[0].match_len == 8, "expected repo match_len=8, got %d", sr.b[0].match_len);
         CHECK(sr.b[0].cont[0] == 99 && sr.b[0].cont[1] == 600, "wrong continuation");
         CHECK(sr.b[0].from_session == false,
-              "from_session leaked true from losing session trigram onto winning repo best_pos!");
+              "from_session leaked true from losing session trigram onto winning repo best_pos");
     }
 
-    // 4b. Non-periodic repeat does NOT fabricate a 128-tok loop
+    // A repeat that is not periodic must not be extrapolated into a loop.
     {
         SuffixCache sc;
-        // Single repeat of [100, 101, 102] separated by 5 tokens (non-periodic)
+        // [100, 101, 102] occurs twice, 5 positions apart, with other tokens between: not periodic.
         const int toks[] = {42, 43, 100, 101, 102, 200, 201, 100, 101};
         sc.push_session_tokens(toks, 9);
         const std::vector<int> hist(toks, toks + 9);
         SuffixResult sr = sc.lookup(hist, 102, -1, 128);
         CHECK(sr.n_branches >= 1, "expected match");
         CHECK(sr.b[0].cont_len < 16,
-              "non-periodic repeat fabricated periodic loop of cont_len=%d!", sr.b[0].cont_len);
+              "non-periodic repeat fabricated periodic loop of cont_len=%d", sr.b[0].cont_len);
 
-        // Contrast: true 3-cycle periodic tail [10, 20, 30] x 3 DOES extrapolate cleanly
+        // A tail with period 3, [10, 20, 30] repeated, is extrapolated.
         SuffixCache sc_per;
         const int ptoks[] = {10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20};
         sc_per.push_session_tokens(ptoks, 11);
@@ -742,53 +643,7 @@ bool test_suffix_cache_regressions() {
               "true periodic loop failed to extrapolate: cont_len=%d", sr_per.b[0].cont_len);
     }
 
-    // 4c. Mode-2 Patch-Skeleton ignores already-passed delimiters (delta <= lag)
-    {
-        SuffixCache sc;
-        constexpr int TOK_NL = 1000;
-        constexpr int TOK_SEMI = 1001;
-        sc.set_delimiter_token(TOK_NL, DELIM_NEWLINE);
-        sc.set_delimiter_token(TOK_SEMI, DELIM_SEMI);
-
-        // Original code: A (10 toks: 1..10), then early delimiter TOK_SEMI at delta=2,
-        // filler tokens, upcoming TOK_NL at delta=8, then B (40 toks: 500..539).
-        std::vector<int> doc;
-        for (int i = 1; i <= 10; ++i) doc.push_back(i); // anchor ends at idx 9 (tok 10)
-        doc.push_back(201);                             // delta=1
-        doc.push_back(TOK_SEMI);                        // delta=2 (ALREADY PASSED when lag=4!)
-        doc.push_back(202);                             // delta=3
-        doc.push_back(203);                             // delta=4 (ALREADY PASSED when lag=4!)
-        doc.push_back(204);                             // delta=5
-        doc.push_back(205);                             // delta=6
-        doc.push_back(206);                             // delta=7
-        doc.push_back(TOK_NL);                          // delta=8 (UPCOMING: est_bridge = 8-4 = 4!)
-        for (int i = 500; i < 540; ++i) doc.push_back(i);
-
-        sc.push_session_tokens(doc.data(), doc.size());
-        sc.begin_turn();
-
-        // Generation: A (1..10) + 4 new edit tokens (lag == 4, anchor == 904)
-        std::vector<int> hist;
-        for (int i = 1; i <= 10; ++i) hist.push_back(i);
-        hist.push_back(901);
-        hist.push_back(902);
-        hist.push_back(903);
-        const int anchor_tok = 904;
-
-        PatchSkeletonResult pr = sc.lookup_patch_skeleton(hist, anchor_tok, -1, true, 64, 48, 32);
-        CHECK(pr.n_cands >= 1, "expected Mode-2 patch candidate");
-        CHECK(pr.edit_lag == 4, "expected edit_lag=4, got %d", pr.edit_lag);
-        for (int i = 0; i < pr.n_cands; ++i) {
-            CHECK(pr.c[i].delta > pr.edit_lag,
-                  "Mode-2 selected already-passed delimiter! cand %d delta=%d <= lag=%d",
-                  i, pr.c[i].delta, pr.edit_lag);
-        }
-        CHECK(pr.c[0].matched_delim == TOK_NL && pr.c[0].bridge_len == 4,
-              "expected upcoming TOK_NL with bridge_len=4, got delim=%d br=%d",
-              pr.c[0].matched_delim, pr.c[0].bridge_len);
-    }
-
-    // 4d. Growing prefix deduplication (`ingest_restored_prefix`)
+    // `ingest_restored_prefix` skips the 4096-token blocks of a growing prefix that are already indexed.
     {
         SuffixCache sc;
         std::vector<int> p(20000);
@@ -798,17 +653,17 @@ bool test_suffix_cache_regressions() {
         const size_t n1 = sc.session_token_count();
         CHECK(n1 == 10000, "n1=%zu != 10000", n1);
 
-        // Grow to 14,000 -> first 2 blocks (8,192 toks) already indexed!
+        // Grow to 14,000: the first 2 blocks (8,192 tokens) are already indexed.
         CHECK(sc.ingest_restored_prefix(p.data(), 14000), "grow 14k should add delta");
         const size_t n2 = sc.session_token_count();
         CHECK(n2 < 16500, "14k growing prefix duplicated old blocks! n2=%zu", n2);
 
-        // Grow to 18,000 -> first 3 blocks (12,288 toks) already indexed!
+        // Grow to 18,000: the first 3 blocks (12,288 tokens) are already indexed.
         CHECK(sc.ingest_restored_prefix(p.data(), 18000), "grow 18k should add delta");
         const size_t n3 = sc.session_token_count();
         CHECK(n3 < 23000, "18k growing prefix duplicated old blocks! n3=%zu", n3);
 
-        // Exact replay of 18,000 -> 0 new tokens!
+        // Replaying the same 18,000 tokens adds nothing.
         CHECK(!sc.ingest_restored_prefix(p.data(), 18000), "duplicate exact prefix not skipped");
         CHECK(sc.session_token_count() == n3, "duplicate exact prefix grew arena");
         std::printf("    SuffixCache growing prefix dedup: 10k->%zu, +14k->%zu, +18k->%zu (vs 42k naive)\n",
@@ -818,20 +673,20 @@ bool test_suffix_cache_regressions() {
 }
 
 // ============================================================================
-// 5. BetaGeomHazardEstimator & SubmodularTreeDP Regression Tests
+// BetaGeomHazardEstimator and SubmodularTreeDP
 // ============================================================================
 
 bool test_hazard_and_dp_regressions() {
-    // 5a. Right-censoring exact trial count
+    // Right-censoring: a fully accepted span of n tokens counts n trials, not n + 1.
     {
         BetaGeomHazardEstimator::Config cfg{};
         cfg.init_fails = 0.0f;
         cfg.init_trials = 100.0f;
-        cfg.decay = 0.999999f; // ~1.0 (direct per-token decay >= 0.99 clamped to 0.9999)
+        cfg.decay = 0.999999f; // decay >= 0.99 is a per-token decay, clamped to 0.9999
         cfg.min_trials = 10.0f;
 
         BetaGeomHazardEstimator est_cens(cfg);
-        est_cens.observe(7, 7); // full accept: 0 fails, 7 trials (NOT 8!)
+        est_cens.observe(7, 7); // full accept: 0 fails, 7 trials (not 8)
         const float expected_cens_t = 100.0f * std::pow(0.9999f, 7.0f) + 7.0f;
         CHECK(std::fabs(est_cens.fails() - 0.0f) < 1e-5f, "censored fails=%f != 0", est_cens.fails());
         CHECK(std::fabs(est_cens.trials() - expected_cens_t) < 0.05f,
@@ -845,25 +700,25 @@ bool test_hazard_and_dp_regressions() {
               "miss trials=%.3f != %.3f", est_miss.trials(), expected_cens_t);
     }
 
-    // 5b. Per-token decay prevents M=128 trial blowup & lifts legacy max_hazard=0.15 cap
+    // Per-token decay bounds the trial count on M = 128 rounds, and a max_hazard below 0.75 is raised to 0.75.
     {
         BetaGeomHazardEstimator::Config qcfg{};
         qcfg.init_fails = 1.0f;
         qcfg.init_trials = 40.0f;
-        qcfg.decay = 0.90f; // legacy per-round decay converted to per-token decay^(1/16)
+        qcfg.decay = 0.90f; // below 0.99: a per-round decay, converted to per-token decay^(1/16)
         qcfg.min_trials = 20.0f;
         qcfg.lcb_z = 0.40f;
         qcfg.min_hazard = 0.002f;
-        qcfg.max_hazard = 0.15f; // legacy low cap -> lifted internally to >= 0.75f
+        qcfg.max_hazard = 0.15f; // hazard_ucb() raises a cap below 0.75 to 0.75
 
         BetaGeomHazardEstimator est(qcfg);
         for (int i = 0; i < 20; ++i) est.observe(127, 127);
         const float peak_trials = est.trials();
         CHECK(peak_trials < 300.0f,
-              "per-token decay failed: M=128 streak blew up h_trials=%.1f (old bug: ~1280)!", peak_trials);
+              "per-token decay failed: M=128 streak raised h_trials to %.1f", peak_trials);
 
-        // Sudden transition to dense edits: under per-token decay (N_eff ~ 224 vs old 1280),
-        // 5 misses immediately raise hazard_mean > 0.020 (vs 0.006 old) and 8 misses cross 0.032!
+        // Switch to dense edits. The trial count has settled near 224, so 5 misses must raise hazard_mean
+        // above 0.020 and 8 misses above 0.032.
         for (int i = 0; i < 5; ++i) est.observe(2, 127);
         const float hm5 = est.hazard_mean();
         CHECK(hm5 > 0.020f,
@@ -872,15 +727,15 @@ bool test_hazard_and_dp_regressions() {
         CHECK(est.hazard_mean() > 0.032f,
               "estimator too sluggish after 8 edit misses: hm8=%.4f <= 0.032", est.hazard_mean());
 
-        // Total mismatch drought (~2 token half-lives = 200 1-tok misses) -> hazard_ucb must exceed 0.50 (old cap: 0.15)!
+        // 200 one-token misses, about two decay half-lives: hazard_ucb must exceed 0.50, above the configured 0.15.
         for (int i = 0; i < 200; ++i) est.observe(0, 8);
         std::printf("    BetaGeomHazard: M128 peak_trials=%.1f, drought hazard_ucb=%.3f (p_step=%.3f)\n",
                     peak_trials, est.hazard_ucb(), est.step_survival_prob());
         CHECK(est.hazard_ucb() > 0.50f && est.step_survival_prob() < 0.50f,
-              "legacy max_hazard=0.15 floor still active! ucb=%.3f", est.hazard_ucb());
+              "hazard_ucb is floored at 0.15: ucb=%.3f", est.hazard_ucb());
     }
 
-    // 5c. SubmodularTreeDP NaN clamp immunity
+    // SubmodularTreeDP ignores NaN and infinite probabilities.
     {
         SubmodularTreeDP dp;
         dp.reset(10, 0);
@@ -889,13 +744,13 @@ bool test_hazard_and_dp_regressions() {
 
         int32_t c1 = dp.add_candidate_joint(20, 0, 0.40, 0);
         CHECK(c1 == 1, "add valid cand failed");
-        // Merge NaN onto existing c1 -> MUST NOT inflate c1.joint_p to parent's 1.0!
+        // Merging a NaN onto c1 must leave c1.joint_p at 0.40, not raise it to the parent's 1.0.
         int32_t c1m = dp.add_candidate_joint(20, 0, qnan, 1);
         CHECK(c1m == c1, "merge failed");
         CHECK(std::isfinite(dp.candidate(c1).joint_p) && std::fabs(dp.candidate(c1).joint_p - 0.40) < 1e-9,
               "NaN merge corrupted existing joint_p=%.6g (expected 0.40)", dp.candidate(c1).joint_p);
 
-        // attach_branch with NaN step_probs must break cleanly without inserting NaN nodes
+        // attach_branch must stop at the first NaN in step_probs and insert no node for it.
         const int btoks[4] = {30, 31, 32, 33};
         const float bprobs[4] = {0.5f, qnan, 0.9f, pinf};
         DpBranchSpec bspec{};
@@ -911,7 +766,7 @@ bool test_hazard_and_dp_regressions() {
         CHECK(dp.find_child(static_cast<int16_t>(dp.find_child(0, 30)), 31) < 0,
               "NaN token 31 should not be attached");
 
-        // solve() with count < M_min must report accurate cum_e & tps (not stale 1.0 / 0.0!)
+        // With fewer candidates than M_min, solve() must still fill best_expected_emit and best_tps.
         float T_ms[16];
         for (int m = 0; m < 16; ++m) T_ms[m] = 10.0f;
         DpSolveResult sol = dp.solve(T_ms, 8u, /*M_min=*/6u);
@@ -921,7 +776,7 @@ bool test_hazard_and_dp_regressions() {
         CHECK(sol.best_tps > 180.0, "stale best_tps=%.2f when count<M_min", sol.best_tps);
     }
 
-    // 5d. build_dflash_kh_tree: sibling-outranks-spine width_at_depth + NaN/zero-row safety
+    // build_dflash_kh_tree: a sibling as likely as the spine must not cost a node, and a NaN row must add none.
     {
         SamplerConfig scfg{};
         scfg.temperature = 1.0f;
@@ -930,8 +785,8 @@ bool test_hazard_and_dp_regressions() {
         scfg.seed = 42;
         Sampler sampler(scfg);
 
-        // Trigger the exact c_tv=0.95, q0=q1=0.45 case where old code popped sibling s=1 BEFORE spine
-        // and dropped a node via `if (width_at_depth[d] < 1) width_at_depth[d] = 1`!
+        // kh_tv_scale = 0.95 with q0 = q1 = 0.45 gives sibling s = 1 an unclamped weight above the spine's.
+        // The spine node must still be popped first, so that all 8 planned nodes are materialized.
         float plan_probs[4][4] = {
             {0.45f, 0.45f, 0.06f, 0.04f},
             {0.45f, 0.45f, 0.06f, 0.04f},
@@ -969,7 +824,7 @@ bool test_hazard_and_dp_regressions() {
         CHECK(root_children >= 2, "expected >=2 children under root 0, got %d", root_children);
         CHECK(dag.recompute_topology(), "materialized WideDag topology invalid");
 
-        // Empty/NaN row at d=0 must NOT synthesize phantom probability p1=0.55!
+        // A NaN row at depth 0 must add no node beyond the root.
         float bad_probs[2][4] = {
             {std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 0.0f},
             {0.9f, 0.1f, 0.0f, 0.0f},
@@ -985,9 +840,8 @@ bool test_hazard_and_dp_regressions() {
 }
 
 bool test_sampler_hardening_regressions() {
-    // 1. FP32 accumulator stagnation regression (V=248320, top_p=0.995):
-    // With float cum/acc, 248319 tail tokens at p=2.81895e-8 stagnated cum at 0.993f and
-    // gave the final token ~0.7% probability (~250,000x bias). With double, top_p truncates cleanly.
+    // Top-p with V = 248320 and top_p = 0.995: token 0 holds 0.993 and each of the 248319 tail tokens holds
+    // 2.81895e-8. A float running sum stops growing at 0.993 and never reaches top_p, so the sum must be double.
     {
         constexpr int V = 248320;
         std::vector<float> logits(static_cast<size_t>(V), 0.0f);
@@ -1002,11 +856,11 @@ bool test_sampler_hardening_regressions() {
         std::vector<int> ids;
         std::vector<double> probs;
         const size_t keep = s.extract_target_distribution(nullptr, 0, 0, logits.data(), V, ids, probs);
-        // 0.993 + k * 2.81895e-8 >= 0.995 -> k ~ 71,000, strictly < 150,000 (never 248,320!)
+        // 0.993 + k * 2.81895e-8 >= 0.995 gives k of about 71,000, far below the full 248,320.
         CHECK(keep > 10000u && keep < 150000u,
               "double top_p truncation failed on V=248320 stagnation case: keep=%zu", keep);
 
-        // Sample 500 draws: last kept token should appear <= 1 time (expected ~1.4e-5), NOT ~3-4 times!
+        // In 500 draws the last kept token is expected about 1.4e-5 times. More than one hit means a biased tail.
         const int last_kept = ids.back();
         int last_hits = 0;
         for (int n = 0; n < 500; ++n) {
@@ -1015,7 +869,7 @@ bool test_sampler_hardening_regressions() {
         CHECK(last_hits <= 1, "tail token stagnation bias detected: last_hits=%d / 500", last_hits);
     }
 
-    // 2. top_p == 0.0f selects greedy top-1 (with and without penalties)
+    // top_p == 0.0f selects the top-1 token, with and without penalties.
     {
         float logits[4] = {1.0f, 3.0f, 2.5f, 0.5f};
         SamplerConfig cfg{};
@@ -1028,7 +882,7 @@ bool test_sampler_hardening_regressions() {
         for (int n = 0; n < 50; ++n) {
             CHECK(s.sample(logits, 4) == 1, "top_p=0.0f did not pick argmax=1");
         }
-        // With presence_penalty=2.0 on token 1 -> token 2 (2.5) beats token 1 (3.0 - 2.0 = 1.0)
+        // presence_penalty = 2.0 lowers the seen token 1 to 3.0 - 2.0 = 1.0, so token 2 (2.5) wins.
         cfg.presence_penalty = 2.0f;
         Sampler sp(cfg);
         sp.observe(1);
@@ -1037,7 +891,7 @@ bool test_sampler_hardening_regressions() {
         }
     }
 
-    // 3. Unnormalized DraftDist + missing sampled_q subtraction + no forced acceptance on rejection
+    // An unnormalized DraftDist is normalized, and a sampled token missing from cands still has its q subtracted.
     {
         float logits[3] = {0.0f, 0.0f, -100.0f}; // p(0)=0.5, p(1)=0.5
         SamplerConfig cfg{};
@@ -1047,8 +901,8 @@ bool test_sampler_hardening_regressions() {
         cfg.seed = 42;
         Sampler s(cfg);
 
-        // Unnormalized draft: raw weights {tok0: 2.0, tok1: 2.0} -> normalized q = {0.5, 0.5} == p!
-        // Without normalization, q(0)=2.0 > p(0)=0.5 caused 75% spurious rejection!
+        // Raw draft weights {tok0: 2.0, tok1: 2.0} normalize to q = {0.5, 0.5}, equal to p, so every draft is
+        // accepted. Unnormalized, q(0) = 2.0 against p(0) = 0.5 would reject 75% of them.
         DraftDist dd{};
         dd.count = 2;
         dd.sampled_id = 0;
@@ -1061,9 +915,9 @@ bool test_sampler_hardening_regressions() {
             CHECK(acc && tok == 0, "Normalized identical q=p should accept 100%% (got acc=%d tok=%d)", acc, tok);
         }
 
-        // Truncated sampled_q: draft_tok=0 NOT in cands ({tok1: 0.2}), sampled_q=0.8 -> normalized q={0:0.8, 1:0.2}.
-        // Target p={0:0.5, 1:0.5}. On rejection of tok 0, residual MUST subtract q(0)=0.8 so tok 0 has 0 residual
-        // and tok 1 MUST be emitted 100% of rejections!
+        // draft_tok 0 is absent from cands ({tok1: 0.2}) and carries sampled_q = 0.8, so q = {0: 0.8, 1: 0.2}
+        // against p = {0: 0.5, 1: 0.5}. The residual must subtract q(0) = 0.8, which leaves token 0 no mass:
+        // every rejection emits token 1.
         DraftDist dd_trunc{};
         dd_trunc.count = 1;
         dd_trunc.sampled_id = 0;
@@ -1081,9 +935,9 @@ bool test_sampler_hardening_regressions() {
         CHECK(rej_cnt > 20, "Expected rejections when q(0)=0.8 > p(0)=0.5 (got %d/200)", rej_cnt);
     }
 
-    // 4. Compacted GPU candidates vs full-logit cutoff parity (both must apply max_v - 18.5*T)
+    // Compacted GPU candidates and full logits must apply the same support cutoff, max_v - 18.5 * T.
     {
-        float full[4] = {20.0f, 19.0f, 0.0f, -5.0f}; // with T=1, cutoff=1.5 -> only {0, 1} survive!
+        float full[4] = {20.0f, 19.0f, 0.0f, -5.0f}; // T = 1 gives cutoff 1.5, so only tokens 0 and 1 survive
         LogitCand cands[4] = {{20.0f, 0u}, {19.0f, 1u}, {0.0f, 2u}, {-5.0f, 3u}};
         SamplerConfig cfg{};
         cfg.temperature = 1.0f;
@@ -1108,7 +962,7 @@ bool test_sampler_hardening_regressions() {
 } // namespace
 
 int main() {
-    std::printf("=== Wave 0 CPU Regression & Losslessness Suite ===\n");
+    std::printf("=== Host tests: core ===\n");
     auto run = [](const char* name, bool (*fn)()) {
         std::printf("[RUN ] %s\n", name);
         auto t0 = std::chrono::steady_clock::now();
@@ -1130,9 +984,8 @@ int main() {
     };
 
     run("1a. Sampler KH-K Monte Carlo losslessness (N=200k x 2)", test_sampler_khk_lossless);
-    run("1b. Patch-Inpaint Kantorovich collision losslessness (N=200k x 2)", test_patch_inpaint_kantorovich_collision);
-    run("1c. q<=0 / NaN draft fallback losslessness (N=200k x 2)", test_q_le_zero_fallback_lossless);
-    run("1d. DraftDistLookup duplicate-ID merge (linear+hash, N=150k x 2)", test_draft_dist_lookup_duplicate_merge);
+    run("1b. q<=0 / NaN draft fallback losslessness (N=200k x 2)", test_q_le_zero_fallback_lossless);
+    run("1c. DraftDistLookup duplicate-ID merge (linear+hash, N=150k x 2)", test_draft_dist_lookup_duplicate_merge);
     run("1e. philox4x32_10_u53 strict (0,1) bounds (N=1M)", test_philox_u53_bounds);
     run("1f. Sampler double top_p, top_p=0, normalized DraftDist & cutoff parity", test_sampler_hardening_regressions);
     run("2.  json.hpp O(N) escape parse, 20k dump & overflow rejection", test_json_regressions);

@@ -1,6 +1,5 @@
-// Shared Metal Shading Language (MSL) Math, Precision & Clamping Primitives.
-// Single canonical implementation across common.metal, qwen38.metal, dflash.metal,
-// inkling2.metal, and m4_matmul.metal so FP16 clamping & finiteness checks never drift.
+// BF16 conversion, FP16 clamping, finiteness tests and activation functions shared by the
+// shader files, so every kernel clamps and tests values the same way.
 #pragma once
 
 #include <metal_stdlib>
@@ -17,7 +16,7 @@ inline ushort f32_to_bf16(float v) {
     return ushort(bits >> 16);
 }
 
-// IEEE-754 bitwise finiteness test (safe under MTLMathModeRelaxed and legacy fast-math)
+// Tests the exponent bits, so the result holds under MTLMathModeRelaxed and fast-math.
 inline bool is_finite_f32(float x) {
     return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u;
 }
@@ -27,12 +26,12 @@ inline bool is_nan_f32(float x) {
     return u > 0x7F800000u;
 }
 
-// Safe FP32 range clamp to FP16 bounds (stays FP32 for quantization scale/min math)
+// Clamps to the finite FP16 range and stays FP32, for quantization scale and minimum math.
 inline float clamp_f16_f32(float x) {
     return clamp(x, -65504.0f, 65504.0f);
 }
 
-// Safe FP32 -> FP16 clamping (prevents +-Inf -> 0*Inf = NaN in downstream AMX GEMMs)
+// Clamps before converting to FP16, so an overflow cannot become Inf and then NaN (0 * Inf) in a GEMM.
 inline half clamp_f16(float x) {
     return half(clamp(x, -65504.0f, 65504.0f));
 }

@@ -5,6 +5,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include "vision.hpp"
+#include "metal_bind.hpp"
 #include "json.hpp"
 #include "prefix_cache.hpp"
 
@@ -39,8 +40,9 @@ struct VisAttnParams { uint32_t N, H, Dh, seq_start, seq_len; float scale; };
 inline uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
 
 constexpr size_t  kMaxImageBytes  = 64ull * 1024ull * 1024ull;
+constexpr int     kMaxImageEdge   = 1280; // longest image side in pixels after resize
 constexpr int     kMaxImageDim    = 32768;
-constexpr int64_t kMaxImagePixels = 64ll * 1024ll * 1024ll; // 64M pixels (<=256 MiB 8-bit RGBA) blocks PNG/TIFF bombs
+constexpr int64_t kMaxImagePixels = 64ll * 1024ll * 1024ll; // 64M pixels, at most 256 MiB as 8-bit RGBA
 constexpr int64_t kMaxAspectRatio = 200;
 
 template <typename T>
@@ -109,8 +111,8 @@ bool parse_cf_int64(CFTypeRef val, int64_t& out) {
     return false;
 }
 
-// Decode strict Base64 (standard + RFC 4648 URL-safe) with decoded-byte limit.
-// Ignores ASCII whitespace only; validates '=' padding and rejects invalid characters.
+// Decodes Base64 in the standard or the RFC 4648 URL-safe alphabet, up to max_out_bytes.
+// Skips ASCII whitespace, checks '=' padding and throws on any other character.
 std::vector<uint8_t> decode_base64(const char* data, size_t len, size_t max_out_bytes) {
     static const int8_t T[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -230,7 +232,7 @@ std::vector<uint8_t> load_image_url_bytes(const std::string& url) {
         throw std::runtime_error("Malformed image URL");
     }
 
-    // 1. data: URI (case-insensitive scheme, strict ;base64 header check)
+    // 1. data: URI. The scheme is case-insensitive and the header must end in ;base64.
     if (url.size() >= 5 && strncasecmp(url.c_str(), "data:", 5) == 0) {
         size_t comma = url.find(',');
         if (comma == std::string::npos) throw std::runtime_error("Malformed data: image URL");
@@ -262,13 +264,13 @@ std::vector<uint8_t> load_image_url_bytes(const std::string& url) {
         return raw;
     }
 
-    // 2. Reject unsupported URI schemes (http://, https://, ftp://, etc.) before touching the filesystem
+    // 2. Reject unsupported URI schemes (http://, https://, ftp://, etc.) before touching the filesystem.
     const bool is_file_uri = (url.size() >= 7 && strncasecmp(url.c_str(), "file://", 7) == 0);
     if (!is_file_uri && has_unsupported_uri_scheme(url)) {
         throw std::runtime_error("Unsupported image URL scheme (only data: URIs are supported)");
     }
 
-    // 3. Opt-in local file paths (MI_ALLOW_LOCAL_IMAGE_PATHS=1, optional MI_LOCAL_IMAGE_ROOT confinement)
+    // 3. Local file paths, only with MI_ALLOW_LOCAL_IMAGE_PATHS=1 (MI_LOCAL_IMAGE_ROOT optionally confines them).
     const char* allow_local = std::getenv("MI_ALLOW_LOCAL_IMAGE_PATHS");
     if (!allow_local || std::strcmp(allow_local, "1") != 0) {
         throw std::runtime_error(
@@ -307,7 +309,7 @@ std::vector<uint8_t> load_image_url_bytes(const std::string& url) {
         }
     }
 
-    // Optional strict root directory confinement via MI_LOCAL_IMAGE_ROOT
+    // If MI_LOCAL_IMAGE_ROOT is set, the file must lie inside that directory once its parent is canonicalized.
     const char* root_env = std::getenv("MI_LOCAL_IMAGE_ROOT");
     if (root_env && root_env[0] != '\0') {
         std::error_code ec;
@@ -336,7 +338,9 @@ std::vector<uint8_t> load_image_url_bytes(const std::string& url) {
         path = full_cand.string();
     }
 
-    // Atomic open with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC + fstat(fd) to kill TOCTOU & symlink/FIFO attacks
+    // O_NOFOLLOW refuses a symlink as the last component and O_NONBLOCK keeps a FIFO from blocking the open. The
+    // type and size checks use fstat on the descriptor. The checks above are on the path: a parent directory
+    // replaced by a symlink between them and the open is not caught.
     FdGuard fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     if (fd.fd < 0) {
         std::fprintf(stderr, "[vision] Failed to open local image (%s)\n", std::strerror(errno));
@@ -401,7 +405,7 @@ void validate_image_dims(int64_t width, int64_t height) {
     }
 }
 
-// Exact Qwen3-VL smart_resize with long-edge cap, factor alignment, and hard max_pixels upper bound
+// Qwen3-VL smart_resize with a long-edge cap. Both sides are multiples of factor and the area is at most max_pixels.
 std::pair<int, int> smart_resize_qwen(int height, int width, int factor, int min_pixels, int max_pixels, int max_edge) {
     validate_image_dims(width, height);
     if (factor <= 0 || max_pixels < static_cast<int64_t>(factor) * factor) {
@@ -434,7 +438,7 @@ std::pair<int, int> smart_resize_qwen(int height, int width, int factor, int min
         h_bar = std::max(factor, static_cast<int>(std::min(hb_d, cap_dim)));
         w_bar = std::max(factor, static_cast<int>(std::min(wb_d, cap_dim)));
     }
-    // Enforce hard max_pixels cap even after upscale on high-aspect-ratio inputs
+    // Enforce max_pixels again: the adjustments above can exceed it on inputs with a high aspect ratio.
     if (static_cast<int64_t>(h_bar) * w_bar > max_pixels) {
         double beta = std::sqrt((static_cast<double>(h_bar) * static_cast<double>(w_bar)) /
                                 static_cast<double>(max_pixels));
@@ -471,7 +475,7 @@ std::string probe_safetensors_header_prefix(const std::string& path) {
     return "";
 }
 
-// Fast JSON-only probe to detect whether model_dir contains vision weights (0 MB mmap, 0 ms shader compile!)
+// Returns the vision weight prefix in model_dir, or "" if there is none. Reads only the index or shard header JSON.
 std::string probe_vision_prefix_on_disk(const std::string& model_dir) {
     std::error_code ec;
     std::string index_path = model_dir + "/model.safetensors.index.json";
@@ -632,7 +636,7 @@ void QwenVisionTower::init_pipelines_and_weights(const SafetensorsStore& store, 
     pso_qkv_rope_         = ctx_.pipeline("vision", "vis_qkv_rope_split");
     pso_flash_attn_       = ctx_.pipeline("vision", "vis_flash_attn_f16");
 
-    // Precompute exact u8 -> BF16 LUT (round-to-nearest-even) for native M4 bfloat8x8 PatchEmbed!
+    // u8 -> BF16 table for patch pixels: i maps to i / 127.5 - 1, rounded to nearest even.
     for (int i = 0; i < 256; ++i) {
         float fv = static_cast<float>(i) * (1.0f / 127.5f) - 1.0f;
         uint32_t bits = 0;
@@ -777,14 +781,14 @@ void QwenVisionTower::ensure_loaded() {
         throw std::runtime_error("Vision tower not available for this model");
     }
     auto t0 = std::chrono::steady_clock::now();
-    // Load into a temporary SafetensorsStore so any failure cleans up mmaps/MTLBuffers cleanly (0 MiB leak on retry!)
+    // Load into a temporary store, so a failure releases its mappings and buffers and a later call can retry.
     auto tmp_store = std::make_unique<SafetensorsStore>();
-    // Zero-copy MAP_SHARED BF16 mapping (shaders handle arbitrary byte alignment -> 0 MiB dirty aligned_copies!)
+    // allow_unaligned_bf16: the vision kernels read BF16 at any byte offset, so no tensor needs an aligned copy.
     tmp_store->load_dir_only(ctx_.device(), model_dir_, {pfx_}, true, false, true);
     try {
         init_pipelines_and_weights(*tmp_store, pfx_);
     } catch (...) {
-        // Release any partially copied TensorView MTLBuffers BEFORE tmp_store munmaps backing shards!
+        // Release the TensorView buffers before tmp_store unmaps the shards that back them.
         clear_weight_views();
         @autoreleasepool {
             tmp_store.reset();
@@ -799,17 +803,17 @@ void QwenVisionTower::ensure_loaded() {
                  patch_w_channel_first_ ? "PyTorch NCTHW" : "MLX NTHWC", ms);
 }
 
-EncodedImage QwenVisionTower::encode_url(const std::string& url, int max_edge) {
+EncodedImage QwenVisionTower::encode_url(const std::string& url) {
     std::vector<uint8_t> raw = load_image_url_bytes(url);
-    return encode_bytes(raw.data(), raw.size(), max_edge);
+    return encode_bytes(raw.data(), raw.size());
 }
 
-int QwenVisionTower::count_image_tokens_url(const std::string& url, int max_edge) const {
+int QwenVisionTower::count_image_tokens_url(const std::string& url) const {
     std::vector<uint8_t> raw = load_image_url_bytes(url);
-    return count_image_tokens_bytes(raw.data(), raw.size(), max_edge);
+    return count_image_tokens_bytes(raw.data(), raw.size());
 }
 
-int QwenVisionTower::count_image_tokens_bytes(const uint8_t* data, size_t len, int max_edge) const {
+int QwenVisionTower::count_image_tokens_bytes(const uint8_t* data, size_t len) const {
     if (!ready_) throw std::runtime_error("Vision tower not loaded for this model");
     if (!data || len == 0) throw std::runtime_error("Empty image data");
     if (len > kMaxImageBytes) throw std::runtime_error("Encoded image exceeds 64 MiB limit");
@@ -856,11 +860,11 @@ int QwenVisionTower::count_image_tokens_bytes(const uint8_t* data, size_t len, i
         orig_h = static_cast<int>(swap_wh ? raw_w64 : raw_h64);
     }
     const int factor = patch_size_ * spatial_merge_size_;
-    auto [th, tw] = smart_resize_qwen(orig_h, orig_w, factor, 65536, 1280 * 1280, max_edge);
+    auto [th, tw] = smart_resize_qwen(orig_h, orig_w, factor, 65536, 1280 * 1280, kMaxImageEdge);
     return (th / factor) * (tw / factor);
 }
 
-EncodedImage QwenVisionTower::encode_bytes(const uint8_t* data, size_t len, int max_edge) {
+EncodedImage QwenVisionTower::encode_bytes(const uint8_t* data, size_t len) {
     if (!ready_) throw std::runtime_error("Vision tower not loaded for this model");
     if (!data || len == 0) throw std::runtime_error("Empty image data");
     if (len > kMaxImageBytes) throw std::runtime_error("Encoded image exceeds 64 MiB limit");
@@ -869,14 +873,14 @@ EncodedImage QwenVisionTower::encode_bytes(const uint8_t* data, size_t len, int 
     VisionCacheKey ckey{};
     CC_SHA256(data, static_cast<CC_LONG>(len), ckey.sha256.data());
     ckey.byte_len = len;
-    ckey.max_edge = max_edge;
 
     uint64_t h0 = 0, h1 = 0;
     std::memcpy(&h0, ckey.sha256.data(), 8);
     std::memcpy(&h1, ckey.sha256.data() + 8, 8);
     uint64_t h = h0 ^ (h1 * 0x9E3779B97F4A7C15ull);
     h = fnv1a_64(&len, sizeof(len), h);
-    h = fnv1a_64(&max_edge, sizeof(max_edge), h);
+    // The edge limit is part of the content hash. Saved prefix caches store this hash, so removing it invalidates them.
+    h = fnv1a_64(&kMaxImageEdge, sizeof(kMaxImageEdge), h);
     if (h == 0ull) h = 1ull;
     {
         std::lock_guard<std::mutex> lk(run_mtx_);
@@ -885,11 +889,11 @@ EncodedImage QwenVisionTower::encode_bytes(const uint8_t* data, size_t len, int 
             lru_order_.erase(cit->second.second);
             lru_order_.push_front(ckey);
             cit->second.second = lru_order_.begin();
-            return *cit->second.first; // shallow copy of shared_ptr<const vector<float>> (16 B, 0 memcpy!)
+            return *cit->second.first; // copies the shared_ptr, not the embeddings
         }
     }
 
-    // Decode compressed raster image (PNG / JPEG / WebP / HEIC / GIF / BMP / TIFF) via macOS ImageIO + CoreGraphics
+    // Decode the raster image with ImageIO and CoreGraphics. is_allowed_raster_uti lists the accepted formats.
     int res_h = 0, res_w = 0;
     std::vector<uint8_t> rgba;
     @autoreleasepool {
@@ -911,7 +915,7 @@ EncodedImage QwenVisionTower::encode_bytes(const uint8_t* data, size_t len, int 
                     parsed_orient >= 1 && parsed_orient <= 8) {
                     exif_orient = static_cast<int>(parsed_orient);
                 }
-                // Check header dimensions & total pixel count BEFORE decoding pixels to block PNG/TIFF decompression bombs
+                // Check the header dimensions and pixel count before decoding pixels, to bound decompression bombs.
                 int64_t prop_w = 0, prop_h = 0;
                 bool has_w = parse_cf_int64(CFDictionaryGetValue(props.ref, kCGImagePropertyPixelWidth), prop_w);
                 bool has_h = parse_cf_int64(CFDictionaryGetValue(props.ref, kCGImagePropertyPixelHeight), prop_h);
@@ -937,7 +941,7 @@ EncodedImage QwenVisionTower::encode_bytes(const uint8_t* data, size_t len, int 
         int orig_w = swap_wh ? raw_h : raw_w;
         int orig_h = swap_wh ? raw_w : raw_h;
         int factor = patch_size_ * spatial_merge_size_; // 32
-        auto [th, tw] = smart_resize_qwen(orig_h, orig_w, factor, 65536, 1280 * 1280, max_edge);
+        auto [th, tw] = smart_resize_qwen(orig_h, orig_w, factor, 65536, 1280 * 1280, kMaxImageEdge);
         res_h = th;
         res_w = tw;
 
@@ -954,7 +958,7 @@ EncodedImage QwenVisionTower::encode_bytes(const uint8_t* data, size_t len, int 
         if (!cg.ref) {
             throw std::runtime_error("CGBitmapContextCreate failed");
         }
-        // Fill white background for transparent PNGs, apply EXIF orientation CTM, then draw high-quality resized image
+        // Fill white behind transparent pixels, apply the EXIF orientation transform, then draw the resized image.
         CGContextSetRGBFillColor(cg.ref, 1.0, 1.0, 1.0, 1.0);
         CGContextFillRect(cg.ref, CGRectMake(0, 0, res_w, res_h));
         CGContextSetInterpolationQuality(cg.ref, kCGInterpolationHigh);
@@ -999,7 +1003,7 @@ EncodedImage QwenVisionTower::encode_bytes(const uint8_t* data, size_t len, int 
         CGContextRestoreGState(cg.ref);
     }
 
-    // Patchify directly into BF16 matching either:
+    // Patchify into BF16 in the layout of the Conv3d weight, one of:
     //   - MLX Conv3d [O, T=2, H=ps, W=ps, C=3] (!patch_w_channel_first_)
     //   - PyTorch Conv3d [O, C=3, T=2, H=ps, W=ps] (patch_w_channel_first_)
     const int ps = patch_size_;
@@ -1077,7 +1081,7 @@ EncodedImage QwenVisionTower::encode_bytes(const uint8_t* data, size_t len, int 
 
     auto enc_ptr = std::make_shared<EncodedImage>(run_vit(patches_f16, gh, gw, h));
 
-    // Insert into LRU cache (verifies full SHA-256 + byte_len + max_edge on hit; zero-copy shared_ptr!)
+    // Insert into the LRU cache, evicting the least recently used entry when it is full.
     if (cache_.size() >= MAX_CACHED_IMAGES) {
         VisionCacheKey evict_k = lru_order_.back();
         lru_order_.pop_back();
@@ -1126,7 +1130,7 @@ EncodedImage QwenVisionTower::run_vit(const std::vector<uint16_t>& patches_f16, 
     const int half_d = head_dim_ / 2; // 36
     const int quarter_d = half_d / 2; // 18
 
-    // Precompute bilinear 2D pos_embed indices/weights + 2D Vision RoPE freqs in exact (bh, bw, mh, mw) order
+    // Bilinear pos_embed indices and weights and 2D RoPE angles, in the (bh, bw, mh, mw) order of the patches.
     std::vector<int32_t> pos_idx(static_cast<size_t>(N) * 4);
     std::vector<float>   pos_wt(static_cast<size_t>(N) * 4);
     std::vector<float>   rot_freqs(static_cast<size_t>(N) * half_d);
@@ -1205,8 +1209,7 @@ EncodedImage QwenVisionTower::run_vit(const std::vector<uint16_t>& patches_f16, 
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
             [enc setBuffer:(id<MTLBuffer>)w.buffer offset:w.offset atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)(b.valid() ? b.buffer : w.buffer) offset:(b.valid() ? b.offset : 0) atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)x_buf offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)y_buf offset:0 atIndex:3];
+            bind_buffers(enc, {x_buf, y_buf}, 2);
             [enc setBytes:&gp length:sizeof(gp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N_out, 64u), ceil_div(M, 64u), 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -1218,36 +1221,28 @@ EncodedImage QwenVisionTower::run_vit(const std::vector<uint16_t>& patches_f16, 
         };
         VisNormParams np{static_cast<uint32_t>(N), static_cast<uint32_t>(hidden_size_), eps_};
 
-        // 1. PatchEmbed Conv3d (as 9.2 KB BK=32 BF16 GEMM [N, 1536] -> [N, 1152])
+        // 1. PatchEmbed: the Conv3d runs as a BF16 GEMM, [N, 1536] -> [N, 1152].
         gemm_pso(pso_gemm_, patch_w_, patch_b_, b_patches_, b_hid_, static_cast<uint32_t>(N),
                  static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(patch_dim), false);
         barrier();
 
-        // Fuse 2D PosEmbed add + Block 0 norm1 into ONE single-pass register-cached kernel!
+        // One kernel adds the interpolated pos_embed and applies norm1 of block 0.
         {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_pos_add_norm_f16_];
-            [enc setBuffer:(id<MTLBuffer>)b_hid_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)blocks_[0].norm1_w.buffer offset:blocks_[0].norm1_w.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)blocks_[0].norm1_b.buffer offset:blocks_[0].norm1_b.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)b_norm_ offset:0 atIndex:3];
+            bind_buffers(enc, {b_hid_, blocks_[0].norm1_w, blocks_[0].norm1_b, b_norm_});
             [enc setBytes:&np length:sizeof(np) atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)pos_embed_w_.buffer offset:pos_embed_w_.offset atIndex:5];
-            [enc setBuffer:(id<MTLBuffer>)b_pidx_ offset:0 atIndex:6];
-            [enc setBuffer:(id<MTLBuffer>)b_pwt_ offset:0 atIndex:7];
+            bind_buffers(enc, {pos_embed_w_, b_pidx_, b_pwt_}, 5);
             [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             barrier();
         }
 
-        // 2. 27 ViT Blocks
+        // 2. ViT blocks
         for (int i = 0; i < depth_; ++i) {
             const BlockWeights& bw = blocks_[i];
 
             if (i > 0) {
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_norm_f16_];
-                [enc setBuffer:(id<MTLBuffer>)b_hid_ offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)bw.norm1_w.buffer offset:bw.norm1_w.offset atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)bw.norm1_b.buffer offset:bw.norm1_b.offset atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)b_norm_ offset:0 atIndex:3];
+                bind_buffers(enc, {b_hid_, bw.norm1_w, bw.norm1_b, b_norm_});
                 [enc setBytes:&np length:sizeof(np) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 barrier();
@@ -1258,20 +1253,13 @@ EncodedImage QwenVisionTower::run_vit(const std::vector<uint16_t>& patches_f16, 
             barrier();
 
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qkv_rope_];
-            [enc setBuffer:(id<MTLBuffer>)b_qkv_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)b_freqs_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)b_q_ offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)b_k_ offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)b_v_ offset:0 atIndex:4];
+            bind_buffers(enc, {b_qkv_, b_freqs_, b_q_, b_k_, b_v_});
             [enc setBytes:&ap length:sizeof(ap) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             barrier();
 
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_flash_attn_];
-            [enc setBuffer:(id<MTLBuffer>)b_q_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)b_k_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)b_v_ offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)b_aout_ offset:0 atIndex:3];
+            bind_buffers(enc, {b_q_, b_k_, b_v_, b_aout_});
             [enc setBytes:&ap length:sizeof(ap) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, 32u), num_heads_, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -1282,10 +1270,7 @@ EncodedImage QwenVisionTower::run_vit(const std::vector<uint16_t>& patches_f16, 
             barrier();
 
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_norm_f16_];
-            [enc setBuffer:(id<MTLBuffer>)b_hid_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)bw.norm2_w.buffer offset:bw.norm2_w.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)bw.norm2_b.buffer offset:bw.norm2_b.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)b_norm_ offset:0 atIndex:3];
+            bind_buffers(enc, {b_hid_, bw.norm2_w, bw.norm2_b, b_norm_});
             [enc setBytes:&np length:sizeof(np) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             barrier();
@@ -1299,13 +1284,10 @@ EncodedImage QwenVisionTower::run_vit(const std::vector<uint16_t>& patches_f16, 
             barrier();
         }
 
-        // 3. PatchMerger: LayerNorm(1152) -> reshape [N/4, 4608] -> Fused fc1+GELU(exact) -> fc2 [N/4, 5120]
+        // 3. PatchMerger: LayerNorm(1152) -> reshape [N/4, 4608] -> fc1 with erf GELU -> fc2 [N/4, 5120]
         {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_norm_f16_];
-            [enc setBuffer:(id<MTLBuffer>)b_hid_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)merger_norm_w_.buffer offset:merger_norm_w_.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)merger_norm_b_.buffer offset:merger_norm_b_.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)b_norm_ offset:0 atIndex:3];
+            bind_buffers(enc, {b_hid_, merger_norm_w_, merger_norm_b_, b_norm_});
             [enc setBytes:&np length:sizeof(np) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             barrier();

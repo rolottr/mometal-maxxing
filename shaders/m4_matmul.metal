@@ -3,46 +3,22 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include "mometal_math.h"
 #include "mometal_abi.h"
+#include "mometal_q4.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
 
 // ============================================================================
-// Metal 4.0 (MTLLanguageVersion4_0) Q4_AFFINE_G64 Tiled Prefill GEMM Kernels
-// Powered by mpp::tensor_ops::matmul2d (Apple10 / M5 GPU Neural Accelerators,
-// with automatic Apple9 / M4 Metal 4 compatibility).
+// Metal 4 (MTLLanguageVersion4_0) Q4_AFFINE_G64 tiled prefill GEMM kernels,
+// built on mpp::tensor_ops::matmul2d.
 //
-// Drop-in ABI equivalents of shaders/common.metal:
-//   - qmm_q4_g64_tiled_f16x_m4            (replaces qmm_q4_g64_tiled_f16x)
-//   - qmm_q4_g64_swiglu_f16x_m4           (replaces qmm_q4_g64_swiglu_f16x)
-//   - qmm_q4_g64_tiled_lmhead_max_f16x_m4 (replaces qmm_q4_g64_tiled_lmhead_max_f16x)
+// Each kernel can stand in for its counterpart in shaders/common.metal:
+//   - qmm_q4_g64_tiled_f16x_m4            (qmm_q4_g64_tiled_f16x)
+//   - qmm_q4_g64_swiglu_f16x_m4           (qmm_q4_g64_swiglu_f16x)
+//   - qmm_q4_g64_tiled_lmhead_max_f16x_m4 (qmm_q4_g64_tiled_lmhead_max_f16x)
 //
-// Identical buffer bindings, dispatch grids, TG size (128 = 4 simdgroups),
-// QmmParams / ArgmaxOut structs, FC_Q4_ALIGNED16(30) specialization constant,
-// and exact C-01 dequantization (never folds -1024.0h * sc_h in FP16).
+// Buffer bindings, dispatch grids, threadgroup size (128 = 4 simdgroups), QmmParams
+// and ArgmaxOut, and the FC_Q4_ALIGNED16 (30) function constant are the same.
 // ============================================================================
-
-constant bool FC_Q4_ALIGNED16 [[function_constant(30)]];
-
-inline ushort q4_load_u16(const device uchar* base, ulong elem_idx) {
-    return as_type<ushort>(uchar2(*(const device packed_uchar2*)(base + (elem_idx << 1))));
-}
-
-inline uint q4_load_u32(const device uchar* base, ulong word_idx) {
-    if (is_function_constant_defined(FC_Q4_ALIGNED16) && FC_Q4_ALIGNED16) {
-        return *(const device uint*)(base + (word_idx << 2));
-    }
-    return as_type<uint>(uchar4(*(const device packed_uchar4*)(base + (word_idx << 2))));
-}
-
-inline uint2 q4_load_u32x2(const device uchar* base, ulong word_idx) {
-    const device uchar* p = base + (word_idx << 2);
-    if (is_function_constant_defined(FC_Q4_ALIGNED16) && FC_Q4_ALIGNED16) {
-        return *(const device uint2*)p;
-    }
-    uint w0 = as_type<uint>(uchar4(*(const device packed_uchar4*)p));
-    uint w1 = as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 4)));
-    return uint2(w0, w1);
-}
 
 inline uint4 q4_load_u32x4(const device uchar* base, ulong word_idx) {
     const device uchar* p = base + (word_idx << 2);
@@ -56,15 +32,7 @@ inline uint4 q4_load_u32x4(const device uchar* base, ulong word_idx) {
     return uint4(w0, w1, w2, w3);
 }
 
-inline uint4 q4_load_u32x4_tail(const device uchar* base, ulong w_row, uint wi, uint KW) {
-    return uint4(
-        (wi + 0u < KW) ? q4_load_u32(base, w_row + wi + 0u) : 0u,
-        (wi + 1u < KW) ? q4_load_u32(base, w_row + wi + 1u) : 0u,
-        (wi + 2u < KW) ? q4_load_u32(base, w_row + wi + 2u) : 0u,
-        (wi + 3u < KW) ? q4_load_u32(base, w_row + wi + 3u) : 0u);
-}
-
-// Helper: load 32 contiguous FP16 activations for one thread into threadgroup half4[8]
+// Loads 32 consecutive FP16 activations into a threadgroup half4[8], zero past K.
 inline void m4_load_x32(
     const device half* x_base,
     threadgroup half4* sa_dst,
@@ -93,7 +61,7 @@ inline void m4_load_x32(
     }
 }
 
-// Helper: load & C-01-dequantize 32 Q4 nibbles (1 uint4 = 1/2 group-64) into threadgroup half4[8]
+// Dequantizes 32 Q4 nibbles (one uint4, half of a 64-wide group) into a threadgroup half4[8].
 inline void m4_dequant_w32(
     const device uchar* W,
     const device uchar* S,
@@ -120,7 +88,7 @@ inline void m4_dequant_w32(
         #pragma clang loop unroll(full)
         for (uint w = 0u; w < 4u; ++w) {
             const uint u = ws[w];
-            // Exact C-01 dequant: subtract 1024.0h BEFORE multiplying by sc_h!
+            // Subtract 1024.0h before multiplying by sc_h; folding it into the bias would round in FP16.
             const half2 h0 = fma(as_type<half2>(( u        & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
             const half2 h1 = fma(as_type<half2>(((u >> 4)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
             const half2 h2 = fma(as_type<half2>(((u >> 8)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
@@ -144,7 +112,7 @@ inline void m4_dequant_w32(
 }
 
 // ============================================================================
-// 1. qmm_q4_g64_tiled_f16x_m4 (BM=64, BN=64, BK=64, 16,384 B exact, 4 SGs)
+// qmm_q4_g64_tiled_f16x_m4 (BM=64, BN=64, BK=64, 16,384 bytes, 4 simdgroups)
 //    Grid: (ceil_div(N, 64), ceil_div(M, 64), 1), TG: (128, 1, 1)
 // ============================================================================
 kernel void qmm_q4_g64_tiled_f16x_m4(
@@ -158,7 +126,7 @@ kernel void qmm_q4_g64_tiled_f16x_m4(
     uint2 n_tg                 [[threadgroups_per_grid]],
     uint  tid                  [[thread_index_in_threadgroup]]
 ) {
-    // Column-blocked L2 tile swizzling (GROUP_M=8)
+    // Tile swizzle: GROUP_M = 8 consecutive threadgroups share one weight tile.
     constexpr uint GROUP_M = 8u;
     const uint linear_id       = tgid.y * n_tg.x + tgid.x;
     const uint tiles_per_strip = n_tg.x * GROUP_M;
@@ -176,12 +144,12 @@ kernel void qmm_q4_g64_tiled_f16x_m4(
     const uint KW = (p.K + 7u) >> 3;
     const uint KG = (p.K + 63u) >> 6;
 
-    // 16,384 bytes exact (8,192 + 8,192) -> fits 2 TGs/core on 32 KiB TG SRAM
+    // 8,192 + 8,192 = 16,384 bytes of threadgroup memory.
     threadgroup half sA[64][64];
     threadgroup half sB[64][64];
 
     const uint r_loc = tid >> 1;    // 0..63
-    const uint h_idx = tid & 1u;    // 0..1 (2 threads/row x 32 elems = 64)
+    const uint h_idx = tid & 1u;    // 0..1 (2 threads per row, 32 elements each)
     const uint c_blk = h_idx * 32u; // 0 or 32
 
     const uint gm_ld = m0 + r_loc;
@@ -237,7 +205,7 @@ kernel void qmm_q4_g64_tiled_f16x_m4(
 }
 
 // ============================================================================
-// 2. qmm_q4_g64_swiglu_f16x_m4 (BM=64, BN=32, BK=64, 16,384 B exact, 4 SGs)
+// qmm_q4_g64_swiglu_f16x_m4 (BM=64, BN=32, BK=64, 16,384 bytes, 4 simdgroups)
 //    Grid: (ceil_div(N, 32), ceil_div(M, 64), 1), TG: (128, 1, 1)
 // ============================================================================
 kernel void qmm_q4_g64_swiglu_f16x_m4(
@@ -271,7 +239,7 @@ kernel void qmm_q4_g64_swiglu_f16x_m4(
     const uint KW = (p.K + 7u) >> 3;
     const uint KG = (p.K + 63u) >> 6;
 
-    // 16,384 bytes exact (8,192 + 4,096 + 4,096) -> fits 2 TGs/core on 32 KiB TG SRAM
+    // 8,192 + 4,096 + 4,096 = 16,384 bytes of threadgroup memory.
     threadgroup half sA[64][64];
     threadgroup half sBg[32][64];
     threadgroup half sBu[32][64];
@@ -344,8 +312,8 @@ kernel void qmm_q4_g64_swiglu_f16x_m4(
 }
 
 // ============================================================================
-// 3. qmm_q4_g64_tiled_lmhead_max_f16x_m4 (BM=64, BN=64, BK=64, 16,384 B exact)
-//    Single-pass fused Q4 LM-head + per-64-column row argmax (0 extra SRAM!)
+// qmm_q4_g64_tiled_lmhead_max_f16x_m4 (BM=64, BN=64, BK=64, 16,384 bytes)
+//    Q4 LM head fused with a row argmax per 64-column tile, in the GEMM's tile memory.
 //    Grid: (ceil_div(N, 64), ceil_div(M, 64), 1), TG: (128, 1, 1)
 // ============================================================================
 kernel void qmm_q4_g64_tiled_lmhead_max_f16x_m4(
@@ -376,7 +344,7 @@ kernel void qmm_q4_g64_tiled_lmhead_max_f16x_m4(
     const uint KW = (p.K + 7u) >> 3;
     const uint KG = (p.K + 63u) >> 6;
 
-    // 16,384 bytes exact: sA[64][64] + sB[64][64] during GEMM, aliased to sOut[64][64] FP32 in epilogue!
+    // 16,384 bytes: sA[64][64] and sB[64][64] during the GEMM, then reused as sOut[64][64] FP32 for the argmax.
     threadgroup uint4 sMem[1024];
     threadgroup half* sA = (threadgroup half*)sMem;
     threadgroup half* sB = sA + 64u * 64u;
@@ -422,7 +390,8 @@ kernel void qmm_q4_g64_tiled_lmhead_max_f16x_m4(
         op.run(tA, tB, cT);
     }
 
-    // Store FP32 tile into dead sMem (layout-independent across Apple9 & Apple10!) and reduce 2 lanes/row.
+    // Store the FP32 tile into sMem, free after the GEMM, for a layout that does not depend on the device.
+    // Two threads then reduce each row.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     using tO_t = tensor<threadgroup float, extents<int32_t, 64, 64>, tensor_inline>;
     tO_t tO((threadgroup float*)sMem, extents<int32_t, 64, 64>());
@@ -448,7 +417,7 @@ kernel void qmm_q4_g64_tiled_lmhead_max_f16x_m4(
             }
         }
     }
-    // Adjacent lanes (2*r_loc, 2*r_loc+1) are always in the same simdgroup -> 1 warp shuffle, 0 extra barriers!
+    // Threads 2*r_loc and 2*r_loc+1 share a simdgroup, so one simd_shuffle_xor merges them without a barrier.
     const float ov = simd_shuffle_xor(bv, 1);
     const uint  oi = simd_shuffle_xor(bi, 1);
     if (is_finite_f32(ov) && (ov > bv || (ov == bv && oi < bi))) {

@@ -29,10 +29,10 @@ namespace mi {
 
 namespace {
 
-constexpr OSType kOneComponent16Half = 0x4C303068; // 'L00h' FP16 IOSurface
+constexpr OSType kOneComponent16Half = 0x4C303068; // 'L00h': one FP16 component
 
-// RAII owner for a retained CVPixelBufferRef, captured inside zero-copy MTLBuffer deallocators
-// so the underlying IOSurface stays alive until Metal/IOGPU & all GPU command buffers finish!
+// Holds a retain on a CVPixelBufferRef. The no-copy MTLBuffer's deallocator captures it, so the
+// IOSurface stays alive until Metal releases the buffer.
 struct CvPbHolder {
     CVPixelBufferRef pb = nullptr;
     explicit CvPbHolder(CVPixelBufferRef p) : pb(p) {
@@ -47,52 +47,6 @@ struct CvPbHolder {
     CvPbHolder(const CvPbHolder&) = delete;
     CvPbHolder& operator=(const CvPbHolder&) = delete;
 };
-
-int parse_ane_gen(const std::string& arch) {
-    if (arch.size() < 3 || (arch[0] != 'h' && arch[0] != 'H')) return 0;
-    int gen = 0;
-    size_t i = 1;
-    bool any = false;
-    while (i < arch.size() && std::isdigit(static_cast<unsigned char>(arch[i]))) {
-        gen = gen * 10 + (arch[i] - '0');
-        any = true;
-        ++i;
-        if (gen > 999) return 0;
-    }
-    return any ? gen : 0;
-}
-
-struct RawAneHwInfo {
-    int ane_cores = 0;
-    int num_anes = 0;
-};
-
-RawAneHwInfo query_ane_hw_info() {
-    static const RawAneHwInfo cached = []() -> RawAneHwInfo {
-        RawAneHwInfo info{};
-        @autoreleasepool {
-            void* handle = dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine", RTLD_LAZY);
-            if (handle) {
-                Class cls = NSClassFromString(@"_ANEDeviceInfo");
-                if (cls) {
-                    using UintFn = unsigned int (*)(id, SEL);
-                    SEL sel_cores = NSSelectorFromString(@"numANECores");
-                    if ([cls respondsToSelector:sel_cores]) {
-                        unsigned int v = reinterpret_cast<UintFn>(objc_msgSend)(cls, sel_cores);
-                        if (v > 0u && v <= 256u) info.ane_cores = static_cast<int>(v);
-                    }
-                    SEL sel_anes = NSSelectorFromString(@"numANEs");
-                    if ([cls respondsToSelector:sel_anes]) {
-                        unsigned int v = reinterpret_cast<UintFn>(objc_msgSend)(cls, sel_anes);
-                        if (v > 0u && v <= 16u) info.num_anes = static_cast<int>(v);
-                    }
-                }
-            }
-        }
-        return info;
-    }();
-    return cached;
-}
 
 std::string ns_err_str(NSError* err, const char* fallback) {
     if (err) {
@@ -127,9 +81,9 @@ bool is_h16_or_newer(const std::string& arch) {
     return any && gen >= 16;
 }
 
-// Verify CoreML honored MLPredictionOptions.outputBackings (zero-copy into dst_pb).
-// If CoreML silently returned a separate MLMultiArray, copy its FP16 payload into dst_pb
-// respecting strides/bytesPerRow, or return false with err_out if incompatible.
+// Checks that CoreML wrote the output into dst_pb, as MLPredictionOptions.outputBackings requested.
+// If CoreML returned a separate MLMultiArray, copies its FP16 data into dst_pb row by row with both
+// row strides, or returns false with err_out if the layout is incompatible.
 bool verify_or_copy_output_backing(id<MLFeatureProvider> res,
                                    NSString* out_name,
                                    CVPixelBufferRef dst_pb,
@@ -152,17 +106,17 @@ bool verify_or_copy_output_backing(id<MLFeatureProvider> res,
     }
     CVPixelBufferRef res_pb = arr.pixelBuffer;
     if (res_pb == dst_pb) {
-        return true; // Fast path: exact zero-copy CVPixelBuffer match!
+        return true; // CoreML wrote into dst_pb
     }
     if (res_pb != nullptr) {
         IOSurfaceRef s_res = CVPixelBufferGetIOSurface(res_pb);
         IOSurfaceRef s_dst = CVPixelBufferGetIOSurface(dst_pb);
         if (s_res != nullptr && s_dst != nullptr && IOSurfaceGetID(s_res) == IOSurfaceGetID(s_dst)) {
-            return true; // Zero-copy match via underlying IOSurface ID!
+            return true; // a different CVPixelBuffer over the same IOSurface
         }
     }
 
-    // CoreML declined zero-copy outputBackings and returned a detached MLMultiArray.
+    // CoreML ignored outputBackings and returned its own MLMultiArray.
     static std::atomic<bool> warned_fallback{false};
     if (!warned_fallback.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
@@ -313,9 +267,9 @@ bool load_npy_f32(const std::string& path, std::vector<float>& out, size_t max_e
 
 std::string detect_tag(const std::string& dir, const std::string& ane_arch, int& out_pieces) {
     namespace fs = std::filesystem;
-    // Prefer native W4A8 (hf4) ONLY when positively identified as M4+ (h16+);
-    // on M1/M2/M3 (h13-h15) or unknown architecture, prefer universal 4-bit palettized (nf4/lut4)
-    // so M1-M3 never silently suffer 2x INT8 promotion!
+    // Prefer hf4 only when the chip is identified as M4 or newer (h16+). On M1 to M3 (h13 to h15) or an
+    // unknown chip, prefer the palettized formats (nf4, lut4): there hf4 weights are promoted to INT8,
+    // which doubles their size.
     const bool prefer_lut4 = !is_h16_or_newer(ane_arch);
     const char* cands_m4[] = {"hf4", "nf4", "lut4"};
     const char* cands_m1[] = {"nf4", "lut4", "hf4"};
@@ -329,7 +283,7 @@ std::string detect_tag(const std::string& dir, const std::string& ane_arch, int&
             return t;
         }
     }
-    // Fallback: scan directory for any L0_mlp_p0_*.mlmodelc
+    // Otherwise take any L0_mlp_p0_*.mlmodelc in the directory.
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(dir, ec)) {
         if (ec) break;
@@ -415,7 +369,7 @@ std::string AneMlpEngine::detect_ane_arch() {
         }
         if (!arch.empty()) return arch;
 
-        // Public sysctl fallback if private _ANEDeviceInfo fails or changes on future macOS
+        // Fall back to the public sysctl brand string when the private _ANEDeviceInfo class gives no answer.
         char brand[128] = {};
         size_t bsz = sizeof(brand);
         if (sysctlbyname("machdep.cpu.brand_string", brand, &bsz, nullptr, 0) == 0 && bsz > 0) {
@@ -430,57 +384,6 @@ std::string AneMlpEngine::detect_ane_arch() {
         return "";
     }();
     return cached;
-}
-
-double AneChipProfile::scaled_thermal_guard_gdn_ms(int n_gdn_layers, int hidden_dim) const {
-    const double l_scale = static_cast<double>(std::max(1, n_gdn_layers)) / 48.0;
-    const double h_scale = static_cast<double>(std::max(1, hidden_dim)) / 5120.0;
-    return std::clamp(thermal_guard_gdn_ms * l_scale * h_scale, 400.0, 20000.0);
-}
-
-AneChipProfile AneMlpEngine::detect_chip_profile(const MetalContext& ctx) {
-    AneChipProfile p{};
-    p.ane_arch = detect_ane_arch();
-    p.ane_gen = parse_ane_gen(p.ane_arch);
-    p.gpu_cores = std::max(1, ctx.estimated_gpu_cores());
-    p.gpu_bandwidth_gbs = std::max(50.0, ctx.estimated_bandwidth_gbs());
-
-    const RawAneHwInfo hw = query_ane_hw_info();
-    p.num_anes = (hw.num_anes > 0) ? hw.num_anes : ((p.gpu_cores >= 60) ? 2 : 1);
-    p.ane_cores = (hw.ane_cores > 0) ? hw.ane_cores : (16 * p.num_anes);
-
-    // Per-ANE peak TOPS (INT8/FP16-equiv) across Apple Silicon generations
-    double per_ane_tops = 15.8;
-    if (p.ane_gen >= 16)      per_ane_tops = 38.0; // M4 / M5+
-    else if (p.ane_gen == 15) per_ane_tops = 18.0; // M3
-    else if (p.ane_gen == 14) per_ane_tops = 15.8; // M2
-    else if (p.ane_gen > 0)   per_ane_tops = 11.0; // M1 (h13)
-    p.estimated_ane_tops = per_ane_tops * static_cast<double>(p.num_anes);
-
-    // Hardware-scaled 48L GDN thermal guard ceiling (calibrated to 1620 ms on 40c / 546 GB/s M4 Max)
-    const double bw_ratio  = 546.0 / p.gpu_bandwidth_gbs;
-    const double alu_ratio = 40.0 / static_cast<double>(p.gpu_cores);
-    const double gdn_scale = 0.6 * bw_ratio + 0.4 * alu_ratio;
-    p.thermal_guard_gdn_ms = std::clamp(1620.0 * gdn_scale, 600.0, 12000.0);
-
-    // Hardware-calibrated Wide-DAG r64 crossover M* where ANE beats GPU MLP (from roofline model)
-    const bool is_m5 = (p.ane_gen >= 17) || (ctx.gpu_tier() == GpuTier::APPLE10);
-    if (is_m5) {
-        if (p.gpu_cores >= 32)      p.recommended_wide_dag_m = 128;
-        else if (p.gpu_cores >= 16) p.recommended_wide_dag_m = 64;
-        else                        p.recommended_wide_dag_m = 32;
-    } else if (p.ane_gen >= 16) { // M4 (38 TOPS ANE)
-        if (p.gpu_cores <= 12)      p.recommended_wide_dag_m = 16; // M4 Base
-        else if (p.gpu_cores <= 24) p.recommended_wide_dag_m = 32; // M4 Pro
-        else if (p.gpu_cores < 60)  p.recommended_wide_dag_m = 48; // M4 Max
-        else                        p.recommended_wide_dag_m = 96; // M4 Ultra
-    } else { // M1/M2/M3 (11-18 TOPS ANE)
-        if (p.gpu_cores <= 12)      p.recommended_wide_dag_m = 32;
-        else if (p.gpu_cores <= 24) p.recommended_wide_dag_m = 64;
-        else if (p.ane_gen == 14 && p.gpu_cores < 60) p.recommended_wide_dag_m = 96;
-        else                        p.recommended_wide_dag_m = 128;
-    }
-    return p;
 }
 
 AneMlpEngine::IoSurfaceBinding AneMlpEngine::create_iosurface_io(int seq_rows, int channels, bool conv4d) {
@@ -507,7 +410,7 @@ AneMlpEngine::IoSurfaceBinding AneMlpEngine::create_iosurface_io(int seq_rows, i
     }
     b.pixel_buffer = pb;
 
-    // Zero-initialize the IOSurface once under CVPixelBuffer lock and capture exact base/stride
+    // Zero the IOSurface once under the CVPixelBuffer lock and record its base address and row stride.
     CVReturn lock_st = CVPixelBufferLockBaseAddress(pb, 0);
     if (lock_st != kCVReturnSuccess) {
         CVPixelBufferRelease(pb);
@@ -523,7 +426,7 @@ AneMlpEngine::IoSurfaceBinding AneMlpEngine::create_iosurface_io(int seq_rows, i
     std::memset(pb_base, 0, pb_bpr * static_cast<size_t>(height));
     CVPixelBufferUnlockBaseAddress(pb, 0);
 
-    // CoreML MLMultiArray wrapping the exact same CVPixelBuffer / IOSurface
+    // MLMultiArray over the same CVPixelBuffer.
     NSArray<NSNumber*>* shape = conv4d
         ? @[@1, @(channels), @1, @(seq_rows)]
         : @[@(seq_rows), @(channels)];
@@ -533,7 +436,7 @@ AneMlpEngine::IoSurfaceBinding AneMlpEngine::create_iosurface_io(int seq_rows, i
         throw std::runtime_error("MLMultiArray initWithPixelBuffer failed");
     }
 
-    // Metal MTLTexture wrapping the EXACT SAME IOSurface (ZERO-COPY GPU <-> ANE fallback!)
+    // MTLTexture over the same IOSurface, for the paths that do not use the MTLBuffer.
     IOSurfaceRef surf = CVPixelBufferGetIOSurface(pb);
     if (!surf) {
         CVPixelBufferRelease(pb);
@@ -552,9 +455,9 @@ AneMlpEngine::IoSurfaceBinding AneMlpEngine::create_iosurface_io(int seq_rows, i
     }
     b.mtl_texture = tex;
 
-    // Zero-copy Metal MTLBuffer backed directly by IOSurfaceGetBaseAddress (8x vectorized half8/uint4 GPU pack/add!).
-    // Validates single-plane IOSurface (plane_cnt <= 1; non-planar 'L00h' reports 0), row stride,
-    // page alignment, and page-rounded IOSurfaceGetAllocSize, with RAII CVPixelBufferRelease deallocator!
+    // No-copy MTLBuffer over IOSurfaceGetBaseAddress. Requires a single plane (plane_cnt <= 1; non-planar 'L00h'
+    // reports 0), the base and row stride of the CVPixelBuffer, and a page-aligned base. The length is
+    // IOSurfaceGetAllocSize rounded up to a page. The deallocator releases the CVPixelBuffer.
     const size_t plane_cnt = IOSurfaceGetPlaneCount(surf);
     const size_t sf_bpr    = IOSurfaceGetBytesPerRow(surf);
     const size_t alloc_sz  = IOSurfaceGetAllocSize(surf);
@@ -618,8 +521,7 @@ AneMlpEngine::AneMlpEngine(MetalContext& ctx, const std::string& models_dir, int
                            int max_half_tokens)
     : ctx_(ctx), num_layers_(num_layers), hidden_width_(hidden_width),
       packed_width_(((hidden_width + 64) / 64) * 64),
-      ane_arch_(detect_ane_arch()),
-      chip_profile_(detect_chip_profile(ctx)) {
+      ane_arch_(detect_ane_arch()) {
     auto t0 = std::chrono::steady_clock::now();
 
     if (num_layers_ <= 0 || hidden_width_ <= 0) {
@@ -653,13 +555,13 @@ AneMlpEngine::AneMlpEngine(MetalContext& ctx, const std::string& models_dir, int
         throw std::runtime_error("No L0_mlp_p0_*.mlmodelc found in " + models_dir);
     }
 
-    // Auto-detect compiled ANE batch rows (256/64/32) and layout (4D conv1x1 vs 2D linear) from L0 model.mil!
+    // Read the rows per dispatch and the layout (4D conv1x1 or 2D linear) from the L0 model.mil.
     detect_mil_layout(models_dir + "/L0_mlp_p0_" + tag_ + ".mlmodelc", block_rows_, is_conv4d_);
     const int max_subs = std::clamp(1024 / std::max(1, block_rows_), 1, MAX_SUBS);
     const int want_half = std::max(max_half_tokens, block_rows_);
     active_subs_ = std::clamp((want_half + block_rows_ - 1) / std::max(1, block_rows_), 1, max_subs);
 
-    // Create zero-copy IOSurface IO slots (2 halves x active_subs_ sub-blocks; 0 extra RAM for rows=256!)
+    // Create the IOSurface IO bindings: 2 halves x active_subs_ sub-blocks.
     try {
         for (int s = 0; s < MAX_SLOTS; ++s) {
             for (int sub = 0; sub < active_subs_; ++sub) {
@@ -672,7 +574,7 @@ AneMlpEngine::AneMlpEngine(MetalContext& ctx, const std::string& models_dir, int
 
         layers_.resize(static_cast<size_t>(num_layers_));
 
-        // Load all 64 layer CoreML models in parallel across 8 threads
+        // Load the CoreML models of all layers on up to 8 threads.
         std::atomic<int> next_layer{0};
         std::mutex err_mtx;
         std::string load_err;
@@ -696,7 +598,7 @@ AneMlpEngine::AneMlpEngine(MetalContext& ctx, const std::string& models_dir, int
                             @try {
                                 LayerData& ld = layers_[L];
 
-                                // Optional inv1 SmoothQuant vector (fail loudly if file exists but is corrupt/invalid!)
+                                // The inv1 SmoothQuant file is optional, but a corrupt or mismatched one is an error.
                                 std::string inv1_path = models_dir + "/pieces_inv1_" + tag_ + "_L" + std::to_string(L) + ".npy";
                                 std::error_code ec_inv;
                                 if (std::filesystem::exists(inv1_path, ec_inv) && !ec_inv) {
@@ -763,7 +665,7 @@ AneMlpEngine::AneMlpEngine(MetalContext& ctx, const std::string& models_dir, int
                                         return;
                                     }
 
-                                    // Pre-bind providers & outputBackings for all (slot, sub) pairs (ZERO runtime allocs!)
+                                    // Create the provider and outputBackings options of every (slot, sub) pair once.
                                     for (int s = 0; s < MAX_SLOTS; ++s) {
                                         for (int sub = 0; sub < active_subs_; ++sub) {
                                             MLFeatureValue* fv = [MLFeatureValue featureValueWithMultiArray:(MLMultiArray*)in_io_[s][sub].multi_array];
@@ -880,8 +782,8 @@ void AneMlpEngine::run_warmup_4deep() {
     const int hw = hidden_width_;
     const bool c4d = is_conv4d_;
 
-    // 4-deep async warmup cycling across distinct (slot, sub) IOSurfaces:
-    // keeps ANE hardware command ring saturated with ZERO IOSurface races!
+    // Up to 4 predictions in flight. Each lane has its own (slot, sub) IOSurfaces and waits for its previous
+    // call, so no two concurrent calls share a surface.
     @autoreleasepool {
         const int n_lanes = std::min(4, MAX_SLOTS * std::max(1, active_subs_));
         dispatch_group_t lane_grp[4];
@@ -984,113 +886,6 @@ void AneMlpEngine::wait_warmup() {
     }
 }
 
-int AneMlpEngine::ensure_max_half_tokens(int target_half_tokens) {
-    if (!ready_) {
-        throw std::runtime_error("AneMlpEngine::ensure_max_half_tokens called when engine is not ready" +
-                                 (warmup_err_.empty() ? std::string() : (": " + warmup_err_)));
-    }
-    const int max_subs = std::clamp(1024 / std::max(1, block_rows_), 1, MAX_SUBS);
-    const int want_half = std::max(target_half_tokens, block_rows_);
-    const int want_subs = std::clamp((want_half + block_rows_ - 1) / std::max(1, block_rows_), 1, max_subs);
-    if (want_subs <= active_subs_) {
-        return max_half_tokens();
-    }
-
-    if (warmup_started_) wait_warmup();
-    for (int s = 0; s < MAX_SLOTS; ++s) {
-        if (grp_[s] != nil) {
-            dispatch_group_wait((dispatch_group_t)grp_[s], DISPATCH_TIME_FOREVER);
-        }
-    }
-
-    const int old_subs = active_subs_;
-    try {
-        for (int s = 0; s < MAX_SLOTS; ++s) {
-            for (int sub = old_subs; sub < want_subs; ++sub) {
-                in_io_[s][sub] = create_iosurface_io(block_rows_, packed_width_, is_conv4d_);
-                for (int k = 0; k < num_pieces_; ++k) {
-                    out_io_[s][sub][k] = create_iosurface_io(block_rows_, hidden_width_, is_conv4d_);
-                }
-            }
-        }
-
-        @autoreleasepool {
-            std::string objc_err;
-            @try {
-                for (int L = 0; L < num_layers_; ++L) {
-                    LayerData& ld = layers_[L];
-                    for (int k = 0; k < num_pieces_; ++k) {
-                        MLModel* m = (MLModel*)ld.models[k];
-                        if (!m) {
-                            objc_err = "Missing MLModel during ensure_max_half_tokens on L" +
-                                       std::to_string(L) + " p" + std::to_string(k);
-                            break;
-                        }
-                        MLModelDescription* desc = m.modelDescription;
-                        NSString* iname = desc.inputDescriptionsByName.allKeys.firstObject;
-                        NSString* oname = desc.outputDescriptionsByName.allKeys.firstObject;
-                        if (!iname || !oname) {
-                            objc_err = "Missing model I/O names during ensure_max_half_tokens on L" +
-                                       std::to_string(L) + " p" + std::to_string(k);
-                            break;
-                        }
-                        for (int s = 0; s < MAX_SLOTS; ++s) {
-                            for (int sub = old_subs; sub < want_subs; ++sub) {
-                                MLFeatureValue* fv =
-                                    [MLFeatureValue featureValueWithMultiArray:(MLMultiArray*)in_io_[s][sub].multi_array];
-                                NSError* perr = nil;
-                                MLDictionaryFeatureProvider* prov = fv
-                                    ? [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{iname : fv} error:&perr]
-                                    : nil;
-                                if (!fv || !prov) {
-                                    objc_err = "Failed creating feature provider during ensure_max_half_tokens on L" +
-                                               std::to_string(L) + ": " + ns_err_str(perr, "nil provider");
-                                    break;
-                                }
-                                MLPredictionOptions* opts = [[MLPredictionOptions alloc] init];
-                                opts.outputBackings = @{oname : (MLMultiArray*)out_io_[s][sub][k].multi_array};
-                                ld.calls[s][sub].pieces[k] = PieceCall{m, prov, opts, oname};
-                            }
-                            if (!objc_err.empty()) break;
-                        }
-                        if (!objc_err.empty()) break;
-                    }
-                    if (!objc_err.empty()) break;
-                }
-            } @catch (NSException* ex) {
-                objc_err = "Objective-C exception in ensure_max_half_tokens: " + ns_ex_str(ex);
-            }
-            if (!objc_err.empty()) {
-                throw std::runtime_error(objc_err);
-            }
-        }
-
-        active_subs_ = want_subs;
-    } catch (...) {
-        @autoreleasepool {
-            for (int L = 0; L < num_layers_; ++L) {
-                for (int s = 0; s < MAX_SLOTS; ++s) {
-                    for (int sub = old_subs; sub < want_subs; ++sub) {
-                        for (int k = 0; k < num_pieces_; ++k) {
-                            layers_[L].calls[s][sub].pieces[k] = PieceCall{};
-                        }
-                    }
-                }
-            }
-            for (int s = 0; s < MAX_SLOTS; ++s) {
-                for (int sub = old_subs; sub < want_subs; ++sub) {
-                    destroy_iosurface_io(in_io_[s][sub]);
-                    for (int k = 0; k < num_pieces_; ++k) {
-                        destroy_iosurface_io(out_io_[s][sub][k]);
-                    }
-                }
-            }
-        }
-        throw;
-    }
-    return max_half_tokens();
-}
-
 id AneMlpEngine::input_texture(int slot, int sub) const {
     if (slot < 0 || slot >= MAX_SLOTS || sub < 0 || sub >= active_subs_) return nil;
     return in_io_[slot][sub].mtl_texture;
@@ -1145,17 +940,6 @@ size_t AneMlpEngine::output_row_stride_elems(int slot, int sub, int piece) const
     return output_bytes_per_row(slot, sub, piece) / sizeof(uint16_t);
 }
 
-size_t AneMlpEngine::input_buffer_bytes(int slot, int sub) const {
-    if (slot < 0 || slot >= MAX_SLOTS || sub < 0 || sub >= active_subs_) return 0;
-    return in_io_[slot][sub].buffer_bytes;
-}
-
-size_t AneMlpEngine::output_buffer_bytes(int slot, int sub, int piece) const {
-    if (slot < 0 || slot >= MAX_SLOTS || sub < 0 || sub >= active_subs_ ||
-        piece < 0 || piece >= num_pieces_) return 0;
-    return out_io_[slot][sub][piece].buffer_bytes;
-}
-
 id AneMlpEngine::inv1_buffer(int layer) const {
     if (layer < 0 || layer >= static_cast<int>(layers_.size())) return nil;
     return layers_[layer].inv1_buf;
@@ -1204,8 +988,7 @@ struct AsyncWave {
 } // namespace
 
 void AneMlpEngine::submit_wave_impl(int layer, int slot, int sub_begin, int n_subs,
-                                    id shared_event, uint64_t wait_val, uint64_t signal_val,
-                                    bool wait_prior_slot) {
+                                    id shared_event, uint64_t wait_val, uint64_t signal_val) {
     if (!ready_) {
         throw std::runtime_error("AneMlpEngine::submit called when engine is not ready" +
                                  (warmup_err_.empty() ? std::string() : (": " + warmup_err_)));
@@ -1231,11 +1014,9 @@ void AneMlpEngine::submit_wave_impl(int layer, int slot, int sub_begin, int n_su
     }
 
     dispatch_group_t grp = (dispatch_group_t)grp_[slot];
-    // For synchronous-entry submits (legacy submit_slot or wait_val==0 with wait_prior_slot),
-    // drain prior in-flight work on this slot before touching its IOSurfaces.
-    // When wait_val > 0 with an MTLSharedEvent, GPU<->ANE event ordering serializes IOSurface reuse
-    // without stalling the host CPU thread!
-    if (wait_prior_slot && !has_wait) {
+    // A submit that does not wait on an event drains prior work on this slot before touching its IOSurfaces.
+    // With wait_val > 0 the GPU <-> ANE event order already serializes IOSurface reuse.
+    if (!has_wait) {
         if (grp != nil) {
             dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
         }
@@ -1246,7 +1027,7 @@ void AneMlpEngine::submit_wave_impl(int layer, int slot, int sub_begin, int n_su
     last_slot_ = slot;
     const int total_calls = n_subs * num_pieces_;
 
-    // Empty wave (n_subs == 0): still bridge wait_val -> signal_val so event sequences stay unbroken!
+    // Empty wave (n_subs == 0): signal_val is still signaled, after wait_val if set, so the event sequence has no gap.
     if (total_calls <= 0) {
         if (sev != nil && signal_val > 0) {
             if (has_wait) {
@@ -1312,9 +1093,9 @@ void AneMlpEngine::submit_wave_impl(int layer, int slot, int sub_begin, int n_su
     wave->signal_val = signal_val;
     wave->wave_rem.store(total_calls, std::memory_order_release);
 
-    // Pre-register pending_events_ BEFORE entering dispatch_group (exception-safe against bad_alloc
-    // leaking unmatched dispatch_group_enter calls), then bump slot_rem_ and enter dispatch_group
-    // before registering the listener so cancel_and_drain_slots() always observes this wave!
+    // The order matters. pending_events_ is appended first: push_back can throw and must not leave
+    // unmatched dispatch_group_enter calls. Then slot_rem_ is raised and the group entered before the
+    // listener is registered, so that cancel_and_drain_slots() always sees this wave.
     AneMlpEngine* self = this;
     uint64_t tok = 0;
     if (has_wait) {
@@ -1349,7 +1130,7 @@ void AneMlpEngine::submit_wave_impl(int layer, int slot, int sub_begin, int n_su
         const int hw = self->hidden_width_;
         const bool c4d = self->is_conv4d_;
 
-        // Fast-abort if slot was cancelled while waiting on MTLSharedEvent!
+        // The slot was cancelled while this wave waited on the event: signal and leave without submitting.
         if (self->slot_cancelled_[s].load(std::memory_order_acquire)) {
             if (wave->shared_event != nil && wave->signal_val > 0) {
                 self->signal_event_monotonic(wave->shared_event, wave->signal_val);
@@ -1477,22 +1258,12 @@ void AneMlpEngine::submit_wave_impl(int layer, int slot, int sub_begin, int n_su
 }
 
 void AneMlpEngine::submit_slot(int layer, int slot, int n_subs) {
-    submit_wave_impl(layer, slot, 0, n_subs, nil, 0, 0, /*wait_prior_slot=*/true);
+    submit_wave_impl(layer, slot, 0, n_subs, nil, 0, 0);
 }
 
 void AneMlpEngine::submit_slot_async_event(int layer, int slot, int n_subs,
                                            id shared_event, uint64_t wait_val, uint64_t signal_val) {
-    submit_wave_impl(layer, slot, 0, n_subs, shared_event, wait_val, signal_val, /*wait_prior_slot=*/true);
-}
-
-void AneMlpEngine::submit_slot_async_event(int layer, int slot,
-                                           id shared_event, uint64_t wait_val, uint64_t signal_val) {
-    submit_wave_impl(layer, slot, 0, active_subs_, shared_event, wait_val, signal_val, /*wait_prior_slot=*/true);
-}
-
-void AneMlpEngine::submit_sub_wave_async_event(int layer, int slot, int sub_begin, int n_subs,
-                                               id shared_event, uint64_t wait_val, uint64_t signal_val) {
-    submit_wave_impl(layer, slot, sub_begin, n_subs, shared_event, wait_val, signal_val, /*wait_prior_slot=*/false);
+    submit_wave_impl(layer, slot, 0, n_subs, shared_event, wait_val, signal_val);
 }
 
 bool AneMlpEngine::is_slot_done(int slot) const {
@@ -1542,15 +1313,14 @@ void AneMlpEngine::cancel_and_drain_slots() noexcept {
         }
     }
     warmup_started_ = false;
-    // Propagate failed async warmup state instead of silently leaving ready_ == true!
+    // A failed warmup leaves the engine not ready.
     if (!warmup_err_.empty()) {
         ready_ = false;
     }
 
-    // Step 1: Mark all slots cancelled and directly abort not-yet-dispatched pending listener waits
-    // (claiming wave->handled and leaving grp_[s]) WITHOUT force-signaling MTLSharedEvent yet!
-    // That prevents downstream GPU CBs from unblocking and reading/overwriting IOSurfaces while
-    // already-submitted CoreML waves are still executing on ANE hardware!
+    // Step 1: mark every slot cancelled and abort the waves that still wait on a listener (each abort
+    // claims wave->handled and leaves grp_[s]). The shared events are not signaled yet: that would release
+    // GPU command buffers that read or overwrite the IOSurfaces while submitted CoreML calls still run.
     std::vector<std::pair<id, uint64_t>> to_signal_after_drain;
     for (int s = 0; s < MAX_SLOTS; ++s) {
         slot_cancelled_[s].store(true, std::memory_order_release);
@@ -1571,7 +1341,7 @@ void AneMlpEngine::cancel_and_drain_slots() noexcept {
         }
     }
 
-    // Step 2: Drain all already-executing ANE hardware calls until every IOSurface is 100% idle!
+    // Step 2: wait for the calls already submitted, until no IOSurface is in use.
     for (int s = 0; s < MAX_SLOTS; ++s) {
         if (grp_[s] != nil) {
             dispatch_group_wait((dispatch_group_t)grp_[s], DISPATCH_TIME_FOREVER);
@@ -1590,8 +1360,8 @@ void AneMlpEngine::cancel_and_drain_slots() noexcept {
         slot_cancelled_[s].store(false, std::memory_order_release);
     }
 
-    // Step 3: Now that all ANE hardware waves have finished and left all IOSurfaces idle,
-    // advance pending shared events so any downstream cancelled GPU CBs unblock cleanly.
+    // Step 3: all ANE work has finished and no IOSurface is in use. Advance the pending shared events
+    // so that GPU command buffers waiting on them are released.
     for (const auto& ev : to_signal_after_drain) {
         signal_event_monotonic(ev.first, ev.second);
     }

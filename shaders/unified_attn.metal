@@ -5,21 +5,21 @@
 using namespace metal;
 
 // ============================================================================
-// 10. Unified Bucket-Free FlashAttention / Split-KV (Decode + Verify + Prefill)
-//     - Compile-time function constants ONLY on architectural model invariants:
-//       FC_HEAD_DIM(20), FC_GQA_RATIO(21), FC_KV_QUANT_MODE(22: 0=FP16,1=Q8,2=Q4)
-//     - Zero context-length or M-bucket PSOs across 1 .. 128k+ tokens
-//     - Unaliased <= 16.0 KiB SRAM (>= 2 TGs/core guaranteed on M1-M4):
-//         D=256: BQ=24, BK=16 (14,112 B), 24 simdgroup_float8x8 O_acc (< 32 cap)
-//         D=128: BQ=16, BK=32 (16,064 B),  8 simdgroup_float8x8 O_acc
-//     - NaN-safe online softmax on 100%-masked tiles, 1/l-normalized Part_O +
-//       Part_LSE, and S == 1 direct gated Out write (0 combine pass overhead!)
+// Unified FlashAttention with split KV, for decode, verify and prefill
+//     - FC_HEAD_DIM (20), FC_GQA_RATIO (21) and FC_KV_QUANT_MODE (22: 0=FP16, 1=Q8, 2=Q4)
+//       are model invariants. FC_REG4D_NQ8 (23) sets the Q block of the reg4d kernel.
+//     - No pipeline variants per context length.
+//     - mometal_unified_attn_p1 keeps threadgroup memory within 16 KiB, in non-overlapping regions:
+//         D=256: BQ=24, BK=16 (14,112 bytes), 24 simdgroup_float8x8 O_acc
+//         D=128: BQ=16, BK=32 (16,064 bytes),  8 simdgroup_float8x8 O_acc
+//     - The online softmax tolerates fully masked tiles. Each split writes Part_O, normalized by 1/l,
+//       and Part_LSE. With one split the kernel writes the gated Out itself and no combine pass runs.
 // ============================================================================
 
 constant uint FC_HEAD_DIM      [[function_constant(20)]];
 constant uint FC_GQA_RATIO     [[function_constant(21)]];
 constant uint FC_KV_QUANT_MODE [[function_constant(22)]];
-constant uint FC_REG4D_NQ8     [[function_constant(23)]]; // 1, 2, or 3 Q-tiles of 8 rows (BQ = 8, 16, 24; full FP32 O_acc)
+constant uint FC_REG4D_NQ8     [[function_constant(23)]]; // 1, 2, or 3 Q-tiles of 8 rows (BQ = 8, 16, 24; FP32 O_acc)
 
 enum UnifiedAttnFlags : uint {
     UATTN_FLAG_HAS_GATE        = 1u << 0, // multiply output by sigmoid(Z_gate)
@@ -27,10 +27,11 @@ enum UnifiedAttnFlags : uint {
     UATTN_FLAG_Q_HALF_H8       = 1u << 2, // Q is half [Hq, 8, D] (DFlash)
     UATTN_FLAG_PAGE_COUNTS     = 1u << 3, // page_counts[kv_h] bound at buffer(11)
     UATTN_FLAG_Q_F16           = 1u << 4, // Q is half [Q_batch, Hq, D] (vs float)
-    UATTN_FLAG_QUEST_PER_QBLOCK = 1u << 5 // per-8-token m_block8 Quest active page lists: slot = (qt_min>>3)*Hkv + kv_h
+    UATTN_FLAG_QUEST_PER_QBLOCK = 1u << 5 // Quest page lists per block of 8 Q tokens: slot = (qt >> 3) * Hkv + kv_h
 };
 
-// 32-token COW Radix KV Slab Pointer Table (512 bytes, 8B aligned; matches C++ KvSlabTableHost)
+// Slab pointer table of the copy-on-write radix KV cache, 32-token pages (512 bytes, 8-byte aligned).
+// Must match KvSlabTableHost in src/qwen38.hpp.
 // Physical page-major layout inside each slab s:
 //   k_slab[s],  v_slab[s] : [pages_in_slab, Hkv, 32, D_bytes]  (D_bytes = 2*D | D | D/2)
 //   ks_slab[s], vs_slab[s]: [pages_in_slab, Hkv, 32, D/64]     half2(scale, min) for KV8/KV4
@@ -106,7 +107,7 @@ inline void unified_load_kv_tile(
     constant UnifiedAttnParams& p
 ) {
     if (D == 256u && BK == 16u) {
-        // 128 threads = 16 rows x 8 chunks of 32 dims (1 pass, coalesced 128-bit loads, 0 duplicate Q4 reads!)
+        // 128 threads = 16 rows x 8 chunks of 32 dims, loaded in one pass with 128-bit loads.
         const uint kr    = tid >> 3;        // 0..15
         const uint sub32 = tid & 7u;        // 0..7
         const uint grp64 = sub32 >> 1;      // 0..3
@@ -313,10 +314,9 @@ inline void unified_load_kv_tile(
     }
 }
 
-// Page-major COW slab KV tile loader for use_page_table == 2 (dense paged) and 3 (Quest sparse paged).
+// KV tile loader for the page-major slabs: use_page_table == 2 (dense paged) and 3 (Quest sparse paged).
 // Physical layout inside slab s: [pages_in_slab, Hkv, 32, D_bytes], scales [pages_in_slab, Hkv, 32, D/64].
-// Every token kr in [0, tile_valid_k) belongs to the same logical page (BK == 16 or 32, aligned to BK),
-// making all rows of kv_h contiguous in DRAM!
+// A tile never crosses a page (BK is 16 or 32 and tiles are aligned to BK), so its rows for kv_h are contiguous.
 template<uint D, uint BK, uint KV_STRIDE>
 inline void unified_load_kv_tile_paged(
     const device uchar*         slab_data,
@@ -485,7 +485,7 @@ inline void unified_load_kv_tile_paged(
     }
 }
 
-// Branchless full-tile (tile_valid_k == 16) COW slab loader for D==256, BK==16 (128 threads, 1 burst, 0 branches!)
+// Slab loader for a full tile (tile_valid_k == 16), D == 256, BK == 16, 128 threads. No per-row validity check.
 template<uint KV_STRIDE>
 inline void unified_load_kv_tile_paged_full256(
     const device uchar* slab_data,
@@ -541,7 +541,7 @@ inline void unified_load_kv_tile_paged_full256(
     }
 }
 
-// 256-thread single-uint4/thr branchless KV8 loader for D==256, BK==16 (used by 384-thr bq48 when KV_QUANT==1!)
+// 256-thread KV8 loader for a full tile, D == 256, BK == 16: one uint4 per thread. Used by the bq48 kernel.
 template<uint KV_STRIDE>
 inline void unified_load_kv_tile_paged_full256_kv8_256t(
     const device uchar* slab_data,
@@ -662,7 +662,7 @@ inline void unified_attn_p1_impl(
         }
     }
 
-    // Clean empty-split / zero-KV fast exit (zero NaNs, zero uninitialized reads)
+    // Empty split or no KV: write -INFINITY to Part_LSE, or zero Out when there is one split, and return.
     if (!has_any_tiles) {
         if (p.num_splits > 1u) {
             for (uint r = tid; r < BQ; r += 128u) {
@@ -694,8 +694,8 @@ inline void unified_attn_p1_impl(
         return;
     }
 
-    // 1. One-time cooperative load of Q [BQ, D] pre-scaled by scale_log2 into Q_reg[N_Q8][N_D8]
-    //    (0 FP16 Q/QK^T overflow, 0 per-tile device reloads, saves per-tile scale_log2 FMULs!)
+    // 1. Load Q [BQ, D] once, pre-scaled by scale_log2, into Q_reg[N_Q8][N_D8]. Scaling before the conversion
+    //    to FP16 keeps Q and QK^T in range, and Q is not read again per tile.
     simdgroup_half8x8  Q_reg[N_Q8][N_D8];
     simdgroup_float8x8 O_acc[N_Q8][N_D8];
     {
@@ -735,7 +735,7 @@ inline void unified_attn_p1_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // 2. Strictly unaliased 16B-aligned SRAM layout inside sArena (<= 16,064 B):
+    // 2. Non-overlapping, 16-byte aligned regions inside sArena (at most 16,064 bytes):
     constexpr uint SKV_U4  = (BK * KV_STRIDE * 2u) / 16u;
     constexpr uint SRED_U4 = (3u * BQ * BK * 4u) / 16u;
     constexpr uint SP_U4   = (BQ * P_STRIDE * 2u) / 16u;
@@ -808,7 +808,7 @@ inline void unified_attn_p1_impl(
             }
             if (tile_valid_k == 0u) continue;
 
-            // O(1) tile-level early skips BEFORE reading DRAM for K or V
+            // Skip a whole tile, before reading K or V, when the mask excludes it.
             if (p.mask_mode != 2u) {
                 if (kv_base_tok > tile_max_kv) {
                     if (is_quest_sparse) continue;
@@ -830,11 +830,11 @@ inline void unified_attn_p1_impl(
             }
 
             if (have_prev_tile) {
-                threadgroup_barrier(mem_flags::mem_threadgroup); // Sync previous PV read of sKV before K overwrite
+                threadgroup_barrier(mem_flags::mem_threadgroup); // P @ V finishes reading sKV before K overwrites it
             }
             have_prev_tile = true;
 
-            // Step 2a: Coalesced load (+ group-64 affine dequant) of K [BK, D] -> sKV
+            // Step 2a: load K [BK, D] into sKV, dequantizing per 64-wide group.
             if (is_paged_slabs) {
                 unified_load_kv_tile_paged<D, BK, KV_STRIDE>(
                     slabs->k_slab[paged_sidx], slabs->ks_slab[paged_sidx], sKV,
@@ -844,9 +844,9 @@ inline void unified_attn_p1_impl(
                     K_cache, K_sb, K_extra, sKV, kv_base_tok, tile_valid_k,
                     kv_h, tid, KV_QUANT, n_ring, ring_k_begin, total_kv, p);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier #1
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Step 2b: Distributed QK^T across 4 SGs (hoisted K_frag loads outside qi -> N_Q8x fewer SRAM loads!)
+            // Step 2b: QK^T, split by D across the 4 simdgroups. Each K_frag is loaded once for all N_Q8 Q blocks.
             simdgroup_float8x8 S_part[N_Q8][N_K8];
             #pragma clang loop unroll(full)
             for (uint qi = 0u; qi < N_Q8; ++qi) {
@@ -882,10 +882,10 @@ inline void unified_attn_p1_impl(
                     }
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier #2
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Step 2c: Overlap V [BK, D] load into sKV with sg==0 NaN-safe 4-lane-quad online softmax!
-            // (Zero aliasing: V writes ONLY sKV; sg==0 reads ONLY sRed0..2 and writes ONLY sP & sAlpha!)
+            // Step 2c: load V [BK, D] into sKV; simdgroup 0 also runs the online softmax, with no barrier between.
+            // The V load writes only sKV. The softmax reads only sRed0..2 and writes only sP and sAlpha.
             if (is_paged_slabs) {
                 unified_load_kv_tile_paged<D, BK, KV_STRIDE>(
                     slabs->v_slab[paged_sidx], slabs->vs_slab[paged_sidx], sKV,
@@ -999,9 +999,9 @@ inline void unified_attn_p1_impl(
                     }
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier #3 (syncs V load + sP/sAlpha writes)
+            threadgroup_barrier(mem_flags::mem_threadgroup); // the V load and the sP and sAlpha writes are complete
 
-            // Step 2d: Rescale FP32 O_acc by sAlpha + accumulate P @ V (hoisted V_frag loads outside qi!)
+            // Step 2d: rescale the FP32 O_acc by sAlpha and accumulate P @ V. Each V_frag loads once for all Q blocks.
             #pragma clang loop unroll(full)
             for (uint qi = 0u; qi < N_Q8; ++qi) {
                 const float alpha = sAlpha[qi * 8u + fm];
@@ -1034,7 +1034,7 @@ inline void unified_attn_p1_impl(
         }
     }
 
-    // 3. Epilogue: broadcast 1/l via dead sRed0[0..BQ-1] (0 hazard with sAlpha!) + write Part_LSE / Out
+    // 3. Epilogue: broadcast 1/l through sRed0[0..BQ-1], which is free by now, and write Part_LSE and Part_O, or Out.
     if (sg == 0u && fn == 0u) {
         #pragma clang loop unroll(full)
         for (uint qi = 0u; qi < N_Q8; ++qi) {
@@ -1115,7 +1115,7 @@ kernel void mometal_unified_attn_p1(
     uint                        lane         [[thread_index_in_simdgroup]],
     uint                        sg           [[simdgroup_index_in_threadgroup]]
 ) {
-    // 16,064 B static threadgroup arena (<= 16,384 B -> >= 2 TGs/core guaranteed across M1-M4!)
+    // 16,064-byte threadgroup arena, within the 16,384-byte budget.
     threadgroup uint4 sArena[1004];
     const uint HEAD_DIM = (is_function_constant_defined(FC_HEAD_DIM) && FC_HEAD_DIM != 0u)
         ? FC_HEAD_DIM : p.head_dim;
@@ -1143,9 +1143,9 @@ kernel void mometal_unified_attn_p1(
     }
 }
 
-// 2D-Tiled D=256 BQ=24 BK=16 Unified Attention Pass 1 (6 SGs = 192 thr, 3Q x 2D, N_Q8=1, N_D8=16, 11,040 B <= 16 KiB)
-// Halves per-SG register footprint (32 vs 48 simdgroup matrices), parallelizes softmax 3x with 1-partner reduction,
-// and keeps >= 2 TGs/core across M1-M4 (+7.2%..+9.3% decode M=4/8, +10.1%..+10.7% prefill M=256/512 vs 4-SG D-par!).
+// Attention pass 1 for D=256, BQ=24, BK=16, tiled in Q and D: 6 simdgroups (192 threads) as 3 Q groups x 2 D halves
+// (N_Q8=1, N_D8=16), 11,040 bytes of threadgroup memory. A simdgroup holds 32 matrices where the 4-simdgroup layout
+// of mometal_unified_attn_p1 holds 48, and the 3 Q groups run the softmax in parallel, each with one partner.
 kernel void mometal_unified_attn_p1_2d(
     const device void*          Q_raw        [[buffer(0)]],
     const device uchar*         K_cache      [[buffer(1)]],
@@ -1169,7 +1169,7 @@ kernel void mometal_unified_attn_p1_2d(
     constexpr uint D = 256u, BQ = 24u, BK = 16u, KV_STRIDE = 264u, P_STRIDE = 20u;
     constexpr uint NTHR = 192u, N_K8 = 2u, D_SUB = 128u, N_D8 = 16u;
 
-    // 11,040 B static threadgroup arena (sKV: 8448 + sRed: 1536 + sP: 960 + sAlpha: 96 = 690 uint4s <= 16 KiB)
+    // 11,040-byte threadgroup arena: sKV 8,448 + sRed 1,536 + sP 960 + sAlpha 96 = 690 uint4.
     threadgroup uint4 sArena[690];
 
     const uint GQA_RATIO = (is_function_constant_defined(FC_GQA_RATIO) && FC_GQA_RATIO != 0u)
@@ -1277,7 +1277,7 @@ kernel void mometal_unified_attn_p1_2d(
     const uint sg_q = sg >> 1; // 0..2 (3 Q-groups of 8 rows each = 24 Q-rows)
     const uint sg_d = sg & 1u; // 0..1 (2 D-halves of 128 dims each = 256)
 
-    // 1. Cooperative Q load in <=16-row batches into sArena (16 * 264 * 2 = 8,448 B <= 11,040 B)
+    // 1. Load Q through sArena in batches of at most 16 rows (16 * 264 * 2 = 8,448 bytes of the 11,040).
     simdgroup_half8x8  Q_reg[N_D8];
     simdgroup_float8x8 O_acc[N_D8];
     {
@@ -1324,9 +1324,9 @@ kernel void mometal_unified_attn_p1_2d(
         }
     }
 
-    // 2. Strictly unaliased 16B-aligned SRAM layout inside sArena (11,040 B)
+    // 2. Non-overlapping, 16-byte aligned regions inside sArena (11,040 bytes).
     constexpr uint SKV_U4  = (BK * KV_STRIDE * 2u) / 16u; // 528
-    constexpr uint SRED_U4 = (BQ * BK * 4u) / 16u;        //  96 (1 partner only!)
+    constexpr uint SRED_U4 = (BQ * BK * 4u) / 16u;        //  96 (one partner simdgroup)
     constexpr uint SP_U4   = (BQ * P_STRIDE * 2u) / 16u;  //  60
     threadgroup half*  sKV    = (threadgroup half*)(sArena);
     threadgroup float* sRed   = (threadgroup float*)(sArena + SKV_U4);
@@ -1412,7 +1412,7 @@ kernel void mometal_unified_attn_p1_2d(
             }
             have_prev_tile = true;
 
-            // Step 2a: Load K [16, 256] using threads 0..127 (native half4 FP16 dequant!)
+            // Step 2a: threads 0..127 load K [16, 256] into sKV.
             if (tid < 128u) {
                 if (is_paged_slabs) {
                     unified_load_kv_tile_paged<D, BK, KV_STRIDE>(
@@ -1426,7 +1426,7 @@ kernel void mometal_unified_attn_p1_2d(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Step 2b: 2D-Tiled QK^T (each Q-group uses 2 SGs owning D[0..127] and D[128..255])
+            // Step 2b: QK^T. Each Q group has 2 simdgroups, one for D[0..127] and one for D[128..255].
             simdgroup_float8x8 S_part[N_K8];
             if (qg_active) {
                 #pragma clang loop unroll(full)
@@ -1455,7 +1455,7 @@ kernel void mometal_unified_attn_p1_2d(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Step 2c: Overlap V [16, 256] load into sKV with 3x-parallel online softmax across all sg_d==0 SGs!
+            // Step 2c: threads 0..127 load V [16, 256] into sKV while the sg_d == 0 simdgroups run the online softmax.
             if (tid < 128u) {
                 if (is_paged_slabs) {
                     unified_load_kv_tile_paged<D, BK, KV_STRIDE>(
@@ -1559,7 +1559,7 @@ kernel void mometal_unified_attn_p1_2d(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Step 2d: Rescale FP32 O_acc by sAlpha + accumulate P @ V across active Q-groups
+            // Step 2d: rescale the FP32 O_acc by sAlpha and accumulate P @ V for the active Q groups.
             if (qg_active) {
                 const float alpha = sAlpha[sg_q * 8u + fm];
                 if (simd_any(alpha != 1.0f)) {
@@ -1585,7 +1585,7 @@ kernel void mometal_unified_attn_p1_2d(
         }
     }
 
-    // 3. Epilogue: broadcast 1/l via dead sRed[0..23] + write Part_LSE / Out
+    // 3. Epilogue: broadcast 1/l through sRed[0..23], which is free by now, and write Part_LSE and Part_O, or Out.
     if (sg_d == 0u && fn == 0u && qg_active) {
         const uint r     = sg_q * 8u + fm;
         const uint q_row = q_row_base + r;
@@ -1640,7 +1640,7 @@ kernel void mometal_unified_attn_p1_2d(
     }
 }
 
-// Compact 128-thread BK=16 loader for D in {64, 128} (D==256 uses unified_load_kv_tile / unified_load_kv_tile_paged directly!)
+// 128-thread BK=16 loader for D in {64, 128}. D == 256 uses unified_load_kv_tile and unified_load_kv_tile_paged.
 template<uint D, uint KV_STRIDE>
 inline void unified_load_kv16_small(
     const device uchar*         kv_cache,
@@ -1810,11 +1810,11 @@ inline void unified_load_kv16_dispatch(
     }
 }
 
-// Single-Pass BQ=48 2D-Tiled FlashDecoding Pass 1 (12 SGs = 384 thr = 3Q x 4D, N_Q8=2, BK=16, 15,168 B <= 16 KiB)
-// - Fits M=8 x GQA-6 = 48 Q-rows in a SINGLE KV pass (grid.x = ceil_div(M * gqa, 48) -> 1 for M=8!)
-// - Zero-spill 48-reg footprint (Q_reg[2][8] half8x8 + O_acc[2][8] float8x8 -> err < 1e-4, 0 FP16 overflow!)
-// - Overlapped 256-thread V-load (SGs 0..7) with 3x-parallel lazy online softmax (SGs 9..11, rmax > m_prev + 4.0f)
-// - Full ABI parity with mometal_unified_attn_p1_2d (buffers [0..13], FC 20..22, FP16/KV8/KV4, causal/DAG/Quest/ring)
+// Attention pass 1 with BQ=48, tiled in Q and D: 12 simdgroups (384 threads) as 3 Q groups x 4 D quarters,
+// N_Q8=2, BK=16, 14,528 bytes of threadgroup memory for D=256.
+// - 48 Q rows, for example M=8 with a GQA ratio of 6, take one KV pass: grid.x = ceil_div(M * gqa, 48).
+// - Simdgroups 9..11 run the online softmax while lower simdgroups load V.
+// - Same buffers (0..13) and function constants (20..22) as mometal_unified_attn_p1_2d.
 template<uint D, uint KV_STRIDE, uint P_STRIDE>
 inline void unified_attn_p1_2d_bq48_impl(
     const device void*          Q_raw,
@@ -1942,7 +1942,7 @@ inline void unified_attn_p1_2d_bq48_impl(
         return;
     }
 
-    // SGs 0..8 -> sg_d in {1,2,3} (SGs 0..7 = 256 thr load V overlapped!); SGs 9..11 -> sg_d == 0 (3x softmax!)
+    // Simdgroups 0..8 take sg_d in {1, 2, 3}. Simdgroups 9..11 take sg_d == 0 and run the softmax.
     const uint sg_d = (sg < 9u) ? (1u + (sg % 3u)) : 0u;
     const uint sg_q = (sg < 9u) ? (sg / 3u) : (sg - 9u);
     const uint qg_row_base = q_row_base + sg_q * 16u;
@@ -1954,7 +1954,7 @@ inline void unified_attn_p1_2d_bq48_impl(
               ? (p.q_start_pos + qg_qt_max + 1u - p.window_size) : 0u, p.sink_tokens)
         : 0u;
 
-    // 1. One-time cooperative Q load in 16-row batches into sArena (16 * 256 * 2 = 8,192 B)
+    // 1. Load Q once, through sArena, in 16-row batches (16 * 256 * 2 = 8,192 bytes for D=256).
     simdgroup_half8x8  Q_reg[N_Q8][N_D8];
     simdgroup_half8x8  O_h[N_Q8][N_D8];
     simdgroup_float8x8 O_f[N_Q8][N_D8];
@@ -2008,17 +2008,17 @@ inline void unified_attn_p1_2d_bq48_impl(
         }
     }
 
-    // 2. Strictly unaliased 32B-row-aligned SRAM layout inside sArena (14,528 B for D=256 <= 16,384 B!)
-    constexpr uint SKV_U4  = (BK * KV_STRIDE * 2u) / 16u; // 512 (8,192 B, 32B row-aligned -> zero simdgroup_load penalty!)
-    constexpr uint SRED_U4 = (3u * BQ * BK * 2u) / 16u;   // 288 (4,608 B, half2 partial sums across 3 D-quarters!)
-    constexpr uint SP_U4   = (BQ * P_STRIDE * 2u) / 16u;  //  96 (1,536 B, 32B row-aligned!)
+    // 2. Non-overlapping regions inside sArena with 32-byte aligned rows (14,528 bytes for D=256).
+    constexpr uint SKV_U4  = (BK * KV_STRIDE * 2u) / 16u; // 512 (8,192 bytes, rows 32-byte aligned)
+    constexpr uint SRED_U4 = (3u * BQ * BK * 2u) / 16u;   // 288 (4,608 bytes, half2 partial sums of 3 D quarters)
+    constexpr uint SP_U4   = (BQ * P_STRIDE * 2u) / 16u;  //  96 (1,536 bytes, rows 32-byte aligned)
     threadgroup half*  sKV    = (threadgroup half*)(sArena);
     threadgroup half*  sRed0  = (threadgroup half*)(sArena + SKV_U4);
     threadgroup half*  sRed1  = sRed0 + (BQ * BK);
     threadgroup half*  sRed2  = sRed0 + 2u * (BQ * BK);
     threadgroup half*  sP     = (threadgroup half*)(sArena + SKV_U4 + SRED_U4);
     threadgroup float* sAlpha = (threadgroup float*)(sArena + SKV_U4 + SRED_U4 + SP_U4);
-    // Disjoint 16B-aligned dead-slot broadcast buffers (zero WAR hazard vs sAlpha, zero extra barriers)
+    // Broadcast buffers placed in sRed0 and sRed1 at points where those are free. Neither overlaps sAlpha.
     threadgroup float* sFlush = (threadgroup float*)sRed0;
     threadgroup float* sInvL  = (threadgroup float*)sRed1;
 
@@ -2030,7 +2030,7 @@ inline void unified_attn_p1_2d_bq48_impl(
     float m_fl[N_Q8]      = {-INFINITY, -INFINITY};
     float row_sum[N_Q8]   = {0.0f, 0.0f};
     uint  tiles_in_chunk  = 0u;
-    constexpr uint CHUNK_TILES = 32u; // periodic FP32 flush every 32 tiles = 512 tokens (strict p<=1 -> O_h<=512*max|V|!)
+    constexpr uint CHUNK_TILES = 32u; // FP32 flush every 32 tiles = 512 tokens: with p <= 1, |O_h| <= 512 * max|V|
 
     const uint tile_min_qp = (p.mask_mode == 0u) ? (p.q_start_pos + qt_min) : p.min_q_pos;
     const uint tile_max_kv = (p.mask_mode == 0u) ? (p.q_start_pos + qt_max) : p.max_q_pos;
@@ -2042,11 +2042,11 @@ inline void unified_attn_p1_2d_bq48_impl(
     const device KvSlabTableRO* slabs = is_paged_slabs ? (const device KvSlabTableRO*)K_cache : nullptr;
     const device uint* phys_pt        = is_paged_slabs ? (const device uint*)V_cache : nullptr;
 
-    // Branchless interior fast path (D==256 paged COW dense causal OR tree/DAG prefix, window_size==0):
-    // All tokens < prefix_end are 100% unmasked (for mask_mode==1u, every tree/DAG node attends to all
-    // prefix tokens < p.mask_base_pos; boundary/tree tiles >= prefix_end run the exact masked tail below).
-    // True simdgroup_half8x8 inner P@V MMA + periodic FP32 flush (CHUNK_K=512, exact al==0 zero-guard),
-    // 32B-aligned KV_STRIDE=256/P_STRIDE=16, and hybrid 256-thr KV8 / 128-thr KV4 loader!
+    // Interior fast path for D == 256 with dense paged slabs, a causal or tree/DAG mask, and window_size == 0.
+    // No token below prefix_end is masked: with mask_mode == 1 every tree/DAG node attends to all prefix tokens
+    // below p.mask_base_pos. Tiles at or beyond prefix_end run the masked loop below.
+    // P @ V accumulates in simdgroup_half8x8 with an FP32 flush every CHUNK_TILES tiles. KV8 loads with 256
+    // threads; FP16 and KV4 load with 128.
     uint v_cur = v_start0;
     bool have_prev_tile = false;
     if (D == 256u && p.use_page_table == 2u && (p.mask_mode == 0u || p.mask_mode == 1u) && p.window_size == 0u) {
@@ -2108,7 +2108,7 @@ inline void unified_attn_p1_2d_bq48_impl(
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                // SGs 0..7 (tid < 256) load V concurrently while SGs 9..11 (sg_d == 0, tid >= 288) run softmax!
+                // Threads below 256 (KV8) or 128 load V while simdgroups 9..11 (sg_d == 0, tid >= 288) run the softmax.
                 if ((KV_QUANT == 1u) ? (tid < 256u) : (tid < 128u)) {
                     if (KV_QUANT == 1u) {
                         unified_load_kv_tile_paged_full256_kv8_256t<KV_STRIDE>(
@@ -2273,7 +2273,7 @@ inline void unified_attn_p1_2d_bq48_impl(
             }
             have_prev_tile = true;
 
-            // Step 2a: 128-thread coalesced 32-dim K [16, D] load into sKV (16B uint4 KV4 + 2x fewer scale loads!)
+            // Step 2a: threads 0..127 load K [16, D] into sKV.
             if (tid < 128u) {
                 unified_load_kv16_dispatch<D, KV_STRIDE>(
                     K_cache, K_sb, K_extra,
@@ -2284,7 +2284,7 @@ inline void unified_attn_p1_2d_bq48_impl(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Step 2b: 3Q x 4D QK^T (hoisted K_frag loads across N_Q8=2 -> 2.0 MMAs/load!)
+            // Step 2b: QK^T over 3 Q groups x 4 D quarters. Each K fragment is loaded once for both Q blocks.
             simdgroup_half8x8 S_part[N_Q8][N_K8];
             if (qg_active) {
                 #pragma clang loop unroll(full)
@@ -2317,7 +2317,7 @@ inline void unified_attn_p1_2d_bq48_impl(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Step 2c: Overlap 128-thread 32-dim V load (SGs 0..3) with 3x-parallel lazy online softmax (SGs 9..11)!
+            // Step 2c: threads 0..127 load V while simdgroups 9..11 run the online softmax.
             if (tid < 128u) {
                 unified_load_kv16_dispatch<D, KV_STRIDE>(
                     V_cache, V_sb, V_extra,
@@ -2428,7 +2428,7 @@ inline void unified_attn_p1_2d_bq48_impl(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Step 2d: Lazy rescale FP16 O_h (exact al==0 zero-guard!) + true simdgroup_half8x8 P @ V
+            // Step 2d: rescale the FP16 O_h where al != 1 (zeroing it when al == 0), then P @ V in simdgroup_half8x8.
             if (qg_active) {
                 #pragma clang loop unroll(full)
                 for (uint qi = 0u; qi < N_Q8; ++qi) {
@@ -2496,7 +2496,7 @@ inline void unified_attn_p1_2d_bq48_impl(
     }
     }
 
-    // 3. Final FP32 chunk flush (merges any remaining O_h -> O_f cleanly) + Epilogue
+    // 3. Flush what remains in O_h into the FP32 O_f, then the epilogue.
     if (tiles_in_chunk > 0u) {
         if (sg_d == 0u && fn == 0u && qg_active) {
             #pragma clang loop unroll(full)
@@ -2591,7 +2591,7 @@ inline void unified_attn_p1_2d_bq48_impl(
     }
 }
 
-// Entrypoint: Grid: (ceil_div(M * gqa, 48), Hkv, num_splits), TG: (384, 1, 1), SRAM: 14,528 B (<= 16 KiB = 2 TG/core!)
+// Grid: (ceil_div(M * gqa, 48), Hkv, num_splits), TG: (384, 1, 1). Threadgroup memory: 14,528 bytes.
 kernel void mometal_unified_attn_p1_2d_bq48(
     const device void*          Q_raw        [[buffer(0)]],
     const device uchar*         K_cache      [[buffer(1)]],
@@ -2612,7 +2612,7 @@ kernel void mometal_unified_attn_p1_2d_bq48(
     uint                        lane         [[thread_index_in_simdgroup]],
     uint                        sg           [[simdgroup_index_in_threadgroup]]
 ) {
-    // 14,528 B static threadgroup arena (sKV: 8192 + sRed: 4608 + sP: 1536 + sAlpha: 192 = 908 uint4s <= 16 KiB!)
+    // 14,528-byte threadgroup arena: sKV 8,192 + sRed 4,608 + sP 1,536 + sAlpha 192 = 908 uint4.
     threadgroup uint4 sArena[908];
     const uint HEAD_DIM = (is_function_constant_defined(FC_HEAD_DIM) && FC_HEAD_DIM != 0u)
         ? FC_HEAD_DIM : p.head_dim;
@@ -2631,11 +2631,11 @@ kernel void mometal_unified_attn_p1_2d_bq48(
     }
 }
 
-// High-Occupancy M=1 GQA-6/8 FlashDecoding Pass 1 (4 SGs = 128 thr = 1Q x 4D, BQ=8, BK=16, 9,568 B -> 3 TGs/core!)
-// - Empirically optimal on Apple9 AGX M4 Max (~430 GB/s DRAM ceiling, 2.1x-8.4x faster than scalar M=1 register loops,
-//   +10-13% vs mometal_unified_attn_p1 on 4k & KV4 via 3 TG/core SRAM, overlapped 96-thr V-load, lazy softmax & 100%-active KV4!)
-// - Zero-spill 24-reg footprint (Q_reg[8] half8x8 + O_acc[8] float8x8 -> err ~ 3e-5, 0 FP16 overflow!)
-// - Full ABI parity with mometal_unified_attn_p1 (buffers [0..13], FC 20..22, arbitrary GQA & M>=1!)
+// Attention pass 1 with BQ=8, BK=16: 4 simdgroups (128 threads), one per D quarter, 9,568 bytes of threadgroup
+// memory for D=256. Sized for M=1 with a GQA ratio up to 8; a larger M * gqa takes more threadgroups.
+// - All 128 threads load K and V. Simdgroup 0 then runs the online softmax, which raises its reference maximum
+//   only when a tile exceeds it by more than 4.
+// - Same buffers (0..13) and function constants (20..22) as mometal_unified_attn_p1.
 template<uint D, uint KV_STRIDE, uint P_STRIDE>
 inline void unified_attn_p1_m1_reg_impl(
     const device void*          Q_raw,
@@ -2763,7 +2763,7 @@ inline void unified_attn_p1_m1_reg_impl(
         return;
     }
 
-    // 4 SGs (128 thr) = 1Q x 4D: ALL 128 threads cooperatively load K & V in 1 pass (0 loops!), sg==0 runs lazy softmax!
+    // 4 simdgroups, one per D quarter. All 128 threads load K and V; simdgroup 0 runs the softmax.
     simdgroup_half8x8  Q_reg[N_D8];
     simdgroup_float8x8 O_acc[N_D8];
     {
@@ -2799,9 +2799,9 @@ inline void unified_attn_p1_m1_reg_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // 9,568 B SRAM layout for D=256 (sKV: 8448 + FP16 sRed: 768 + sP: 320 + sAlpha: 32 = 598 uint4s -> 3 TGs/core!)
+    // 9,568-byte layout for D=256: sKV 8,448 + FP16 sRed 768 + sP 320 + sAlpha 32 = 598 uint4.
     constexpr uint SKV_U4  = (BK * KV_STRIDE * 2u) / 16u; // 528
-    constexpr uint SRED_U4 = (3u * BQ * BK * 2u) / 16u;   //  48 (FP16 partial scores -> 2x faster QK^T MMA!)
+    constexpr uint SRED_U4 = (3u * BQ * BK * 2u) / 16u;   //  48 (FP16 partial scores of 3 D quarters)
     constexpr uint SP_U4   = (BQ * P_STRIDE * 2u) / 16u;  //  20
     threadgroup half*  sKV    = (threadgroup half*)(sArena);
     threadgroup half*  sRed0  = (threadgroup half*)(sArena + SKV_U4);
@@ -2831,9 +2831,9 @@ inline void unified_attn_p1_m1_reg_impl(
     const device KvSlabTableRO* slabs = is_paged_slabs ? (const device KvSlabTableRO*)K_cache : nullptr;
     const device uint* phys_pt        = is_paged_slabs ? (const device uint*)V_cache : nullptr;
 
-    // Branchless interior fast path (D==256 paged COW dense causal OR tree/DAG prefix, window_size==0):
-    // Processes ALL 100%-interior prefix tiles [v_start0, v_fast_end) with ZERO masking/bounds checks;
-    // any boundary/tree tile >= prefix_end falls through cleanly to the exact masked generic loop below.
+    // Interior fast path for D == 256 with dense paged slabs, a causal or tree/DAG mask, and window_size == 0.
+    // Tiles in [v_start0, v_fast_end) lie below prefix_end and need no mask or bounds test. Later tiles run the
+    // masked loop below.
     uint v_cur = v_start0;
     bool have_prev_tile = false;
     if (D == 256u && p.use_page_table == 2u && (p.mask_mode == 0u || p.mask_mode == 1u) && p.window_size == 0u) {
@@ -2981,7 +2981,7 @@ inline void unified_attn_p1_m1_reg_impl(
             }
             have_prev_tile = true;
 
-            // Step 2a: ALL 128 threads load K [16, D] in 1 single burst (0 loops, 16B uint4 KV4!)
+            // All 128 threads load K [16, D] into sKV.
             unified_load_kv16_dispatch<D, KV_STRIDE>(
                 K_cache, K_sb, K_extra,
                 is_paged_slabs ? slabs->k_slab[paged_sidx]  : nullptr,
@@ -2990,7 +2990,7 @@ inline void unified_attn_p1_m1_reg_impl(
                 kv_h, tid, KV_QUANT, n_ring, ring_k_begin, total_kv, p);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Step 2b: 1Q x 4D FP16 QK^T partial MMA (2x faster MMA, FP32 cross-D reduction!)
+            // FP16 QK^T per D quarter. The softmax below sums the 4 partial scores in FP32.
             simdgroup_half8x8 S0 = make_filled_simdgroup_matrix<half, 8, 8>(0.0h);
             simdgroup_half8x8 S1 = S0;
             #pragma clang loop unroll(full)
@@ -3008,7 +3008,7 @@ inline void unified_attn_p1_m1_reg_impl(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Step 2c: ALL 128 threads load V [16, D] in 1 single burst (0 loops!), then sg==0 runs lazy softmax!
+            // All 128 threads load V [16, D], then simdgroup 0 runs the online softmax.
             unified_load_kv16_dispatch<D, KV_STRIDE>(
                 V_cache, V_sb, V_extra,
                 is_paged_slabs ? slabs->v_slab[paged_sidx]  : nullptr,
@@ -3099,7 +3099,7 @@ inline void unified_attn_p1_m1_reg_impl(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Step 2d: Lazy rescale FP32 O_acc (exact al==0 zero-guard!) + accumulate P @ V (ki OUTER, di INNER)
+            // Rescale the FP32 O_acc where al != 1 (zeroing it when al == 0) and accumulate P @ V.
             const float al = sAlpha[fm];
             if (simd_any(al != 1.0f)) {
                 #pragma clang loop unroll(full)
@@ -3121,9 +3121,9 @@ inline void unified_attn_p1_m1_reg_impl(
             }
         }
     }
-    } // end fast_paged_causal / generic else
+    } // if (v_cur < v_end0 || straddle_qb)
 
-    // 3. Epilogue: broadcast 1/l via dead 16B-aligned sRed0 (disjoint from sAlpha -> zero WAR hazard!)
+    // Epilogue: broadcast 1/l through sRed0, which is free by now and does not overlap sAlpha.
     threadgroup float* sInvL = (threadgroup float*)sRed0;
     if (sg == 0u && fn == 0u) {
         const uint q_row = q_row_base + fm;
@@ -3175,7 +3175,7 @@ inline void unified_attn_p1_m1_reg_impl(
     }
 }
 
-// Entrypoint: Grid: (ceil_div(M * gqa, 8), Hkv, num_splits) [grid.x=1 for M=1 GQA<=8], TG: (128, 1, 1), SRAM: 9,568 B!
+// Grid: (ceil_div(M * gqa, 8), Hkv, num_splits), TG: (128, 1, 1). Threadgroup memory: 9,568 bytes.
 kernel void mometal_unified_attn_p1_m1_reg(
     const device void*          Q_raw        [[buffer(0)]],
     const device uchar*         K_cache      [[buffer(1)]],
@@ -3196,7 +3196,7 @@ kernel void mometal_unified_attn_p1_m1_reg(
     uint                        lane         [[thread_index_in_simdgroup]],
     uint                        sg           [[simdgroup_index_in_threadgroup]]
 ) {
-    // 9,568 B static threadgroup arena (<= 10.6 KiB -> 3 TGs/core on Apple M1-M5!)
+    // 9,568-byte threadgroup arena.
     threadgroup uint4 sArena[598];
     const uint HEAD_DIM = (is_function_constant_defined(FC_HEAD_DIM) && FC_HEAD_DIM != 0u)
         ? FC_HEAD_DIM : p.head_dim;
@@ -3216,14 +3216,13 @@ kernel void mometal_unified_attn_p1_m1_reg(
 }
 
 // ============================================================================
-// Register-Direct 1Q x 4D FlashDecoding Pass 1 (D=256, 128 thr = 4 SGs, 0 sKV!)
-//   - Eliminates sK/sV threadgroup memory completely: each SG g in 0..3 unpacks
-//     16 contiguous KV elements (1 uint4) straight into simdgroup_half8x8 lanes!
-//   - Only 2 threadgroup barriers per 16 tokens; 1.3-3.9 KiB SRAM -> 4 TGs/core!
-//   - Covers ALL decode/verify sizes M = 1..8 via FC_REG4D_NQ8 in {1, 2, 3} with
-//     100% full FP32 simdgroup_float8x8 output accumulators (zero FP16 swamping
-//     or overflow even on 128k+ uniform-attention splits!):
-//       M=1 (1xBQ8), M=2 (1xBQ16), M=3..4 (1xBQ24), M=5 (2xBQ16), M=6..8 (2xBQ24)
+// Attention pass 1 with K and V held in registers (D=256, 128 threads = 4 simdgroups)
+//   - No threadgroup copy of K or V: each thread of simdgroup g in 0..3 unpacks
+//     16 consecutive elements of a K or V row into simdgroup_half8x8 elements.
+//   - 2 threadgroup barriers per 16-token tile; 1,312 to 3,936 bytes of threadgroup memory.
+//   - FC_REG4D_NQ8 in {1, 2, 3} selects BQ = 8, 16 or 24, and the output accumulates in FP32.
+//     The host picks it from the Q row count M * gqa: up to 8, 16 and 24 rows take one
+//     threadgroup of BQ 8, 16 and 24; up to 32 and 48 rows take two of BQ 16 and 24.
 // ============================================================================
 inline void unpack_kv_16_reg4d(
     const device uchar* slab_data,
@@ -3305,7 +3304,7 @@ inline void unified_attn_p1_reg4d_impl(
     if (is_quest_sparse) {
         const uint n_pages = ((p.flags & UATTN_FLAG_PAGE_COUNTS) != 0u && page_counts != nullptr)
             ? page_counts[kv_h] : p.num_active_pages;
-        total_v_tiles = n_pages * 2u; // 32-tok pages / BK=16
+        total_v_tiles = n_pages * 2u; // two BK=16 tiles per 32-token page
     } else {
         const uint max_kv_for_qtile = (p.mask_mode == 0u) ? (p.q_start_pos + qt_max) : p.max_q_pos;
         eff_kv_len    = min(p.kv_len, max_kv_for_qtile + 1u);
@@ -3323,7 +3322,7 @@ inline void unified_attn_p1_reg4d_impl(
     const uint v_start = tile_lo + split_idx * q_div + min(split_idx, r_rem);
     const uint v_end   = v_start + q_div + (split_idx < r_rem ? 1u : 0u);
 
-    // Empty split: write -INFINITY to Part_LSE (or zero Out when S==1) and return cleanly.
+    // Empty split: write -INFINITY to Part_LSE, or zero Out when num_splits == 1, and return.
     if (v_start >= v_end) {
         if (p.num_splits > 1u) {
             if (tid < BQ) {
@@ -3358,7 +3357,7 @@ inline void unified_attn_p1_reg4d_impl(
     const uint b   = fn >> 1;
     const uint g   = sg;
 
-    // 1. Load Q_perm[NQ8][8] directly into registers (pre-scaled by scale_log2)
+    // 1. Load Q_perm[NQ8][8] straight into registers, scaled by scale_log2.
     simdgroup_half8x8 Q_perm[NQ8][8];
     const uint q_dim_base = g * 64u + 16u * (fm >> 1) + (fm & 1u);
     const bool q_half_h8  = ((p.flags & UATTN_FLAG_Q_HALF_H8) != 0u);
@@ -3382,7 +3381,7 @@ inline void unified_attn_p1_reg4d_impl(
         }
     }
 
-    // 2. Initialize full FP32 output accumulators (eliminates FP16 ULP swamping & overflow!)
+    // 2. Zero the FP32 output accumulators. An FP16 sum would lose small terms and could overflow.
     simdgroup_float8x8 O_f[NQ8][8];
     #pragma clang loop unroll(full)
     for (uint qi = 0u; qi < NQ8; ++qi) {
@@ -3401,7 +3400,7 @@ inline void unified_attn_p1_reg4d_impl(
     threadgroup half* my_sRed = sRed + g * (BQ * 16u);
     threadgroup half* sRed0 = sRed, *sRed1 = sRed + BQ * 16u, *sRed2 = sRed + 2u * BQ * 16u, *sRed3 = sRed + 3u * BQ * 16u;
 
-    // 3a. Fast branchless interior loop for strictly unmasked dense paged prefix tiles (99.9% of 32k-128k!)
+    // 3a. Interior loop for dense paged prefix tiles that no Q row masks.
     uint vt_tail_start = v_start;
     if (!is_quest_sparse && p.window_size == 0u) {
         const uint unmasked_end = (p.mask_mode == 0u)
@@ -3501,7 +3500,7 @@ inline void unified_attn_p1_reg4d_impl(
         }
     }
 
-    // 3b. Exact masked / tail / Quest loop (0-2 tiles at 128k dense; all active tiles on Quest)
+    // 3b. Masked loop for the remaining tiles, and for every tile under Quest paging.
     for (uint vt = vt_tail_start; vt < v_end; ++vt) {
         uint kv_base_tok, paged_sidx, paged_pg, paged_toff, tile_valid_k;
         if (is_quest_sparse) {
@@ -3624,7 +3623,7 @@ inline void unified_attn_p1_reg4d_impl(
         }
     }
 
-    // 4. Epilogue: broadcast 1/l via 4-byte-aligned sAlpha, write Part_LSE (S>1) or direct gated Out (S==1)
+    // 4. Epilogue: broadcast 1/l through sAlpha, then write Part_LSE and Part_O (num_splits > 1) or the gated Out.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sm_k == 0u) {
         #pragma clang loop unroll(full)
@@ -3684,7 +3683,7 @@ inline void unified_attn_p1_reg4d_impl(
     }
 }
 
-// Entrypoint: Grid: (ceil_div(M * gqa, 8*NQ8), Hkv, num_splits), TG: (128, 1, 1), SRAM: 1.3-3.9 KiB (4 TGs/core!)
+// Grid: (ceil_div(M * gqa, 8 * NQ8), Hkv, num_splits), TG: (128, 1, 1). Threadgroup memory: 1,312 to 3,936 bytes.
 kernel void mometal_unified_attn_p1_reg4d(
     const device void*          Q_raw        [[buffer(0)]],
     const device uchar*         K_cache      [[buffer(1)]],
@@ -3719,7 +3718,8 @@ kernel void mometal_unified_attn_p1_reg4d(
     }
 }
 
-// Pass 2 LSE Combine (dispatched ONLY when num_splits > 1; Grid: (num_q_heads, Q_batch, 1), TG: (128, 1, 1))
+// Pass 2: combine the splits by their LSE. Dispatched only when num_splits > 1.
+// Grid: (num_q_heads, Q_batch, 1), TG: (128, 1, 1).
 kernel void mometal_unified_attn_combine_p2(
     const device half*          Part_O   [[buffer(0)]],
     const device float*         Part_LSE [[buffer(1)]],
@@ -3800,7 +3800,7 @@ kernel void mometal_unified_attn_combine_p2(
             }
         }
     } else {
-        // Streaming online LSE combine for arbitrary num_splits > 128
+        // num_splits > 128: each thread combines the splits one at a time with a running maximum.
         for (uint d = tid; d < HEAD_DIM; d += 128u) {
             float m_acc = -INFINITY;
             float l_acc = 0.0f;

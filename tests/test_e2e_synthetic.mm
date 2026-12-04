@@ -1,9 +1,9 @@
-// End-to-End Synthetic Qwen3.8 Engine Regression Suite
-// Generates a tiny (~3 MB) deterministic Qwen3.8 + bundled MTP safetensors checkpoint
-// and exercises the REAL production engine (SafetensorsStore -> MetalContext -> Qwen38Model
-// -> RadixKvPool -> PrefixCacheManager -> Sampler -> Tokenizer) across KV16/KV8/KV4,
-// RAM snapshots, MICACHE3 disk checkpoints, MTP speculative decoding, Quest sparse KV,
-// and mid-prefill cancellation.
+// End-to-end tests on a synthetic Qwen3.8 model.
+// Generates a small deterministic Qwen3.8 safetensors checkpoint with a bundled MTP drafter
+// and runs the production engine on it (SafetensorsStore, MetalContext, Qwen38Model,
+// RadixKvPool, PrefixCacheManager, Sampler, Tokenizer): KV16/KV8/KV4, RAM snapshots,
+// MICACHE3 disk checkpoints, MTP speculative decoding, a Quest sparse KV budget and
+// mid-prefill cancellation.
 
 #include "metal_ctx.hpp"
 #include "ane_builder.hpp"
@@ -47,15 +47,15 @@ static int g_failed = 0;
 } while (0)
 
 // ============================================================================
-// Deterministic Tiny Synthetic Qwen3.8 Checkpoint Builder
+// Synthetic Qwen3.8 checkpoint builder (deterministic)
 // ============================================================================
 
 struct TinyCfg {
     static constexpr int H        = 256;
     static constexpr int INTER    = 512;
-    static constexpr int LAYERS   = 4;    // 3 GDN (0,1,2) + 1 Full-Attn (3)
+    static constexpr int LAYERS   = 4;    // 3 GDN layers (0, 1, 2) and 1 full-attention layer (3)
     static constexpr int FA_INT   = 4;
-    static constexpr int HQ       = 6;    // GQA-6, head_dim=256 -> hits bq48, m1_reg, p1_2d, Quest!
+    static constexpr int HQ       = 6;    // GQA-6 (Quest needs it); head_dim = 256 enables bq48, m1_reg and p1_2d
     static constexpr int HKV      = 1;
     static constexpr int D        = 256;
     static constexpr int LIN_HK   = 2;
@@ -63,7 +63,7 @@ struct TinyCfg {
     static constexpr int LIN_DK   = 128;
     static constexpr int LIN_DV   = 128;
     static constexpr int LIN_CONV = 2 * LIN_HK * LIN_DK + LIN_HV * LIN_DV; // 1024
-    static constexpr int VOCAB    = 2048; // >= 2048 so BitScreen & bundled MTP run cleanly
+    static constexpr int VOCAB    = 2048; // BitScreen works in 2,048-row buckets and needs at least one
     static constexpr int IMG_TOK  = 2040;
 };
 
@@ -126,7 +126,7 @@ public:
             hdr[t.name] = Json(std::move(to));
         }
         std::string hdr_json = Json(std::move(hdr)).dump();
-        // Pad header JSON with spaces so payload starts on a 64-byte boundary
+        // Pad the header JSON with spaces so that the payload starts on a 64-byte boundary.
         while (((8u + hdr_json.size()) & 63u) != 0u) hdr_json.push_back(' ');
         const uint64_t hlen = static_cast<uint64_t>(hdr_json.size());
 
@@ -152,7 +152,7 @@ private:
 
     void append_tensor(const std::string& name, const std::string& dtype,
                        const std::vector<int64_t>& shape, const void* ptr, size_t nbytes) {
-        // 16-byte align every tensor inside payload (clean aligned16 path)
+        // Align every tensor to 16 bytes inside the payload.
         while ((blob_.size() & 15u) != 0u) blob_.push_back(0);
         const size_t begin = blob_.size();
         blob_.resize(begin + nbytes);
@@ -177,7 +177,7 @@ static std::string utf8_encode_cp(uint32_t cp) {
 }
 
 static void write_synthetic_tokenizer(const std::string& dir) {
-    // Build canonical GPT-2 byte-to-unicode table so Tokenizer::load() maps all 256 raw bytes cleanly
+    // The GPT-2 byte-to-unicode table, so that Tokenizer::load() maps all 256 byte values.
     std::vector<uint32_t> b2u(256, 0);
     std::vector<bool> direct(256, false);
     for (int b = 33; b <= 126; ++b) { b2u[b] = static_cast<uint32_t>(b); direct[b] = true; }
@@ -192,7 +192,7 @@ static void write_synthetic_tokenizer(const std::string& dir) {
     for (int b = 0; b < 256; ++b) {
         vocab[utf8_encode_cp(b2u[b])] = Json(static_cast<int64_t>(b));
     }
-    // Add a couple of simple BPE merged word tokens
+    // A few merged BPE tokens.
     vocab["he"] = Json(static_cast<int64_t>(256));
     vocab["ll"] = Json(static_cast<int64_t>(257));
     vocab["hello"] = Json(static_cast<int64_t>(258));
@@ -386,15 +386,15 @@ static bool test_kv_prefill_vs_decode_parity(MetalContext& ctx, const std::strin
         Qwen38Model m(ctx, model_dir, /*max_seq=*/512, /*mtp_dir=*/"off", /*mtp_depth=*/0,
                       /*enable_pld=*/false, /*ane_models_dir=*/"off", /*ane_tag=*/"auto",
                       /*kv_bits=*/kv_bits, /*ane_share_layers=*/0, /*sparse_kv_budget=*/0,
-                      /*dflash_dir=*/"off", /*ane_rows=*/64);
+                      /*dflash_dir=*/"off", /*ane_rows=*/256);
 
-        // Bulk prefill [0..39]
+        // Prefill [0..39] in one call.
         int am_bulk = -1;
         const float* lg_bulk = m.forward(prompt.data(), 40, &am_bulk);
         if (!check_logits_finite_and_argmax(lg_bulk, TinyCfg::VOCAB, am_bulk, "bulk_prefill")) return false;
         std::vector<float> ref(lg_bulk, lg_bulk + TinyCfg::VOCAB);
 
-        // Reset -> prefill [0..31] + incremental M=1 decode [32..39] (crosses 32-token Radix KV slab boundary!)
+        // Reset, prefill [0..31], then decode [32..39] one token at a time, starting on a new 32-token KV page.
         m.reset();
         CHECK(m.position() == 0, "kv%d: reset did not zero position", kv_bits);
         int am_inc = -1;
@@ -418,7 +418,7 @@ static bool test_ram_snapshot_and_disk_micache3(MetalContext& ctx, const std::st
     Qwen38Model m(ctx, model_dir, /*max_seq=*/512, /*mtp_dir=*/"off", /*mtp_depth=*/0,
                   /*enable_pld=*/false, /*ane_models_dir=*/"off", /*ane_tag=*/"auto",
                   /*kv_bits=*/8, /*ane_share_layers=*/0, /*sparse_kv_budget=*/0,
-                  /*dflash_dir=*/"off", /*ane_rows=*/64);
+                  /*dflash_dir=*/"off", /*ane_rows=*/256);
 
     std::vector<int> shared(40);
     for (int i = 0; i < 40; ++i) shared[static_cast<size_t>(i)] = 20 + (i * 53) % 1900;
@@ -429,13 +429,13 @@ static bool test_ram_snapshot_and_disk_micache3(MetalContext& ctx, const std::st
         branch_b.push_back(500 + i * 11);
     }
 
-    // 1. Cold reference on branch_b
+    // 1. Cold reference on branch_b.
     int am_ref = -1;
     const float* lg_ref = m.forward(branch_b.data(), static_cast<int>(branch_b.size()), &am_ref);
     if (!check_logits_finite_and_argmax(lg_ref, TinyCfg::VOCAB, am_ref, "cold_branch_b")) return false;
     std::vector<float> ref_b(lg_ref, lg_ref + TinyCfg::VOCAB);
 
-    // 2. Prefill shared -> save RAM snapshot + disk MICACHE3 -> advance branch_a -> restore RAM -> eval branch_b
+    // 2. Prefill shared, save a RAM snapshot and a MICACHE3 file, advance on branch_a, restore RAM, run branch_b.
     m.reset();
     PrefixCacheManager pcm(cache_dir, /*max_bytes=*/64ull << 20);
     int am_sh = -1;
@@ -444,11 +444,11 @@ static bool test_ram_snapshot_and_disk_micache3(MetalContext& ctx, const std::st
     CHECK(pcm.save(m, shared, {}, /*min_advance_tokens=*/16, /*skip_if_busy=*/false), "disk save failed");
     m.wait_pending_save();
 
-    // Advance onto branch_a (mutates GDN & COW KV pages)
+    // Advance onto branch_a. This changes the GDN state and writes to copy-on-write KV pages.
     (void)m.forward(branch_a.data() + 40, 12, &am_sh);
     CHECK(m.position() == 52, "branch_a position mismatch: %d", m.position());
 
-    // Restore RAM snapshot for branch_b
+    // Restore the RAM snapshot for branch_b.
     std::vector<int> restored_toks;
     std::vector<uint64_t> restored_imgs;
     int got_ram = m.restore_best_ram_snapshot(branch_b, restored_toks, {}, &restored_imgs);
@@ -460,7 +460,7 @@ static bool test_ram_snapshot_and_disk_micache3(MetalContext& ctx, const std::st
     CHECK(diff_ram < 0.05f, "RAM snapshot restore diverged: max_diff=%.5f", diff_ram);
     CHECK(am_ram == am_ref, "RAM snapshot argmax mismatch: %d vs %d", am_ram, am_ref);
 
-    // 3. Reset + clear RAM snapshots -> restore from MICACHE3 disk file -> eval branch_b
+    // 3. Reset, clear the RAM snapshots, restore from the MICACHE3 file and run branch_b.
     m.reset();
     m.clear_ram_snapshots();
     restored_toks.clear();
@@ -483,7 +483,7 @@ static bool test_mtp_speculative_and_bitscreen(MetalContext& ctx, const std::str
     Qwen38Model m(ctx, model_dir, /*max_seq=*/512, /*mtp_dir=*/"auto", /*mtp_depth=*/5,
                   /*enable_pld=*/true, /*ane_models_dir=*/"off", /*ane_tag=*/"auto",
                   /*kv_bits=*/8, /*ane_share_layers=*/0, /*sparse_kv_budget=*/0,
-                  /*dflash_dir=*/"off", /*ane_rows=*/64);
+                  /*dflash_dir=*/"off", /*ane_rows=*/256);
     CHECK(m.has_mtp(), "Expected bundled MTP drafter to be active");
     CHECK(m.supports_mtp_sampled(), "Expected sampled MTP to be supported");
 
@@ -538,18 +538,18 @@ static bool test_mtp_speculative_and_bitscreen(MetalContext& ctx, const std::str
 }
 
 static bool test_quest_sparse_and_prefill_cancel(MetalContext& ctx, const std::string& model_dir) {
-    // 1. Quest sparse KV (budget=1152 -> 36 pages; prefill 3300 tok -> 104 pages > 36 + 64!)
+    // 1. sparse_kv_budget = 1152 with a 3300-token prefill (104 pages of 32 tokens).
     {
         Qwen38Model m(ctx, model_dir, /*max_seq=*/4096, /*mtp_dir=*/"off", /*mtp_depth=*/0,
                       /*enable_pld=*/false, /*ane_models_dir=*/"off", /*ane_tag=*/"auto",
                       /*kv_bits=*/8, /*ane_share_layers=*/0, /*sparse_kv_budget=*/1152,
-                      /*dflash_dir=*/"off", /*ane_rows=*/64);
+                      /*dflash_dir=*/"off", /*ane_rows=*/256);
         std::vector<int> long_p(3300);
         for (int i = 0; i < 3300; ++i) long_p[static_cast<size_t>(i)] = 5 + (i * 131) % 1900;
         int am = -1;
         const float* lg = m.forward(long_p.data(), static_cast<int>(long_p.size()), &am);
         if (!check_logits_finite_and_argmax(lg, TinyCfg::VOCAB, am, "quest_prefill_3300")) return false;
-        // Run 4 decode tokens under active Quest sparse attention
+        // Decode 4 tokens with the sparse KV budget set.
         for (int s = 0; s < 4; ++s) {
             lg = m.forward(&am, 1, &am);
             if (!check_logits_finite_and_argmax(lg, TinyCfg::VOCAB, am, "quest_decode")) return false;
@@ -557,12 +557,12 @@ static bool test_quest_sparse_and_prefill_cancel(MetalContext& ctx, const std::s
         std::printf("    Quest sparse KV (3300+4 tok, budget=1152): OK (pos=%d)\n", m.position());
     }
 
-    // 2. Mid-prefill cancellation & clean follow-up
+    // 2. Cancel in the middle of a prefill, then resume.
     {
         Qwen38Model m(ctx, model_dir, /*max_seq=*/2048, /*mtp_dir=*/"off", /*mtp_depth=*/0,
                       /*enable_pld=*/false, /*ane_models_dir=*/"off", /*ane_tag=*/"auto",
                       /*kv_bits=*/8, /*ane_share_layers=*/0, /*sparse_kv_budget=*/0,
-                      /*dflash_dir=*/"off", /*ane_rows=*/64);
+                      /*dflash_dir=*/"off", /*ane_rows=*/256);
         std::vector<int> p(1100);
         for (int i = 0; i < 1100; ++i) p[static_cast<size_t>(i)] = 3 + (i * 41) % 1900;
         int checks = 0;
@@ -573,7 +573,7 @@ static bool test_quest_sparse_and_prefill_cancel(MetalContext& ctx, const std::s
         const int salvaged = m.position();
         CHECK(salvaged > 0 && salvaged < 1100, "Expected partial salvage in (0, 1100), got %d", salvaged);
 
-        // Clear cancel check and finish remaining tail cleanly
+        // Clear the cancel check and prefill the rest.
         m.set_prefill_cancel_check({});
         const float* lg = m.forward(p.data() + salvaged, 1100 - salvaged, &am);
         CHECK(!m.was_prefill_cancelled(), "Follow-up prefill should not be cancelled");
@@ -594,12 +594,12 @@ static bool test_tokenizer_e2e(const std::string& model_dir) {
     const std::string dec = tok.decode(ids, /*skip_special=*/true);
     CHECK(dec == s, "Tokenizer round-trip mismatch: '%s' vs '%s'", dec.c_str(), s.c_str());
 
-    // NFC check: 'e' + U+0301 combining acute -> U+00E9 precomposed
+    // NFC: 'e' followed by U+0301 (combining acute) must encode like the precomposed U+00E9.
     const std::string nfd = "cafe\xCC\x81";
     const std::string nfc = "caf\xC3\xA9";
     CHECK(tok.encode(nfd, false) == tok.encode(nfc, false), "NFC normalization mismatch");
 
-    // Chat template encoding + cache breakpoint tracking
+    // Chat template encoding with cache breakpoint tracking.
     std::vector<ChatMessage> msgs;
     ChatMessage sys; sys.role = "system"; sys.content = "You are concise."; sys.cache_breakpoint = true;
     ChatMessage usr; usr.role = "user"; usr.content = "hello";
@@ -610,37 +610,35 @@ static bool test_tokenizer_e2e(const std::string& model_dir) {
     CHECK(!cids.empty(), "Chat template produced empty tokens");
     CHECK(!bps.empty() && bps[0] > 0 && bps[0] < cids.size(), "Expected valid cache breakpoint");
 
-    // 1. split_assistant_thinking must NOT delete ordinary prose mentioning "</think>" without leading "<think>"
+    // split_assistant_thinking must keep prose that mentions "</think>" without a preceding "<think>".
     {
         std::vector<ChatMessage> tmsgs;
         ChatMessage u1; u1.role = "user"; u1.content = "explain tags";
         ChatMessage a1; a1.role = "assistant"; a1.content = "Use </think> to close a block.";
         ChatMessage u2; u2.role = "user"; u2.content = "thanks";
         tmsgs.push_back(u1); tmsgs.push_back(a1); tmsgs.push_back(u2);
-        std::string rendered = tok.apply_chat_template(tmsgs, /*add_generation_prompt=*/false, "none");
+        std::string rendered = tok.decode(tok.encode_chat_template(tmsgs, /*add_generation_prompt=*/false, "none"),
+                                          /*skip_special=*/false);
         CHECK(rendered.find("Use </think> to close a block.") != std::string::npos,
               "split_assistant_thinking deleted ordinary text before bare </think>:\n%s", rendered.c_str());
     }
-    // 2. Qwen non-string tool-call arguments must render with spaced separators (", ", ": ") matching HF | tojson
+    // Non-string tool-call arguments must render with ", " and ": " separators, as the Jinja tojson filter does.
     {
         std::vector<ChatMessage> tmsgs;
         ChatMessage u1; u1.role = "user"; u1.content = "call tool";
         ChatMessage a1; a1.role = "assistant";
         a1.tool_calls.push_back(ToolCall{"call_1", "calc", R"({"cfg":{"a":1,"b":[2,3]}})"});
         tmsgs.push_back(u1); tmsgs.push_back(a1);
-        std::string rendered = tok.apply_chat_template(tmsgs, /*add_generation_prompt=*/false, "none");
-        CHECK(rendered.find(R"({"a": 1, "b": [2, 3]})") != std::string::npos,
-              "Qwen tool JSON did not use spaced separators:\n%s", rendered.c_str());
         auto tids = tok.encode_chat_template(tmsgs, /*add_generation_prompt=*/false, "none");
         std::string dec_t = tok.decode(tids, /*skip_special=*/false);
         CHECK(dec_t.find(R"({"a": 1, "b": [2, 3]})") != std::string::npos,
               "encode_chat_template Qwen tool JSON did not use spaced separators:\n%s", dec_t.c_str());
     }
-    // 3. O(N log N) NFC combining-mark stress test (4,000 reverse-CCC combining marks must finish in <100ms)
+    // NFC with 4,000 combining marks in reverse CCC order must finish in under 200 ms.
     {
         std::string stress = "a";
         stress.reserve(1 + 4000 * 2);
-        // U+0301 (CCC=230) followed by U+0323 (CCC=220) repeated -> worst-case O(N^2) for old insertion sort
+        // 2,000 U+0301 (CCC 230) then 2,000 U+0323 (CCC 220): quadratic for an insertion sort.
         for (int k = 0; k < 2000; ++k) stress += "\xCC\x81";
         for (int k = 0; k < 2000; ++k) stress += "\xCC\xA3";
         auto t0 = std::chrono::steady_clock::now();
@@ -658,9 +656,9 @@ static bool test_cache_integrity_and_reset_determinism(MetalContext& ctx, const 
     Qwen38Model m(ctx, model_dir, /*max_seq=*/512, /*mtp_dir=*/"off", /*mtp_depth=*/0,
                   /*enable_pld=*/false, /*ane_models_dir=*/"off", /*ane_tag=*/"auto",
                   /*kv_bits=*/8, /*ane_share_layers=*/0, /*sparse_kv_budget=*/0,
-                  /*dflash_dir=*/"off", /*ane_rows=*/64);
+                  /*dflash_dir=*/"off", /*ane_rows=*/256);
 
-    // 1. Bit-exact determinism across reset() (verifies gdn_sr_step_ & all state reset cleanly)
+    // 1. Two runs separated by reset() must give identical logits, so reset() must clear all state (gdn_sr_step_ too).
     std::vector<int> prompt(40);
     for (int i = 0; i < 40; ++i) prompt[static_cast<size_t>(i)] = 17 + (i * 43) % 1900;
     int am1 = -1;
@@ -678,7 +676,7 @@ static bool test_cache_integrity_and_reset_determinism(MetalContext& ctx, const 
     CHECK(det_diff == 0.0f && am1 == am2,
           "reset() determinism broken: max_diff=%.8f, argmax %d vs %d", det_diff, am1, am2);
 
-    // 2. Save valid MICACHE3 checkpoint and test all corruption/security rejections
+    // 2. Save a valid MICACHE3 checkpoint, then check that each damaged copy is rejected.
     const std::string cdir = tmp_root + "/tamper";
     fs::create_directories(cdir);
     const std::string valid_path = cdir + "/valid.micache";
@@ -705,16 +703,16 @@ static bool test_cache_integrity_and_reset_determinism(MetalContext& ctx, const 
     std::vector<int> dummy_toks;
     std::vector<uint64_t> dummy_imgs;
 
-    // (a) 1-bit flip in PrefixCacheHeader::reserved
+    // (a) One bit flipped in PrefixCacheHeader::reserved
     {
         auto bad = raw;
         bad[offsetof(PrefixCacheHeader, reserved)] ^= 0x01u;
         const std::string p = cdir + "/bad_hdr.micache";
         write_buf(p, bad);
         CHECK(!m.load_state_from_file(p, dummy_toks, dummy_imgs),
-              "Header reserved 1-bit flip was NOT rejected!");
+              "Header reserved 1-bit flip was not rejected");
     }
-    // (b) Clearing MICACHE_V3_FLAG_HAS_CHECKSUM in MicacheV3Ext
+    // (b) MICACHE_V3_FLAG_HAS_CHECKSUM cleared in MicacheV3Ext
     {
         auto bad = raw;
         const size_t v3_off = sizeof(PrefixCacheHeader) + prompt.size() * sizeof(int) + sizeof(MultimodalCacheMeta);
@@ -725,36 +723,36 @@ static bool test_cache_integrity_and_reset_determinism(MetalContext& ctx, const 
         const std::string p = cdir + "/bad_nochecksum.micache";
         write_buf(p, bad);
         CHECK(!m.load_state_from_file(p, dummy_toks, dummy_imgs),
-              "MICACHE3 without HAS_CHECKSUM flag was NOT rejected!");
+              "MICACHE3 without HAS_CHECKSUM flag was not rejected");
     }
-    // (c) 1-bit flip in GPU state payload
+    // (c) One bit flipped in the last byte of the model state
     {
         auto bad = raw;
         bad.back() ^= 0x80u;
         const std::string p = cdir + "/bad_payload.micache";
         write_buf(p, bad);
         CHECK(!m.load_state_from_file(p, dummy_toks, dummy_imgs),
-              "Payload 1-bit flip was NOT rejected!");
+              "Payload 1-bit flip was not rejected");
     }
-    // (d) Trailing garbage byte
+    // (d) One extra byte after the end
     {
         auto bad = raw;
         bad.push_back(0x42u);
         const std::string p = cdir + "/bad_trailing.micache";
         write_buf(p, bad);
         CHECK(!m.load_state_from_file(p, dummy_toks, dummy_imgs),
-              "Trailing garbage byte was NOT rejected!");
+              "Trailing garbage byte was not rejected");
     }
-    // (e) Symlink rejection (O_NOFOLLOW)
+    // (e) A symlink to the valid file (the loader opens with O_NOFOLLOW)
     {
         const std::string sym = cdir + "/symlink.micache";
         fs::create_symlink(valid_path, sym);
         CHECK(!m.load_state_from_file(sym, dummy_toks, dummy_imgs),
-              "Symlink .micache was NOT rejected!");
+              "Symlink .micache was not rejected");
     }
     CHECK(m.position() == pos_before, "Failed loads mutated live model position (%d -> %d)", pos_before, m.position());
 
-    // 3. Same-size weight shard byte-edit invalidates compute_model_hash
+    // 3. Editing one byte of a weight shard, with the size unchanged, must change compute_model_hash.
     {
         const std::string wdir = tmp_root + "/weight_fp_test";
         fs::create_directories(wdir);
@@ -763,7 +761,7 @@ static bool test_cache_integrity_and_reset_determinism(MetalContext& ctx, const 
         ModelInfo mi_copy = m.info();
         mi_copy.model_dir = wdir;
         const uint64_t h_before = compute_model_hash(mi_copy);
-        // Flip 1 byte in the middle of the shard without changing file size!
+        // Change one byte in the middle of the shard. The file size stays the same.
         const uint64_t fsz = fs::file_size(st_copy);
         {
             std::fstream fs_rw(st_copy, std::ios::in | std::ios::out | std::ios::binary);
@@ -776,7 +774,7 @@ static bool test_cache_integrity_and_reset_determinism(MetalContext& ctx, const 
         }
         CHECK(fs::file_size(st_copy) == fsz, "File size unexpectedly changed");
         const uint64_t h_after = compute_model_hash(mi_copy);
-        CHECK(h_before != h_after, "Same-size weight byte edit failed to invalidate compute_model_hash!");
+        CHECK(h_before != h_after, "Same-size weight byte edit failed to invalidate compute_model_hash");
     }
 
     std::printf("    Determinism diff=%.6f, 5/5 MICACHE3 tamper rejections, weight-content hash invalidation OK\n",
@@ -785,14 +783,14 @@ static bool test_cache_integrity_and_reset_determinism(MetalContext& ctx, const 
 }
 
 static bool test_ane_builder_and_pack_verification(const std::string& model_dir, const std::string& tmp_root) {
-    // Copy synthetic model to an isolated dir so we can safely test mtime/weight mutation
+    // Work on a copy of the synthetic model, because the test changes the mtime of its weights.
     const std::string mcopy = tmp_root + "/ane_model_copy";
     const std::string pack  = tmp_root + "/ane_pack_hf4";
     fs::create_directories(mcopy);
     fs::copy_file(model_dir + "/config.json", mcopy + "/config.json");
     fs::copy_file(model_dir + "/model.safetensors", mcopy + "/model.safetensors");
 
-    // 1. Partial --layers 0-1 build must NOT write .ane_build_meta_hf4 and MUST fail verification
+    // 1. A partial build (layers 0-1) must not write .ane_build_meta_hf4 and must fail verification.
     AneBuildOptions bopt;
     bopt.model_dir = mcopy;
     bopt.out_dir = pack;
@@ -805,39 +803,39 @@ static bool test_ane_builder_and_pack_verification(const std::string& model_dir,
     AneBuildResult r_part = build_ane_mlps_native(bopt);
     CHECK(r_part.ok && r_part.built_layers == 2, "Partial ANE build failed: %s", r_part.error.c_str());
     CHECK(!fs::exists(pack + "/.ane_build_meta_hf4"),
-          "Partial --layers build erroneously certified .ane_build_meta_hf4!");
+          "Partial --layers build erroneously certified .ane_build_meta_hf4");
     std::string reason;
     CHECK(!verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/true, 256, 1, &reason),
           "Partial pack unexpectedly passed verify_ane_pack_matches_model (require_meta=true)");
     CHECK(!verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/false, 256, 1, &reason),
           "Partial pack unexpectedly passed verify_ane_pack_matches_model (require_meta=false)");
 
-    // 2. Full build must certify .ane_build_meta_hf4 and pass verification (matching rows & conv4d)
+    // 2. A full build must write .ane_build_meta_hf4 and pass verification with matching rows and conv4d.
     bopt.layers_spec = "all";
     AneBuildResult r_full = build_ane_mlps_native(bopt);
     CHECK(r_full.ok && r_full.built_layers == TinyCfg::LAYERS, "Full ANE build failed: %s", r_full.error.c_str());
     CHECK(fs::exists(pack + "/.ane_build_meta_hf4"), "Full build did not emit .ane_build_meta_hf4");
     CHECK(verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/true, 256, 1, &reason),
           "Valid full pack failed verification: %s", reason.c_str());
-    // Wrong expected rows or conv4d must be rejected
+    // A wrong expected rows or conv4d value must be rejected.
     CHECK(!verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/true, 64, 1, &reason),
           "Wrong expected_rows=64 was not rejected");
     CHECK(!verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/true, 256, 0, &reason),
           "Wrong expected_conv4d=0 was not rejected");
 
-    // 3. Modifying model.safetensors (updating mtime / size) must invalidate the pack fingerprint
+    // 3. A changed mtime on model.safetensors must invalidate the pack fingerprint.
     {
         auto old_t = fs::last_write_time(mcopy + "/model.safetensors");
         fs::last_write_time(mcopy + "/model.safetensors", old_t + std::chrono::seconds(5));
         CHECK(!verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/false, 0, -1, &reason),
-              "Stale ANE pack after model modification was NOT rejected!");
-        // Restore mtime and check deleting L3 bundle is caught
+              "Stale ANE pack after model modification was not rejected");
+        // Restore the mtime, then check that a deleted layer 3 bundle is caught.
         fs::last_write_time(mcopy + "/model.safetensors", old_t);
         CHECK(verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/true, 256, 1, &reason),
               "Restored mtime should pass again: %s", reason.c_str());
         fs::remove_all(pack + "/L3_mlp_p0_hf4.mlmodelc");
         CHECK(!verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/true, 256, 1, &reason),
-              "Pack missing L3 was NOT rejected!");
+              "Pack missing L3 was not rejected");
     }
 
     std::printf("    ANE builder (partial-cert guard, full build %.0fms, fingerprint & missing-layer rejection) OK\n",
@@ -849,7 +847,7 @@ static bool test_http_server_protocol_and_sse(MetalContext& ctx, const std::stri
     Qwen38Model m(ctx, model_dir, /*max_seq=*/1024, /*mtp_dir=*/"off", /*mtp_depth=*/0,
                   /*enable_pld=*/false, /*ane_models_dir=*/"off", /*ane_tag=*/"auto",
                   /*kv_bits=*/8, /*ane_share_layers=*/0, /*sparse_kv_budget=*/0,
-                  /*dflash_dir=*/"off", /*ane_rows=*/64);
+                  /*dflash_dir=*/"off", /*ane_rows=*/256);
     Tokenizer tok;
     tok.load(model_dir, "qwen38");
 
@@ -890,47 +888,47 @@ static bool test_http_server_protocol_and_sse(MetalContext& ctx, const std::stri
               "GET /health failed: %s", r.c_str());
     }
 
-    // 2. HTTP/1.0 + Transfer-Encoding: chunked MUST be rejected with 400 Bad Request
+    // 2. HTTP/1.0 with Transfer-Encoding: chunked must be rejected with 400 Bad Request.
     {
         std::string r = send_http(
             "POST /v1/messages HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n");
         CHECK(r.find("HTTP/1.1 400 Bad Request") == 0,
-              "HTTP/1.0 Transfer-Encoding was NOT rejected: %s", r.c_str());
+              "HTTP/1.0 Transfer-Encoding was not rejected: %s", r.c_str());
     }
 
-    // 3. Chunked TE with bare CR in extension & malformed trailer MUST be rejected with 400
+    // 3. A bare CR in a chunk extension and a malformed trailer must each be rejected with 400.
     {
         std::string r1 = send_http(
             "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
             "2;ext=\rbad\r\n{}\r\n0\r\n\r\n");
         CHECK(r1.find("HTTP/1.1 400 Bad Request") == 0,
-              "Chunked extension with bare CR was NOT rejected: %s", r1.c_str());
+              "Chunked extension with bare CR was not rejected: %s", r1.c_str());
         std::string r2 = send_http(
             "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
             "2\r\n{}\r\n0\r\nBadTrailerNoColon\r\n\r\n");
         CHECK(r2.find("HTTP/1.1 400 Bad Request") == 0,
-              "Malformed chunked trailer was NOT rejected: %s", r2.c_str());
+              "Malformed chunked trailer was not rejected: %s", r2.c_str());
     }
 
-    // 4. Unknown message role & invalid JSON escape MUST be rejected with 400
+    // 4. An unknown message role and an invalid JSON escape must each be rejected with 400.
     {
         std::string b_role = R"({"model":"tiny-qwen38","max_tokens":4,"messages":[{"role":"hacker","content":"hi"}]})";
         std::string r_role = send_http(
             "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
             std::to_string(b_role.size()) + "\r\n\r\n" + b_role);
         CHECK(r_role.find("HTTP/1.1 400 Bad Request") == 0,
-              "Unknown role was NOT rejected: %s", r_role.c_str());
+              "Unknown role was not rejected: %s", r_role.c_str());
 
         std::string b_esc = "{\"model\":\"tiny-qwen38\",\"messages\":[{\"role\":\"user\",\"content\":\"\\x41\"}]}";
         std::string r_esc = send_http(
             "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
             std::to_string(b_esc.size()) + "\r\n\r\n" + b_esc);
         CHECK(r_esc.find("HTTP/1.1 400 Bad Request") == 0,
-              "Invalid JSON escape \\x was NOT rejected: %s", r_esc.c_str());
+              "Invalid JSON escape \\x was not rejected: %s", r_esc.c_str());
     }
 
-    // 5. Anthropic /v1/messages WITHOUT cache_control (>260 tok prompt triggers auto N-1 snapshot):
-    //    MUST report cache_creation_input_tokens == 0 and full input_tokens!
+    // 5. /v1/messages without cache_control, with a prompt long enough (256 tokens) for the automatic N-1 snapshot,
+    //    must report cache_creation_input_tokens == 0 and the full input_tokens.
     {
         std::string long_user;
         for (int k = 0; k < 100; ++k) long_user += "hello ";
@@ -956,7 +954,7 @@ static bool test_http_server_protocol_and_sse(MetalContext& ctx, const std::stri
               static_cast<long long>(in_toks), static_cast<long long>(cc_toks));
     }
 
-    // 6. Anthropic SSE streaming via lock-decoupled AsyncSseWriter
+    // 6. SSE streaming on /v1/messages through AsyncSseWriter.
     {
         std::string b = R"({"model":"tiny-qwen38","max_tokens":4,"temperature":0.0,"stream":true,"messages":[{"role":"user","content":"hello world"}]})";
         std::string r = send_http(

@@ -12,9 +12,9 @@
 namespace mi {
 
 // ============================================================================
-// Stateless Philox-4x32-10 Per-Position Gumbel-Clock
+// Philox-4x32-10 counter-based generator for per-position Gumbel draws
 // ============================================================================
-// Returns exact 52-bit midpoint uniform double U in [2^-53, 1 - 2^-53], strictly away from 0 and 1.
+// Returns a uniform double U = (u52 + 0.5) / 2^52 in [2^-53, 1 - 2^-53], so U is never 0 or 1.
 inline double philox4x32_10_u53(uint32_t token_id, uint64_t seq_pos, uint64_t seed) noexcept {
     uint32_t c0 = token_id;
     uint32_t c1 = static_cast<uint32_t>(seq_pos & 0xFFFFFFFFull);
@@ -40,15 +40,15 @@ inline double philox4x32_10_u53(uint32_t token_id, uint64_t seq_pos, uint64_t se
         k0 += W0;
         k1 += W1;
     }
-    // 52-bit uniform integer + 0.5 produces exact 53-bit binary64 midpoints in [2^-53, 1 - 2^-53]:
-    // zero IEEE-754 rounding collision and strictly bounded away from 0.0 and 1.0.
+    // A 52-bit integer plus 0.5 is exactly representable in binary64, so the result is computed
+    // without rounding and lies in [2^-53, 1 - 2^-53].
     const uint64_t u52 =
         ((static_cast<uint64_t>(c0) << 20u) ^ (static_cast<uint64_t>(c1) >> 12u)) &
         ((1ull << 52u) - 1ull);
     return (static_cast<double>(u52) + 0.5) * (1.0 / 4503599627370496.0);
 }
 
-// Stateless standard Gumbel(0, 1) draw keyed by (token_id, seq_pos, seed).
+// Standard Gumbel(0, 1) draw keyed by (token_id, seq_pos, seed). It keeps no state.
 inline double philox_gumbel_clock(uint32_t token_id, uint64_t seq_pos, uint64_t seed) noexcept {
     const double u = philox4x32_10_u53(token_id, seq_pos, seed);
     return -std::log(-std::log(u));
@@ -74,18 +74,18 @@ struct DraftDist {
 };
 static_assert(sizeof(DraftDist) == 2080u, "DraftDist ABI must remain 2080 bytes");
 
-// Exact Canonical 2-Draft Without-Replacement Optimal Transport (CanOT-2) marginal solution.
+// Output of Sampler::solve_canot2_marginal for the 2-draft without-replacement scheme (CanOT-2).
 struct CanOt2Marginal {
     static constexpr uint32_t MAX_SUPP = 256u;
     uint32_t count = 0;
     int      ids[MAX_SUPP];
-    double   w[MAX_SUPP];      // Strictly positive selection weights w(u) > 0
-    double   q_is[MAX_SUPP];   // Exact induced marginal q_IS(u) = sum_{v!=u} P_pair(u,v) * w(u)/(w(u)+w(v))
-    double   total_q = 0.0;    // Unnormalized positive mass of q over valid support
+    double   w[MAX_SUPP];      // Selection weights w(u) > 0
+    double   q_is[MAX_SUPP];   // Induced marginal q_IS(u) = sum_{v!=u} P_pair(u,v) * w(u)/(w(u)+w(v))
+    double   total_q = 0.0;    // Unnormalized positive mass of q over the valid support
     bool     valid = false;    // True iff >= 2 distinct positive support tokens with 1 - q(u) > 1e-12
 
     inline int find_index(int tok) const noexcept {
-        // ids[0..count-1] are sorted ascending -> O(log K) binary search
+        // ids[0..count-1] are sorted ascending, so a binary search finds tok.
         uint32_t lo = 0u, hi = count;
         while (lo < hi) {
             const uint32_t mid = lo + ((hi - lo) >> 1u);
@@ -101,16 +101,16 @@ struct CanOt2Marginal {
     }
 };
 
-// Result of exact Sun et al. (2024) Algorithm 2 linear Block Verification.
+// Result of Sampler::verify_linear_block.
 struct LinearBlockVerifyResult {
     int  accepted_count = 0;      // Number of accepted draft tokens in [0..K]
-    int  bonus_token = 0;         // Exact target bonus token at position `accepted_count`
-    bool stopped_at_eos = false;  // True iff an accepted draft token or bonus was EOS
+    int  bonus_token = 0;         // Bonus token at position `accepted_count`
+    bool stopped_at_eos = false;  // True iff bonus_token is EOS
 };
 
-// Online per-depth draft inverse-temperature calibrator beta_d^* in [0.70, 1.35].
-// Performs mirror/subgradient ascent maximizing exact acceptance alpha_d(beta) = sum_v min(p_d(v), q_{d,beta}(v))
-// with zero extra GPU compute (<0.5 us/depth on CPU).
+// Online per-depth calibrator of the draft inverse temperature beta_d in [0.70, 1.35].
+// Clipped subgradient ascent on the acceptance alpha_d(beta) = sum_v min(p_d(v), q_{d,beta}(v)).
+// Runs on the CPU.
 struct OnlineTempCalibrator {
     static constexpr int MAX_DEPTH = 16;
     float beta[MAX_DEPTH];
@@ -129,8 +129,8 @@ struct OnlineTempCalibrator {
         return beta[depth < MAX_DEPTH ? depth : (MAX_DEPTH - 1)];
     }
 
-    // Apply q_beta(v) proportional to q(v)^beta over merged positive support of `q_in`.
-    // Note: if beta != 1.0, caller should resample `sampled_id` from `q_out` (or pass reuse_sampled=false).
+    // Writes q_beta(v) proportional to q(v)^beta over the merged positive support of `q_in`.
+    // If beta != 1.0, `sampled_id` was not drawn from `q_out`: the caller must resample it or not reuse it.
     static void apply_beta_rescaling(const DraftDist& q_in, float b, DraftDist& q_out) {
         q_out = q_in;
         const uint32_t qn = (q_in.count <= 256u) ? q_in.count : 256u;
@@ -185,7 +185,7 @@ struct OnlineTempCalibrator {
         }
     }
 
-    // Exact subgradient ascent step on acceptance alpha_d(beta) = sum_v min(p_d(v), q_{d,beta}(v)).
+    // One subgradient ascent step on the acceptance alpha_d(beta) = sum_v min(p_d(v), q_{d,beta}(v)).
     void update_depth(
         int depth,
         const int* p_ids,
@@ -253,7 +253,7 @@ struct OnlineTempCalibrator {
                 grad += qb[i] * (l_raw[i] - mean_l);
             }
         }
-        // Clamp per-step shift for stability under stochastic target draws
+        // Clamp the per-step shift for stability.
         const float step = std::clamp(lr * static_cast<float>(grad), -0.05f, 0.05f);
         beta[depth] = std::clamp(beta[depth] + step, min_beta, max_beta);
     }
@@ -267,13 +267,13 @@ public:
     void observe(int token);
     int sample(const float* logits, int vocab_size);
 
-    // Sample from GPU-compacted candidates (fallback to full logits if cand_cnt > max_cands)
+    // Sample from GPU-compacted candidates. Falls back to the full logits if cand_cnt > max_cands.
     int sample_from_cands(const LogitCand* gpu_cands, uint32_t cand_cnt, uint32_t max_cands,
                           const float* full_logits, int vocab_size);
 
-    // Exact Leviathan speculative rejection sampling for a sampled draft distribution q(x).
+    // Leviathan speculative rejection sampling for a draft token sampled from q(x).
     // Accepts `draft_tok` with probability min(1, p(draft_tok) / q(draft_tok));
-    // otherwise samples from exact residual distribution norm(max(0, p(y) - q(y))).
+    // otherwise samples from the residual distribution norm(max(0, p(y) - q(y))).
     // Uses GPU-compacted target candidates when cand_cnt <= max_cands.
     int sample_or_accept_draft_dist(
         const LogitCand* gpu_cands, uint32_t cand_cnt, uint32_t max_cands,
@@ -281,10 +281,10 @@ public:
         int draft_tok, const DraftDist* draft_dist, bool& accepted
     );
 
-    // Exact SpecInfer Theorem 1 multi-child tree verification.
+    // SpecInfer multi-child verification of one tree node.
     // Tests child_toks[0] against q0 = child0_dist (or delta if nullptr), then tests distinct
-    // backup children child_toks[1..num_children-1] sequentially against exact residual p'(x).
-    // Returns chosen_child in [0..num_children-1] if accepted, or -1 if all rejected (bonus token returned).
+    // backup children child_toks[1..num_children-1] in order against the residual p'(x).
+    // Returns the emitted token. chosen_child is the accepted child index, or -1 if all were rejected.
     int verify_tree_node_dist(
         const LogitCand* gpu_cands, uint32_t cand_cnt, uint32_t max_cands,
         const float* full_logits, int vocab_size,
@@ -292,19 +292,19 @@ public:
         const DraftDist* child0_dist, int& chosen_child
     );
 
-    // Stateless Philox-4x32-10 Gumbel-Clock draw over sparse filtered support (|S| <= top_k).
-    // Lossless coupled target draw keyed by seq_pos for counterfactual branch verification.
+    // Gumbel-max draw over the filtered target support, with Philox noise keyed by (token, seq_pos,
+    // gumbel_seed). Equal keys give equal noise, so draws at the same position on different branches are coupled.
     int sample_gumbel_clock(
         const LogitCand* gpu_cands, uint32_t cand_cnt, uint32_t max_cands,
         const float* full_logits, int vocab_size,
         uint64_t seq_pos
     );
 
-    // Sample from conditional draft distribution q(. | not in excluded[0..num_excluded-1]).
-    // Used for Kantorovich Negative Coupling (excluding deterministic siblings S).
-    // If reuse_sampled_if_disjoint is true and q.sampled_id is not in excluded (and has positive mass in q),
-    // retains q.sampled_id (exact rejection-resampling onto V \ excluded -> exact conditional marginal).
-    // Returns sampled token id, or -1 if remaining mass in q \ excluded <= 1e-6.
+    // Sample from the conditional draft distribution q(. | not in excluded[0..num_excluded-1]).
+    // Used for Kantorovich negative coupling, where excluded holds the deterministic siblings S.
+    // If reuse_sampled_if_disjoint is true and q.sampled_id has positive mass in q and is not excluded,
+    // returns q.sampled_id. For sampled_id ~ q this is rejection sampling onto V \ excluded.
+    // Returns the sampled token id, or -1 if the mass of q outside excluded is <= 1e-11.
     int sample_draft_conditional(
         const DraftDist& q,
         const int* excluded, int num_excluded,
@@ -312,11 +312,11 @@ public:
         bool reuse_sampled_if_disjoint = false
     );
 
-    // Kantorovich-Hybrid KH-K proposal generator for width K >= 1 on `DraftDist q`.
-    // Selects up to K-1 distinct deterministic modes S (optional extra_det_toks first, then top modes of q)
-    // plus 1 residual stochastic branch X_K ~ q(. | not in S) (reusing q.sampled_id when disjoint).
-    // Verified with verify_tree_node_kantorovich() -> exact acceptance
-    //   sum_{s in S} p(s) + sum_{v not in S} min(p(v), q(v)/(1 - sum_{s in S} q(s))), 0.0000 bias.
+    // Kantorovich-hybrid (KH-K) proposal generator for width K >= 1 on `DraftDist q`.
+    // Selects up to K-1 distinct deterministic modes S (optional extra_det_toks first, then the top modes of q)
+    // and one stochastic branch X_K ~ q(. | not in S), reusing q.sampled_id when it is not in S.
+    // Verify the result with verify_tree_node_kantorovich(). Its acceptance probability is
+    //   sum_{s in S} p(s) + sum_{v not in S} min(p(v), q(v)/(1 - sum_{s in S} q(s))).
     void prepare_kh_proposals(
         const DraftDist& q,
         int width_k,
@@ -327,11 +327,10 @@ public:
         bool reuse_sampled_if_disjoint = true
     );
 
-    // Exact lossless Kantorovich Negative Coupling verifier.
-    // Combines child_toks[0] drawn from q_{\setminus S} = q_1(. | not in S) with deterministic children
+    // Kantorovich negative-coupling verifier.
+    // Expects child_toks[0] drawn from q_{\setminus S} = q_1(. | not in S) and deterministic children
     // S = {child_toks[1..num_children-1]}.
-    // Exact acceptance alpha = sum_{s in S} p(s) + sum_{v not in S} min(p(v), q_1(v)/(1 - sum_{s in S} q_1(s))),
-    // strictly dominating standard SpecInfer with zero statistical bias.
+    // Acceptance probability: sum_{s in S} p(s) + sum_{v not in S} min(p(v), q_1(v)/(1 - sum_{s in S} q_1(s))).
     int verify_tree_node_kantorovich(
         const LogitCand* gpu_cands, uint32_t cand_cnt, uint32_t max_cands,
         const float* full_logits, int vocab_size,
@@ -339,11 +338,11 @@ public:
         const DraftDist* draft_dist, int& chosen_child
     );
 
-    // Canonical 2-Draft Without-Replacement Optimal Transport (CanOT-2) proposal generator.
-    // Draws ordered WoR pair (X_1, X_2) from q(. | not in excluded): X_1 ~ q_{\setminus S},
+    // Proposal generator for the 2-draft without-replacement (WoR) scheme, CanOT-2.
+    // Draws an ordered WoR pair (X_1, X_2) from q(. | not in excluded): X_1 ~ q_{\setminus S},
     // then X_2 ~ q_{\setminus (S U {X_1})}. Reuses q.sampled_id for X_1 iff reuse_sampled_for_x1 is true
-    // and q.sampled_id is valid and disjoint from excluded.
-    // Returns true iff 2 distinct positive-mass proposals were drawn; returns false on degenerate support (<2).
+    // and q.sampled_id has positive mass and is not in excluded.
+    // Returns true iff 2 distinct positive-mass proposals were drawn, false if the support has fewer than 2 tokens.
     bool prepare_canot2_proposals(
         const DraftDist& q,
         int& out_x1,
@@ -355,9 +354,9 @@ public:
         bool reuse_sampled_for_x1 = true
     );
 
-    // Exact Canonical 2-Draft WoR-OT fixed-point solver (< 2 us for |S| <= 32).
-    // Computes positive selection weights w(u) via 10 Sinkhorn-ratio steps and evaluates the EXACT
-    // closed-form induced marginal q_IS(u) from the final w (0.0000 bias even if unconverged!).
+    // CanOT-2 fixed-point solver. Computes positive selection weights w(u) with up to max_iters ratio
+    // steps (at most 4 when the support exceeds 64 tokens), then evaluates the induced marginal q_IS(u)
+    // in closed form from the final w, so q_IS matches w even if the iteration has not converged.
     static void solve_canot2_marginal(
         const int* p_ids,
         const double* p_vals,
@@ -369,10 +368,10 @@ public:
         int max_iters = 10
     );
 
-    // Exact lossless CanOT-2 single-node verifier.
+    // CanOT-2 single-node verifier.
     // Expects child_toks[0..1] to be the WoR pair (X_1, X_2) from draft_dist(. | not in S)
     // and optional child_toks[2..num_children-1] to be deterministic siblings S.
-    // Returns chosen_child in [0..num_children-1] if accepted, or -1 if rejected (exact bonus returned).
+    // Returns the emitted token. chosen_child is the index of the child it matches, or -1 for a bonus token.
     int verify_tree_node_canot2(
         const LogitCand* gpu_cands, uint32_t cand_cnt, uint32_t max_cands,
         const float* full_logits, int vocab_size,
@@ -380,9 +379,9 @@ public:
         const DraftDist* draft_dist, int& chosen_child
     );
 
-    // Exact Sun et al. (2024) Algorithm 2 Linear Block Verification for a depth-K chain.
-    // Recovers downstream acceptance surplus whenever p_j(x_j)/q_j(x_j) > 1 rescues an earlier b_i < 1.
-    // Strictly 100% lossless (0.0000 bias) and EOS/penalty-exact.
+    // Block verification of a depth-K draft chain (Sun et al. 2024, Algorithm 2).
+    // A later ratio p_j(x_j)/q_j(x_j) > 1 can offset an earlier budget b_i < 1.
+    // The chain is cut at the first draft EOS.
     LinearBlockVerifyResult verify_linear_block(
         int K,
         const int* draft_toks,
@@ -396,9 +395,9 @@ public:
         int eos_token_id = -1
     );
 
-    // Extract filtered target distribution (respecting temperature, top-k, top-p, and active penalties)
-    // into caller-supplied vectors (reused across calls to avoid heap allocation).
-    // Returns keep count; out_probs sum identically to 1.0.
+    // Extract the filtered target distribution (temperature, top-k, top-p and active penalties applied)
+    // into caller-supplied vectors, which can be reused across calls to avoid reallocation.
+    // Returns the keep count. out_probs is renormalized in double precision.
     size_t extract_target_distribution(
         const LogitCand* gpu_cands, uint32_t cand_cnt, uint32_t max_cands,
         const float* full_logits, int vocab_size,
@@ -406,18 +405,18 @@ public:
         std::vector<double>& out_probs
     );
 
-    // Sample a token from an already-extracted normalized distribution (ids[0..n-1], probs[0..n-1]).
+    // Sample a token from an already-extracted, normalized distribution (ids[0..n-1], probs[0..n-1]).
     int sample_from_dist(const int* ids, const double* probs, size_t n);
 
-    // Stateless Philox-4x32-10 Gumbel-Clock sample from an already-extracted distribution.
+    // Gumbel-max sample from an already-extracted distribution, with Philox noise keyed by seq_pos.
     int sample_gumbel_clock_from_dist(
         const int* ids, const double* probs, size_t n, uint64_t seq_pos
     ) const;
 
-    // Uniform [0, 1) draw from sampler's internal PRNG (used by verify_wide_dag_btv).
+    // Uniform [0, 1) draw from the sampler's PRNG. Used by verify_wide_dag_btv.
     double uniform01();
 
-    // Reversible observation helpers for penalty-exact tree traversal (observe on descend, unobserve on reject).
+    // Reversible observation helpers for tree traversal with penalties: observe on descend, unobserve on reject.
     bool has_penalties() const noexcept {
         return cfg_.presence_penalty != 0.0f || cfg_.repeat_penalty != 1.0f;
     }
@@ -451,7 +450,7 @@ private:
         return ((seen_bits_[word] >> (static_cast<unsigned>(token) & 63u)) & 1ull) != 0ull;
     }
 
-    // Build filtered target distribution in cands_[0..keep-1], probs_[0..keep-1] (normalized, sum == 1)
+    // Build the filtered target distribution in cands_[0..keep-1], probs_[0..keep-1], normalized to sum 1.
     size_t build_distribution(const float* logits, int vocab_size);
     size_t build_distribution_from_cands(const LogitCand* gpu_cands, uint32_t cand_cnt);
     size_t finalize_candidates(float max_v);

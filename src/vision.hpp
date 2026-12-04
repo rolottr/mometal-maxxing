@@ -16,15 +16,15 @@
 
 namespace mi {
 
-// Native Zero-Python Qwen 3.5 / 3.8 Vision Tower (27-layer BF16 ViT + 2D RoPE + PatchMerger)
-// Uses macOS ImageIO/CoreGraphics for PNG/JPEG/WebP/HEIC decoding + Hardware AMX Metal kernels!
-// Supports lazy initialization (init_lazy / create_lazy) so text-only runs incur 0 B vision RAM & 0 ms vision.metal compile!
+// Qwen 3.5 / 3.8 vision tower: a BF16 ViT (27 layers by default) with 2D RoPE and a PatchMerger.
+// Images are decoded with ImageIO and CoreGraphics; the tower runs in the kernels of vision.metal.
+// init_lazy / create_lazy defer the weight mapping and the shader compile until the first image is encoded.
 class QwenVisionTower {
 public:
-    // Eager constructor (loads weights from an already-mapped SafetensorsStore)
+    // Eager constructor: takes the weights from a SafetensorsStore that is already mapped.
     QwenVisionTower(MetalContext& ctx, const SafetensorsStore& store, const std::string& model_dir);
 
-    // Lazy constructor: call init_lazy(model_dir) to detect vision availability with 0 MB mmap & 0 ms shader compile
+    // Lazy constructor: init_lazy(model_dir) detects vision weights from JSON alone, with no mmap or shader compile.
     explicit QwenVisionTower(MetalContext& ctx);
     bool init_lazy(const std::string& model_dir);
     static std::unique_ptr<QwenVisionTower> create_lazy(MetalContext& ctx, const std::string& model_dir);
@@ -39,17 +39,17 @@ public:
     int out_hidden_size() const { return out_hidden_size_; }
     int spatial_merge_size() const { return spatial_merge_size_; }
 
-    // Decode & encode an image from either:
+    // Decode and encode an image from one of:
     //   - "data:image/...;base64,..."
     //   - "file:///path/to/img.png" or "/path/to/img.png" (requires MI_ALLOW_LOCAL_IMAGE_PATHS=1)
     //   - raw image bytes via encode_bytes()
-    // Results are cached in an in-memory LRU feature cache keyed by FNV-1a hash of the raw bytes!
-    EncodedImage encode_url(const std::string& url, int max_edge = 1280);
-    EncodedImage encode_bytes(const uint8_t* data, size_t len, int max_edge = 1280);
+    // Results are cached in an in-memory LRU cache keyed by the SHA-256 and the length of the raw bytes.
+    EncodedImage encode_url(const std::string& url);
+    EncodedImage encode_bytes(const uint8_t* data, size_t len);
 
-    // Header-only visual token count (0 pixel decode, 0 GPU dispatch, 0 weight lazy-load)
-    int count_image_tokens_url(const std::string& url, int max_edge = 1280) const;
-    int count_image_tokens_bytes(const uint8_t* data, size_t len, int max_edge = 1280) const;
+    // Visual token count from the image dimensions. Does not load the weights or dispatch to the GPU.
+    int count_image_tokens_url(const std::string& url) const;
+    int count_image_tokens_bytes(const uint8_t* data, size_t len) const;
 
 private:
     struct BlockWeights {
@@ -100,7 +100,7 @@ private:
     id pso_qkv_rope_ = nil;
     id pso_flash_attn_ = nil;
 
-    // Precomputed u8 -> BF16 LUT + persistent grow-on-demand GPU scratch arena
+    // u8 -> BF16 table, and GPU scratch buffers that grow on demand and are kept between images.
     uint16_t lut_u8_to_f16_[256] = {};
     int scratch_cap_n_ = 0;
     id b_patches_ = nil;
@@ -123,14 +123,13 @@ private:
     void ensure_loaded();
     void ensure_scratch(int N);
 
-    // In-memory LRU Vision Feature Cache (up to 16 images -> 0 ms ViT & zero-copy shared_ptr on hit,
-    // keyed by SHA-256 + byte length + max_edge to eliminate 64-bit hash collision risks!)
+    // In-memory LRU cache of encoded images, up to MAX_CACHED_IMAGES. The key is the SHA-256 and the byte length
+    // of the raw image. A hit skips the ViT and shares the embedding buffer through a shared_ptr.
     struct VisionCacheKey {
         std::array<uint8_t, 32> sha256{};
         size_t byte_len = 0;
-        int max_edge = 0;
         bool operator==(const VisionCacheKey& o) const noexcept {
-            return byte_len == o.byte_len && max_edge == o.max_edge && sha256 == o.sha256;
+            return byte_len == o.byte_len && sha256 == o.sha256;
         }
     };
     struct VisionCacheKeyHash {
@@ -138,7 +137,6 @@ private:
             uint64_t h = 0;
             std::memcpy(&h, k.sha256.data(), sizeof(h));
             h ^= static_cast<uint64_t>(k.byte_len) * 0x9E3779B97F4A7C15ull;
-            h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.max_edge)) * 0xBF58476D1CE4E5B9ull;
             return static_cast<size_t>(h);
         }
     };

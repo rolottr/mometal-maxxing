@@ -49,8 +49,8 @@ inline size_t next_pow2(size_t n) {
     return p;
 }
 
-// Lightweight zero-DOM streaming JSON scanner for tokenizer.json (~15 MiB):
-// avoids allocating ~1.5M transient Json/unordered_map nodes (~150 MiB Malloc Small fragmentation).
+// Streaming JSON scanner for tokenizer.json. It builds no document tree, so the vocab and merges
+// are read without allocating a Json node per entry.
 struct StreamCursor {
     const char* p;
     const char* end;
@@ -127,7 +127,7 @@ struct StreamCursor {
                                 if (lo >= 0xDC00u && lo <= 0xDFFFu) {
                                     cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
                                 } else {
-                                    // Lone high surrogate followed by non-low \uXXXX: rewind so next escape isn't dropped
+                                    // High surrogate, then a non-low \uXXXX: rewind so that escape is parsed next.
                                     p = saved_p;
                                     cp = 0xFFFDu;
                                 }
@@ -254,7 +254,7 @@ struct TokMmapFile {
 
 std::atomic<uint64_t> g_next_tokenizer_instance_id{1};
 
-// Exact regex patterns supported by our native C++ UTF-8 pre-tokenizer scanners (100% lossless vs HF tokenizers 0.22.2)
+// Pre-tokenizer regex patterns that the C++ UTF-8 scanners below implement. Any other pattern uses NSRegularExpression.
 constexpr std::string_view kPatQwen35 =
     R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 constexpr std::string_view kPatQwen2 =
@@ -264,7 +264,7 @@ constexpr std::string_view kPatCl100k =
 constexpr std::string_view kPatO200k =
     R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 
-// 8-bit character classification flags shared by ASCII LUT and 2-stage Unicode 16.0 table
+// Character class flags, shared by the ASCII table and the two-stage Unicode 16.0 table
 constexpr uint8_t CF_WS         = 0x01u;
 constexpr uint8_t CF_NUM        = 0x02u;
 constexpr uint8_t CF_MARK       = 0x04u;
@@ -308,7 +308,7 @@ constexpr uint8_t kCodeToFlags[16] = {
     CF_LU_LT | CF_NFC_UNSAFE, CF_LL | CF_NFC_UNSAFE,    CF_LM_LO | CF_NFC_UNSAFE,  CF_NFC_UNSAFE
 };
 
-// Unicode 16.0 non-ASCII classification + NFC-unsafe ranges (extracted directly from HF tokenizers 0.22.2).
+// Unicode 16.0 classes and NFC-unsafe ranges for non-ASCII code points, extracted from HF tokenizers 0.22.2.
 // Packed entry: (start_cp << 25) | ((end_cp - start_cp) << 4) | code
 // where code bits 0..2 = {1:WS, 2:NUM, 3:MARK, 4:LU_LT, 5:LL, 6:LM_LO}, bit 3 = NFC_UNSAFE.
 constexpr uint64_t kUni16Ranges[] = {
@@ -721,7 +721,7 @@ constexpr uint64_t kUni16Ranges[] = {
 };
 
 constexpr size_t kUniStage1Len = 0x110000u >> 8; // 4352 pages of 256 codepoints
-constexpr size_t kUniMaxUniquePages = 160u;      // 143 unique pages in Unicode 16.0 (~41 KiB L1-resident)
+constexpr size_t kUniMaxUniquePages = 160u;      // kUni16Ranges yields 143 unique pages
 uint8_t g_uni_stage1[kUniStage1Len] = {};
 uint8_t g_uni_stage2[kUniMaxUniquePages * 256u] = {};
 std::once_flag g_uni_init_once;
@@ -788,7 +788,7 @@ inline uint8_t classify_non_ascii_cp(uint32_t cp) {
     return g_uni_stage2[(static_cast<size_t>(g_uni_stage1[cp >> 8]) << 8) | (cp & 0xFFu)];
 }
 
-// Decode one pre-validated UTF-8 codepoint at s[pos] into its 8-bit CF_* flags and byte length.
+// Returns the CF_* flags and the byte length of the code point at s[pos]. The input must be valid UTF-8.
 inline uint8_t peek_utf8_flags(const unsigned char* s, size_t pos, size_t& out_len) {
     const unsigned char b0 = s[pos];
     if (b0 < 0x80u) {
@@ -824,7 +824,7 @@ inline uint8_t peek_flags(const unsigned char* s, size_t pos, size_t& out_len) {
     }
 }
 
-// Match (?i:'s|'t|'re|'ve|'m|'ll|'d) starting at s[pos], including Unicode U+017F ('ſ', 0xC5 0xBF -> 's').
+// Matches (?i:'s|'t|'re|'ve|'m|'ll|'d) at s[pos]. Under (?i), U+017F ('ſ', bytes 0xC5 0xBF) also matches 's'.
 template <bool PureAscii>
 inline size_t match_contraction(const unsigned char* s, size_t pos, size_t n) {
     if (pos + 1u >= n || s[pos] != '\'') return 0;
@@ -1120,7 +1120,7 @@ void scan_o200k_utf8(const unsigned char* s, size_t n, EmitFn&& emit) {
     }
 }
 
-// Native Unicode NFC tables matching HF tokenizers 0.22.2 (zero macOS Foundation version/Hangul drift)
+// Unicode NFC tables matching HF tokenizers 0.22.2, so normalization does not depend on the macOS Foundation version
 constexpr uint64_t kNfcCccRanges[] = {
     0x0060000014E6ULL, 0x0062A00000E8ULL, 0x0062C00003DCULL, 0x0063400000E8ULL, 0x0063600000D8ULL, 0x0063800004DCULL,
     0x0064200001CAULL, 0x0064600003DCULL, 0x0064E00001CAULL, 0x006520000ADCULL, 0x006680000401ULL, 0x0067200003DCULL,
@@ -2055,7 +2055,7 @@ void nfc_normalize_cluster_utf8(const unsigned char* s, size_t len, std::string&
         nfc_decomp_append(cp, buf);
         p += sl;
     }
-    // Canonical ordering: O(N log N) stable sort over non-starter runs (eliminates O(N^2) combining-mark DoS!)
+    // Canonical ordering: a stable sort of each non-starter run, O(N log N) even for a long run of combining marks.
     const size_t bn = buf.size();
     std::vector<std::pair<uint32_t, uint8_t>> ccc_run;
     for (size_t i = 0; i < bn; ) {
@@ -2108,7 +2108,7 @@ void nfc_normalize_cluster_utf8(const unsigned char* s, size_t len, std::string&
     }
 }
 
-// Fast chunked native UTF-8 NFC normalizer (zero NSString / UTF-16 conversion, copies NFC-safe spans via memcpy).
+// NFC normalizer over UTF-8, with no NSString or UTF-16 conversion. NFC-safe spans are copied unchanged.
 void nfc_normalize_utf8_with_marks(std::string_view raw_u8,
                                    std::string& out_u8,
                                    const size_t* sub_marks,
@@ -2163,7 +2163,7 @@ void nfc_normalize_utf8_with_marks(std::string_view raw_u8,
             i += sl;
             continue;
         }
-        // Dirty cluster: include the single immediately-preceding safe starter (if any) + all consecutive NFC-unsafe cps.
+        // Cluster to normalize: the one code point before it, if any, and every consecutive NFC-unsafe code point.
         const size_t c_start = (i > safe_start) ? prev_cp_start : i;
         flush_safe(c_start);
         size_t c_end = i + sl;
@@ -2312,7 +2312,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     TokMmapFile mm(tok_path);
     std::string_view src = mm.view();
 
-    // 1. Zero-DOM top-level scan: locate tiny metadata slices + huge vocab/merges slices in-place
+    // 1. Scan the top level and record where the metadata, vocab and merges values lie in the mapped file.
     std::string_view norm_sv, pretok_sv, added_sv, vocab_sv, merges_sv;
     {
         StreamCursor cur{src.data(), src.data() + src.size()};
@@ -2364,7 +2364,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
         }
     }
 
-    // 2. Parse tiny metadata slices only (< 16 KiB total -> near-zero Malloc Small footprint!)
+    // 2. Parse the small metadata slices with the Json parser.
     if (!norm_sv.empty()) {
         Json nj = parse_json(norm_sv);
         if (nj.is_object() && nj["type"].as_string() == "NFC") {
@@ -2401,7 +2401,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
             else if (pattern == kPatCl100k) fast_pretok_ = FastPreTok::CL100K;
             else if (pattern == kPatO200k) fast_pretok_ = FastPreTok::O200K;
         }
-        // Only compile ICU NSRegularExpression when falling back to unknown/exotic regexes.
+        // Compile an NSRegularExpression only for a pattern that the scanners do not implement.
         if (fast_pretok_ == FastPreTok::NONE) {
             @autoreleasepool {
                 NSString* ns_pat = [[NSString alloc] initWithBytes:pattern.data()
@@ -2453,7 +2453,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
         }
     }
 
-    // 3. Stream-parse model.vocab directly into flat vocab_arena_ + id_to_span_ (0 DOM nodes!)
+    // 3. Stream model.vocab into vocab_arena_ and id_to_span_: one pass to size them, one to fill them.
     size_t vocab_count = 0;
     size_t vocab_str_bytes = 0;
     if (!vocab_sv.empty()) {
@@ -2520,7 +2520,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
         }
     }
 
-    // 4. Integrate added_tokens
+    // 4. Merge in added_tokens.
     for (const auto& rec : added_recs) {
         if (!rec.content.empty()) {
             if (added_to_id_.find(rec.content) == added_to_id_.end()) {
@@ -2546,7 +2546,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
         added_by_first_byte_[static_cast<unsigned char>(sp[0])].emplace_back(sp, added_to_id_.at(sp));
     }
 
-    // 5. Build flat open-addressed token_to_id table (load factor <= 0.5)
+    // 5. Build the open-addressed token string -> id table (load factor <= 0.5).
     size_t tcap = next_pow2((vocab_count + added_recs.size() + 1u) * 2u);
     tok_ht_ids_.assign(tcap, -1);
     tok_ht_mask_ = tcap - 1u;
@@ -2572,7 +2572,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
         }
     }
 
-    // 6. Stream-parse model.merges directly into flat merge_keys_/merge_vals_ (0 DOM nodes!)
+    // 6. Stream model.merges into merge_ht_: one pass to count, one to insert.
     if (!merges_sv.empty()) {
         size_t merge_count = 0;
         {
@@ -2656,7 +2656,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
                                 merge_ht_[slot] = MergeSlot{key, rank, im};
                                 break;
                             }
-                            if (k == key) break; // keep earliest (lowest) rank like emplace()
+                            if (k == key) break; // a repeated pair keeps its first (lowest) rank
                             slot = (slot + 1u) & merge_ht_mask_;
                         }
                     }
@@ -2672,7 +2672,8 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
         byte_to_id_[b] = find_token_id(byte_to_utf8_[b]);
     }
 
-    // Detect Qwen3.5 vs Qwen3.8 chat template capabilities from chat_template.jinja or tokenizer_config.json
+    // Read from chat_template.jinja or tokenizer_config.json whether the template has reasoning effort
+    // and preserve_thinking.
     if (arch_ != "inkling2") {
         std::string tpl;
         {
@@ -2807,7 +2808,7 @@ void Tokenizer::bpe_encode_piece_into(std::string_view raw_bytes, std::vector<in
                static_cast<uint32_t>(b);
     };
 
-    // Fast 2-byte path: single merge_ht_ probe, zero scratch setup
+    // Two-byte piece: one merge_ht_ probe, no scratch state.
     if (raw_n == 2) {
         const int id0 = byte_to_id_[static_cast<unsigned char>(raw_bytes[0])];
         const int id1 = byte_to_id_[static_cast<unsigned char>(raw_bytes[1])];
@@ -2827,9 +2828,9 @@ void Tokenizer::bpe_encode_piece_into(std::string_view raw_bytes, std::vector<in
         return;
     }
 
-    // Fast stack-array path for typical short pieces (3..24 bytes):
-    // caches per-pair merge results and recomputes only 1-2 pairs adjacent to each merge,
-    // avoiding prev/next/heap overhead while preserving exact leftmost non-overlapping semantics.
+    // Short pieces (3..24 bytes) use stack arrays. The merge lookup of each adjacent pair is cached, and
+    // after a merge only the pairs next to it are looked up again. Equal pairs merge left to right
+    // without overlap, as in the general path below.
     constexpr size_t kSmallPieceMax = 24;
     if (raw_n <= kSmallPieceMax) {
         int ids[kSmallPieceMax];
@@ -2899,7 +2900,7 @@ void Tokenizer::bpe_encode_piece_into(std::string_view raw_bytes, std::vector<in
         return;
     }
 
-    // General O(N log N) BPE merge for long pieces (> 24 bytes) using doubly-linked array + min-heap
+    // Long pieces (> 24 bytes): O(N log N) BPE merge with a doubly linked array and a min-heap.
     auto& tok = scratch.tok;
     tok.clear();
     tok.reserve(raw_n);
@@ -2979,12 +2980,12 @@ void Tokenizer::bpe_encode_piece_into(std::string_view raw_bytes, std::vector<in
             const int32_t rn = next[r];
             next[u] = rn;
             if (rn >= 0) prev[rn] = u;
-            next[r] = -2; // mark consumed right node dead (handles X X X non-overlapping left-to-right!)
+            next[r] = -2; // marks the consumed right node dead, so "X X X" merges left to right without overlap
             touched.push_back(u);
         };
         merge_at(u0);
 
-        // Drain all remaining equal-rank occurrences in left-to-right position order
+        // Merge every remaining occurrence of the same rank, in left-to-right order.
         while (!heap.empty() && static_cast<int>(static_cast<uint32_t>(heap.front() >> 32)) == best_rank) {
             const uint64_t eq = heap_pop();
             const int32_t u = static_cast<int32_t>(static_cast<uint32_t>(eq));
@@ -3018,14 +3019,6 @@ void Tokenizer::bpe_encode_piece_into(std::string_view raw_bytes, std::vector<in
     store_cache(out_start);
 }
 
-std::vector<int> Tokenizer::bpe_encode_piece(const std::string& raw_bytes) const {
-    BpeScratch& scratch = acquire_tls_scratch();
-    std::vector<int> out;
-    out.reserve(raw_bytes.size());
-    bpe_encode_piece_into(raw_bytes, out, scratch);
-    return out;
-}
-
 static std::string nsstring_to_utf8(NSString* s) {
     if (!s || s.length == 0) return {};
     NSData* d = [s dataUsingEncoding:NSUTF8StringEncoding];
@@ -3033,9 +3026,9 @@ static std::string nsstring_to_utf8(NSString* s) {
     return std::string(static_cast<const char*>(d.bytes), d.length);
 }
 
-// Convert exact UTF-8 byte buffer to NSString without stripping leading U+FEFF BOMs.
-// Note: on macOS, BOTH NSString initWithBytes:...NSUTF8StringEncoding AND CFStringCreateWithBytes(..., false)
-// strip a leading 0xEF 0xBB 0xBF BOM, whereas UTF-16 unichar(0xFEFF) construction preserves it verbatim!
+// Converts a UTF-8 buffer to an NSString and keeps leading U+FEFF BOMs. On macOS both
+// NSString initWithBytes:...NSUTF8StringEncoding and CFStringCreateWithBytes(..., false) strip a leading
+// 0xEF 0xBB 0xBF, so the BOMs are rebuilt from unichar 0xFEFF, which is preserved.
 static NSString* utf8_bytes_to_nsstring_exact(const char* data, size_t len) {
     if (len == 0) return @"";
     const auto* u = reinterpret_cast<const unsigned char*>(data);
@@ -3063,7 +3056,7 @@ static NSString* utf8_bytes_to_nsstring_exact(const char* data, size_t len) {
     return (tail_len > 0) ? [bom_ns stringByAppendingString:tail_ns] : bom_ns;
 }
 
-// Length of valid RFC 3629 UTF-8 sequence starting at ptr[0], or 0 if invalid.
+// Length of the valid RFC 3629 UTF-8 sequence starting at p[0], or 0 if it is invalid.
 static size_t valid_utf8_seq_len(const unsigned char* p, size_t avail) {
     if (avail == 0) return 0;
     unsigned char b0 = p[0];
@@ -3113,7 +3106,7 @@ void Tokenizer::encode_ordinary_with_scratch(
     const unsigned char* raw = reinterpret_cast<const unsigned char*>(text.data());
     const size_t n = text.size();
 
-    // Fast SWAR scan to detect pure-ASCII prefix (or full ASCII string) in ~15 us per 420 KB.
+    // Find the end of the ASCII prefix, eight bytes at a time.
     size_t first_non_ascii = 0;
     while (first_non_ascii + 8u <= n) {
         uint64_t w = 0;
@@ -3130,8 +3123,8 @@ void Tokenizer::encode_ordinary_with_scratch(
     const size_t n_marks = has_marks ? mark_byte_offsets->size() : 0u;
     size_t* mt_ptr = has_marks ? out_mark_tok_offsets->data() : nullptr;
 
-    // Fast native C++ UTF-8 pre-tokenizer path (Qwen3.5/3.8, Qwen2, cl100k, Inkling2/o200k):
-    // zero NSRegularExpression, zero Obj-C / NSString overhead on ASCII & NFC-clean UTF-8!
+    // C++ UTF-8 pre-tokenizer for the known patterns (Qwen3.5/3.8, Qwen2, cl100k, Inkling2/o200k).
+    // It uses no NSRegularExpression and no NSString.
     if (fast_pretok_ != FastPreTok::NONE) {
         auto run_native_utf8 = [&](bool pure_ascii, std::string_view sv,
                                    const size_t* sub_marks, size_t n_sub_marks, size_t* sub_toks) {
@@ -3214,7 +3207,7 @@ void Tokenizer::encode_ordinary_with_scratch(
             run_native_utf8(false, norm_u8, nfc_marks.data(), n_sub_marks, sub_toks);
         };
 
-        // Single-pass UTF-8 validation + NFC-unsafe check starting at first_non_ascii.
+        // One pass from first_non_ascii validates the UTF-8 and looks for NFC-unsafe code points.
         bool valid_utf8 = true;
         bool needs_nfc = false;
         for (size_t i = first_non_ascii; i < n; ) {
@@ -3258,8 +3251,8 @@ void Tokenizer::encode_ordinary_with_scratch(
             return;
         }
 
-        // Input contains invalid UTF-8 bytes: split into maximal valid UTF-8 runs (native scanner + per-run NFC)
-        // and invalid raw byte runs (chunked direct ByteLevel BPE) so surrounding valid text is never corrupted.
+        // The input has invalid UTF-8 bytes. Split it into maximal valid runs (scanner, NFC per run) and invalid
+        // byte runs (ByteLevel BPE in chunks), so the valid text around them is tokenized as usual.
         size_t mi = 0;
         std::vector<size_t> local_marks;
         size_t i = 0;
@@ -3527,7 +3520,7 @@ void Tokenizer::encode_ordinary_with_scratch(
             return;
         }
 
-        // Input contains invalid UTF-8 bytes (fallback regex path)
+        // The input has invalid UTF-8 bytes (NSRegularExpression path).
         size_t mi = 0;
         std::vector<size_t> local_marks;
         size_t i = 0;
@@ -3596,12 +3589,6 @@ void Tokenizer::encode_ordinary_with_scratch(
     }
 }
 
-void Tokenizer::encode_ordinary(const std::string& text, std::vector<int>& out) const {
-    if (text.empty()) return;
-    BpeScratch& scratch = acquire_tls_scratch();
-    encode_ordinary_with_scratch(text, out, scratch);
-}
-
 std::vector<int> Tokenizer::encode(const std::string& text, bool parse_special) const {
     std::vector<int> out;
     out.reserve(text.size() / 4u + 8u);
@@ -3648,11 +3635,11 @@ std::string Tokenizer::decode_token(int id, bool skip_special) const {
         return skip_special ? "" : std::string(tok);
     }
     if (added_ids_.find(id) != added_ids_.end()) {
-        // Non-special added token (e.g. <think>, <tool_call>, <|fim_prefix|>): keep verbatim even when skip_special=true
+        // An added token that is not special (e.g. <think>, <tool_call>, <|fim_prefix|>) is kept with skip_special.
         return std::string(tok);
     }
 
-    // Reverse ByteLevel UTF-8 chars back to raw bytes via O(1) cp_to_byte_ LUT
+    // Map ByteLevel characters back to raw bytes through cp_to_byte_.
     std::string out;
     out.reserve(tok.size());
     size_t i = 0;
@@ -3671,7 +3658,7 @@ std::string Tokenizer::decode_token(int id, bool skip_special) const {
             }
         } else if ((c & 0xF0u) == 0xE0u && i + 3 <= n) {
             len = 3;
-            valid = false; // GPT-2 ByteLevel never maps >= U+0800
+            valid = false; // ByteLevel maps no byte to U+0800 or above
         } else if ((c & 0xF8u) == 0xF0u && i + 4 <= n) {
             len = 4;
             valid = false;
@@ -3727,7 +3714,7 @@ static std::string resolve_inkling_effort(const std::string& reasoning_effort) {
     if (key.empty()) return "0";
     auto eit = eff_map.find(key);
     if (eit != eff_map.end()) return eit->second;
-    // Canonicalize numeric effort strings (e.g. "0.0", "-0.0", "0.00" -> "0"; matches chat_template.jinja)
+    // Canonicalize numeric effort strings (e.g. "0.0", "-0.0", "0.00" -> "0"), to match chat_template.jinja.
     char* endp = nullptr;
     double num = std::strtod(key.c_str(), &endp);
     if (endp != key.c_str() && *endp == '\0' && std::isfinite(num)) {
@@ -3739,8 +3726,8 @@ static std::string resolve_inkling_effort(const std::string& reasoning_effort) {
     return key;
 }
 
-// Inkling2 chat_template.jinja sorts ONLY top-level `args` keys (dictsort case_sensitive=true)
-// and serializes nested values with compact (",", ":") separators preserving insertion order.
+// The Inkling2 chat_template.jinja sorts only the top-level `args` keys (dictsort case_sensitive=true)
+// and writes nested values with compact (",", ":") separators in insertion order.
 static std::string format_inkling_tool_args_json(const std::string& arguments_json) {
     if (arguments_json.empty()) return "{}";
     try {
@@ -3783,13 +3770,13 @@ static IndexedParts trimmed_message_parts_indexed(const ChatMessage& m) {
         return res;
     }
     std::vector<ContentPart> out = m.parts;
-    // Trim leading whitespace up to the first image or non-empty text part
+    // Trim leading whitespace up to the first image or non-empty text part.
     for (auto& p : out) {
         if (p.is_image) break;
         p.text = trim_leading_ws(p.text);
         if (!p.text.empty()) break;
     }
-    // Trim trailing whitespace back to the last image or non-empty text part
+    // Trim trailing whitespace back to the last image or non-empty text part.
     for (auto it = out.rbegin(); it != out.rend(); ++it) {
         if (it->is_image) break;
         it->text = trim_trailing_ws(it->text);
@@ -3826,9 +3813,9 @@ static std::string flatten_message_parts_str(const ChatMessage& m) {
     return s;
 }
 
-// Extract an explicit leading <think>...</think> block when assistant.reasoning_content is empty
-// so <think> is never doubled or </think> BPE-split, while never deleting ordinary assistant prose
-// that merely mentions "</think>" or precedes an embedded <think> tag, and preserving cache_breakpoint.
+// When reasoning_content is empty and the content starts with <think>...</think>, moves that block to
+// out_rc, so the template does not emit <think> twice. Text that only mentions "</think>" or has a
+// <think> tag later on is left alone. The cache_breakpoint of a removed part is preserved.
 static void split_assistant_thinking(
     const ChatMessage& m,
     std::string& out_rc,
@@ -3891,261 +3878,6 @@ static size_t compute_qwen_last_query_index(const std::vector<ChatMessage>& mess
         }
     }
     return last_query_index;
-}
-
-std::string Tokenizer::apply_chat_template(
-    const std::vector<ChatMessage>& messages,
-    bool add_generation_prompt,
-    const std::string& reasoning_effort,
-    const std::vector<std::string>& tools_json,
-    bool system_before_tools
-) const {
-    std::string out;
-    if (arch_ == "inkling2") {
-        // Inkling 2 Mini native chat template (matches chat_template.jinja)
-        std::string eff_val = resolve_inkling_effort(reasoning_effort);
-
-        // 1. Optional tool declarations (sort_keys=true per chat_template.jinja:36)
-        if (!tools_json.empty()) {
-            Json::Array specs;
-            for (const auto& tj : tools_json) {
-                try {
-                    Json t = parse_json(tj);
-                    const Json& fn = t.contains("function") ? t["function"] : t;
-                    Json::Object spec;
-                    spec["description"] = fn.contains("description") && fn["description"].is_string()
-                        ? fn["description"].as_string() : "";
-                    spec["name"] = fn.contains("name") ? fn["name"].as_string() : "";
-                    spec["parameters"] = fn.contains("parameters") ? fn["parameters"] : Json(Json::Object{});
-                    spec["type"] = t.contains("type") && t["type"].is_string() ? t["type"].as_string() : "function";
-                    specs.push_back(Json(std::move(spec)));
-                } catch (...) {}
-            }
-            out += "<|message_system|>tool_declare<|content_xml|>" +
-                   Json(std::move(specs)).dump(/*sort_keys=*/true) + "<|end_message|>";
-        }
-
-        auto emit_effort = [&]() {
-            out += "<|message_system|><|content_text|>Thinking effort level: " + eff_val + "<|end_message|>";
-        };
-
-        bool effort_emitted = false;
-        for (size_t idx = 0; idx < messages.size(); ++idx) {
-            const auto& m = messages[idx];
-            if (!effort_emitted && m.role != "system") {
-                emit_effort();
-                effort_emitted = true;
-            }
-            std::string role_tok = "<|message_user|>";
-            if (m.role == "system") role_tok = "<|message_system|>";
-            else if (m.role == "assistant") role_tok = "<|message_model|>";
-            else if (m.role == "tool") role_tok = "<|message_tool|>";
-
-            std::string hdr = role_tok;
-            if (m.role == "tool") {
-                if (!m.name.empty()) {
-                    hdr += m.name;
-                } else if (!m.tool_call_id.empty()) {
-                    bool found_tc = false;
-                    for (const auto& prev : messages) {
-                        if (prev.role == "assistant") {
-                            for (const auto& tc : prev.tool_calls) {
-                                if (tc.id == m.tool_call_id && !tc.name.empty()) {
-                                    hdr += tc.name;
-                                    found_tc = true;
-                                    break;
-                                }
-                            }
-                            if (found_tc) break;
-                        }
-                    }
-                }
-            } else if (m.role == "assistant" && !m.name.empty()) {
-                hdr += m.name;
-            }
-
-            if (m.role == "assistant" && !m.reasoning_content.empty()) {
-                out += hdr + "<|content_thinking|>" + m.reasoning_content + "<|end_message|>";
-            }
-            if (!m.parts.empty()) {
-                // Per-part untrimmed emission matching Inkling2 chat_template.jinja:78-88
-                for (const auto& p : m.parts) {
-                    if (p.is_image) {
-                        out += hdr + "<|content_image|>";
-                        int n_img = std::max(1, p.image_tokens);
-                        for (int k = 0; k < n_img; ++k) out += "<|unused_200054|>";
-                        out += "<|end_message|>";
-                    } else {
-                        out += hdr + "<|content_text|>" + p.text + "<|end_message|>";
-                    }
-                }
-            } else if (!m.content.empty() || !(m.role == "assistant" && (!m.tool_calls.empty() || !m.reasoning_content.empty()))) {
-                out += hdr + "<|content_text|>" + m.content + "<|end_message|>";
-            }
-            if (m.role == "assistant" && !m.tool_calls.empty()) {
-                for (const auto& tc : m.tool_calls) {
-                    std::string args_str = format_inkling_tool_args_json(tc.arguments_json);
-                    // Inkling2 chat_template.jinja mandates {"name":...,"args":...} key order (top-level args sorted)
-                    std::string invoke_json = "{\"name\":" + Json::escape_string(tc.name) +
-                                              ",\"args\":" + args_str + "}";
-                    out += "<|message_model|>" + tc.name + "<|content_invoke_tool_json|>" +
-                           invoke_json + "<|end_message|>";
-                }
-            }
-            if (m.role == "assistant") {
-                out += "<|content_model_end_sampling|>";
-            }
-        }
-        if (!effort_emitted) emit_effort();
-
-        if (add_generation_prompt) {
-            out += "<|message_model|>";
-            if (eff_val == "0") {
-                out += "<|content_text|>";
-            } else {
-                out += "<|content_thinking|>";
-            }
-        }
-        return out;
-    }
-
-    // Qwen 3.5 / 3.8 ChatML template (distinguishes Qwen3.5 vs Qwen3.8 via template metadata)
-    bool enable_thinking = !(reasoning_effort == "none" || reasoning_effort == "off");
-    std::string reasoning_instr;
-    if (enable_thinking && qwen_has_reasoning_effort_) {
-        if (reasoning_effort == "xhigh" || reasoning_effort == "high" || reasoning_effort == "max" || reasoning_effort.empty()) {
-            reasoning_instr = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
-        } else if (reasoning_effort == "low" || reasoning_effort == "minimal") {
-            reasoning_instr = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
-        }
-        // "medium": thinking enabled with no extra instruction
-    }
-
-    // Merge consecutive leading system/developer messages (e.g. [system, developer, user]) into the opening system block;
-    // preserve any mid-conversation system/developer messages in place instead of dropping them!
-    size_t lead_sys_end = 0;
-    std::string sys_lead;
-    while (lead_sys_end < messages.size() && messages[lead_sys_end].role == "system") {
-        std::string sc = flatten_message_parts_str(messages[lead_sys_end]);
-        if (!sc.empty()) {
-            if (!sys_lead.empty()) sys_lead += "\n\n";
-            sys_lead += sc;
-        }
-        ++lead_sys_end;
-    }
-    bool has_sys0 = (lead_sys_end > 0);
-    const size_t last_query_index = qwen_preserve_thinking_ ? 0 : compute_qwen_last_query_index(messages);
-
-    if (!tools_json.empty()) {
-        out += "<|im_start|>system\n";
-        if (!reasoning_instr.empty()) out += reasoning_instr + "\n\n";
-        if (system_before_tools && !sys_lead.empty()) {
-            out += sys_lead + "\n\n";
-        }
-        out += "# Tools\n\nYou have access to the following functions:\n\n<tools>";
-        for (const auto& tj : tools_json) {
-            out += "\n" + tj;
-        }
-        out += "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
-               "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
-               "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
-               "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
-               "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
-               "- Required parameters MUST be specified\n"
-               "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
-               "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
-               "</IMPORTANT>";
-        if (!system_before_tools && !sys_lead.empty()) out += "\n\n" + sys_lead;
-        out += "<|im_end|>\n";
-    } else if (has_sys0) {
-        if (!sys_lead.empty()) {
-            out += "<|im_start|>system\n";
-            if (!reasoning_instr.empty()) out += reasoning_instr + "\n\n";
-            out += sys_lead + "<|im_end|>\n";
-        } else if (!reasoning_instr.empty()) {
-            out += "<|im_start|>system\n" + reasoning_instr + "<|im_end|>\n";
-        } else if (!qwen_has_reasoning_effort_) {
-            out += "<|im_start|>system\n<|im_end|>\n";
-        }
-    } else if (!reasoning_instr.empty()) {
-        out += "<|im_start|>system\n" + reasoning_instr + "<|im_end|>\n";
-    }
-
-    for (size_t i = lead_sys_end; i < messages.size(); ++i) {
-        const auto& m = messages[i];
-        if (m.role == "system") {
-            std::string content = flatten_message_parts_str(m);
-            if (!content.empty()) {
-                out += "<|im_start|>system\n" + content + "<|im_end|>\n";
-            }
-        } else if (m.role == "user") {
-            std::string content = flatten_message_parts_str(m);
-            out += "<|im_start|>user\n" + content + "<|im_end|>\n";
-        } else if (m.role == "assistant") {
-            std::string rc;
-            IndexedParts ip;
-            split_assistant_thinking(m, rc, ip);
-            std::string content;
-            for (const auto& p : ip.parts) {
-                if (p.is_image) {
-                    content += "<|vision_start|>";
-                    for (int k = 0; k < p.image_tokens; ++k) content += "<|image_pad|>";
-                    content += "<|vision_end|>";
-                } else {
-                    content += p.text;
-                }
-            }
-            const bool emit_think = qwen_preserve_thinking_ || (i > last_query_index);
-            out += "<|im_start|>assistant\n";
-            if (emit_think) {
-                out += "<think>\n" + rc + "\n</think>\n\n" + content;
-            } else {
-                out += content;
-            }
-            if (!m.tool_calls.empty()) {
-                for (size_t j = 0; j < m.tool_calls.size(); ++j) {
-                    const auto& tc = m.tool_calls[j];
-                    if (j == 0) {
-                        out += content.empty() ? "<tool_call>\n<function=" : "\n\n<tool_call>\n<function=";
-                    } else {
-                        out += "\n<tool_call>\n<function=";
-                    }
-                    out += tc.name + ">\n";
-                    if (!tc.arguments_json.empty()) {
-                        try {
-                            Json args = parse_json(tc.arguments_json);
-                            if (args.is_object()) {
-                                for (const auto& [k, v] : args.as_object()) {
-                                    out += "<parameter=" + k + ">\n";
-                                    out += v.is_string() ? v.as_string() : v.dump(/*sort_keys=*/false, /*spaced=*/true);
-                                    out += "\n</parameter>\n";
-                                }
-                            }
-                        } catch (...) {}
-                    }
-                    out += "</function>\n</tool_call>";
-                }
-            }
-            out += "<|im_end|>\n";
-        } else if (m.role == "tool") {
-            std::string content = flatten_message_parts_str(m);
-            bool prev_is_tool = (i > lead_sys_end && messages[i - 1].role == "tool");
-            bool next_is_tool = (i + 1 < messages.size() && messages[i + 1].role == "tool");
-            if (!prev_is_tool) out += "<|im_start|>user";
-            out += "\n<tool_response>\n" + content + "\n</tool_response>";
-            if (!next_is_tool) out += "<|im_end|>\n";
-        }
-    }
-
-    if (add_generation_prompt) {
-        out += "<|im_start|>assistant\n";
-        if (!enable_thinking) {
-            out += "<think>\n\n</think>\n\n";
-        } else {
-            out += "<think>\n";
-        }
-    }
-    return out;
 }
 
 std::vector<int> Tokenizer::encode_chat_template(
@@ -4252,8 +3984,8 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
         }
     };
 
-    // Content-only message hash: intentionally excludes cache_breakpoint flags so moving
-    // rolling Anthropic cache_control markers NEVER invalidates cached token slices!
+    // Hashes message content only. The cache_breakpoint flags are left out on purpose, so moving an
+    // Anthropic cache_control marker does not invalidate cached token slices.
     auto hash_chat_message = [](Hash128& h, const ChatMessage& m) {
         h.mix_bytes(m.role);
         h.mix_bytes(m.content);
@@ -4304,7 +4036,7 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
             if (is_inkling) {
                 cum.mix_bytes(resolve_inkling_role_suffix(i));
             } else {
-                // Only mix tool adjacency for tool messages (never false-miss preceding assistant!)
+                // Hash tool adjacency for tool messages only, so the assistant message before them still matches.
                 if (messages[i].role == "tool") {
                     const bool prev_is_tool = (i > lead_sys_end && messages[i - 1].role == "tool");
                     const bool next_is_tool = (i + 1 < messages.size() && messages[i + 1].role == "tool");
@@ -4468,9 +4200,9 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
         boundaries.reserve(n_body);
     }
 
-    // Shared tokenization helpers with ZERO-FLUSH mark tracking:
-    // Marks record byte offsets inside `ord_buf` and resolve to exact token offsets on natural flush
-    // boundaries, guaranteeing 100% identical token IDs whether breakpoints are tracked or not!
+    // Tokenization helpers with mark tracking. A mark records a byte offset inside `ord_buf` and becomes
+    // a token offset when the buffer is next flushed. A mark never forces a flush, so the token IDs are
+    // the same whether or not breakpoints are tracked.
     enum class MarkKind : uint8_t {
         SYS_SEG_END,
         SYS_PART_END,
@@ -4691,7 +4423,7 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
             }
 
             if (!m.parts.empty()) {
-                // Per-part untrimmed emission matching Inkling2 chat_template.jinja:78-88
+                // Each part is emitted as its own message, untrimmed, as the Inkling2 chat_template.jinja does.
                 for (size_t pi = 0; pi < m.parts.size(); ++pi) {
                     const auto& p = m.parts[pi];
                     push_added(role_tok);
@@ -4723,7 +4455,7 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
             if (m.role == "assistant" && !m.tool_calls.empty()) {
                 for (const auto& tc : m.tool_calls) {
                     std::string args_str = format_inkling_tool_args_json(tc.arguments_json);
-                    // Inkling2 chat_template.jinja mandates {"name":...,"args":...} key order (top-level args sorted)
+                    // The Inkling2 chat_template.jinja writes {"name":...,"args":...} in this key order.
                     std::string invoke_json = "{\"name\":" + Json::escape_string(tc.name) +
                                               ",\"args\":" + args_str + "}";
                     push_added("<|message_model|>");
@@ -4776,7 +4508,7 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
                 emit_inkling_msg(idx, /*is_leading_sys=*/true);
             }
 
-            // Emit thinking effort block right after leading system messages (before first non-system message or EOF)
+            // The thinking effort block follows the leading system messages, even when no message comes after it.
             push_added("<|message_system|>");
             push_added("<|content_text|>");
             push_ord("Thinking effort level: ");
@@ -4820,7 +4552,7 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
         return out;
     }
 
-    // Qwen 3.5 / 3.8 ChatML piecewise tokenization
+    // Qwen 3.5 / 3.8 ChatML
     bool enable_thinking = !(reasoning_effort == "none" || reasoning_effort == "off");
 
     if (best_idx < 0) {
@@ -4871,7 +4603,7 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
                     add_mark(MarkKind::SYS_SEG_END, msg_idx);
                 } else if (followed_by_tools) {
                     push_ord("\n\n");
-                    // Token-invariant mark right before "# Tools" (never flushes ord_buf early!)
+                    // Mark the position right before "# Tools". The mark does not flush ord_buf.
                     add_mark(MarkKind::SYS_BEFORE_TOOLS);
                     add_mark(MarkKind::SYS_SEG_END, msg_idx);
                 } else {
@@ -4970,7 +4702,7 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
                 hdr_meta.tools_block_end_bp = header_tok_len;
             }
             for (auto& pe : hdr_meta.sys_part_tok_ends) forward_fill_part_ends(pe);
-            // Forward-fill empty leading system messages that came after a non-empty one
+            // An empty leading system message takes the end offset of the message before it.
             for (size_t i = 1; i < hdr_meta.sys_seg_tok_ends.size(); ++i) {
                 if (hdr_meta.sys_seg_tok_ends[i] == 0) hdr_meta.sys_seg_tok_ends[i] = hdr_meta.sys_seg_tok_ends[i - 1];
             }

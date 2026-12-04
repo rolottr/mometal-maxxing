@@ -9,9 +9,9 @@ constant bool FC_INK_MXFP8 [[function_constant(2)]];
 constant bool FC_INK_STATIC = !FC_INK_DYN;
 constant bool FC_INK_NVFP4  = !FC_INK_MXFP8;
 
-// Byte-aligned zero-copy safetensors loaders: packed_uchar2 / packed_uchar4 have 1-byte
-// alignment per MSL spec -> Apple AGX emits single unaligned LDG.16/LDG.32 instructions
-// with zero alignment UB and zero dirty aligned_copies RAM duplication.
+// Loaders for safetensors data at any byte offset. packed_uchar2 / packed_uchar4 have 1-byte
+// alignment in MSL, so these loads are defined for unaligned pointers and the host needs no
+// aligned copy of the weights.
 inline ushort ink_load_u16(const device uchar* base, ulong elem_idx) {
     return as_type<ushort>(uchar2(*(const device packed_uchar2*)(base + (elem_idx << 1))));
 }
@@ -35,20 +35,20 @@ inline bool ink_is_finite(float x) {
     return is_finite_f32(x);
 }
 
-// Fast-math-safe tanh: Metal fast-math evaluates tanh(x) via (exp(2x)-1)/(exp(2x)+1),
-// which overflows to inf/inf -> NaN for |x| > ~44.36f. For |x| >= 15, tanh(x) == +-1.0f in FP32.
+// tanh for fast-math builds, where tanh(x) may be evaluated as (exp(2x)-1)/(exp(2x)+1) and gives
+// inf/inf = NaN once exp(2x) overflows (|x| > 44.36). tanh(x) is +-1.0f in FP32 for |x| >= 15, so the clamp is safe.
 inline float safe_tanh(float x) {
     return tanh(clamp(x, -15.0f, 15.0f));
 }
 
-// Branchless bit-exact OCP FP4 E2M1 -> float (3 ALU ops, zero LUT loads!)
+// OCP FP4 E2M1 -> float, building the IEEE bits directly with no table. Reads bits 0..3 of c only.
 inline float fp4_e2m1_to_f32(uint c) {
     uint mag = c & 7u;
     uint body = (mag >= 2u) ? (0x3F000000u + (mag << 22)) : (mag * 0x3F000000u);
     return as_type<float>(((c & 8u) << 28) | body);
 }
 
-// Branchless bit-exact OCP FP8 E4M3FN -> float (zero ldexp() call!)
+// OCP FP8 E4M3FN -> float, building the IEEE bits directly. The NaN code (e = 15, m = 7) is not special-cased.
 inline float fp8_e4m3_to_f32(uchar bits) {
     uint s = uint(bits & 0x80u) << 24;
     uint e = (bits >> 3) & 0x0Fu;
@@ -99,7 +99,7 @@ inline float ink_dot_fp8x8(uint2 q, float4 x0, float4 x1) {
 }
 
 // ============================================================================
-// 1. Embedding Lookup + RMSNorm (BF16 embed or Q4_AFFINE embed)
+// Embedding lookup + RMSNorm (BF16 embedding)
 // ============================================================================
 
 struct InkEmbedParams {
@@ -150,13 +150,13 @@ kernel void inkling_embed_bf16_norm(
 }
 
 // ============================================================================
-// 2. Block Attention Residual & Cross-Pass Message Read
-//    closed:  [max_blocks, M, D] (slots 0..n_closed-1 valid)
+// Block attention residual and cross-pass message read
+//    closed:  [max_blocks, max_M, D] (slots 0..n_closed-1 valid)
 //    partial: [M, D] (appended as slot n_closed, or unused if use_partial==0)
 //    queries: [n_q, D] (f32)
 //    out:     [n_q, M, D] (f32)
-//    Each state s is unweighted-RMSNorm'd, dotted with query q, softmax'd over S,
-//    then weighted sum of normalized states (attn_res_normalize_values=true).
+//    Each state is RMS-normalized without a weight and dotted with the query. The scores are softmaxed
+//    over the states and weight a sum of the normalized states (attn_res_normalize_values=true).
 // ============================================================================
 
 struct AttnResParams {
@@ -192,7 +192,7 @@ kernel void inkling_attn_res_unified(
     threadgroup float scratch[32];
     threadgroup float weights[4][8]; // [n_q][n_states]
 
-    // 1) Compute inv_rms for each state s
+    // 1) inv_rms of each state.
     for (uint s = 0; s < n_states; s++) {
         const device float* sp = (s < p.n_closed)
             ? (closed + (ulong)s * p.closed_stride + (ulong)row * p.D)
@@ -213,7 +213,7 @@ kernel void inkling_attn_res_unified(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // 2) For each query qi, dot with normalized states and softmax
+    // 2) For each query qi, dot with the normalized states and softmax.
     for (uint qi = 0; qi < n_q; qi++) {
         const device float* qp = queries + (ulong)qi * p.D;
         for (uint s = 0; s < n_states; s++) {
@@ -252,7 +252,7 @@ kernel void inkling_attn_res_unified(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // 3) Output weighted sum (with fused Weighted RMSNorm when FC_INK_NORM1)
+    // 3) Weighted sum of the states, followed by a weighted RMSNorm when FC_INK_NORM1.
     if (FC_INK_NORM1) {
         device float* op = out + (ulong)row * p.D;
         float local_v[16];
@@ -301,9 +301,10 @@ kernel void inkling_attn_res_unified(
 }
 
 // ============================================================================
-// 3. Fused Single-Kernel Loop Controller + Weighted RMSNorm!
-//    Collapses ctrl_prep + down_proj(64x4608) + ctrl_apply + rmsnorm into ONE launch!
-//    Uses 256 threads (8 simdgroups) per token row. Zero intermediate DRAM buffers!
+// Loop controller + weighted RMSNorm in one kernel
+//    state = down_w @ [rmsnorm(x), rmsnorm(msg)]
+//    out   = rmsnorm((1 - tanh(forget_w @ state)) * x + tanh(gain_w @ state) * msg) * norm_w
+//    One threadgroup of 256 threads (8 simdgroups) per token row.
 // ============================================================================
 
 struct CtrlParams {
@@ -331,7 +332,7 @@ kernel void inkling_controller_norm_fused(
     const device float* mp = msg + (ulong)row * p.D;
     device float* op = out + (ulong)row * p.D;
 
-    // 1) Stage normalized x and msg in threadgroup memory (half: 2304*2*2 = 9.2 KB!)
+    // 1) Stage the normalized x and msg in threadgroup memory as half: 2 * 2304 * 2 = 9,216 bytes.
     threadgroup half s_nx[2304];
     threadgroup half s_nm[2304];
     threadgroup float s_state[64];
@@ -373,7 +374,7 @@ kernel void inkling_controller_norm_fused(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 2) Compute state[64] = down_w[64, 4608] @ [s_nx, s_nm]: 8 simdgroups x 8 rows each
+    // 2) state[64] = down_w[64, 4608] @ [s_nx, s_nm]. Each of the 8 simdgroups computes 8 rows.
     uint twoD = 2u * p.D;
     for (uint r = sg; r < p.R; r += nsg) {
         const ulong wp_base = (ulong)r * twoD;
@@ -395,7 +396,7 @@ kernel void inkling_controller_norm_fused(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 3) Compute gated output + RMSNorm in registers!
+    // 3) Gated output, then RMSNorm.
     float out_sq = 0.0f;
     cnt = 0u;
     const uint r_aligned = p.R & ~3u;
@@ -437,7 +438,7 @@ kernel void inkling_controller_norm_fused(
 }
 
 // ============================================================================
-// 4. Short Causal Convolutions (Static & Dynamic, K=4) + Optional Residual Add
+// Short causal convolutions (static and dynamic, K=4) + optional residual add
 //    Static:  w is bf16 [C, 4] chronological (w[c,0]=t-3 .. w[c,3]=t), div = sqrt(5)
 //    Dynamic: static_w is bf16 [4, C] lag-order (lag 0=t .. lag 3=t-3),
 //             dyn_w is f32 [M, Hkv, 4] (lag 0..3), div = sqrt(9) = 3.0
@@ -520,7 +521,7 @@ kernel void inkling_sconv_unified(
 }
 
 // ============================================================================
-// 5. Head Prep (L2 Clip, Value Norm, Log Scale, KV Cache Write)
+// Head prep (L2 clip, value norm, log scale, KV cache write)
 // ============================================================================
 
 struct InkAttnParams {
@@ -564,7 +565,7 @@ kernel void inkling_q_rel_prep(
         tau = 1.0f + p.log_alpha * log(ratio);
     }
 
-    // Q: D = 128 -> 4 elements per lane
+    // Q: D = 128, 4 elements per lane
     ulong q_off = ((ulong)t * p.Hq + h) * p.D;
     const device float* qp = q_in + q_off;
     const ulong qs_base = (ulong)h * p.D;
@@ -582,7 +583,7 @@ kernel void inkling_q_rel_prep(
     qdst[lane + 64u]  = q2 * qmul;
     qdst[lane + 96u]  = q3 * qmul;
 
-    // Rel: d_rel = 16 -> lanes 0..15
+    // Rel: d_rel = 16, lanes 0..15
     ulong r_off = ((ulong)t * p.Hq + h) * p.d_rel;
     float rv = (lane < p.d_rel)
         ? (r_in[r_off + lane] * ink_load_bf16(r_scale, (ulong)h * p.d_rel + lane))
@@ -626,7 +627,7 @@ kernel void inkling_kv_prep_write(
     kdst[lane + 64u]  = half(k2 * kmul);
     kdst[lane + 96u]  = half(k3 * kmul);
 
-    // V: Unweighted RMSNorm (use_value_norm_no_gamma = true)
+    // V: RMSNorm without a weight (use_value_norm_no_gamma = true)
     float v0 = vp[lane], v1 = vp[lane + 32u], v2 = vp[lane + 64u], v3 = vp[lane + 96u];
     float vsq = simd_sum(fma(v0, v0, fma(v1, v1, fma(v2, v2, v3 * v3))));
     float vmul = rsqrt(vsq / float(p.D) + p.eps);
@@ -637,7 +638,7 @@ kernel void inkling_kv_prep_write(
 }
 
 // ============================================================================
-// 6. Relative Position Bias Profiles:
+// Relative position bias profiles:
 //    profiles[t, h, d] = sum_{r=0..15} rel[t, h, r] * rel_basis[r, d]
 // ============================================================================
 
@@ -662,9 +663,9 @@ kernel void inkling_rel_profiles(
 }
 
 // ============================================================================
-// 7. Flash GQA Attention with Relative Bias + Per-Token Sink + Sigmoid Output Gate
-//    1 simdgroup (32 threads) per (h, t). D=128 -> 4 floats/lane in registers!
-//    Sink trick: start online softmax at m_max = sink[t, h], l_sum = 1.0f, acc = 0!
+// Online-softmax GQA attention with relative bias, per-token sink and sigmoid output gate
+//    One simdgroup (32 threads) per (h, t). D = 128, so each lane holds 4 floats.
+//    The sink acts as a key with value 0: the softmax starts at m_max = sink[t, h], l_sum = 1, acc = 0.
 // ============================================================================
 
 kernel void inkling_rel_sink_attn_gated(
@@ -693,7 +694,7 @@ kernel void inkling_rel_sink_attn_gated(
     float q0 = qp[lane], q1 = qp[lane + 32u], q2 = qp[lane + 64u], q3 = qp[lane + 96u];
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
-    // Initialize online softmax with the query-dependent attention sink (value = 0)
+    // Start the online softmax from the query-dependent attention sink, whose value is 0.
     float m_max = sink_in[(ulong)t * p.Hq + h];
     float l_sum = 1.0f;
 
@@ -736,8 +737,8 @@ kernel void inkling_rel_sink_attn_gated(
 }
 
 // ============================================================================
-// 8. MoE Router + Top-8 Selection (FP32, entirely on GPU)
-//    gate_w: bf16 [128, 2304], gate_bias: f32 [128]
+// MoE router: top-K expert selection (K <= 8)
+//    router_logits: f32 [M, 128], gate_bias: f32 [128]
 //    top_idx: uint [M, 8], top_w: f32 [M, 8]
 // ============================================================================
 
@@ -749,7 +750,7 @@ struct RouterParams {
     float route_scale; // 8.0
 };
 
-// Fast top-8 selector given router_logits[M, 128] computed by parallel qmm_bf16_f32
+// Ranks experts by sigmoid(logit) + gate_bias. An inkling_qmm_bf16_* dispatch computes router_logits beforehand.
 kernel void inkling_router_topk_select(
     const device float* router_logits [[buffer(0)]],
     const device float* gate_bias     [[buffer(1)]],
@@ -806,8 +807,8 @@ kernel void inkling_router_topk_select(
 }
 
 // ============================================================================
-// 9. NVFP4 Activation Rounding (exact match to Inkling native training format)
-//    Given x[rows, width], computes rounded[rows, width] and outer[rows] = peak/1536
+// NVFP4 / MXFP8 activation rounding
+//    Given x[rows, width], writes rounded[rows, width] and, for NVFP4, outer[rows] = peak/1536
 // ============================================================================
 
 inline float ink_e4m3_round(float x) {
@@ -844,7 +845,7 @@ kernel void inkling_quant_act_unified(
     threadgroup float s_max[32];
 
     if (FC_INK_MXFP8) {
-        const float min_normal = as_type<float>(0x00800000u); // 2^-126: prevents FTZ sc=0 -> 0/0 NaN
+        const float min_normal = as_type<float>(0x00800000u); // 2^-126: keeps sc from flushing to 0 (0/0 = NaN)
         for (uint base = 0u; base < p.width; base += tg_size) {
             uint i = base + tid;
             float raw = (i < p.width) ? xr[i] : 0.0f;
@@ -858,7 +859,7 @@ kernel void inkling_quant_act_unified(
         return;
     }
 
-    // NVFP4: find row peak (bitwise finite guard prevents NaN/+Inf poisoning under fast-math)
+    // NVFP4: find the row peak. ink_is_finite tests the bits, so NaN and Inf are skipped under fast-math too.
     float local_max = 0.0f;
     for (uint i = tid; i < p.width; i += tg_size) {
         float ax = abs(xr[i]);
@@ -868,7 +869,7 @@ kernel void inkling_quant_act_unified(
     uint sg = tid >> 5, lane = tid & 31u;
     if (lane == 0u) s_max[sg] = local_max;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float min_peak = 1e-30f; // prevents FTZ out_sc/s6*out_sc==0 and encoder==+INF -> 0*INF=NaN
+    const float min_peak = 1e-30f; // below this out_sc can flush to 0 and encoder overflow to +Inf (0 * Inf = NaN)
     if (sg == 0u) {
         uint nsg = tg_size >> 5;
         float m = simd_max((lane < nsg) ? s_max[lane] : 0.0f);
@@ -890,8 +891,8 @@ kernel void inkling_quant_act_unified(
     float out_sc = peak / 1536.0f;
     float encoder = 1536.0f / peak;
 
-    // Quantize in 16-element half-simdgroup blocks using a uniform base loop so
-    // simd_shuffle_xor / simd_shuffle never run on divergent tail simdgroups
+    // Quantize in blocks of 16 elements (half a simdgroup). Every thread runs the same iterations, so
+    // simd_shuffle_xor / simd_shuffle never run in a simdgroup where some lanes have left the loop.
     uint first = lane & 16u;
     for (uint base = 0u; base < p.width; base += tg_size) {
         uint i = base + tid;
@@ -922,9 +923,9 @@ kernel void inkling_quant_act_unified(
 }
 
 // ============================================================================
-// 10. Unified NVFP4 / MXFP8 MoE W13 + Fused Softcapped SwiGLU
-//     FC_INK_MXFP8=false: NVFP4 (FP4 E2M1 + FP8 E4M3 scale/16 + amax/denom/x_outer)
-//     FC_INK_MXFP8=true:  MXFP8 (FP8 E4M3 + E8M0 scale/32)
+// MoE W13 + softcapped SwiGLU, NVFP4 or MXFP8
+//     FC_INK_MXFP8=false: NVFP4 (FP4 E2M1, one FP8 E4M3 scale per 16 weights, amax/denom/x_outer)
+//     FC_INK_MXFP8=true:  MXFP8 (FP8 E4M3, one E8M0 scale per 32 weights)
 // ============================================================================
 
 struct MoeNvfp4Params {
@@ -956,7 +957,7 @@ kernel void inkling_moe_w13_swiglu_unified(
     uint row = slot / p.K_top;
     uint e   = top_idx[slot];
 
-    // 1 simdgroup computes 4 intermediate units (j0..j0+3) = 8 rows of w13 -> 4 sg/TG = 16 units/TG
+    // Each simdgroup computes 4 intermediate units (j0..j0+3), 8 rows of w13. 4 simdgroups: 16 units per threadgroup.
     uint j0 = (tgid.x * 4u + sg) * 4u;
     if (j0 >= p.I) return;
     uint tj = min(4u, p.I - j0);
@@ -1031,7 +1032,7 @@ kernel void inkling_moe_w13_swiglu_unified(
 }
 
 // ============================================================================
-// 11. Unified NVFP4 / MXFP8 MoE W2 + Weighted Reduction across K_top experts
+// MoE W2 + weighted reduction across the K_top experts, NVFP4 or MXFP8
 // ============================================================================
 
 kernel void inkling_moe_w2_combine_unified(
@@ -1120,7 +1121,7 @@ kernel void inkling_moe_w2_combine_unified(
 }
 
 // ============================================================================
-// 12. Final Logit Softcap: cap * tanh(logits / cap)
+// Final logit softcap: cap * tanh(logits / cap)
 // ============================================================================
 
 struct SoftcapParams {
@@ -1138,8 +1139,8 @@ kernel void inkling_logit_softcap(
 }
 
 // ============================================================================
-// 13. Expert-Grouped MoE Prefill (M >= 4): read each expert's weights ONCE
-//     across up to 8 tokens assigned to that expert -> 4-6x less DRAM traffic!
+// Expert-grouped MoE prefill (M >= 4): each expert's weights are read once
+//     for every batch of up to 8 tokens assigned to that expert.
 // ============================================================================
 
 struct MoeGroupParams {
@@ -1147,7 +1148,7 @@ struct MoeGroupParams {
     uint E;           // 128
 };
 
-// 1 threadgroup of 128 threads: deterministic, atomic-free expert bucket sort
+// Bucket sort of the slots by expert: one threadgroup of 128 threads, one thread per expert, no atomics.
 kernel void inkling_moe_group_sort(
     const device uint* top_idx      [[buffer(0)]],
     device uint*       exp_count    [[buffer(1)]], // [128]
@@ -1190,8 +1191,8 @@ kernel void inkling_moe_group_sort(
 }
 
 // ============================================================================
-// Hardware simdgroup_half8x8 AMX Tiled Expert-Grouped MoE Prefill!
-// BM=8 tokens/expert, BN=32 outputs, BK=32 (128 threads = 4 simdgroups, 3.9 KB TG mem!)
+// Expert-grouped MoE prefill, tiled on simdgroup_half8x8
+// BM=8 tokens per expert, BN=32 outputs, BK=32. 128 threads (4 simdgroups), about 3.9 KB of threadgroup memory.
 // Grid: (ceil(2*I/32), E, 1) for w13, (ceil(D/32), E, 1) for w2; TG: (128, 1, 1)
 // ============================================================================
 
@@ -1308,7 +1309,7 @@ kernel void inkling_moe_w13_grouped_unified(
         simdgroup_store(acc, &sOut[0][sg * 8u], 32);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 128 threads = 8 tokens x 16 intermediate gate/up pairs!
+        // 128 threads: 8 tokens x 16 gate/up pairs.
         uint j_loc = tid & 15u;
         uint j_glob = (n0 >> 1) + j_loc;
         if (ab < tb && j_glob < p.I) {
@@ -1464,7 +1465,7 @@ kernel void inkling_moe_reduce_slots(
 }
 
 // ============================================================================
-// 14. Inkling 2 Mini DSpark MTP Drafter Kernels
+// Inkling 2 Mini MTP drafter kernels
 // ============================================================================
 
 struct MtpMixParams {
@@ -1536,7 +1537,7 @@ struct MtpAttnParams {
     float scale;      // 1/sqrt(128)
 };
 
-// Per-head K RMSNorm + full NeoX RoPE + FP16 write to draft context KV cache
+// Per-head K RMSNorm and NeoX RoPE, then FP16 write of K and V to the draft context KV cache.
 kernel void inkling_mtp_k_rope_write(
     const device float*  k_in    [[buffer(0)]],
     const device float*  v_in    [[buffer(1)]],
@@ -1555,7 +1556,7 @@ kernel void inkling_mtp_k_rope_write(
     const device float* kp = k_in + src_off;
     const device float* vp = v_in + src_off;
 
-    // 4 elems/lane for D=128: (lane, lane+64) and (lane+32, lane+96) are exact NeoX RoPE pairs!
+    // 4 elements per lane for D=128. (lane, lane+64) and (lane+32, lane+96) are the NeoX RoPE pairs.
     float k0 = kp[lane], k1 = kp[lane + 32u], k2 = kp[lane + 64u], k3 = kp[lane + 96u];
     float ksq = simd_sum(fma(k0, k0, fma(k1, k1, fma(k2, k2, k3 * k3))));
     float inv = rsqrt(ksq / float(p.D) + p.eps);
@@ -1592,7 +1593,7 @@ kernel void inkling_mtp_k_rope_write(
     vdst[lane + 96u]  = clamp_f16(vp[lane + 96u]);
 }
 
-// Single-launch Q/K RMSNorm + full NeoX RoPE + V half cast for M=8 draft block
+// Q/K RMSNorm, NeoX RoPE and V cast to half for the draft block, in one dispatch.
 // Grid: (Hq + Hkv, M, 1), TG: (32, 1, 1)
 kernel void inkling_mtp_qkv_rope_prep(
     const device float*  q_in   [[buffer(0)]],
@@ -1659,7 +1660,7 @@ kernel void inkling_mtp_qkv_rope_prep(
     }
 }
 
-// Unmasked bidirectional block-8 GQA attending over [ctx_kv, self_kv]
+// GQA over [ctx_kv, self_kv] with no mask: each row of the draft block attends to all M rows of the block.
 kernel void inkling_mtp_attn(
     const device float* q_in    [[buffer(0)]],
     const device half*  k_ctx   [[buffer(1)]],
@@ -1802,16 +1803,16 @@ struct MarkovPrepParams {
     uint rank;       // 256
     uint D;          // 2304
     uint step;       // 0..count-1
-    uint prev_idx;   // index into draft_ids buffer (0 = anchor, 1 = draft[0], ...)
-    uint V;          // vocab size for bounds-checked token lookup
-    uint block_size; // mtp_block_size_ for bounds-checked h_final row access
+    uint prev_idx;   // index into tok_ring (0 = anchor, 1 = draft[0], ...)
+    uint V;          // vocab size; bounds the token lookup
+    uint block_size; // mtp_block_size_; bounds the h_final row
 };
 
 kernel void inkling_mtp_markov_prep(
     const device float*  state      [[buffer(0)]], // [rank]
     const device uchar*  markov_w1  [[buffer(1)]], // bf16 [vocab, rank]
     const device uint*   tok_ring   [[buffer(2)]], // [anchor, draft0, draft1, ...]
-    const device float*  h_final    [[buffer(3)]], // [block_size, D] (row step+1 is used!)
+    const device float*  h_final    [[buffer(3)]], // [block_size, D] (reads row step+1)
     const device float*  markov_ctx [[buffer(4)]], // [D]
     device float*        rnn_in     [[buffer(5)]], // [2*rank + 2*D = 5120]
     constant MarkovPrepParams& p    [[buffer(6)]],
@@ -1864,8 +1865,8 @@ kernel void inkling_mtp_add_h_bias(
 }
 
 // ============================================================================
-// 15. Byte-Aligned Zero-Copy BF16 Linear & RMSNorm Kernels for Inkling 2
-//     Eliminate dirty aligned_copies RAM duplication on unaligned BF16 shards.
+// BF16 linear and RMSNorm kernels that read weights at any byte offset
+//     The host maps unaligned BF16 shards in place and makes no aligned copy.
 // ============================================================================
 
 struct InkQmmParams {

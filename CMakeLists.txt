@@ -1,8 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
-# Target macOS 15.0+ by default (matches README requirement; prevents host-SDK minos from
-# breaking portability or folding @available guards). Must be set before project(); FORCE
-# upgrades an empty cached value from pre-Wave0 build directories while preserving explicit overrides.
+# Target macOS 15.0 unless the caller chooses otherwise. Without this the host SDK's version becomes the
+# minimum, which breaks older systems and folds @available guards. Must be set before project().
 if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS deployment version" FORCE)
 endif()
@@ -45,19 +44,25 @@ target_compile_definitions(mometal_core PUBLIC
 
 option(MOMETAL_ENABLE_LTO "Enable ThinLTO in Release builds (AppleClang)" ON)
 
-target_compile_options(mometal_core PRIVATE
-    $<$<CONFIG:Release>:-O3>
-    $<$<CONFIG:Release,RelWithDebInfo>:-fno-math-errno>
-    -Wall
-    -Wextra
-    -Wno-unused-parameter
-    -Wno-unused-function
-    $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
-)
+# Optimization, warnings and ARC shared by every target in this file.
+function(mometal_target_defaults TARGET)
+    target_compile_options(${TARGET} PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:Release,RelWithDebInfo>:-fno-math-errno>
+        -Wall
+        -Wextra
+        $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+    )
+    if(MOMETAL_ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(${TARGET} PRIVATE $<$<CONFIG:Release>:-flto=thin>)
+        get_target_property(_type ${TARGET} TYPE)
+        if(_type STREQUAL "EXECUTABLE")
+            target_link_options(${TARGET} PRIVATE $<$<CONFIG:Release>:-flto=thin>)
+        endif()
+    endif()
+endfunction()
 
-if(MOMETAL_ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    target_compile_options(mometal_core PRIVATE $<$<CONFIG:Release>:-flto=thin>)
-endif()
+mometal_target_defaults(mometal_core)
 
 target_link_libraries(mometal_core PUBLIC
     "-framework Foundation"
@@ -75,27 +80,14 @@ add_executable(mometal
 )
 
 target_link_libraries(mometal PRIVATE mometal_core)
-
-target_compile_options(mometal PRIVATE
-    $<$<CONFIG:Release>:-O3>
-    $<$<CONFIG:Release,RelWithDebInfo>:-fno-math-errno>
-    -Wall
-    -Wextra
-    -Wno-unused-parameter
-    -Wno-unused-function
-    $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
-)
-
-if(MOMETAL_ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    target_compile_options(mometal PRIVATE $<$<CONFIG:Release>:-flto=thin>)
-    target_link_options(mometal PRIVATE $<$<CONFIG:Release>:-flto=thin>)
-endif()
+mometal_target_defaults(mometal)
 
 if(APPLE)
     target_link_options(mometal PRIVATE $<$<CONFIG:Release>:-Wl,-dead_strip>)
 endif()
 
-# Optional build-time .metallib precompilation (eliminates ~1.24 s cold shader compile when MetalToolchain is installed)
+# Precompile the shaders to .metallib when the Metal offline toolchain is installed. Without it the shaders are
+# compiled on first launch and cached.
 execute_process(
     COMMAND xcrun -sdk macosx metal --version
     RESULT_VARIABLE MOMETAL_HAS_METAL_RC
@@ -110,8 +102,8 @@ execute_process(
 if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
     message(STATUS "mometal: Metal offline toolchain detected; precompiling .metallib shaders into ${CMAKE_CURRENT_BINARY_DIR}")
 
-    # Probe exact relaxed-math & opt flags supported by this Xcode MetalToolchain so -INFINITY / isfinite()
-    # are NEVER folded away (avoids -ffast-math / -ffinite-math-only NaN hazards in attention & sampling).
+    # Find the relaxed-math and optimization flags this toolchain accepts. The kernels rely on -INFINITY and
+    # isfinite(), so a flag set that assumes finite math (-ffast-math, -ffinite-math-only) must not be used.
     set(_MOMETAL_PROBE_SRC "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/_mometal_flag_probe.metal")
     set(_MOMETAL_PROBE_AIR "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/_mometal_flag_probe.air")
     file(WRITE "${_MOMETAL_PROBE_SRC}" "#include <metal_stdlib>\nusing namespace metal;\nkernel void _probe(device float* x [[buffer(0)]]) { x[0] = isfinite(x[0]) ? x[0] : -INFINITY; }\n")
@@ -205,35 +197,41 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
-    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/run_tests.sh")
-        add_test(
-            NAME wave0_regression
-            COMMAND bash "${CMAKE_SOURCE_DIR}/tests/run_tests.sh"
-            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-        )
+    # Host tests: headers plus the sampler. No model weights, no GPU.
+    foreach(_test IN ITEMS test_host_core test_host_speculation)
+        add_executable(${_test} tests/${_test}.mm src/sampler.cpp)
+        target_include_directories(${_test} PRIVATE src shaders)
+        mometal_target_defaults(${_test})
+        target_compile_options(${_test} PRIVATE -Werror)
+        add_test(NAME ${_test} COMMAND ${_test})
+    endforeach()
+
+    # Kernel tests: compile the shaders from source and compare kernels with CPU references. No model weights.
+    foreach(_test IN ITEMS test_kernels_core test_kernels_parity)
+        add_executable(${_test} tests/${_test}.mm)
+        target_include_directories(${_test} PRIVATE src shaders)
+        target_link_libraries(${_test} PRIVATE "-framework Metal" "-framework Foundation")
+        mometal_target_defaults(${_test})
+        target_compile_options(${_test} PRIVATE -Werror)
+        add_test(NAME ${_test} COMMAND ${_test} "${CMAKE_SOURCE_DIR}/shaders")
+    endforeach()
+
+    # End-to-end test: a small synthetic model through load, prefill, decode, the tokenizer and the HTTP server.
+    add_executable(test_e2e_synthetic tests/test_e2e_synthetic.mm)
+    target_link_libraries(test_e2e_synthetic PRIVATE mometal_core)
+    mometal_target_defaults(test_e2e_synthetic)
+    if(TARGET mometal_shaders)
+        add_dependencies(test_e2e_synthetic mometal_shaders)
     endif()
-    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_e2e_synthetic.mm")
-        add_executable(test_e2e_synthetic tests/test_e2e_synthetic.mm)
-        target_link_libraries(test_e2e_synthetic PRIVATE mometal_core)
-        target_compile_options(test_e2e_synthetic PRIVATE
-            $<$<CONFIG:Release>:-O2>
-            -Wall
-            -Wextra
-            -Wno-unused-parameter
-            -Wno-unused-function
-            $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
-        )
-        if(MOMETAL_ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-            target_compile_options(test_e2e_synthetic PRIVATE $<$<CONFIG:Release>:-flto=thin>)
-            target_link_options(test_e2e_synthetic PRIVATE $<$<CONFIG:Release>:-flto=thin>)
-        endif()
-        if(TARGET mometal_shaders)
-            add_dependencies(test_e2e_synthetic mometal_shaders)
-        endif()
-        add_test(
-            NAME e2e_synthetic
-            COMMAND $<TARGET_FILE:test_e2e_synthetic>
-            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-        )
+    add_test(
+        NAME test_e2e_synthetic
+        COMMAND test_e2e_synthetic
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    )
+
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+        file(GLOB MOMETAL_PY_FILES "${CMAKE_SOURCE_DIR}/benchmarks/*.py" "${CMAKE_SOURCE_DIR}/scripts/*.py")
+        add_test(NAME python_syntax COMMAND "${Python3_EXECUTABLE}" -m py_compile ${MOMETAL_PY_FILES})
     endif()
 endif()

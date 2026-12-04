@@ -14,57 +14,47 @@
 namespace mi {
 
 // ============================================================================
-// Wide-DAG Speculative Execution & Heavy-Light DFS Compiler (M <= 192)
+// Wide-DAG speculative trees and heavy-light DFS schedule (M <= 192)
 // ============================================================================
 // Provides:
-//   1. Exact Metal-ABI structs (`HlDfsStep`, `TreeGdnHlParams`, `WideTreePreworkParams`,
-//      `WidePathReplayParams`) matching `shaders/qwen38.metal`.
-//   2. `WideDag`: general rooted speculative tree/DAG up to M <= 192 nodes with 192-bit
-//      ancestor causal bitmasks matching `mometal_unified_attn_p1` (`mask_mode == 1`).
-//   3. `compile_heavy_light_dfs`: Heavy-Light DFS GDN state scheduler mathematically
-//      guaranteeing <= 7 saved SRAM stack slots (<= 6 for all M <= 192, <= 16 KiB TG SRAM).
-//   4. `split_two_subdags`: Causal 2-Sub-DAG splitter (`SubDAG-A` || `SubDAG-B`, e.g.
-//      32+32 or 64+64) with provably bounded boundary state checkpoints (<= 8 slots) so
-//      layer-wise `ANE_MLP(SubDAG-A) || GPU_nonMLP(SubDAG-B)` stays 100% causally exact.
-//   5. Exact lossless Wide-DAG rejection verification (`verify_wide_dag`) for greedy
-//      (`T == 0`) and sampled (`T > 0`, deterministic suffix + Kantorovich KH-K nodes).
-//   6. `BetaGeomHazardEstimator` and stack-backed `SubmodularTreeDP` optimal tree solver.
+//   - Structs shared with `shaders/qwen38.metal` (`HlDfsStep`, `TreeGdnHlParams`,
+//     `WideTreePreworkParams`, `WidePathReplayParams`). Layouts must match the shader.
+//   - `WideDag`: rooted speculative tree of up to 192 nodes with 192-bit ancestor
+//     bitmasks in the layout read by `mometal_unified_attn_p1` (`mask_mode == 1`).
+//   - `compile_heavy_light_dfs`: heavy-light DFS schedule for the GDN state. It needs at
+//     most 6 saved stack slots for M <= 192; the kernels provide 4 or 7.
+//   - Tree verification (`verify_wide_dag`, `verify_wide_dag_btv`) for greedy (`T == 0`)
+//     and sampled (`T > 0`) decoding.
+//   - `BetaGeomHazardEstimator` and the `SubmodularTreeDP` tree planner.
 // ============================================================================
 
 static constexpr uint32_t WIDE_DAG_MAX_NODES    = 192u;
-static constexpr uint32_t WIDE_DAG_MAX_SLOTS    = 7u;    // s_stack[0..6] (<= 16 KiB TG SRAM)
-static constexpr uint32_t WIDE_DAG_MAX_BOUNDARY = 8u;    // boundary checkpoint slots between SubDAG-A & SubDAG-B
+static constexpr uint32_t WIDE_DAG_MAX_SLOTS    = 7u;    // s_stack[0..6], within 16 KiB of threadgroup memory
 static constexpr uint8_t  HL_SLOT_NONE          = 0xFFu;
 
-// Bitflags for HlDfsStep::flags (1-to-1 ABI with shaders/qwen38.metal).
+// Bit flags for HlDfsStep::flags. Must match HlDfsFlags in shaders/qwen38.metal.
 // Pre-step state source:
-//   - none of LOAD_STACK|LOAD_BND|LOAD_BASE set: keep active thread registers (s0..s3)
+//   - neither LOAD_STACK nor LOAD_BASE set: keep the active thread registers (s0..s3)
 //   - HL_FLAG_LOAD_STACK: load s_stack[src_slot] (`src_slot in 0..6`)
-//   - HL_FLAG_LOAD_BND:   load boundary_io[bnd_slot] (`bnd_slot in 0..7`, SubDAG-B root)
-//   - HL_FLAG_LOAD_BASE:  reload initial state_io (multi-root base tree)
+//   - HL_FLAG_LOAD_BASE:  reload the initial state (a further root of a multi-root tree)
 // Post-step actions:
-//   - HL_FLAG_SAVE_STACK: write post-step (s0..s3) to s_stack[dst_slot] (`dst_slot == src_slot` safe!)
-//   - HL_FLAG_EXPORT_BND: write post-step (s0..s3) to boundary_io[bnd_slot] (SubDAG-A parent)
-//   - HL_FLAG_COMMIT_OUT: write post-step (s0..s3) to state_out
+//   - HL_FLAG_SAVE_STACK: write post-step (s0..s3) to s_stack[dst_slot] (`dst_slot` may equal `src_slot`)
 enum HlDfsFlags : uint8_t {
     HL_FLAG_LOAD_STACK = 1u << 0,
     HL_FLAG_SAVE_STACK = 1u << 1,
-    HL_FLAG_LOAD_BND   = 1u << 2,
-    HL_FLAG_EXPORT_BND = 1u << 3,
     HL_FLAG_LOAD_BASE  = 1u << 4,
-    HL_FLAG_COMMIT_OUT = 1u << 5,
 };
 
-// Matches shaders/common.metal UnifiedAttnFlags (1u << 5)
+// Must match UATTN_FLAG_QUEST_PER_QBLOCK in shaders/unified_attn.metal.
 static constexpr uint32_t WIDE_UATTN_FLAG_QUEST_PER_QBLOCK = 1u << 5;
 
 struct HlDfsStep {
-    uint16_t node_idx = 0;            // global node index [0..M-1] -> input slot `input_base + node_idx`
+    uint16_t node_idx = 0;            // global node index [0..M-1]; the input slot is `input_base + node_idx`
     uint8_t  src_slot = HL_SLOT_NONE; // s_stack slot [0..6] when HL_FLAG_LOAD_STACK is set
-    uint8_t  dst_slot = HL_SLOT_NONE; // s_stack slot [0..6] when HL_FLAG_SAVE_STACK is set (`dst_slot == src_slot` safe!)
-    uint8_t  flags    = 0;            // HlDfsFlags bitmask (`0` keeps active registers!)
-    uint8_t  bnd_slot = HL_SLOT_NONE; // boundary_io slot [0..7] when HL_FLAG_LOAD_BND or HL_FLAG_EXPORT_BND is set
-    uint16_t out_idx  = 0;            // output row index in y_out (`node_idx` for full/SubDAG-A, local `[0..mB-1]` for SubDAG-B)
+    uint8_t  dst_slot = HL_SLOT_NONE; // s_stack slot [0..6] when HL_FLAG_SAVE_STACK is set; may equal src_slot
+    uint8_t  flags    = 0;            // HlDfsFlags bitmask; 0 keeps the active registers
+    uint8_t  pad      = 0;            // keeps the struct at 8 bytes
+    uint16_t out_idx  = 0;            // output row index in y_out
 };
 static_assert(sizeof(HlDfsStep) == 8, "HlDfsStep ABI must be 8 bytes");
 
@@ -72,9 +62,7 @@ struct TreeGdnHlParams {
     uint32_t  num_steps    = 0;
     uint32_t  input_base   = 0;
     uint32_t  max_slots    = 0;
-    uint32_t  num_boundary = 0;
-    uint32_t  is_subdag_b  = 0;
-    uint32_t  pad[3]       = {0, 0, 0};
+    uint32_t  pad[5]       = {0, 0, 0, 0, 0};
     HlDfsStep steps[WIDE_DAG_MAX_NODES]{};
 };
 static_assert(sizeof(TreeGdnHlParams) == 32 + 192 * 8, "TreeGdnHlParams ABI must be 1568 bytes");
@@ -105,14 +93,14 @@ static_assert(sizeof(WidePathReplayParams) == 32 + 192 * 2, "WidePathReplayParam
 static_assert(sizeof(WidePathReplayParams) <= 4096, "WidePathReplayParams must fit Metal 4KB setBytes limit");
 
 // ============================================================================
-// General Speculative Tree / DAG (M <= 192)
+// Speculative tree (M <= 192)
 // ============================================================================
-// Per-node verification mode for lossless speculative tree verification.
+// Per-node verification mode.
 enum DraftNodeKind : uint8_t {
-    DRAFT_NODE_DET        = 0, // Deterministic proposal (Suffix / top mode)
-    DRAFT_NODE_DIST_STD   = 1, // Standard Leviathan/SpecInfer sampled proposal from draft_dists[dist_idx]
-    DRAFT_NODE_KANT_NEG   = 2, // Conditionally sampled from q_1(. | not in deterministic siblings S)
-    DRAFT_NODE_CANOT2     = 3, // Canonical 2-Draft WoR-OT pair (X_1, X_2) sharing parent's draft_dists[dist_idx]
+    DRAFT_NODE_DET        = 0, // Deterministic proposal (suffix match or top mode)
+    DRAFT_NODE_DIST_STD   = 1, // Proposal sampled from draft_dists[dist_idx] (Leviathan / SpecInfer)
+    DRAFT_NODE_KANT_NEG   = 2, // Sampled from q_1(. | not in deterministic siblings S)
+    DRAFT_NODE_CANOT2     = 3, // X_1 or X_2 of the CanOT-2 without-replacement pair; both use draft_dists[dist_idx]
 };
 
 struct WideDag {
@@ -122,7 +110,6 @@ struct WideDag {
     int16_t  parent[WIDE_DAG_MAX_NODES]{};
     uint16_t depth[WIDE_DAG_MAX_NODES]{};
     uint64_t mask64[WIDE_DAG_MAX_NODES][3]{};
-    uint8_t  is_inpaint_branch[WIDE_DAG_MAX_NODES]{};
     int16_t  draft_dist_idx[WIDE_DAG_MAX_NODES]{};
     uint8_t  branch_id[WIDE_DAG_MAX_NODES]{};
     float    node_priority[WIDE_DAG_MAX_NODES]{};
@@ -138,7 +125,6 @@ struct WideDag {
         std::fill(std::begin(parent), std::end(parent), static_cast<int16_t>(-1));
         std::fill(std::begin(depth), std::end(depth), static_cast<uint16_t>(0));
         std::memset(mask64, 0, sizeof(mask64));
-        std::fill(std::begin(is_inpaint_branch), std::end(is_inpaint_branch), static_cast<uint8_t>(0));
         std::fill(std::begin(draft_dist_idx), std::end(draft_dist_idx), static_cast<int16_t>(-1));
         std::fill(std::begin(branch_id), std::end(branch_id), static_cast<uint8_t>(0));
         std::fill(std::begin(node_priority), std::end(node_priority), 0.0f);
@@ -146,12 +132,11 @@ struct WideDag {
         std::fill(std::begin(wor_rank), std::end(wor_rank), static_cast<uint8_t>(0));
     }
 
-    // Add a node in topological order (`par == -1` for root, else `0 <= par < n_nodes`).
-    // Returns new node index, or -1 if full/invalid.
+    // Add a node in topological order (`par == -1` for a root, else `0 <= par < n_nodes`).
+    // Returns the new node index, or -1 if the tree is full or `par` is invalid.
     int32_t add_node(
         int32_t tok,
         int16_t par,
-        bool inpaint = false,
         int16_t dist_idx = -1,
         uint8_t bid = 0,
         float prio = 0.0f,
@@ -165,7 +150,6 @@ struct WideDag {
         const uint32_t idx = n_nodes++;
         token_id[idx] = tok;
         parent[idx] = par;
-        is_inpaint_branch[idx] = inpaint ? 1u : 0u;
         draft_dist_idx[idx] = dist_idx;
         branch_id[idx] = bid;
         node_priority[idx] = prio;
@@ -189,7 +173,7 @@ struct WideDag {
         return static_cast<int32_t>(idx);
     }
 
-    // Recompute depth[] and 192-bit ancestor bitmasks from parent[]. Returns false if topology invalid.
+    // Recompute depth[] and the 192-bit ancestor bitmasks from parent[]. Returns false if the topology is invalid.
     bool recompute_topology() {
         if (n_nodes > WIDE_DAG_MAX_NODES) return false;
         for (uint32_t i = 0; i < n_nodes; ++i) {
@@ -210,12 +194,7 @@ struct WideDag {
         return true;
     }
 
-    inline bool is_ancestor(uint32_t anc, uint32_t node) const {
-        if (anc >= n_nodes || node >= n_nodes) return false;
-        return ((mask64[node][anc >> 6] >> (anc & 63u)) & 1ull) != 0ull;
-    }
-
-    // Find an existing child of `par` with `token_id == tok`, or -1 if none exists.
+    // Return the child of `par` with `token_id == tok`, or -1 if there is none.
     int32_t find_child(int16_t par, int32_t tok) const {
         if (par < 0 || static_cast<uint32_t>(par) >= n_nodes) return -1;
         for (uint32_t i = static_cast<uint32_t>(par + 1); i < n_nodes; ++i) {
@@ -224,37 +203,9 @@ struct WideDag {
         return -1;
     }
 
-    // Attach a linear chain of tokens starting below `par`, automatically merging shared prefixes
-    // so sibling tokens under any parent stay strictly distinct! Returns last node attached (or `par`).
-    int32_t attach_chain(
-        int16_t par,
-        const int* toks,
-        int len,
-        bool inpaint = false,
-        uint8_t bid = 0,
-        float base_prio = 1.0f,
-        uint32_t max_nodes_budget = WIDE_DAG_MAX_NODES
-    ) {
-        if (par < 0 || static_cast<uint32_t>(par) >= n_nodes || !toks || len <= 0) return par;
-        const uint32_t cap = std::min(max_nodes_budget, WIDE_DAG_MAX_NODES);
-        int32_t cur = par;
-        for (int i = 0; i < len; ++i) {
-            int32_t existing = find_child(static_cast<int16_t>(cur), toks[i]);
-            if (existing >= 0) {
-                cur = existing;
-                continue;
-            }
-            if (n_nodes >= cap) break;
-            float p = base_prio - static_cast<float>(i) * 0.001f;
-            cur = add_node(toks[i], static_cast<int16_t>(cur), inpaint, -1, bid, p);
-            if (cur < 0) break;
-        }
-        return cur;
-    }
-
-    // Populate `[count, 8] uint32_t` unified attention DAG mask table matching `mometal_unified_attn_p1`
-    // (`mask_mode == 1u`, shaders/common.metal:8425-8437).
-    // Supports full DAG (`start_node=0, count=0 -> n_nodes`), SubDAG-A (`0, mA`), and SubDAG-B (`mA, mB`).
+    // Fill the `[count, 8] uint32_t` DAG mask table read by `mometal_unified_attn_p1` with
+    // `mask_mode == 1u` (shaders/unified_attn.metal): max KV position, sequence position, six mask words.
+    // `start_node=0, count=0` covers the full DAG.
     void fill_unified_dag_masks(
         uint32_t* dst,
         uint32_t& out_min_q_pos,
@@ -303,7 +254,7 @@ struct WideDag {
         out_max_kv_pos = mx_kv;
     }
 
-    // Build `WideTreePreworkParams` (400 B) for `qwen_gdn_prework_tree_wide`.
+    // Build `WideTreePreworkParams` (400 bytes) for `qwen_gdn_prework_tree_unified`.
     WideTreePreworkParams build_prework_params(uint32_t start_node = 0, uint32_t count = 0) const {
         WideTreePreworkParams wp{};
         wp.start_node = start_node;
@@ -319,43 +270,32 @@ struct WideDag {
 };
 
 // ============================================================================
-// Heavy-Light DFS GDN State Scheduler (Strict <= 7 SRAM Stack Slots Proof)
+// Heavy-light DFS schedule for the GDN state
 // ============================================================================
-// Theorem: Visiting children of every node in ascending subtree-size order (light children
-// first, heaviest child last, freeing the parent's SRAM stack slot immediately upon loading
-// for the heaviest child) uses at most `floor(log2((M + 1) / 2))` saved SRAM stack slots:
-//   M <= 2   -> 0 slots     M <= 30  -> <= 4 slots (fits hl_bf16_s4!)
-//   M <= 6   -> <= 1 slot   M <= 62  -> <= 5 slots
-//   M <= 126 -> <= 6 slots  M <= 254 -> <= 6 slots (strictly <= 7 up to M = 510!)
+// Children of every node are visited in ascending subtree-size order: light children first,
+// the heaviest child last. The parent's stack slot is freed when it is loaded for the heaviest
+// child. A light subtree has at most half of its parent's nodes, so k live slots need
+// M >= 2^(k+1) - 1, and the schedule uses at most `floor(log2((M + 1) / 2))` saved slots:
+//   M <= 2  -> 0    M <= 6   -> 1    M <= 14  -> 2    M <= 30  -> 3
+//   M <= 62 -> 4    M <= 126 -> 5    M <= 254 -> 6    M <= 510 -> 7
 struct HlDfsPlan {
     TreeGdnHlParams params{};
     uint32_t        peak_live_slots = 0;      // max simultaneously occupied stack slots
     uint32_t        max_slot_index_plus1 = 0; // minimum s_stack[] dimension needed (0..7)
     bool            valid = false;
 
-    // Kernel selector helper matching shaders/qwen38.metal:
-    //   true  -> dispatch `qwen_gdn_recurrence_tree_hl_bf16_s4` (4 exact BF16 slots, TG=(32,4,1))
-    //   false -> dispatch `qwen_gdn_recurrence_tree_hl_bf16` (7 exact BF16 slots, TG=(32,2,1)) or `_q8`
+    // Selects the FC_QWEN_GDN_SLOTS variant of `qwen_gdn_recurrence_tree_hl_bf16_unified` in shaders/qwen38.metal:
+    //   true  -> 4 BF16 slots, threadgroup (32, 4, 1)
+    //   false -> 7 BF16 slots, threadgroup (32, 2, 1)
     inline bool fits_s4_kernel() const { return max_slot_index_plus1 <= 4u; }
 };
 
-// Compile Heavy-Light DFS schedule over nodes `[start_node .. start_node + count - 1]` of `dag`.
-//   - `export_bnd_slot`: optional array[n_nodes], entry != HL_SLOT_NONE exports that node's post-state
-//     to `boundary_io[export_bnd_slot[u]]` (SubDAG-A).
-//   - `import_bnd_slot`: optional array[n_nodes], entry != HL_SLOT_NONE loads that root's pre-state
-//     from `boundary_io[import_bnd_slot[u]]` (SubDAG-B).
-//   - `local_out_idx`: if true, sets `out_idx = node_idx - start_node` (SubDAG-B local output rows).
-//   - `commit_node`: optional global node index tagged with `HL_FLAG_COMMIT_OUT` (-1 = none).
+// Compile the heavy-light DFS schedule over nodes `[start_node .. start_node + count - 1]` of `dag`.
 inline HlDfsPlan compile_heavy_light_dfs(
     const WideDag& dag,
     uint32_t start_node = 0,
     uint32_t count = 0,
-    uint32_t input_base = 0,
-    bool is_subdag_b = false,
-    bool local_out_idx = false,
-    const uint8_t* export_bnd_slot = nullptr,
-    const uint8_t* import_bnd_slot = nullptr,
-    int32_t commit_node = -1
+    uint32_t input_base = 0
 ) {
     HlDfsPlan plan{};
     if (dag.n_nodes == 0 || dag.n_nodes > WIDE_DAG_MAX_NODES || start_node >= dag.n_nodes) {
@@ -371,7 +311,7 @@ inline HlDfsPlan compile_heavy_light_dfs(
         return u >= static_cast<int32_t>(start_node) && u < static_cast<int32_t>(end_node);
     };
 
-    // 1. Build in-range children lists (zero-heap stack intrusive lists) and identify SubDAG forest roots
+    // 1. Build in-range child lists (intrusive, on the stack) and find the forest roots.
     int16_t first_child[WIDE_DAG_MAX_NODES];
     int16_t last_child[WIDE_DAG_MAX_NODES];
     int16_t next_sib[WIDE_DAG_MAX_NODES];
@@ -388,7 +328,7 @@ inline HlDfsPlan compile_heavy_light_dfs(
 
     for (uint32_t u = start_node; u < end_node; ++u) {
         const int16_t p = dag.parent[u];
-        if (p < -1 || p >= static_cast<int32_t>(u)) return plan; // invalid / non-topological tree
+        if (p < -1 || p >= static_cast<int32_t>(u)) return plan; // invalid or non-topological tree
         if (in_range(p)) {
             const uint32_t pu = static_cast<uint32_t>(p);
             if (last_child[pu] < 0) {
@@ -399,17 +339,15 @@ inline HlDfsPlan compile_heavy_light_dfs(
             last_child[pu] = static_cast<int16_t>(u);
             ++child_cnt[pu];
         } else {
-            // If parent lies outside [start_node..end_node-1], it must be either a true root (p == -1)
-            // or explicitly imported via import_bnd_slot! Never silently mis-root onto HL_FLAG_LOAD_BASE.
-            if (p >= 0 && (!import_bnd_slot || import_bnd_slot[u] == HL_SLOT_NONE)) {
-                return plan;
-            }
+            // A node whose parent is outside [start_node..end_node-1] must be a root (p == -1).
+            // Otherwise it would be scheduled from the base state, which is wrong, so the plan is rejected.
+            if (p >= 0) return plan;
             roots[n_roots++] = static_cast<uint16_t>(u);
         }
     }
     if (n_roots == 0u) return plan;
 
-    // 2. Bottom-up subtree sizes inside this SubDAG
+    // 2. Subtree sizes, bottom-up.
     uint16_t sub_size[WIDE_DAG_MAX_NODES];
     for (int32_t u = static_cast<int32_t>(end_node) - 1; u >= static_cast<int32_t>(start_node); --u) {
         uint16_t sz = 1u;
@@ -419,20 +357,18 @@ inline HlDfsPlan compile_heavy_light_dfs(
         sub_size[static_cast<uint32_t>(u)] = sz;
     }
 
-    // 3. Iterative Heavy-Light DFS emitting exact HlDfsSteps with guaranteed <= 7 SRAM slots
+    // 3. Iterative heavy-light DFS that emits the HlDfsSteps. Fails if more than 7 slots would be needed.
     uint32_t free_mask = (1u << WIDE_DAG_MAX_SLOTS) - 1u;
     uint32_t live_slots = 0u;
     uint32_t peak_live = 0u;
     uint32_t max_slot_p1 = 0u;
     uint32_t step_cnt = 0u;
-    uint32_t max_bnd_p1 = 0u;
 
     struct Frame {
         uint16_t node;               // global node index in [start_node .. end_node - 1]
-        uint8_t  load_flag;          // 0 (keep regs) | HL_FLAG_LOAD_STACK | HL_FLAG_LOAD_BND | HL_FLAG_LOAD_BASE
-        uint8_t  load_slot;          // SRAM slot [0..6] when HL_FLAG_LOAD_STACK
-        uint8_t  load_bnd;           // boundary slot [0..7] when HL_FLAG_LOAD_BND
-        uint8_t  free_slot_on_enter; // parent SRAM slot freed immediately upon entering heavy child!
+        uint8_t  load_flag;          // 0 (keep registers) | HL_FLAG_LOAD_STACK | HL_FLAG_LOAD_BASE
+        uint8_t  load_slot;          // stack slot [0..6] when HL_FLAG_LOAD_STACK
+        uint8_t  free_slot_on_enter; // parent's stack slot, freed on entering the heavy child
     };
     Frame work[WIDE_DAG_MAX_NODES];
     uint32_t work_sz = 0u;
@@ -440,20 +376,8 @@ inline HlDfsPlan compile_heavy_light_dfs(
 
     for (uint32_t r_idx = 0; r_idx < n_roots; ++r_idx) {
         const uint16_t r = roots[r_idx];
-        uint8_t r_flag = 0u;
-        uint8_t r_bnd  = HL_SLOT_NONE;
-        if (import_bnd_slot && import_bnd_slot[r] != HL_SLOT_NONE) {
-            r_flag = HL_FLAG_LOAD_BND;
-            r_bnd  = import_bnd_slot[r];
-            if (r_bnd >= WIDE_DAG_MAX_BOUNDARY) return plan;
-            max_bnd_p1 = std::max(max_bnd_p1, static_cast<uint32_t>(r_bnd) + 1u);
-        } else if (is_subdag_b) {
-            return plan; // SubDAG-B root must load from a valid boundary export slot!
-        } else if (r_idx > 0u) {
-            r_flag = HL_FLAG_LOAD_BASE;
-        }
-
-        work[work_sz++] = Frame{r, r_flag, HL_SLOT_NONE, r_bnd, HL_SLOT_NONE};
+        const uint8_t r_flag = (r_idx > 0u) ? static_cast<uint8_t>(HL_FLAG_LOAD_BASE) : static_cast<uint8_t>(0u);
+        work[work_sz++] = Frame{r, r_flag, HL_SLOT_NONE, HL_SLOT_NONE};
 
         while (work_sz > 0u) {
             const Frame f = work[--work_sz];
@@ -461,28 +385,13 @@ inline HlDfsPlan compile_heavy_light_dfs(
             if (step_cnt >= WIDE_DAG_MAX_NODES) return plan;
             HlDfsStep st{};
             st.node_idx = f.node;
-            st.out_idx  = local_out_idx ? static_cast<uint16_t>(f.node - start_node) : f.node;
+            st.out_idx  = f.node;
             st.flags    = f.load_flag;
             st.src_slot = (f.load_flag & HL_FLAG_LOAD_STACK) ? f.load_slot : HL_SLOT_NONE;
             st.dst_slot = HL_SLOT_NONE;
-            st.bnd_slot = (f.load_flag & HL_FLAG_LOAD_BND) ? f.load_bnd : HL_SLOT_NONE;
 
-            // Optional boundary export (SubDAG-A boundary parent)
-            if (export_bnd_slot && export_bnd_slot[f.node] != HL_SLOT_NONE) {
-                const uint8_t eb = export_bnd_slot[f.node];
-                if (eb >= WIDE_DAG_MAX_BOUNDARY) return plan;
-                if (st.flags & HL_FLAG_LOAD_BND) return plan;
-                st.flags |= HL_FLAG_EXPORT_BND;
-                st.bnd_slot = eb;
-                max_bnd_p1 = std::max(max_bnd_p1, static_cast<uint32_t>(eb) + 1u);
-            }
-
-            if (commit_node >= 0 && static_cast<uint32_t>(commit_node) == f.node) {
-                st.flags |= HL_FLAG_COMMIT_OUT;
-            }
-
-            // Free parent's SRAM slot immediately upon loading it for the heaviest (last) child!
-            // Hazard-free: kernel loads src_slot BEFORE recurrence and saves dst_slot AFTER recurrence.
+            // Free the parent's slot as it is loaded for the heaviest (last) child. This step may save to
+            // the same slot: the kernel loads src_slot before the recurrence and saves dst_slot after it.
             if (f.free_slot_on_enter != HL_SLOT_NONE) {
                 free_mask |= (1u << f.free_slot_on_enter);
                 if (live_slots > 0u) --live_slots;
@@ -490,10 +399,10 @@ inline HlDfsPlan compile_heavy_light_dfs(
 
             const uint32_t n_ch = child_cnt[f.node];
             if (n_ch == 1u) {
-                // Single child: advance strictly in-place in registers (0 SRAM traffic!)
-                work[work_sz++] = Frame{static_cast<uint16_t>(first_child[f.node]), 0u, HL_SLOT_NONE, HL_SLOT_NONE, HL_SLOT_NONE};
+                // Single child: the state stays in the registers, with no stack load or save.
+                work[work_sz++] = Frame{static_cast<uint16_t>(first_child[f.node]), 0u, HL_SLOT_NONE, HL_SLOT_NONE};
             } else if (n_ch >= 2u) {
-                // Collect and sort children ascending by subtree size -> light children first, heaviest LAST!
+                // Sort children by ascending subtree size: light children first, the heaviest last.
                 uint32_t ci = 0u;
                 for (int16_t c = first_child[f.node]; c >= 0; c = next_sib[c]) {
                     ch_buf[ci++] = static_cast<uint16_t>(c);
@@ -502,8 +411,8 @@ inline HlDfsPlan compile_heavy_light_dfs(
                     return (sub_size[a] != sub_size[b]) ? (sub_size[a] < sub_size[b]) : (a < b);
                 });
 
-                // Fork: save post-state of f.node to lowest free SRAM slot
-                if (free_mask == 0u) return plan; // exceeded WIDE_DAG_MAX_SLOTS (impossible for M <= 510)
+                // Fork: save the post-state of f.node to the lowest free stack slot.
+                if (free_mask == 0u) return plan; // exceeded WIDE_DAG_MAX_SLOTS (cannot happen for M <= 510)
                 const uint8_t sv = static_cast<uint8_t>(__builtin_ctz(free_mask));
                 free_mask &= ~(1u << sv);
                 ++live_slots;
@@ -513,13 +422,14 @@ inline HlDfsPlan compile_heavy_light_dfs(
                 st.flags |= HL_FLAG_SAVE_STACK;
                 st.dst_slot = sv;
 
-                // Push onto LIFO stack in REVERSE order so light children run first and heavy child runs LAST!
+                // Push in reverse order so the lightest child pops first and the heavy child last. The lightest
+                // child runs right after f.node and continues from the registers.
                 if (work_sz + ci > WIDE_DAG_MAX_NODES) return plan;
-                work[work_sz++] = Frame{ch_buf[ci - 1u], HL_FLAG_LOAD_STACK, sv, HL_SLOT_NONE, sv};
+                work[work_sz++] = Frame{ch_buf[ci - 1u], HL_FLAG_LOAD_STACK, sv, sv};
                 for (int i = static_cast<int>(ci) - 2; i >= 1; --i) {
-                    work[work_sz++] = Frame{ch_buf[static_cast<size_t>(i)], HL_FLAG_LOAD_STACK, sv, HL_SLOT_NONE, HL_SLOT_NONE};
+                    work[work_sz++] = Frame{ch_buf[static_cast<size_t>(i)], HL_FLAG_LOAD_STACK, sv, HL_SLOT_NONE};
                 }
-                work[work_sz++] = Frame{ch_buf[0], 0u, HL_SLOT_NONE, HL_SLOT_NONE, HL_SLOT_NONE};
+                work[work_sz++] = Frame{ch_buf[0], 0u, HL_SLOT_NONE, HL_SLOT_NONE};
             }
 
             plan.params.steps[step_cnt++] = st;
@@ -531,15 +441,13 @@ inline HlDfsPlan compile_heavy_light_dfs(
     plan.params.num_steps = step_cnt;
     plan.params.input_base = input_base;
     plan.params.max_slots = max_slot_p1;
-    plan.params.num_boundary = max_bnd_p1;
-    plan.params.is_subdag_b = is_subdag_b ? 1u : 0u;
     plan.peak_live_slots = peak_live;
     plan.max_slot_index_plus1 = max_slot_p1;
     plan.valid = (max_slot_p1 <= WIDE_DAG_MAX_SLOTS);
     return plan;
 }
 
-// Extract exact chronological winning path from root `0` to `win_node` for KV compaction & GDN replay.
+// Extract the path from the root to `win_node`, in root-to-leaf order, for KV compaction and GDN replay.
 inline WidePathReplayParams extract_winning_path(
     const WideDag& dag,
     uint32_t win_node,
@@ -561,7 +469,7 @@ inline WidePathReplayParams extract_winning_path(
     while (cur >= 0 && static_cast<uint32_t>(cur) < dag.n_nodes && len < WIDE_DAG_MAX_NODES) {
         rev[len++] = static_cast<uint16_t>(cur);
         const int32_t next_p = dag.parent[cur];
-        if (next_p >= cur) break; // guard against non-topological / cyclic parent links
+        if (next_p >= cur) break; // guard against non-topological or cyclic parent links
         cur = next_p;
     }
     pr.len = len;
@@ -572,202 +480,7 @@ inline WidePathReplayParams extract_winning_path(
 }
 
 // ============================================================================
-// 2-Sub-DAG Causal Splitter (SubDAG-A || SubDAG-B for Layer-Wise GPU || ANE)
-// ============================================================================
-// Splits any WideDag of M >= 2 nodes into contiguous `[SubDAG-A (0..mA-1) | SubDAG-B (mA..M-1)]`:
-//   - SubDAG-A is strictly ancestor-closed (runs GPU_nonMLP -> ANE_MLP).
-//   - Every SubDAG-B root has its parent in SubDAG-A, mapped to a boundary export slot in
-//     `[0 .. num_boundary-1]` (`num_boundary <= WIDE_DAG_MAX_BOUNDARY = 8` ALWAYS guaranteed!).
-//   - Compiles independent Heavy-Light DFS plans `plan_a` (exporting boundary states) and
-//     `plan_b` (importing boundary states, `is_subdag_b = 1`) ready for concurrent execution!
-struct TwoSubDagSplit {
-    WideDag   reordered{};
-    uint32_t  mA = 0;
-    uint32_t  mB = 0;
-    uint32_t  num_boundary = 0;
-    uint16_t  boundary_a_node[WIDE_DAG_MAX_BOUNDARY]{}; // reordered index in [0..mA-1] for each export slot
-    uint16_t  orig_to_reordered[WIDE_DAG_MAX_NODES]{};
-    uint16_t  reordered_to_orig[WIDE_DAG_MAX_NODES]{};
-    HlDfsPlan plan_a{};
-    HlDfsPlan plan_b{};
-    bool      valid = false;
-};
-
-inline TwoSubDagSplit split_two_subdags(
-    const WideDag& src,
-    uint32_t target_mA = 0,
-    uint32_t input_base = 0,
-    uint32_t max_boundary = WIDE_DAG_MAX_BOUNDARY
-) {
-    TwoSubDagSplit out{};
-    const uint32_t M = src.n_nodes;
-    if (M < 2u || M > WIDE_DAG_MAX_NODES) return out;
-    const uint32_t bnd_cap = std::min(max_boundary, WIDE_DAG_MAX_BOUNDARY);
-    if (bnd_cap == 0u) return out;
-
-    const uint32_t mA = (target_mA == 0u) ? (M / 2u) : std::clamp(target_mA, 1u, M - 1u);
-    const uint32_t mB = M - mA;
-
-    int16_t first_child[WIDE_DAG_MAX_NODES];
-    int16_t next_sib[WIDE_DAG_MAX_NODES];
-    uint16_t rem_children[WIDE_DAG_MAX_NODES];
-    for (uint32_t u = 0u; u < M; ++u) {
-        first_child[u] = -1;
-        next_sib[u] = -1;
-        rem_children[u] = 0u;
-    }
-    for (uint32_t u = 1u; u < M; ++u) {
-        const int16_t p = src.parent[u];
-        if (p < 0 || p >= static_cast<int32_t>(u)) return out;
-        next_sib[u] = first_child[p];
-        first_child[p] = static_cast<int16_t>(u);
-        ++rem_children[p];
-    }
-
-    auto count_boundary_parents = [&](const std::array<uint8_t, WIDE_DAG_MAX_NODES>& in_a) -> uint32_t {
-        uint32_t cnt = 0;
-        for (uint32_t u = 0; u < M; ++u) {
-            if (!in_a[u]) continue;
-            for (int16_t c = first_child[u]; c >= 0; c = next_sib[c]) {
-                if (!in_a[c]) { ++cnt; break; }
-            }
-        }
-        return cnt;
-    };
-
-    // Strategy 1: Priority/spine-first ancestor-closed selection (keeps primary branch spine contiguous in SubDAG-A!)
-    std::array<uint8_t, WIDE_DAG_MAX_NODES> in_a{};
-    in_a[0] = 1u;
-    uint32_t sel_cnt = 1u;
-    uint32_t cur_bnd = (rem_children[0] > 0u) ? 1u : 0u;
-    uint32_t last_added = 0u;
-
-    while (sel_cnt < mA) {
-        int32_t best_u = -1;
-        float best_score = -1e30f;
-
-        for (uint32_t u = 1u; u < M; ++u) {
-            if (in_a[u]) continue;
-            const uint32_t p = static_cast<uint32_t>(src.parent[u]);
-            if (!in_a[p]) continue;
-
-            int delta_bnd = 0;
-            if (rem_children[u] > 0u) ++delta_bnd;
-            if (rem_children[p] == 1u) --delta_bnd;
-            const uint32_t next_bnd = static_cast<uint32_t>(static_cast<int>(cur_bnd) + delta_bnd);
-            if (next_bnd > bnd_cap) continue;
-
-            float sc = src.node_priority[u];
-            if (p == last_added) sc += 25.0f;
-            if (delta_bnd < 0) sc += 15.0f;
-            else if (delta_bnd == 0) sc += 8.0f;
-            else sc -= 20.0f;
-            sc -= static_cast<float>(src.branch_id[u]) * 12.0f;
-            sc -= static_cast<float>(u) * 1e-4f;
-
-            if (sc > best_score) {
-                best_score = sc;
-                best_u = static_cast<int32_t>(u);
-            }
-        }
-
-        if (best_u < 0) break;
-        const uint32_t bu = static_cast<uint32_t>(best_u);
-        const uint32_t bp = static_cast<uint32_t>(src.parent[bu]);
-        in_a[bu] = 1u;
-        ++sel_cnt;
-        --rem_children[bp];
-        if (rem_children[bp] == 0u && cur_bnd > 0u) --cur_bnd;
-        if (rem_children[bu] > 0u) ++cur_bnd;
-        last_added = bu;
-    }
-
-    // Strategy 2 (Provable Worst-Case Fallback): Heavy-Light DFS prefix cut!
-    // Theorem: Any prefix [0..mA-1] of Heavy-Light DFS visitation order is ancestor-closed AND
-    // has at most (peak_hl_slots + 1) <= 7 <= 8 boundary parents for EVERY tree of size M <= 192!
-    if (sel_cnt != mA || count_boundary_parents(in_a) > bnd_cap) {
-        in_a.fill(0u);
-        HlDfsPlan full_hl = compile_heavy_light_dfs(src, 0, M);
-        if (!full_hl.valid || full_hl.params.num_steps != M) return out;
-        for (uint32_t s = 0; s < mA; ++s) {
-            in_a[full_hl.params.steps[s].node_idx] = 1u;
-        }
-        if (count_boundary_parents(in_a) > bnd_cap) return out;
-    }
-
-    // Build contiguous topological reordering: [SubDAG-A (0..mA-1) | SubDAG-B (mA..M-1)]
-    out.reordered.reset(src.mask_base_pos);
-    uint16_t order[WIDE_DAG_MAX_NODES];
-    uint32_t order_n = 0u;
-    for (uint32_t u = 0; u < M; ++u) {
-        if (in_a[u]) order[order_n++] = static_cast<uint16_t>(u);
-    }
-    for (uint32_t u = 0; u < M; ++u) {
-        if (!in_a[u]) order[order_n++] = static_cast<uint16_t>(u);
-    }
-    if (order_n != M) return out;
-
-    for (uint32_t new_i = 0; new_i < M; ++new_i) {
-        const uint16_t orig_u = order[new_i];
-        out.orig_to_reordered[orig_u] = static_cast<uint16_t>(new_i);
-        out.reordered_to_orig[new_i] = orig_u;
-    }
-
-    for (uint32_t new_i = 0; new_i < M; ++new_i) {
-        const uint16_t orig_u = order[new_i];
-        const int16_t orig_p = src.parent[orig_u];
-        const int16_t new_p = (orig_p < 0) ? static_cast<int16_t>(-1)
-                                           : static_cast<int16_t>(out.orig_to_reordered[orig_p]);
-        const int32_t added = out.reordered.add_node(
-            src.token_id[orig_u],
-            new_p,
-            src.is_inpaint_branch[orig_u] != 0u,
-            src.draft_dist_idx[orig_u],
-            src.branch_id[orig_u],
-            src.node_priority[orig_u],
-            src.draft_node_kind[orig_u],
-            src.wor_rank[orig_u]
-        );
-        if (added != static_cast<int32_t>(new_i)) return out;
-    }
-
-    // Assign boundary export slots for SubDAG-A parents feeding SubDAG-B roots
-    std::array<uint8_t, WIDE_DAG_MAX_NODES> export_slot{};
-    std::array<uint8_t, WIDE_DAG_MAX_NODES> import_slot{};
-    export_slot.fill(HL_SLOT_NONE);
-    import_slot.fill(HL_SLOT_NONE);
-
-    uint32_t nbnd = 0u;
-    for (uint32_t u = mA; u < M; ++u) {
-        const int16_t p = out.reordered.parent[u];
-        if (p < 0) return out;
-        if (static_cast<uint32_t>(p) < mA) {
-            if (export_slot[static_cast<uint32_t>(p)] == HL_SLOT_NONE) {
-                if (nbnd >= bnd_cap) return out;
-                export_slot[static_cast<uint32_t>(p)] = static_cast<uint8_t>(nbnd);
-                out.boundary_a_node[nbnd] = static_cast<uint16_t>(p);
-                ++nbnd;
-            }
-            import_slot[u] = export_slot[static_cast<uint32_t>(p)];
-        }
-    }
-
-    out.plan_a = compile_heavy_light_dfs(
-        out.reordered, 0u, mA, input_base, false, false, export_slot.data(), nullptr);
-    out.plan_b = compile_heavy_light_dfs(
-        out.reordered, mA, mB, input_base, true, true, nullptr, import_slot.data());
-
-    out.mA = mA;
-    out.mB = mB;
-    out.num_boundary = nbnd;
-    out.plan_a.params.num_boundary = nbnd;
-    out.plan_b.params.num_boundary = nbnd;
-    out.valid = out.plan_a.valid && out.plan_b.valid && (nbnd <= bnd_cap);
-    return out;
-}
-
-// ============================================================================
-// Exact Lossless Wide-DAG Rejection Sampler (Greedy T=0 & Sampled T>0)
+// Wide-DAG verification by rejection sampling (greedy T = 0 and sampled T > 0)
 // ============================================================================
 struct WideDagVerifyResult {
     std::vector<uint16_t> accepted_nodes;
@@ -918,7 +631,7 @@ inline WideDagVerifyResult verify_wide_dag(
             continue;
         }
 
-        // Check whether any child carries a valid DraftDist (guard against >1 KANT_NEG or !=2 CANOT2 under same parent!)
+        // Find children with a valid DraftDist. The paths below need exactly 1 KANT_NEG or exactly 2 CANOT2 children.
         bool any_valid_dist = false;
         uint16_t kant_node = WIDE_DAG_MAX_NODES;
         int kant_count = 0;
@@ -942,8 +655,8 @@ inline WideDagVerifyResult verify_wide_dag(
             }
         }
 
-        // Pure deterministic node or leaf with Philox Gumbel-Clock enabled:
-        // exact lossless coupled target draw at seq_pos = mask_base_pos + depth[cur].
+        // Deterministic node or leaf with use_gumbel_clock: Gumbel-max target draw keyed by
+        // seq_pos = mask_base_pos + depth[cur].
         if (!any_valid_dist && use_gumbel_clock) {
             const uint64_t seq_pos = static_cast<uint64_t>(dag.mask_base_pos) +
                                      static_cast<uint64_t>(dag.depth[cur]);
@@ -976,7 +689,7 @@ inline WideDagVerifyResult verify_wide_dag(
 
         if (canot_count == 2 && canot_didx >= 0 &&
             dag.token_id[canot_nodes[0]] != dag.token_id[canot_nodes[1]]) {
-            // Canonical 2-Draft WoR-OT (X_1, X_2 in slots 0..1, optional deterministic S in 2..n_ch-1)
+            // CanOT-2: X_1, X_2 in slots 0..1, optional deterministic S in 2..n_ch-1.
             const DraftDist* cdist = &draft_dists[canot_didx];
             child_nodes[0] = canot_nodes[0];
             child_toks[0] = dag.token_id[canot_nodes[0]];
@@ -1000,7 +713,7 @@ inline WideDagVerifyResult verify_wide_dag(
                 row_cands, row_cnt, max_cands, row_logits, vocab_size,
                 child_toks, n_ch, cdist, chosen_child);
         } else if (kant_node < WIDE_DAG_MAX_NODES && kant_count == 1) {
-            // Kantorovich Negative Coupling (q_{\setminus S} in slot 0, deterministic S in 1..n_ch-1)
+            // Kantorovich negative coupling: the q_{\setminus S} draw in slot 0, deterministic S in 1..n_ch-1.
             const DraftDist* kdist = &draft_dists[dag.draft_dist_idx[kant_node]];
             child_nodes[0] = kant_node;
             child_toks[0] = dag.token_id[kant_node];
@@ -1022,7 +735,7 @@ inline WideDagVerifyResult verify_wide_dag(
                 row_cands, row_cnt, max_cands, row_logits, vocab_size,
                 child_toks, n_ch, kdist, chosen_child);
         } else {
-            // Standard SpecInfer Theorem 1 multi-child verification
+            // SpecInfer multi-child verification.
             const DraftDist* child0_dist = nullptr;
             for (int16_t c_i = first_child[cur]; c_i >= 0; c_i = next_sib[c_i]) {
                 const uint16_t c = static_cast<uint16_t>(c_i);
@@ -1062,7 +775,7 @@ inline WideDagVerifyResult verify_wide_dag(
             return res;
         }
 
-        // Only observe accepted non-EOS draft tokens (leaving bonus/EOS unobserved for caller contract).
+        // Observe only accepted non-EOS draft tokens. The bonus or EOS token is left to the caller.
         if (observe_tokens) sampler.observe(chosen_tok);
         cur = child_nodes[chosen_child];
         res.accepted_nodes.push_back(cur);
@@ -1070,19 +783,18 @@ inline WideDagVerifyResult verify_wide_dag(
 }
 
 // ============================================================================
-// Exact Leaf-to-Root Block-Traversal Tree Verifier (KH-BTV, CanOT2-BTV, Linear-BTV)
+// Block-traversal tree verifier (KH-BTV, CanOT2-BTV, Linear-BTV)
 // ============================================================================
-// Unified 100%-lossless tree verifier generalizing Sun et al. (2024) Block Verification to
-// arbitrary rooted WideDags mixing:
-//   - DRAFT_NODE_CANOT2   (CanOT2-BTV: ordered WoR pair (X_1, X_2) + optional det siblings S_u)
-//   - DRAFT_NODE_KANT_NEG (KH-BTV: residual X_K ~ q_{\setminus S_u} + deterministic siblings S_u)
-//   - DRAFT_NODE_DIST_STD (Linear-BTV / single stochastic child + optional det backup siblings)
-//   - DRAFT_NODE_DET      (Deterministic branches / leaves, with Philox Gumbel-Clock when b_u == 1)
+// Extends block verification (Sun et al. 2024) from a chain to a rooted WideDag. A node is
+// handled by the kind of its children:
+//   - DRAFT_NODE_CANOT2   (CanOT2-BTV: ordered without-replacement pair (X_1, X_2) + optional deterministic S_u)
+//   - DRAFT_NODE_KANT_NEG (KH-BTV: X_K ~ q_{\setminus S_u} + deterministic siblings S_u)
+//   - DRAFT_NODE_DIST_STD (Linear-BTV: a single stochastic child + optional deterministic siblings)
+//   - DRAFT_NODE_DET      (deterministic branches and leaves; Gumbel-max draw when b_u == 1 and use_gumbel_clock)
 //
-// Inductive Invariant: calling btv_dfs(u, b_u) with budget b_u in [0, 1] accepts with exact
-// probability b_u (emitting exact autoregressive target distribution conditioned on acceptance)
-// and rejects back to u's parent with exact probability (1 - b_u).
-// Preserves the exact WideDagVerifyResult + observe_tokens + EOS contract of `verify_wide_dag`.
+// Invariant: btv_dfs(u, b_u) with budget b_u in [0, 1] accepts with probability b_u and rejects
+// back to u's parent with probability 1 - b_u.
+// The result fields, observe_tokens and EOS handling follow `verify_wide_dag`, which also handles greedy sampling.
 inline WideDagVerifyResult verify_wide_dag_btv(
     const WideDag& dag,
     Sampler& sampler,
@@ -1211,7 +923,7 @@ inline WideDagVerifyResult verify_wide_dag_btv(
             : nullptr;
         const uint32_t row_cnt = (row_cands && cand_counts) ? cand_counts[u] : 0u;
 
-        // Extract target distribution p_u into flat arena slice [p_off .. p_off + p_n)
+        // Extract the target distribution p_u into the arena slice [p_off .. p_off + p_n).
         const size_t p_off = p_id_arena.size();
         const size_t p_n = sampler.extract_target_distribution(
             row_cands, row_cnt, max_cands, row_logits, vocab_size, tmp_ids, tmp_vals);
@@ -1240,7 +952,7 @@ inline WideDagVerifyResult verify_wide_dag_btv(
             return 0.0;
         };
 
-        // Classify children of u into CanOT-2, KH-K, DIST_STD, or Pure Deterministic / Leaf
+        // Classify the children of u: CanOT-2 pair, KH-K, DIST_STD, or none (deterministic node or leaf).
         uint16_t kant_node = WIDE_DAG_MAX_NODES;
         int kant_count = 0;
         uint16_t canot_nodes[2] = {WIDE_DAG_MAX_NODES, WIDE_DAG_MAX_NODES};
@@ -1267,7 +979,7 @@ inline WideDagVerifyResult verify_wide_dag_btv(
             }
         }
 
-        // Helper for pure deterministic node / leaf (Case D): exact acceptance b_u, reject 1 - b_u
+        // Deterministic node or leaf (case D): accept with probability b_u, reject with 1 - b_u.
         auto run_pure_det = [&]() -> bool {
             if (u != 0u && b_u < 1.0 && sampler.uniform01() >= b_u) {
                 cleanup_arena();
@@ -1302,9 +1014,8 @@ inline WideDagVerifyResult verify_wide_dag_btv(
             return true;
         };
 
-        // Unified stochastic child BTV step:
-        // Given active stochastic child `c_star` with exact marginal `q_star_fn(tok)` and
-        // disjoint/residual deterministic siblings `det_nodes[0..n_det-1]`:
+        // Block-verification step for a stochastic child `c_star` with marginal `q_star_fn(tok)`
+        // and deterministic siblings `det_nodes[0..n_det-1]`.
         auto run_stochastic_btv = [&](uint16_t c_star, double q_x, auto&& q_star_fn,
                                       const uint16_t* det_nodes, const int* det_toks, int n_det) -> bool {
             const int x_star = dag.token_id[c_star];
@@ -1330,8 +1041,8 @@ inline WideDagVerifyResult verify_wide_dag_btv(
                 }
             }
 
-            // Stochastic child rejected! Exact residual step at node u:
-            // P_rej = (1 - b_u) + Z_u where Z_u = sum_y max(0, b_u * p_u(y) - q_star(y)).
+            // The stochastic child was rejected. Residual step at node u:
+            // P_rej = (1 - b_u) + Z_u, where Z_u = sum_y max(0, b_u * p_u(y) - q_star(y)).
             const int* ids = p_id_arena.data() + p_off;
             const double* vals = p_val_arena.data() + p_off;
             rem_scratch.resize(p_n);
@@ -1361,12 +1072,12 @@ inline WideDagVerifyResult verify_wide_dag_btv(
 
             const double r = sampler.uniform01() * denom;
             if (u != 0u && b_u < 1.0 && r >= Z_u) {
-                // Reject node u back to parent with exact unconditional prob (1 - b_u)!
+                // Reject u back to its parent. Overall this has probability 1 - b_u.
                 cleanup_arena();
                 return false;
             }
 
-            // Stop at u or enter deterministic sibling s in S_u with exact prob b_u * p_u(s)!
+            // Draw from the residual. Enter a deterministic sibling if the draw is its token, otherwise stop at u.
             int y_star = ids[0];
             if (Z_u > 1e-15) {
                 const double r_draw = (r >= Z_u) ? (sampler.uniform01() * Z_u) : r;
@@ -1402,7 +1113,7 @@ inline WideDagVerifyResult verify_wide_dag_btv(
             return true;
         };
 
-        // Case A: CanOT2-BTV (2 DRAFT_NODE_CANOT2 children sharing valid dist_idx + optional det S_u)
+        // Case A: CanOT2-BTV. Two DRAFT_NODE_CANOT2 children that share a valid dist_idx, plus optional S_u.
         if (canot_count == 2 && canot_didx >= 0 &&
             dag.token_id[canot_nodes[0]] != dag.token_id[canot_nodes[1]]) {
             uint16_t det_nodes[WIDE_DAG_MAX_NODES];
@@ -1448,7 +1159,7 @@ inline WideDagVerifyResult verify_wide_dag_btv(
             return run_pure_det();
         }
 
-        // Case B: KH-BTV (1 DRAFT_NODE_KANT_NEG child + deterministic siblings S_u)
+        // Case B: KH-BTV. One DRAFT_NODE_KANT_NEG child plus deterministic siblings S_u.
         if (kant_count == 1 && kant_node < WIDE_DAG_MAX_NODES) {
             uint16_t det_nodes[WIDE_DAG_MAX_NODES];
             int det_toks[WIDE_DAG_MAX_NODES];
@@ -1480,7 +1191,7 @@ inline WideDagVerifyResult verify_wide_dag_btv(
             return run_pure_det();
         }
 
-        // Case C: Linear-BTV / Standard single stochastic child (+ optional disjoint det siblings)
+        // Case C: Linear-BTV. One DIST_STD child plus optional deterministic siblings with other tokens.
         if (std_node < WIDE_DAG_MAX_NODES) {
             uint16_t det_nodes[WIDE_DAG_MAX_NODES];
             int det_toks[WIDE_DAG_MAX_NODES];
@@ -1511,13 +1222,13 @@ inline WideDagVerifyResult verify_wide_dag_btv(
             return run_pure_det();
         }
 
-        // Case D: Leaf or Pure Deterministic node
+        // Case D: leaf or deterministic node.
         return run_pure_det();
     };
 
     (void)btv_dfs(btv_dfs, 0u, 1.0);
 
-    // Unwind accepted_nodes in root-to-leaf order and populate emitted_tokens + exact metadata!
+    // Reverse rev_nodes into root-to-leaf order and fill emitted_tokens and the result fields.
     if (rev_nodes.empty()) {
         res.accepted_nodes.push_back(0u);
         res.emitted_tokens.push_back(final_bonus);
@@ -1543,99 +1254,22 @@ inline WideDagVerifyResult verify_wide_dag_btv(
     return res;
 }
 
-// Exact lossless Patch-Inpaint Kantorovich attachment under root `0`:
-// Keeps deterministic excluded sibling set `det_s` STRICTLY independent of random draw `inpaint_toks[0]`,
-// avoids re-attaching `primary_suffix` under itself on `bridge_len == 1` collision, and enforces `budget_cap`.
-inline void attach_patch_inpaint_kantorovich_root(
-    WideDag& dag,
-    Sampler* sampler,
-    const DraftDist* inpaint_dist0,
-    const int* inpaint_toks,
-    int inpaint_len,
-    const int* primary_suffix,
-    int primary_suffix_len,
-    int bridge_len,
-    uint32_t budget_cap,
-    int16_t dist_idx = 0
-) {
-    if (dag.n_nodes == 0u || !inpaint_toks || inpaint_len <= 0) return;
-    const uint32_t cap = std::min(budget_cap, WIDE_DAG_MAX_NODES);
-
-    // 1. Collect deterministic siblings S already attached under root 0 BEFORE attaching any random inpaint draw!
-    int det_s[WIDE_DAG_MAX_NODES];
-    int n_det_s = 0;
-    for (uint32_t u = 1u; u < dag.n_nodes; ++u) {
-        if (dag.parent[u] == 0) {
-            det_s[n_det_s++] = dag.token_id[u];
-        }
-    }
-
-    auto in_det = [&](int tok) -> bool {
-        for (int i = 0; i < n_det_s; ++i) {
-            if (det_s[i] == tok) return true;
-        }
-        return false;
-    };
-
-    if (sampler && inpaint_dist0 && inpaint_dist0->count > 0u && n_det_s > 0) {
-        float q_cond = 0.0f;
-        const int x_kant = sampler->sample_draft_conditional(
-            *inpaint_dist0, det_s, n_det_s, q_cond, /*reuse_sampled_if_disjoint=*/true);
-        if (x_kant >= 0 && !in_det(x_kant) && dag.n_nodes < cap && dag.find_child(0, x_kant) < 0) {
-            const int32_t knode = dag.add_node(
-                x_kant, 0, true, dist_idx, 2, 85.0f, DRAFT_NODE_KANT_NEG, 0u);
-            if (knode > 0 && dag.n_nodes < cap) {
-                int32_t tail = knode;
-                if (x_kant == inpaint_toks[0] && inpaint_len > 1) {
-                    tail = dag.attach_chain(static_cast<int16_t>(knode), inpaint_toks + 1,
-                                            inpaint_len - 1, true, 2, 84.0f, cap);
-                }
-                if (tail > 0 && primary_suffix && primary_suffix_len > 0 && dag.n_nodes < cap &&
-                    (bridge_len > 1 || x_kant != primary_suffix[0])) {
-                    dag.attach_chain(static_cast<int16_t>(tail), primary_suffix, primary_suffix_len,
-                                     false, 2, 80.0f, cap);
-                }
-            }
-        }
-        return;
-    }
-
-    // Pure deterministic / no-sibling fallback (avoid duplicating primary_suffix under primary_suffix[0] on bridge_len==1!)
-    const int32_t existing_c0 = dag.find_child(0, inpaint_toks[0]);
-    if (bridge_len == 1 && existing_c0 > 0 && primary_suffix && primary_suffix_len > 0 &&
-        inpaint_toks[0] == primary_suffix[0]) {
-        return;
-    }
-    const int32_t b_end = dag.attach_chain(0, inpaint_toks, inpaint_len, true, 2, 85.0f, cap);
-    if (b_end > 0 && primary_suffix && primary_suffix_len > 0 && dag.n_nodes < cap) {
-        dag.attach_chain(static_cast<int16_t>(b_end), primary_suffix, primary_suffix_len,
-                         false, 2, 80.0f, cap);
-    }
-    if (inpaint_dist0 && inpaint_dist0->count > 0u && n_det_s == 0) {
-        const int32_t c0 = dag.find_child(0, inpaint_toks[0]);
-        if (c0 > 0) {
-            dag.draft_dist_idx[c0] = dist_idx;
-            dag.draft_node_kind[c0] = DRAFT_NODE_DIST_STD;
-        }
-    }
-}
-
 // ============================================================================
-// Online Beta-Geometric LCB Hazard Estimator &
-// Stack-Backed Exact Submodular Priority-Queue Optimal Tree DP
+// Online beta-geometric hazard estimator and
+// priority-queue tree DP (SubmodularTreeDP)
 // ============================================================================
-// Solves max_{T rooted, |T| <= M_max} (E[emit(T)] / T_ms[|T|]) EXACTLY in ~1 us
-// with ZERO heap allocations for arbitrary non-convex latency curves T_ms[1..192].
+// SubmodularTreeDP maximizes E[emit(T)] / T_ms[|T|] over rooted subtrees T with |T| <= M_max,
+// for any latency curve T_ms[1..192].
 class BetaGeomHazardEstimator {
 public:
     struct Config {
-        float init_fails  = 2.0f;   // Prior E[span] = 35 tokens (conservative)
+        float init_fails  = 2.0f;   // Prior hazard 2/70, an expected span of 35 tokens
         float init_trials = 70.0f;
-        float decay       = 0.96f;  // Legacy round-decay (<0.99 -> converted to per-token decay^(1/16)) or direct per-token decay (>=0.99)
-        float min_trials  = 30.0f;  // Floor on effective sample size for stable variance
-        float lcb_z       = 0.5f;   // Conservative upper hazard bound: h_mean + lcb_z * h_std
+        float decay       = 0.96f;  // < 0.99: per-round decay, used as decay^(1/16) per token. Otherwise per token.
+        float min_trials  = 30.0f;  // Floor on the effective sample size
+        float lcb_z       = 0.5f;   // Upper hazard bound: h_mean + lcb_z * h_std
         float min_hazard  = 0.002f;
-        float max_hazard  = 0.95f;  // High ceiling (removes artificial 0.15 cap!)
+        float max_hazard  = 0.95f;  // Ceiling for hazard_ucb(), clamped to [0.75, 0.999]
     };
 
     BetaGeomHazardEstimator() : cfg_{} { reset(); }
@@ -1647,8 +1281,8 @@ public:
     }
 
     // Record one speculative span outcome (0 <= accepted_len <= planned_len).
-    // Uses exact right-censoring (full accept = `plan` survival trials, mismatch = `acc + 1` trials)
-    // and per-token exponential decay so memory half-life stays constant in tokens across M=8..128!
+    // A full accept is right-censored: `plan` survival trials and no failure. A mismatch counts `acc + 1`
+    // trials and one failure. The decay is per token, so the half-life in tokens does not depend on span length.
     void observe(int accepted_len, int planned_len) {
         const int acc = std::max(0, accepted_len);
         const int plan = std::max(1, planned_len);
@@ -1676,12 +1310,12 @@ public:
         const float hm = hazard_mean();
         const float var = std::max(1e-9f, hm * (1.0f - hm) / std::max(h_trials_, 1.0f));
         const float hu = hm + cfg_.lcb_z * std::sqrt(var);
-        // Lift legacy 0.15f cap while preserving caller-specified high caps in (0.75, 0.999]
+        // The effective cap is max_hazard clamped to [0.75, 0.999].
         const float eff_max = std::min(std::max(cfg_.max_hazard, 0.75f), 0.999f);
         return std::clamp(hu, cfg_.min_hazard, eff_max);
     }
 
-    // Conservative per-step survival probability p_step = 1 - hazard_ucb().
+    // Per-step survival probability p_step = 1 - hazard_ucb().
     float step_survival_prob() const {
         return 1.0f - hazard_ucb();
     }
@@ -1707,7 +1341,6 @@ struct DpCandidate {
     int16_t  dist_idx    = -1;
     uint8_t  branch_id   = 0;
     uint8_t  node_kind   = DRAFT_NODE_DET;
-    uint8_t  is_inpaint  = 0;
     uint8_t  wor_rank    = 0;
 };
 
@@ -1716,42 +1349,14 @@ struct DpSolveResult {
     uint32_t popped_count       = 0u;
     double   best_expected_emit = 1.0;
     double   best_tps           = 0.0;
-    uint16_t chosen[WIDE_DAG_MAX_NODES]{}; // Candidate indices in exact topological pop order
+    uint16_t chosen[WIDE_DAG_MAX_NODES]{}; // Candidate indices in pop order, which is topological
 };
 
 // ============================================================================
-// Exact BTV-Sequoia Hardware Cost Table, M=1 Bayes-Risk Gate & HPYP Fusion
+// Draft entropy, suffix fusion and the M=1 skip gate
 // ============================================================================
 
-// Populate piecewise-step hardware latency table T_ms[0..M_max] across M in {1, 4, 8, 16}.
-// Properly sets T_ms[1] = t1_ms (fixing the legacy T_ms[1] = t4_tot bug so M=1 skip is exact!).
-inline void build_btv_cost_table(
-    float* out_T_ms,
-    int M_max,
-    float t1_ms,
-    float t4_ms,
-    float t8_ms,
-    float t16_ms
-) {
-    if (!out_T_ms || M_max < 1) return;
-    const float t1 = std::max(t1_ms, 1e-3f);
-    const float t4 = std::max(t4_ms, t1);
-    const float t8 = std::max(t8_ms, t4);
-    const float t16 = std::max(t16_ms, t8);
-    out_T_ms[0] = t1;
-    out_T_ms[1] = t1;
-    for (int m = 2; m <= M_max; ++m) {
-        if (m <= 4) out_T_ms[m] = t4;
-        else if (m <= 8) out_T_ms[m] = t8;
-        else if (m <= 16) out_T_ms[m] = t16;
-        else {
-            const float slope = (t16 - t8) / 8.0f;
-            out_T_ms[m] = t16 + slope * static_cast<float>(m - 16);
-        }
-    }
-}
-
-// Compute exact Shannon entropy H(q) in nats over merged positive support of DraftDist `q`.
+// Shannon entropy H(q) in nats over the merged positive support of DraftDist `q`.
 inline float compute_draft_entropy(const DraftDist& q) {
     const uint32_t qn = (q.count <= 256u) ? q.count : 256u;
     if (qn <= 1u) return 0.0f;
@@ -1782,12 +1387,12 @@ inline float compute_draft_entropy(const DraftDist& q) {
     return static_cast<float>(h);
 }
 
-// Bayesian Entropy-Weighted Mixture of DFlash-2 Neural Draft + HPYP Suffix Distribution:
+// Mixture of the DFlash draft distribution and the suffix distribution:
 //   q_mix(v) = (1 - w) * q_df(v) + w * q_hpyp(v)
 // where w = sigmoid(0.55*(mlen - 4) + 0.35*log(1 + count) + 0.80*cursor_locked + 0.45*(H(q_df) - 1.0) - 0.60).
-// When w > 0 and sampler != nullptr, freshly samples out_fused.sampled_id ~ q_mix so downstream
-// KH-BTV / CanOT2-BTV / Linear-BTV remains mathematically 100.000% lossless!
-// Returns applied suffix mixture weight w in [0, 0.96].
+// When w > 0 and sampler != nullptr, out_fused.sampled_id is redrawn from q_mix, because the verifiers
+// need a sampled token that comes from the distribution they are given.
+// Returns the applied suffix weight w in [0, 0.96].
 inline float fuse_dflash_hpyp_dist(
     const DraftDist& q_df,
     const HpypSuffixDist& hpyp,
@@ -1890,21 +1495,21 @@ inline float fuse_dflash_hpyp_dist(
     return w;
 }
 
-// Zero-Lag Online Bayes-Risk M=1 Skip Gate (Beta-Binomial posterior + bonus entropy).
-// Decides BEFORE launching DFlash-2 CB #1 whether M=1 direct decode strictly dominates
-// M in {4, 8, 16} in tokens/sec, eliminating speculative overhead on high-entropy novel prose/math.
+// Online gate that skips speculation (M=1) when plain decoding is expected to be faster.
+// Keeps a decayed Beta posterior of the draft acceptance rate and an EMA of the bonus-token entropy,
+// and compares the expected tokens per millisecond of M=1 with M in {2, 4, 8, 16}.
 class BayesRiskM1Gate {
 public:
     struct Config {
         float init_alpha = 5.0f;
         float init_beta = 3.0f;        // Prior mean acceptance = 0.625
-        float decay = 0.80f;           // Fast per-round posterior forgetting for immediate drought detection
+        float decay = 0.80f;           // Per-round forgetting factor for the posterior
         float min_mass = 3.0f;
-        float max_mass = 16.0f;        // Bounded effective window prevents stale streak lag
+        float max_mass = 16.0f;        // Cap on alpha + beta, which bounds the effective window
         float lcb_z = 0.35f;
-        float entropy_thresh = 3.2f;   // High-entropy bonus threshold (nats)
-        float entropy_penalty = 0.08f; // Acceptance discount per nat above threshold
-        int   probe_interval = 4;      // Fast probe cadence (M=2..4 reg4d+qmv_mr probe costs only +6-10ms)
+        float entropy_thresh = 3.2f;   // Entropy threshold in nats
+        float entropy_penalty = 0.08f; // Acceptance discount per nat above the threshold
+        int   probe_interval = 4;      // Speculate again after this many consecutive skips
     };
 
     BayesRiskM1Gate() : cfg_{} { reset(); }
@@ -1974,7 +1579,7 @@ public:
         float t2_ms = 0.0f
     ) const {
         if (cfg_.probe_interval > 0 && consec_skips_ >= cfg_.probe_interval) {
-            return false; // Periodic probe to immediately re-enable speculation on regime shift
+            return false; // Periodic probe, so speculation resumes if acceptance has recovered
         }
         const float t1 = std::max(t1_ms, 1e-3f);
         const float t4 = std::max(t4_ms, t1);
@@ -2030,11 +1635,11 @@ private:
 };
 
 enum class BtvTreeMode : uint8_t {
-    AUTO       = 0, // Strictly-causal adaptive selection from q0_max: Linear-BTV / KH-BTV / CanOT2-BTV
-    LINEAR_BTV = 1, // Force full-depth Linear-BTV chain
-    KH_BTV     = 2, // Force KH-BTV (det mode(s) S + KANT_NEG residual X_K, full BTV subtrees on both)
-    CANOT2_BTV = 3, // Force CanOT2-BTV (ordered WoR pair (X_1, X_2) + asymmetric BTV subtrees on both)
-    GREEDY_PQ  = 4, // Dynamic best-first PQ expansion (T == 0)
+    AUTO       = 0, // Choose Linear-BTV, KH-BTV or CanOT2-BTV from quantities known before the root draw
+    LINEAR_BTV = 1, // Linear-BTV: one stochastic chain
+    KH_BTV     = 2, // KH-BTV: deterministic modes S plus the KANT_NEG branch X_K, with chains below both
+    CANOT2_BTV = 3, // CanOT2-BTV: ordered without-replacement pair (X_1, X_2), with a chain below each
+    GREEDY_PQ  = 4, // Best-first priority-queue expansion (T == 0)
 };
 
 struct BtvTreeResult {
@@ -2042,23 +1647,22 @@ struct BtvTreeResult {
     BtvTreeMode   selected_mode = BtvTreeMode::LINEAR_BTV;
     int           num_dists = 0;       // DraftDist slots written into out_dists[0..num_dists-1]
     float         root_hpyp_weight = 0.0f;
-    int           midblock_grafts = 0; // Mid-block (d=1..4) SuffixCache HPYP fusions/grafts applied
+    int           midblock_grafts = 0; // SuffixCache fusions applied at depths 1..4
 };
 
 struct DpBranchSpec {
     const int*   toks            = nullptr;
     int          len             = 0;
-    float        p_first         = 0.90f; // Entry conditional prob at root
-    float        p_step          = 0.97f; // Continuation survival prob (ignored where step_probs != nullptr)
-    const float* step_probs      = nullptr; // Optional per-position conditional probs [0..len-1]
+    float        p_first         = 0.90f; // Conditional probability of the first token
+    float        p_step          = 0.97f; // Per-step continuation probability (unused when step_probs != nullptr)
+    const float* step_probs      = nullptr; // Optional per-position conditional probabilities [0..len-1]
     uint8_t      branch_id       = 0;
-    bool         is_inpaint      = false;
     int16_t      first_dist_idx  = -1;
     uint8_t      first_node_kind = DRAFT_NODE_DET;
     uint8_t      first_wor_rank  = 0;
 };
 
-// Stack-backed candidate tree + Exact O(M log M) Priority-Queue Optimal Tree DP (ZERO heap alloc!).
+// Candidate tree and priority-queue tree DP, O(M log M). The pool and the heap are fixed-size arrays.
 class SubmodularTreeDP {
 public:
     SubmodularTreeDP() { reset(0); }
@@ -2076,14 +1680,13 @@ public:
         r.dist_idx = -1;
         r.branch_id = root_bid;
         r.node_kind = DRAFT_NODE_DET;
-        r.is_inpaint = 0;
         r.wor_rank = 0;
     }
 
     uint32_t num_candidates() const { return n_cands_; }
     const DpCandidate& candidate(uint32_t idx) const { return pool_[idx]; }
 
-    // Find an existing child of `par` with token_id == tok, or -1 if none.
+    // Return the child of `par` with token_id == tok, or -1 if there is none.
     int32_t find_child(int16_t par, int32_t tok) const {
         if (par < 0 || static_cast<uint32_t>(par) >= n_cands_) return -1;
         int16_t c = pool_[par].first_child;
@@ -2099,14 +1702,13 @@ public:
         return (v < lo) ? lo : ((v > hi) ? hi : v);
     }
 
-    // Add a candidate child under `par` given explicit target `child_joint_p` (or merge if sibling
-    // with identical token_id exists). Preserves monotonicity joint_p(child) <= joint_p(parent) strictly.
+    // Add a candidate child under `par` with joint probability `child_joint_p`, or merge into a sibling
+    // with the same token_id. Clamps so that joint_p(child) <= joint_p(parent), which solve() relies on.
     int32_t add_candidate_joint(
         int32_t tok,
         int16_t par,
         double child_joint_p,
         uint8_t bid = 0,
-        bool inpaint = false,
         int16_t dist_idx = -1,
         uint8_t node_kind = 0xFFu,
         uint8_t rank = 0u,
@@ -2123,8 +1725,8 @@ public:
             const int32_t existing = find_child(par, tok);
             if (existing >= 0) {
                 DpCandidate& ex = pool_[existing];
-                // Combine probabilities without double-counting: max for same branch,
-                // commutative noisy-OR within parent mass for distinct overlapping sources!
+                // Combine the probabilities: max for the same branch, noisy-OR within the
+                // parent's mass for different branches.
                 if (ex.branch_id == bid || par_jp <= 1e-12) {
                     ex.joint_p = std::max(ex.joint_p, jp);
                 } else {
@@ -2132,9 +1734,8 @@ public:
                     const double b = safe_clamp(jp / par_jp, 0.0, 1.0);
                     ex.joint_p = par_jp * (a + b - a * b);
                 }
-                ex.is_inpaint = (ex.is_inpaint || inpaint) ? 1u : 0u;
-                // Preserve stochastic DraftDist metadata when upgrading a plain deterministic node,
-                // but never overwrite an existing deterministic sibling into KANT_NEG!
+                // A deterministic node may be upgraded to DIST_STD and take the DraftDist index.
+                // It is not turned into KANT_NEG.
                 if (ex.dist_idx < 0 && dist_idx >= 0 && resolved_kind == DRAFT_NODE_DIST_STD) {
                     ex.dist_idx = dist_idx;
                     ex.node_kind = DRAFT_NODE_DIST_STD;
@@ -2158,18 +1759,16 @@ public:
         n.dist_idx = dist_idx;
         n.branch_id = bid;
         n.node_kind = resolved_kind;
-        n.is_inpaint = inpaint ? 1u : 0u;
         n.wor_rank = rank;
         return static_cast<int32_t>(idx);
     }
 
-    // Add a candidate child under `par` using conditional probability `cond_p` relative to `par`.
+    // Add a candidate child under `par` with conditional probability `cond_p` given `par`.
     int32_t add_candidate(
         int32_t tok,
         int16_t par,
         double cond_p,
         uint8_t bid = 0,
-        bool inpaint = false,
         int16_t dist_idx = -1,
         uint8_t node_kind = 0xFFu,
         uint8_t rank = 0u,
@@ -2178,11 +1777,11 @@ public:
         if (par < 0 || static_cast<uint32_t>(par) >= n_cands_) return -1;
         const double cp = safe_clamp(cond_p, 0.0, 1.0);
         return add_candidate_joint(
-            tok, par, pool_[par].joint_p * cp, bid, inpaint, dist_idx, node_kind, rank, merge_if_exists);
+            tok, par, pool_[par].joint_p * cp, bid, dist_idx, node_kind, rank, merge_if_exists);
     }
 
-    // Attach a linear chain below `par` with automatic prefix merging. Tracks the branch's own
-    // exact joint probability so merged prefixes never inflate post-divergence child probabilities!
+    // Attach a linear chain below `par`, merging with existing prefixes. The chain carries its own
+    // joint probability, so a merged prefix does not raise the probabilities after the chains diverge.
     int32_t attach_branch(int16_t par, const DpBranchSpec& spec, int max_depth_cap = 191) {
         if (par < 0 || static_cast<uint32_t>(par) >= n_cands_ || !spec.toks || spec.len <= 0) {
             return par;
@@ -2203,15 +1802,15 @@ public:
             const uint8_t nk = (i == 0) ? spec.first_node_kind : static_cast<uint8_t>(DRAFT_NODE_DET);
             const uint8_t rk = (i == 0) ? spec.first_wor_rank : static_cast<uint8_t>(0u);
             cur = add_candidate_joint(spec.toks[i], static_cast<int16_t>(cur), branch_jp,
-                                      spec.branch_id, spec.is_inpaint, didx, nk, rk, true);
+                                      spec.branch_id, didx, nk, rk, true);
             if (cur < 0) break;
         }
         return cur;
     }
 
-    // Exact O(M log M) Submodular Priority-Queue Optimal Tree DP over `pool_[0..n_cands_-1]`.
-    // T_ms[1..M_max] gives verification latency in ms for every tree size M in [1..M_max].
-    // Guaranteed exact to <1e-12 vs exhaustive exponential tree search for ANY non-convex T_ms!
+    // Best-first selection over `pool_[0..n_cands_-1]`. joint_p never rises from parent to child, so the first
+    // m pops form a rooted subtree with the largest total joint_p of any m-node subtree. Returns the m in
+    // [M_min, M_max] with the best total / T_ms[m]. T_ms[1..M_max] is the verify latency in ms per tree size.
     DpSolveResult solve(
         const float* T_ms,
         uint32_t M_max = WIDE_DAG_MAX_NODES,
@@ -2296,7 +1895,7 @@ public:
         return res;
     }
 
-    // Materialize the optimal prefix `sol.chosen[0..sol.best_m-1]` directly into `dst` (topological order!).
+    // Write the chosen prefix `sol.chosen[0..sol.best_m-1]` into `dst`. The pop order is topological.
     void materialize(const DpSolveResult& sol, WideDag& dst, uint32_t base_pos) const {
         dst.reset(base_pos);
         const uint32_t m_lim = std::min(sol.best_m, WIDE_DAG_MAX_NODES);
@@ -2316,7 +1915,6 @@ public:
             const int32_t idx = dst.add_node(
                 cn.token_id,
                 dag_par,
-                cn.is_inpaint != 0u,
                 cn.dist_idx,
                 cn.branch_id,
                 static_cast<float>(cn.joint_p),
@@ -2328,17 +1926,16 @@ public:
         }
     }
 
-    // Optimal M<=16 DFlash-2 KH-K + zero-cost bigram-dot Multi-Branch Tree Builder.
+    // Tree builder for a DFlash 2 draft spine with KH-K siblings and optional bigram continuations.
     //
-    // Mathematical Exactness Guarantee at T > 0:
-    //   - `plan_probs[d][0..W-1]` MUST be deterministic given context (strictly independent
-    //     of random draws `dflash_dists[d].sampled_id`).
-    //   - Phase A solves exact PQ-DP on `plan_probs` -> fixed tree widths K_d in [1..W] and
+    // For sampled decoding (T > 0) the tree shape must not depend on the random draws:
+    //   - `plan_probs[d][0..W-1]` must be a function of the context only, not of the draws
+    //     `dflash_dists[d].sampled_id`.
+    //   - Phase A runs the tree DP on `plan_probs`. This fixes the widths K_d in [1..W] and the
     //     sibling continuation budgets `sib_cont_len[d][s]`.
-    //   - Phase B realizes each width K_d via `Sampler::prepare_kh_proposals` (K_d-1 deterministic
-    //     top modes S + 1 residual stochastic branch X_K ~ q_d(. | not in S)), preserving the full
-    //     GPU DFlash-2 spine under `q_d.sampled_id` while attaching bigram-dot continuations to
-    //     non-spine siblings via `bigram_cont_fn`.
+    //   - Phase B builds each width K_d with `Sampler::prepare_kh_proposals` (K_d-1 deterministic
+    //     top modes S plus one stochastic branch X_K ~ q_d(. | not in S)). The DFlash 2 spine
+    //     continues under `q_d.sampled_id`. Other siblings get continuations from `bigram_cont_fn`.
     template <int W = 4, typename BigramContFn>
     DpSolveResult build_dflash_kh_tree(
         WideDag& dst,
@@ -2364,22 +1961,21 @@ public:
         const uint32_t lo = std::clamp(M_min, 1u, cap);
         const double c_tv = sampled ? safe_clamp(static_cast<double>(kh_tv_scale), 0.15, 0.95) : 1.0;
 
-        // Phase A: Exact PQ-DP shape planning on deterministic `plan_probs[d][0..W-1]`!
+        // Phase A: plan the tree shape with the DP on `plan_probs[d][0..W-1]`.
         reset(root_tok, 0u);
         int32_t sp_par = 0;
         for (int d = 0; d < len; ++d) {
             const double q0 = plan_probs ? safe_clamp(static_cast<double>(plan_probs[d][0]), 0.0, 1.0) : 0.75;
-            if (plan_probs && !(q0 > 1e-6)) break; // never assign phantom probability to empty/invalid row!
+            if (plan_probs && !(q0 > 1e-6)) break; // an empty or invalid row gets no probability
             const double p1 = sampled ? safe_clamp(1.0 - c_tv * (1.0 - q0), 0.05, 0.98) : q0;
             const int32_t next_sp = add_candidate(
                 /*tok=*/d,
                 static_cast<int16_t>(sp_par),
                 p1,
-                /*bid=*/0u,
-                false, -1, DRAFT_NODE_DET, 0u, false
+                /*bid=*/0u, -1, DRAFT_NODE_DET, 0u, false
             );
 
-            // Up to (W-1) sibling branches (rank k=2..W -> s=1..W-1) at `sp_par`
+            // Up to (W-1) sibling branches (rank k=2..W, s=1..W-1) at `sp_par`.
             if (plan_probs) {
                 double rem_rej = sampled ? std::max(0.0, 1.0 - p1) : 1.0;
                 for (int s = 1; s < W; ++s) {
@@ -2390,7 +1986,7 @@ public:
                         const double raw_kh = (s == 1)
                             ? (c_tv * (qs + 0.25 * q0 * (1.0 - q0)))
                             : (c_tv * qs);
-                        // Enforce ps <= p1 so spine at depth d ALWAYS pops before siblings (preserves width_at_depth!)
+                        // Keep ps <= p1 so the spine node at depth d pops before its siblings.
                         ps = std::min({rem_rej, raw_kh, p1});
                         rem_rej = std::max(0.0, rem_rej - ps);
                     } else {
@@ -2401,14 +1997,13 @@ public:
                         /*tok=*/(s * 100 + d),
                         static_cast<int16_t>(sp_par),
                         ps,
-                        /*bid=*/static_cast<uint8_t>(s * 16 + d),
-                        false, -1, DRAFT_NODE_DET, static_cast<uint8_t>(s), false
+                        /*bid=*/static_cast<uint8_t>(s * 16 + d), -1, DRAFT_NODE_DET, static_cast<uint8_t>(s), false
                     );
                     if (sib_root >= 0 && enable_bigram_cont && s <= 2) {
-                        // 0-ms bigram_dot continuation chain for top-2 (s=1) and top-3 (s=2) siblings.
-                        // Model true reach probability of alt_nodes[s-1] (~2*q0*(1-q0) for s=1 under KH-2)
-                        // instead of multiplying off the smaller marginal gain `ps`, while clamping to parent
-                        // joint_p via add_candidate_joint so heap monotonicity remains exact!
+                        // Continuation chain for the top-2 (s=1) and top-3 (s=2) siblings. Its probability
+                        // starts from the estimated reach of the sibling (about 2*q0*(1-q0) for s=1 under KH-2),
+                        // not from the smaller marginal gain `ps`. add_candidate_joint clamps to the parent's
+                        // joint_p, so joint_p stays monotone.
                         const double rk_fac = (s == 1) ? 1.0 : 0.85;
                         const double p_reach_alt = sampled
                             ? ((s == 1) ? std::max(ps, std::min(1.0, 2.0 * q0 * (1.0 - q0))) : std::max(ps, qs))
@@ -2425,8 +2020,7 @@ public:
                                 /*tok=*/((10 + s) * 100 + d),
                                 static_cast<int16_t>(c_par),
                                 cont_jp,
-                                /*bid=*/static_cast<uint8_t>(128 + s * 16 + d),
-                                false, -1, DRAFT_NODE_DET, static_cast<uint8_t>(s), false
+                                /*bid=*/static_cast<uint8_t>(128 + s * 16 + d), -1, DRAFT_NODE_DET, static_cast<uint8_t>(s), false
                             );
                             if (c_par < 0) break;
                         }
@@ -2440,7 +2034,7 @@ public:
         DpSolveResult sol = solve(T_ms, cap, lo);
         const uint32_t planned_m = std::min(sol.best_m, cap);
 
-        // Extract exact per-depth spine reach, branch widths K_d, and sibling continuation lengths!
+        // Read back the chosen spine length, the widths K_d and the sibling continuation lengths.
         int chosen_spine_len = 0;
         int width_at_depth[16]{};
         int sib_cont_len[16][7]{}; // [depth][s-1] for s=1..W-1
@@ -2468,9 +2062,9 @@ public:
             }
         }
 
-        // Phase B: Materialize exact lossless WideDag (Greedy Top-K or Sampled KH-K + bigram-dot)
+        // Phase B: build the WideDag (greedy top-K or sampled KH-K, plus bigram continuations).
         dst.reset(base_pos);
-        int32_t spine_dag = dst.add_node(root_tok, -1, false, -1, 0u, 1.0f, DRAFT_NODE_DET, 0u);
+        int32_t spine_dag = dst.add_node(root_tok, -1, -1, 0u, 1.0f, DRAFT_NODE_DET, 0u);
         const bool use_kh = sampled && sampler && dflash_dists;
 
         auto attach_bigram_cont = [&](int d, int32_t sib_dag, int sib_tok, int budget, uint8_t bid) {
@@ -2483,7 +2077,7 @@ public:
             for (int k = 0; k < n_c && dst.n_nodes < cap; ++k) {
                 if (cont_buf[k] < 0) break;
                 cur = dst.add_node(
-                    cont_buf[k], static_cast<int16_t>(cur), false, -1, bid,
+                    cont_buf[k], static_cast<int16_t>(cur), -1, bid,
                     0.1f - static_cast<float>(k) * 0.001f, DRAFT_NODE_DET, 0u);
                 if (cur < 0) break;
             }
@@ -2492,17 +2086,17 @@ public:
         for (int d = 0; d < chosen_spine_len && spine_dag >= 0 && dst.n_nodes < cap; ++d) {
             const int K_d = std::clamp(width_at_depth[d], 1, W);
             if (!sampled) {
-                // Greedy (T == 0): Top-K_d modes as DRAFT_NODE_DET + bigram-dot continuations
+                // Greedy (T == 0): the top K_d modes as DRAFT_NODE_DET, plus bigram continuations.
                 const int sp_tok = greedy_cands ? greedy_cands[d][0] : 0;
                 const int32_t next_sp = dst.add_node(
-                    sp_tok, static_cast<int16_t>(spine_dag), false, -1, 0u,
+                    sp_tok, static_cast<int16_t>(spine_dag), -1, 0u,
                     plan_probs ? plan_probs[d][0] : 0.8f, DRAFT_NODE_DET, 0u);
                 for (int s = 1; s < K_d && dst.n_nodes < cap; ++s) {
                     const int atok = greedy_cands ? greedy_cands[d][s] : -1;
                     if (atok < 0 || dst.find_child(static_cast<int16_t>(spine_dag), atok) >= 0) continue;
                     const uint8_t bid = static_cast<uint8_t>(s * 16 + d);
                     const int32_t anode = dst.add_node(
-                        atok, static_cast<int16_t>(spine_dag), false, -1, bid,
+                        atok, static_cast<int16_t>(spine_dag), -1, bid,
                         plan_probs ? plan_probs[d][s] : 0.1f, DRAFT_NODE_DET, static_cast<uint8_t>(s));
                     if (anode >= 0) {
                         attach_bigram_cont(d, anode, atok, sib_cont_len[d][s - 1], bid);
@@ -2512,11 +2106,11 @@ public:
             } else if (!dflash_dists) {
                 break;
             } else if (!use_kh || K_d == 1) {
-                // Sampled single-child Leviathan verification
+                // Sampled, one stochastic child (Leviathan verification).
                 const DraftDist& qd = dflash_dists[d];
                 const int sp_tok = static_cast<int>(qd.sampled_id);
                 const int32_t next_sp = dst.add_node(
-                    sp_tok, static_cast<int16_t>(spine_dag), false, static_cast<int16_t>(d), 0u,
+                    sp_tok, static_cast<int16_t>(spine_dag), static_cast<int16_t>(d), 0u,
                     qd.sampled_q, DRAFT_NODE_DIST_STD, 0u);
                 if (K_d >= 2) {
                     int added_sib = 0;
@@ -2525,7 +2119,7 @@ public:
                         if (atok == sp_tok || dst.find_child(static_cast<int16_t>(spine_dag), atok) >= 0) continue;
                         const uint8_t bid = static_cast<uint8_t>((added_sib + 1) * 16 + d);
                         const int32_t anode = dst.add_node(
-                            atok, static_cast<int16_t>(spine_dag), false, -1, bid,
+                            atok, static_cast<int16_t>(spine_dag), -1, bid,
                             qd.cands[j].val, DRAFT_NODE_DET, static_cast<uint8_t>(added_sib + 1));
                         if (anode >= 0) {
                             attach_bigram_cont(d, anode, atok, sib_cont_len[d][added_sib], bid);
@@ -2535,8 +2129,8 @@ public:
                 }
                 spine_dag = next_sp;
             } else {
-                // Sampled KH-K (K_d >= 2): Top-(K_d-1) deterministic modes S + 1 residual stochastic X_K ~ q_d(. | not in S)!
-                // In 100% of cases with rem_mass > 1e-11, q_d.sampled_id is one of these children -> GPU spine attaches under it!
+                // Sampled KH-K (K_d >= 2): the top K_d-1 modes as deterministic S, plus one X_K ~ q_d(. | not in S).
+                // If q_d.sampled_id has positive mass in q_d it is one of these children and carries the spine.
                 const DraftDist& qd = dflash_dists[d];
                 int det_toks[8]{};
                 int n_det = 0;
@@ -2552,14 +2146,14 @@ public:
                 int alt_toks[8]{};
                 int n_alts = 0;
 
-                // Add deterministic modes S
+                // Add the deterministic modes S.
                 for (int i = 0; i < n_det && dst.n_nodes < cap; ++i) {
                     const int tok = det_toks[i];
                     if (dst.find_child(static_cast<int16_t>(spine_dag), tok) >= 0) continue;
                     const bool is_spine = (tok == gpu_sampled);
                     const uint8_t bid = is_spine ? 0u : static_cast<uint8_t>((i + 1) * 16 + d);
                     const int32_t nid = dst.add_node(
-                        tok, static_cast<int16_t>(spine_dag), false, -1, bid,
+                        tok, static_cast<int16_t>(spine_dag), -1, bid,
                         plan_probs ? plan_probs[d][std::min(i, W - 1)] : 0.5f, DRAFT_NODE_DET, static_cast<uint8_t>(i));
                     if (is_spine) {
                         next_sp = nid;
@@ -2570,13 +2164,13 @@ public:
                     }
                 }
 
-                // Add residual stochastic branch X_K ~ q_d(. | not in S) as DRAFT_NODE_KANT_NEG!
+                // Add the stochastic branch X_K ~ q_d(. | not in S) as DRAFT_NODE_KANT_NEG.
                 if (stoch_tok >= 0 && dst.n_nodes < cap &&
                     dst.find_child(static_cast<int16_t>(spine_dag), stoch_tok) < 0) {
                     const bool is_spine = (stoch_tok == gpu_sampled);
                     const uint8_t bid = is_spine ? 0u : static_cast<uint8_t>(112 + d);
                     const int32_t nid = dst.add_node(
-                        stoch_tok, static_cast<int16_t>(spine_dag), false, static_cast<int16_t>(d), bid,
+                        stoch_tok, static_cast<int16_t>(spine_dag), static_cast<int16_t>(d), bid,
                         stoch_q, DRAFT_NODE_KANT_NEG, 0u);
                     if (is_spine) {
                         next_sp = nid;
@@ -2587,7 +2181,7 @@ public:
                     }
                 }
 
-                // Attach PQ-DP allocated 0-ms bigram_dot continuations to non-spine siblings!
+                // Attach the planned bigram continuations to the non-spine siblings.
                 for (int a = 0; a < n_alts && a < (W - 1); ++a) {
                     const uint8_t bid = static_cast<uint8_t>((a + 1) * 16 + d);
                     attach_bigram_cont(d, alt_nodes[a], alt_toks[a], sib_cont_len[d][a], bid);
@@ -2597,9 +2191,9 @@ public:
             }
         }
 
-        // Lossless leaf backfill: if Phase B emitted fewer nodes than planned_m (e.g., sharp q_d had
-        // fewer positive-mass candidates than K_d, causing CB #2 pre-encode misses), extend existing
-        // LEAVES only with deterministic bigram continuations (never modifies any KANT_NEG parent's set S!).
+        // Leaf backfill: if phase B produced fewer nodes than planned_m (for example a sharp q_d with
+        // fewer positive-mass candidates than K_d), extend existing leaves with deterministic bigram
+        // continuations. Only leaves are extended, so the sibling set S of a KANT_NEG parent does not change.
         if (enable_bigram_cont && dst.n_nodes < planned_m && dst.n_nodes < cap && dst.n_nodes >= 2u) {
             uint8_t has_ch[WIDE_DAG_MAX_NODES]{};
             for (uint32_t u = 1u; u < dst.n_nodes; ++u) {
@@ -2621,21 +2215,22 @@ public:
     }
 
     // ========================================================================
-    // Full-Tree BTV-Sequoia Builder (Linear-BTV, KH-BTV, CanOT2-BTV, Greedy PQ)
+    // BTV tree builder (Linear-BTV, KH-BTV, CanOT2-BTV, greedy PQ)
     // ========================================================================
-    // Upgrades `build_dflash_kh_tree` with:
-    //   1. Full-tree per-node `DraftDist` population into `out_dists[0..max_out_dists-1]` via
-    //      `bigram_dist_fn(int child_depth_idx, int parent_tok, DraftDist& out_q) -> bool`
-    //      (zero DRAFT_NODE_DET downgrades under KH or CanOT-2 branches -> full BTV rescue!).
-    //   2. Strictly-causal adaptive coupling at T > 0 driven solely by observable q0_max:
-    //        - q0_max >= 0.72 (and no extra_det): Linear-BTV (full depth M-1 chain)
-    //        - 0.45 <= q0_max < 0.72 (or extra_det): KH-BTV (primary spine on mode s_0 + BTV under X_K)
-    //        - q0_max < 0.45: CanOT2-BTV (WoR pair (X_1, X_2) + asymmetric BTV subtrees on both)
-    //   3. Dynamic Best-First PQ Expansion at T == 0 (expanding highest-joint_p frontier on demand).
-    //   4. Exact BTV-Sequoia M* selection across M in {1, 4, 8, 16} with BTV depth pricing bonus.
-    //   5. Optional Bayesian HPYP SuffixCache fusion at root (d=0) and mid-block (d=1..4) plus
-    //      optional OnlineTempCalibrator per-depth rescaling.
-    // 100.000% statistically lossless when verified with `verify_wide_dag_btv(..., out_dists, res.num_dists)`.
+    // Differs from `build_dflash_kh_tree` as follows:
+    //   - Each stochastic node stores its `DraftDist` in `out_dists[0..max_out_dists-1]`, fetched with
+    //     `bigram_dist_fn(int child_depth_idx, int parent_tok, DraftDist& out_q) -> bool`.
+    //     When `out_dists` is full, a chain continues with DRAFT_NODE_DET nodes.
+    //   - For T > 0 the mode depends only on values known before the root draw:
+    //       - Linear-BTV when M_budget <= 2 or q0 has fewer than two modes
+    //       - otherwise KH-BTV when `extra_det_toks` are given
+    //       - otherwise by estimated yield: Linear-BTV if its yield is highest, CanOT2-BTV if its yield
+    //         exceeds that of KH-BTV and q0_top1 < 0.50, else KH-BTV
+    //   - For T == 0 the frontier node with the highest joint_p is expanded first.
+    //   - The tree size is the m in [M_min, M_max] with the best estimated yield / T_ms[m].
+    //   - Optional SuffixCache fusion at the root and at depths 1..4, and optional
+    //     OnlineTempCalibrator rescaling per depth.
+    // The result is to be verified with `verify_wide_dag_btv(..., out_dists, res.num_dists)`.
     template <typename BigramDistFn>
     BtvTreeResult build_dflash_btv_tree(
         WideDag& dst,
@@ -2667,7 +2262,7 @@ public:
         const uint32_t lo = std::clamp(M_min, 1u, cap);
 
         dst.reset(base_pos);
-        const int32_t root_id = dst.add_node(root_tok, -1, false, -1, 0u, 1.0f, DRAFT_NODE_DET, 0u);
+        const int32_t root_id = dst.add_node(root_tok, -1, -1, 0u, 1.0f, DRAFT_NODE_DET, 0u);
         res.dp.best_m = 1u;
         res.dp.best_expected_emit = 1.0;
         res.dp.best_tps = (T_ms && T_ms[1] > 0.0f) ? (1.0 / static_cast<double>(T_ms[1])) : 1.0;
@@ -2675,7 +2270,7 @@ public:
             return res;
         }
 
-        // Helper: extract merged, normalized top-K modes from any DraftDist (NaN & duplicate immune).
+        // Normalized top-K modes of a DraftDist. Merges duplicate ids and drops non-finite or non-positive values.
         auto extract_sorted_modes = [](const DraftDist& q, int* ids, float* probs, int max_k) -> int {
             const uint32_t qn = (q.count <= 256u) ? q.count : 256u;
             if (qn == 0u || max_k <= 0) return 0;
@@ -2707,7 +2302,7 @@ public:
             return take;
         };
 
-        // 1. Prepare root distribution q0 (DFlash-2 + optional OnlineTempCalibrator + optional HPYP fusion)
+        // 1. Root distribution q0: DFlash 2, with optional OnlineTempCalibrator rescaling and SuffixCache fusion.
         DraftDist q0{};
         bool has_q0 = false;
         bool q0_can_reuse_sampled = false;
@@ -2766,24 +2361,23 @@ public:
         if (n_q0_modes <= 0) return res;
         const float q0_top1 = q0_probs[0];
         const float q0_top2 = (n_q0_modes >= 2) ? q0_probs[1] : 0.0f;
-        // Gate root HPYP top-1 inflation in M_budget sizing unless match >= 8 tokens or cursor-locked
-        // (prevents spurious 4-7 tok repo boilerplate collisions at 128k from forcing M=8!).
+        // For M_budget sizing, cap the fused top-1 at its value before fusion unless the match has >= 8 tokens
+        // or is cursor-locked. A 4 to 7 token match may be a chance collision and should not enlarge the tree.
         const float q0_sizing_top1 =
             (res.root_hpyp_weight > 0.0f && q0_pre_hpyp_top1 > 0.0f && !h0_trusted_for_sizing)
                 ? std::min(q0_top1, q0_pre_hpyp_top1)
                 : q0_top1;
 
-        // 2. Exact BTV-Sequoia M_budget selection across [M_min .. M_max] with BTV depth pricing bonus.
-        //    CRITICAL LOSSLESSNESS INVARIANT (T > 0): When `sampled == true`, NEVER read
-        //    `dflash_dists[1..len-1]` here, because GPU `select_sampled()` generates `dflash_dists[1..]`
-        //    conditioned on the realized draw `X_0 = dflash_dists[0].sampled_id`! Root `M_budget`,
-        //    `mode`, and `root_k` MUST depend solely on pre-draw `q0`, `extra_det_toks`, `T_ms`,
-        //    and prior-round `est_accept_rate` (0.0000 statistical bias).
+        // 2. Choose M_budget in [M_min, M_max] from the estimated yield of each mode.
+        //    Constraint for T > 0: when `sampled` is true, `dflash_dists[1..len-1]` must not be read here.
+        //    `DFlashEngine::select_sampled()` generates them conditioned on the draw
+        //    `X_0 = dflash_dists[0].sampled_id`, so `M_budget`, `mode` and `root_k` may depend only on `q0`,
+        //    `extra_det_toks`, `T_ms` and the `est_accept_rate` of earlier rounds.
         const bool is_greedy_pq = (!sampled || !sampler || forced_mode == BtvTreeMode::GREEDY_PQ);
         const bool has_est_alpha = (est_accept_rate > 0.02f && est_accept_rate < 0.99f && std::isfinite(est_accept_rate));
-        // T == 0: caller's build_row_dist already temperature-calibrates df_dists via online
-        // hit/pred ratio (cal_temp up to 2.5); avoid double-calibrating q0/c_probs here — only
-        // apply a gentle monotonic gamma when empirical acceptance is deeply depressed (< 0.35).
+        // T == 0: the caller already calibrates the temperature of `dflash_dists` (cal_temp up to 2.5 in
+        // src/qwen38.mm), so q0 and c_probs are not calibrated again here. A gamma in [1, 1.30] is
+        // applied only when est_accept_rate < 0.35.
         const float greedy_gamma = (!sampled && has_est_alpha)
             ? std::clamp(1.0f + 0.85f * std::max(0.0f, 0.35f - est_accept_rate), 1.0f, 1.30f)
             : 1.0f;
@@ -2797,7 +2391,7 @@ public:
                                : safe_clamp(std::pow(static_cast<double>(qm), static_cast<double>(greedy_gamma)), 0.03, 0.99);
             if (has_est_alpha) {
                 if (sampled) {
-                    // Blend caller's online empirical acceptance rate with observable pre-draw q0 sharpness!
+                    // Blend the caller's measured acceptance rate (0.70) with the estimate from q0 (0.30).
                     const double depth_decay = std::pow(0.96, static_cast<double>(d));
                     const double emp_a = safe_clamp(static_cast<double>(est_accept_rate) * depth_decay, 0.05, 0.98);
                     a = 0.70 * emp_a + 0.30 * a;
@@ -2807,14 +2401,14 @@ public:
                 }
             }
             if (sampled && d >= 1) {
-                // Mild BTV downstream rescue bonus (capped so low-acceptance long-ctx still shrinks M!)
+                // Small lift for BTV recovery at depth >= 1. The lift is at most 1.2, the result at most 0.985.
                 const double btv_lift = 1.0 + 0.05 * static_cast<double>(std::min(d, 4)) * (1.0 - a);
                 a = std::min(0.985, a * btv_lift);
             }
             alpha_d[d] = a;
         }
 
-        // Exact closed-form expected yield evaluators for {Linear-BTV, KH-BTV, CanOT2-BTV} at budget m!
+        // Estimated expected yield of Linear-BTV, KH-BTV and CanOT2-BTV at budget m.
         auto chain_tail_yield = [&](int extra_len, double decay_fac) -> double {
             double y = 1.0, surv = 1.0;
             const int lim = std::min(extra_len, len - 1);
@@ -2828,7 +2422,7 @@ public:
             out_lin = 1.0; out_kh = 1.0; out_ot2 = 1.0;
             if (m < 2u) return;
             const int rem = static_cast<int>(m - 1u);
-            // Linear-BTV: full depth min(len, rem)
+            // Linear-BTV: one chain of depth min(len, rem)
             double surv = 1.0;
             const int dlim = std::min(len, rem);
             for (int d = 0; d < dlim; ++d) {
@@ -2840,7 +2434,7 @@ public:
             if (m < 3u || n_q0_modes < 2) return;
             const double a0 = alpha_d[0];
             const double q1m = static_cast<double>(q0_sizing_top1);
-            // KH-BTV: mode s_0 (len = 1 + extra_p) + residual X_K (len = 1 + extra_s)
+            // KH-BTV: mode s_0 (length 1 + extra_p) and residual X_K (length 1 + extra_s)
             const int rem_kh = rem - 2;
             const int extra_p = (rem_kh <= 1) ? rem_kh : std::min(len - 1, (rem_kh * 2 + 2) / 3);
             const int extra_s = rem_kh - extra_p;
@@ -2848,7 +2442,7 @@ public:
             const double p_xk = sampled ? std::min(1.0 - p_s0, (1.0 - q1m) * std::min(0.98, a0 + 0.12 * q1m))
                                         : static_cast<double>(q0_top2);
             out_kh = 1.0 + p_s0 * chain_tail_yield(extra_p, 1.0) + p_xk * chain_tail_yield(extra_s, 0.92);
-            // CanOT2-BTV: ordered WoR pair (X_1, X_2) with (1 + extra1, 1 + extra2)
+            // CanOT2-BTV: ordered pair (X_1, X_2) without replacement, lengths (1 + extra1, 1 + extra2)
             const int rem_ot = rem - 2;
             const int extra1 = (rem_ot + 1) / 2;
             const int extra2 = rem_ot - extra1;
@@ -2885,14 +2479,14 @@ public:
         }
 
         if (!is_greedy_pq && M_budget <= 1u) {
-            return res; // Zero-waste M=1 skip!
+            return res; // M=1: the tree is the root only
         }
 
-        // Helper: fetch full per-node DraftDist at `child_depth_idx` (DAG depth of parent_node >= 1)
-        // with optional OnlineTempCalibrator and mid-block (d=1..4) SuffixCache HPYP fusion!
-        // `parent_on_gpu_spine` is true ONLY when `parent_node`'s entire ancestor path matches
-        // `dflash_dists[0..child_depth_idx-1].sampled_id`, ensuring `dflash_dists[d].sampled_id`
-        // is NEVER reused on a mismatched or resampled branch!
+        // Fetch the DraftDist for a child at `child_depth_idx` (the DAG depth of parent_node, >= 1), with
+        // optional OnlineTempCalibrator rescaling and SuffixCache fusion at depths 1..4.
+        // `parent_on_gpu_spine` is true only when the whole ancestor path of `parent_node` equals
+        // `dflash_dists[0..child_depth_idx-1].sampled_id`. Otherwise `dflash_dists[d].sampled_id` must
+        // not be reused: it was drawn for a different prefix.
         auto fetch_child_dist = [&](int child_depth_idx, int32_t parent_node, bool allow_spine_fb,
                                     bool parent_on_gpu_spine, DraftDist& out_q, bool& out_can_reuse) -> bool {
             out_can_reuse = false;
@@ -2908,7 +2502,7 @@ public:
                     OnlineTempCalibrator::apply_beta_rescaling(out_q, temp_cal->get(child_depth_idx), out_q);
                     out_can_reuse = false;
                 }
-                // Mid-block SuffixCache HPYP fusion at depths d = 1..4 (zero heap allocation!)
+                // SuffixCache fusion at depths 1..4.
                 if (suffix_cache != nullptr && token_history != nullptr &&
                     child_depth_idx >= 1 && child_depth_idx <= 4) {
                     int path_rev[8]{};
@@ -2957,17 +2551,16 @@ public:
             return ok && out_q.count > 0u;
         };
 
-        // 3. T == 0 Dynamic Best-First PQ Tree Expansion + Exact Post-PQ Submodular M* Selection!
-        //    Expands the best-first PQ up to `cap` using empirically calibrated joint probabilities,
-        //    tracks exact cumulative expected tokens `cum_el[m]`, selects `M* = argmax_{m in [lo..n]} cum_el[m]/T_ms[m]`,
-        //    and truncates `dst.n_nodes = M*` (exact SubmodularTreeDP::solve optimality for M=4 vs M=8!).
+        // 3. T == 0: best-first expansion up to `cap` nodes by calibrated joint probability. `cum_el[m]` is
+        //    the expected token count of the first m nodes. The tree is cut to the m in [lo, n_built] with
+        //    the largest cum_el[m] / T_ms[m].
         if (is_greedy_pq) {
             res.selected_mode = BtvTreeMode::GREEDY_PQ;
             struct Frontier {
                 int16_t parent_dag;
                 int32_t tok;
                 int     depth;       // DAG depth of candidate (1..len)
-                float   joint_p;     // Empirically calibrated reach probability for PQ order & cum_el
+                float   joint_p;     // Calibrated reach probability: orders the frontier and feeds cum_el
                 uint8_t bid;
                 bool    is_spine;
             };
@@ -2986,8 +2579,8 @@ public:
                 front[n_front++] = Frontier{par, tok, depth, jp, bid, sp};
             };
 
-            // Root probability calibration: prevent untrusted 4-7 tok HPYP hits or overconfident flat q0
-            // from inflating cum_el[m], while preserving confident streaks monotonically via q^greedy_gamma!
+            // Root calibration: with an untrusted suffix match the root probabilities are scaled so that top-1
+            // does not exceed its value before fusion. cal_prob applies q^greedy_gamma and a 0.95 depth decay.
             const float hpyp_root_cap =
                 (res.root_hpyp_weight > 0.0f && q0_pre_hpyp_top1 > 0.0f && !h0_trusted_for_sizing && q0_top1 > 1e-6f)
                     ? std::min(1.0f, q0_pre_hpyp_top1 / q0_top1)
@@ -2997,7 +2590,7 @@ public:
                 return (depth_idx > 0 && has_est_alpha) ? (pc * std::pow(0.95f, static_cast<float>(depth_idx))) : pc;
             };
 
-            // Seed root frontier from extra_det_toks + q0 top modes
+            // Seed the frontier with extra_det_toks and the top modes of q0.
             int seed_bid = 0;
             if (extra_det_toks && num_extra_det > 0) {
                 const float det_base = h0_trusted_for_sizing
@@ -3028,7 +2621,7 @@ public:
 
                 if (dst.find_child(cur.parent_dag, cur.tok) >= 0) continue;
                 const int32_t nid = dst.add_node(
-                    cur.tok, cur.parent_dag, false, -1, cur.bid, cur.joint_p, DRAFT_NODE_DET, 0u);
+                    cur.tok, cur.parent_dag, -1, cur.bid, cur.joint_p, DRAFT_NODE_DET, 0u);
                 if (nid < 0) break;
                 cum_el[dst.n_nodes] = cum_el[dst.n_nodes - 1u] + static_cast<double>(cur.joint_p);
 
@@ -3065,7 +2658,7 @@ public:
                         best_m = m;
                     }
                 }
-                // Prefix [0..best_m-1] is strictly topologically closed (parent[u] < u, mask64 bits <= u).
+                // The prefix [0..best_m-1] is closed under parents (parent[u] < u, mask64 bits <= u).
                 dst.n_nodes = best_m;
             }
             res.dp.best_m = dst.n_nodes;
@@ -3074,8 +2667,8 @@ public:
             return res;
         }
 
-        // 4. T > 0: Strictly-Causal Adaptive Mode Selection maximizing closed-form expected BTV yield!
-        //    Uses ONLY observable q0_top1, extra_det_toks, and prior-round est_accept_rate (0.0000 bias!).
+        // 4. T > 0: choose the mode by estimated yield, using only q0_top1, extra_det_toks and the
+        //    est_accept_rate of earlier rounds (see the constraint in step 2).
         const bool has_extra_det = (extra_det_toks != nullptr && num_extra_det > 0);
         BtvTreeMode mode = forced_mode;
         if (mode == BtvTreeMode::AUTO) {
@@ -3096,7 +2689,7 @@ public:
             }
         }
 
-        // Helper: allocate a slot in caller's out_dists[] array
+        // Copy q into the next free slot of out_dists[]. Returns -1 when it is full.
         auto alloc_dist = [&](const DraftDist& q) -> int16_t {
             if (!out_dists || res.num_dists >= max_out_dists) return -1;
             const int slot = res.num_dists++;
@@ -3104,7 +2697,7 @@ public:
             return static_cast<int16_t>(slot);
         };
 
-        // Helper: extend a full-DraftDist BTV stochastic chain below `start_node`
+        // Extend a stochastic chain below `start_node`, one DraftDist per node.
         const int gpu_sampled_0 = (dflash_dists && dflash_dists[0].count > 0u)
             ? static_cast<int>(dflash_dists[0].sampled_id) : -1;
         auto extend_btv_chain = [&](int32_t start_node, int start_child_depth, int extra_steps,
@@ -3122,49 +2715,49 @@ public:
                     const int tok = sampler->sample_draft_conditional(cq, nullptr, 0, q_tok, can_reuse);
                     if (tok < 0 || dst.find_child(static_cast<int16_t>(cur), tok) >= 0) break;
                     cur = dst.add_node(
-                        tok, static_cast<int16_t>(cur), false, didx, bid, q_tok, DRAFT_NODE_DIST_STD, 0u);
+                        tok, static_cast<int16_t>(cur), didx, bid, q_tok, DRAFT_NODE_DIST_STD, 0u);
                     on_gpu_spine = (on_gpu_spine && can_reuse && dflash_dists &&
                                     tok == static_cast<int>(dflash_dists[d].sampled_id));
                 } else {
-                    // Graceful deterministic fallback if caller supplied fewer out_dists slots than M_budget
+                    // out_dists is full: continue with the top-1 mode as a deterministic node.
                     int tids[1]{};
                     float tps[1]{};
                     if (extract_sorted_modes(cq, tids, tps, 1) <= 0) break;
                     if (dst.find_child(static_cast<int16_t>(cur), tids[0]) >= 0) break;
                     cur = dst.add_node(
-                        tids[0], static_cast<int16_t>(cur), false, -1, bid, tps[0], DRAFT_NODE_DET, 0u);
+                        tids[0], static_cast<int16_t>(cur), -1, bid, tps[0], DRAFT_NODE_DET, 0u);
                     on_gpu_spine = false;
                 }
             }
             return cur;
         };
 
-        // Store root DraftDist q0 in slot 0!
+        // q0 takes slot 0 of out_dists.
         const int16_t root_didx = alloc_dist(q0);
         if (root_didx < 0) {
-            // No out_dists capacity -> lossless deterministic fallback on top-1 mode
+            // No out_dists capacity: fall back to the top-1 mode as a deterministic node.
             res.selected_mode = BtvTreeMode::LINEAR_BTV;
-            dst.add_node(q0_ids[0], 0, false, -1, 0u, q0_top1, DRAFT_NODE_DET, 0u);
+            dst.add_node(q0_ids[0], 0, -1, 0u, q0_top1, DRAFT_NODE_DET, 0u);
             res.dp.best_m = dst.n_nodes;
             return res;
         }
 
-        // Try CanOT2-BTV first if selected (falls back cleanly to LINEAR_BTV if <2 positive support tokens)
+        // CanOT2-BTV. Falls back to LINEAR_BTV when prepare_canot2_proposals returns false.
         if (mode == BtvTreeMode::CANOT2_BTV && M_budget >= 3u) {
             int x1 = -1, x2 = -1;
             float q1 = 0.0f, q2c = 0.0f;
             if (sampler->prepare_canot2_proposals(q0, x1, x2, q1, q2c, nullptr, 0, q0_can_reuse_sampled)) {
                 res.selected_mode = BtvTreeMode::CANOT2_BTV;
-                const int32_t n1 = dst.add_node(x1, 0, false, root_didx, 0u, q1, DRAFT_NODE_CANOT2, 0u);
-                const int32_t n2 = dst.add_node(x2, 0, false, root_didx, 16u, q2c, DRAFT_NODE_CANOT2, 1u);
+                const int32_t n1 = dst.add_node(x1, 0, root_didx, 0u, q1, DRAFT_NODE_CANOT2, 0u);
+                const int32_t n2 = dst.add_node(x2, 0, root_didx, 16u, q2c, DRAFT_NODE_CANOT2, 1u);
                 const bool n1_gpu_spine = (q0_can_reuse_sampled && x1 == gpu_sampled_0);
                 const int rem = static_cast<int>(M_budget - dst.n_nodes);
                 if (rem > 0) {
-                    const int extra1 = (rem + 1) / 2; // M=8 -> 4+3, M=4 -> 2+1, M=16 -> 8+7
+                    const int extra1 = (rem + 1) / 2; // branch lengths: M=8 -> 4+3, M=4 -> 2+1, M=16 -> 8+7
                     const int extra2 = rem - extra1;
                     const int32_t end1 = extend_btv_chain(n1, 1, extra1, 0u, true, n1_gpu_spine);
                     (void)extend_btv_chain(n2, 1, extra2, 16u, false, false);
-                    // Backfill any unused slots onto branch 1 if branch 2 stopped early
+                    // Give the slots that branch 2 did not use to branch 1.
                     if (dst.n_nodes < M_budget && end1 >= 0) {
                         const int left = static_cast<int>(M_budget - dst.n_nodes);
                         (void)extend_btv_chain(end1, static_cast<int>(dst.depth[end1]), left, 0u, true, false);
@@ -3199,18 +2792,18 @@ public:
                 const uint8_t bid = static_cast<uint8_t>(i * 16);
                 const float pr = (i < n_q0_modes) ? q0_probs[i] : 0.1f;
                 const int32_t nid = dst.add_node(
-                    det_toks[i], 0, false, -1, bid, pr, DRAFT_NODE_DET, static_cast<uint8_t>(i));
+                    det_toks[i], 0, -1, bid, pr, DRAFT_NODE_DET, static_cast<uint8_t>(i));
                 if (nid >= 0) det_nodes[added_det++] = nid;
             }
 
             int32_t stoch_node = -1;
             if (stoch_tok >= 0 && dst.n_nodes < M_budget && dst.find_child(0, stoch_tok) < 0) {
                 stoch_node = dst.add_node(
-                    stoch_tok, 0, false, root_didx, 112u, stoch_q, DRAFT_NODE_KANT_NEG, 0u);
+                    stoch_tok, 0, root_didx, 112u, stoch_q, DRAFT_NODE_KANT_NEG, 0u);
             }
 
-            // Primary BTV spine attaches to det_nodes[0] (highest-prob mode / SuffixCache hit!),
-            // while secondary full-DraftDist BTV chain attaches to X_K (stoch_node) + any extra det modes!
+            // The primary chain continues under det_nodes[0]. Shorter chains continue under X_K (stoch_node)
+            // and under the other deterministic modes.
             const int rem = static_cast<int>(M_budget - dst.n_nodes);
             if (rem > 0) {
                 int extra_prim = 0;
@@ -3218,9 +2811,9 @@ public:
                 int extra_other = 0;
                 if (added_det > 0 && stoch_node >= 0) {
                     if (added_det == 1) {
-                        // M=8 (rem=5) -> primary +4 (len 5), stoch +1 (len 2) = exact 5+2 split!
-                        // M=4 (rem=1) -> primary +1 (len 2), stoch +0 (len 1) = exact 2+1 split!
-                        // M=16 (rem=13) -> primary +8 (len 9), stoch +5 (len 6)!
+                        // About two thirds of the remainder go to the primary chain, limited by len - 1.
+                        // M=8 (rem=5): primary +4, stoch +1. M=4 (rem=1): primary +1, stoch +0.
+                        // M=16 (rem=13): primary +9, stoch +4 when len >= 10.
                         extra_prim = (rem <= 1) ? rem : std::min(len - 1, (rem * 2 + 2) / 3);
                         extra_stoch = rem - extra_prim;
                     } else {
@@ -3258,12 +2851,12 @@ public:
             return res;
         }
 
-        // Default / Mode LINEAR_BTV: full depth-(M_budget - 1) stochastic BTV chain
+        // LINEAR_BTV, also the fallback: one stochastic chain of up to M_budget - 1 nodes.
         res.selected_mode = BtvTreeMode::LINEAR_BTV;
         float q_x0 = 0.0f;
         const int x0 = sampler->sample_draft_conditional(q0, nullptr, 0, q_x0, q0_can_reuse_sampled);
         if (x0 >= 0) {
-            const int32_t n0 = dst.add_node(x0, 0, false, root_didx, 0u, q_x0, DRAFT_NODE_DIST_STD, 0u);
+            const int32_t n0 = dst.add_node(x0, 0, root_didx, 0u, q_x0, DRAFT_NODE_DIST_STD, 0u);
             const bool n0_gpu_spine = (q0_can_reuse_sampled && x0 == gpu_sampled_0);
             if (n0 >= 0 && dst.n_nodes < M_budget) {
                 (void)extend_btv_chain(n0, 1, static_cast<int>(M_budget - dst.n_nodes), 0u, true, n0_gpu_spine);
