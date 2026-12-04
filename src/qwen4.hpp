@@ -30,6 +30,7 @@ struct BranchDims {
     bool gate_sigmoid = true;                              // output_gate_type of RMSNormGated: sigmoid, else silu
     uint32_t max_rows = 512;                               // the largest M of any encode call
     uint32_t kv_capacity = 2048;                           // tokens per KV cache
+    uint32_t hc = 4;                                       // hc_count: streams of h the decode inject epilogues update
     uint32_t C() const { return 2 * Hk * Dk + Hv * Dv; }   // channels of in_proj_qkv and the conv
 };
 
@@ -50,9 +51,11 @@ struct AttnWeights {
 AttnWeights load_attn(const mi::SafetensorsStore& st, const std::string& prefix);
 
 // State of one recurrent layer: conv taps float32 [K - 1, C] (oldest first) and the delta-rule state float32 [Hv, Dv, Dk].
+// conv_next is a second conv-tap buffer: encode_gdn for 1..8 rows writes the new taps there and swaps it with conv.
 struct GdnState {
     id conv = nil;
     id ssm = nil;
+    id conv_next = nil;
 };
 // KV cache of one attention layer: half [kv_capacity, Hkv, Dh] each; K after k_norm and RoPE.
 struct KvCache {
@@ -83,11 +86,13 @@ public:
     static void zero(const GdnState& s);   // CPU memset; the GPU must not be using the buffers
 
     // y (float32 [M, D]) = GatedDeltaNet(x), x half [M, D]; advances the conv and delta-rule state by M tokens.
-    void encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, const GdnState& s, id x, id y, uint32_t M);
+    // With h and inject (M = 1 only), also h[s, :] += inject[s] * y (HyperConn::encode_inject) in the last dispatch.
+    void encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, id y, uint32_t M, id h = nil,
+                    id inject = nil);
     // y (float32 [M, D]) = Attention(x) for the M tokens at positions pos..pos+M-1 (causal over the cache); writes their K
-    // and V into rows pos..pos+M-1 of the cache. Throws when pos + M > kv_capacity.
+    // and V into rows pos..pos+M-1 of the cache. Throws when pos + M > kv_capacity. h and inject as in encode_gdn.
     void encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, id y, uint32_t M,
-                     uint32_t pos);
+                     uint32_t pos, id h = nil, id inject = nil);
     // y (float32 [M, out]) = x W^T, x half [M, in] at x_off. One dispatch (two when M > 64 is not a multiple of 64).
     void encode_linear(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, size_t x_off, id y, size_t y_off, uint32_t M);
     // logits (float32 [V] at logits_off) of the one row x (half [D] at x_off), then their argmax into argmax_out (uint32
@@ -97,7 +102,11 @@ public:
     // dst[0..n) = src[0..n) (float32, byte offsets).
     void encode_copy_f32(id<MTLComputeCommandEncoder> enc, id src, size_t src_off, id dst, size_t dst_off, uint32_t n);
 
+    static constexpr uint32_t kDecodeRows = 8;   // the largest M of the fused decode / speculative verify path
+
 private:
+    // Output projection y = x W^T of M rows; with h (M = 1 only), also h[s, :] += inject[s] * y.
+    void encode_out(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, id y, uint32_t M, id h, id inject);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

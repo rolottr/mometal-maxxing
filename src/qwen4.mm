@@ -18,6 +18,7 @@
 #include "kgen_attn_kv.hpp"
 #include "kgen_gdn_rest.hpp"
 #include "kgen_norm.hpp"
+#include "kgen_q4dec.hpp"
 #include "metal_bind.hpp"
 
 #include <algorithm>
@@ -56,9 +57,12 @@ static_assert(sizeof(FullAttnParams) == 56, "FullAttnParams layout");
 
 constexpr uint32_t UATTN_FLAG_HAS_GATE = 1u << 0, UATTN_FLAG_OUT_F16 = 1u << 1;   // mometal_abi.h; informational here
 constexpr uint32_t kMaxSplitSlots = 32768;   // (token, query head, KV split) partials of the attention passes
+constexpr uint32_t kG1R = 1, kG1NSG = 4;      // decode GEMV: output rows per simdgroup, simdgroups per threadgroup
 
 inline uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
-inline void barrier(id<MTLComputeCommandEncoder> enc) { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+inline void barrier(id<MTLComputeCommandEncoder> enc) {
+    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
 
 std::string join_src(const std::vector<std::string>& parts) {
     std::string out;
@@ -190,12 +194,16 @@ struct Branches::Impl {
         uint32_t n = 0, k = 0;
         bool a16 = false;
         __strong id pso[kgen::LIN_COUNT] = {};
+        __strong id g1 = nil;   // kgen_q4dec GEMV, one row
     };
     std::vector<LinSet> lins;
     id ab8 = nil, ab16 = nil, head_max = nil, argmax2 = nil, copy = nil;
     uint32_t head_n = 0, head_k = 0;
     id gdn_prework = nil, gdn_conv = nil, gdn_rec = nil, gdn_norm = nil;
     id q_prep = nil, combine = nil, kv_prep = nil, attn_2d = nil;
+    // Decode: fused GDN core (M <= kDecodeRows), 1-row output projection (D x Hv Dv, also the attention o_proj) with the HC inject.
+    id gdn_core = nil, out_inj = nil;
+    uint32_t out_inj_n = 0, out_inj_k = 0;
     // Scratch. The attention buffers alias recurrent ones: the two branches never run at the same time.
     id qkv = nil, z = nil, a = nil, b = nil, qkvc = nil, q = nil, k = nil, g = nil, beta = nil, yg = nil, gn = nil;
     id split_o = nil, split_lse = nil, parts = nil, dummy = nil;
@@ -283,6 +291,22 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     const std::string L4 = join_src({kgen::prelude(), kgen::attn_structs(), kgen::attn_q_prep("q4_q_prep", d.Dh, false),
                                             kgen::attn_combine("q4_attn_combine", d.Dh)});
 
+    // Library 5: decode kernels: the fused GDN core (1..kDecodeRows tokens), the 1-row output projection D x (Hv Dv) with
+    // the HC inject epilogue, and a 1-row GEMV per linear shape.
+    I.out_inj_n = d.D;
+    I.out_inj_k = d.Hv * d.Dv;
+    std::vector<std::string> l5 = {kgen::prelude(), kgen::gemv_helpers(), kgen::q4d_helpers(),
+                                   kgen::q4d_gdn_core("q4d_gdn_core", gs, d.gate_sigmoid),
+                                   kgen::q4d_gemv("q4d_out_inj", I.out_inj_n, I.out_inj_k, kG1R, kG1NSG, d.hc)};
+    auto g_name = [](uint32_t n, uint32_t k) { return "q4d_g1_n" + std::to_string(n) + "_k" + std::to_string(k); };
+    {
+        std::vector<std::pair<uint32_t, uint32_t>> nk;
+        for (const auto& sh : shapes)
+            if (std::find(nk.begin(), nk.end(), std::make_pair(sh.N, sh.K)) == nk.end()) nk.emplace_back(sh.N, sh.K);
+        for (const auto& [n, k] : nk) l5.push_back(kgen::q4d_gemv(g_name(n, k), n, k, kG1R, kG1NSG, 0));
+    }
+    const std::string L5 = join_src(l5);
+
     @autoreleasepool {
         id<MTLLibrary> lib1 = compile_library(dev, L1.source, "linear");
         for (const auto& s : shapes) {
@@ -316,6 +340,13 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         id<MTLLibrary> lib4 = compile_library(dev, L4, "attention (Q prep, combine)");
         I.q_prep = make_pipeline(dev, lib4, "q4_q_prep");
         I.combine = make_pipeline(dev, lib4, "q4_attn_combine");
+
+        id<MTLLibrary> lib5 = compile_library(dev, L5, "decode");
+        I.gdn_core = make_pipeline(dev, lib5, "q4d_gdn_core");
+        I.out_inj = make_pipeline(dev, lib5, "q4d_out_inj");
+        for (Impl::LinSet& ls : I.lins) ls.g1 = make_pipeline(dev, lib5, g_name(ls.n, ls.k));
+        if ([(id<MTLComputePipelineState>)I.gdn_core maxTotalThreadsPerThreadgroup] < 32u * kgen::Q4D_GDN_SG)
+            throw std::runtime_error("qwen4: the GDN decode core needs " + std::to_string(32u * kgen::Q4D_GDN_SG) + " threads per threadgroup");
     }
 
     // Scratch, for d.max_rows rows.
@@ -345,6 +376,7 @@ GdnState Branches::new_gdn_state() {
     GdnState s;
     s.conv = impl_->buffer(size_t(d.conv_kernel - 1) * d.C() * 4, true);
     s.ssm = impl_->buffer(size_t(d.Hv) * d.Dv * d.Dk * 4, true);
+    s.conv_next = impl_->buffer(size_t(d.conv_kernel - 1) * d.C() * 4, true);
     zero(s);
     return s;
 }
@@ -377,10 +409,14 @@ void Branches::encode_linear(id<MTLComputeCommandEncoder> enc, const Q4W& w, id 
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     };
     if (M == 0) return;
+    if (M == 1u) {   // kgen_q4dec GEMV
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)L.g1];
+        bind_buffers(enc, {w.w, w.s, w.b, {x, x_off}, {y, y_off}});
+        [enc dispatchThreadgroups:MTLSizeMake(N / (kG1R * kG1NSG), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * kG1NSG, 1, 1)];
+        return;
+    }
     if (M <= 8u) {   // qwen38.mm encode_qmm_q4_f16x, store epilogue, no split-K (every Qwen4 linear has K < 6144)
-        if (M == 1u)
-            dispatch(kgen::LIN1_ST, M, x_off, y_off, MTLSizeMake(ceil_div(N, 8u), 1, 1), MTLSizeMake(32, 4, 1));
-        else if ((M == 2u || M == 3u) && (K & 63u) == 0u && (x_off & 15u) == 0u)
+        if ((M == 2u || M == 3u) && (K & 63u) == 0u && (x_off & 15u) == 0u)
             dispatch(M == 2u ? kgen::LIN2_ST : kgen::LIN3_ST, M, x_off, y_off, MTLSizeMake(ceil_div(N, 16u), 1, 1),
                      MTLSizeMake(128, 1, 1));
         else
@@ -409,13 +445,15 @@ void Branches::encode_linear(id<MTLComputeCommandEncoder> enc, const Q4W& w, id 
     dispatch(kgen::LINT_ST, M, x_off, y_off, MTLSizeMake(ceil_div(N, 64u), ceil_div(M, 64u), 1), MTLSizeMake(128, 1, 1));
 }
 
-void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, const GdnState& s, id x, id y, uint32_t M) {
+void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, id y, uint32_t M, id h,
+                          id inject) {
     const Impl& I = *impl_;
     const BranchDims& d = I.d;
     if (M == 0 || M > d.max_rows) throw std::runtime_error("qwen4: encode_gdn row count " + std::to_string(M) + " outside 1.." +
                                                            std::to_string(d.max_rows));
     if (w.a.out != d.Hv || w.b.out != d.Hv || w.qkv.out != d.C() || w.z.out != d.Hv * d.Dv || w.out.out != d.D)
         throw std::runtime_error("qwen4: GatedDeltaNet weights do not match the configured shapes");
+    if (h != nil && M != 1u) throw std::runtime_error("qwen4: encode_gdn fuses the inject only for one row");
     const uint32_t C = d.C();
 
     // Projections: qkv [M, C], z [M, Hv Dv], a and b [M, Hv] (float32).
@@ -430,6 +468,18 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
     barrier(enc);
+
+    if (M <= kDecodeRows) {   // one dispatch for the core of all M tokens; the new conv taps go to conv_next
+        const struct { float eps_qk, eps_norm; uint32_t Dk, Dv, M; } cp{1e-6f / float(d.Dk), d.eps, d.Dk, d.Dv, M};
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_core];
+        bind_buffers(enc, {I.qkv, w.conv_w, s.conv, s.conv_next, I.a, I.b, w.A_log, w.dt_bias, s.ssm, I.z, w.norm, I.gn});
+        [enc setBytes:&cp length:sizeof(cp) atIndex:12];
+        [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(32u * kgen::Q4D_GDN_SG, 1, 1)];
+        std::swap(s.conv, s.conv_next);
+        barrier(enc);
+        encode_out(enc, w.out, I.gn, y, M, h, inject);
+        return;
+    }
 
     // conv1d + SiLU over the conv taps, q/k normalized (q times 1/Dk, k times 1/sqrt(Dk): recurrent.py normalize_qk, whose
     // eps 1e-6 is added to sum(x^2), i.e. 1e-6 / Dk on the mean), g = exp(-exp(A_log) softplus(a + dt_bias)), beta =
@@ -470,8 +520,21 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
     encode_linear(enc, w.out, I.gn, 0, y, 0, M);
 }
 
+void Branches::encode_out(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, id y, uint32_t M, id h, id inject) {
+    const Impl& I = *impl_;
+    if (h == nil) {
+        encode_linear(enc, w, x, 0, y, 0, M);
+        return;
+    }
+    if (w.out != I.out_inj_n || w.in != I.out_inj_k || M != 1u)
+        throw std::runtime_error("qwen4: no fused output projection for this shape or row count");
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)I.out_inj];
+    bind_buffers(enc, {w.w, w.s, w.b, x, y, h, inject});
+    [enc dispatchThreadgroups:MTLSizeMake(w.out / (kG1R * kG1NSG), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * kG1NSG, 1, 1)];
+}
+
 void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, id y, uint32_t M,
-                           uint32_t pos) {
+                           uint32_t pos, id h, id inject) {
     const Impl& I = *impl_;
     const BranchDims& d = I.d;
     if (M == 0 || M > d.max_rows) throw std::runtime_error("qwen4: encode_attn row count " + std::to_string(M) + " outside 1.." +
@@ -481,6 +544,7 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
                                  " is past the KV cache capacity of " + std::to_string(d.kv_capacity) + " tokens");
     if (w.q.out != 2u * d.Hq * d.Dh || w.k.out != d.Hkv * d.Dh || w.v.out != d.Hkv * d.Dh || w.o.out != d.D)
         throw std::runtime_error("qwen4: attention weights do not match the configured shapes");
+    if (h != nil && M != 1u) throw std::runtime_error("qwen4: encode_attn fuses the inject only for one row");
     id qp = I.qkv, kp = I.q, vp = I.k, aq = I.yg, gate = I.z, ao = I.gn;   // aliases, see Impl
     const uint32_t kv_len = pos + M;
 
@@ -508,7 +572,62 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
     // its scores and P V accumulate in FP32. The 8-row and 48-row passes accumulate the 64-dim partial scores (and the
     // 48-row one P V) in FP16, which on layer 3 of p_chat gave 4.5x the error against the float32 reference (relative
     // L2 1.7e-3 against 3.7e-4) at the same speed.
-    const uint32_t q_rows = M * (d.Hq / d.Hkv), BQ = 24u;
+    const uint32_t BQ = 24u;
+    if (M <= kDecodeRows) {
+        // One pass per row, each exactly the M = 1 pass at position pos + r (its own KV length and split count, its own
+        // slice of the split partials), so a row's output does not depend on M. The passes and then the combines run
+        // concurrently.
+        const uint32_t slots_per_row = d.Hq * 128u;   // choose_splits caps the split count at 128
+        if (size_t(M) * slots_per_row > kMaxSplitSlots) throw std::runtime_error("qwen4: attention split scratch too small");
+        const size_t q_bytes = size_t(d.Hq) * d.Dh * 4u, o_bytes = size_t(d.Hq) * d.Dh * 2u;
+        uint32_t row_splits[kDecodeRows];
+        UnifiedAttnParams rp[kDecodeRows];
+        for (uint32_t r = 0; r < M; ++r) {
+            const uint32_t p = pos + r, len = p + 1u;
+            row_splits[r] = choose_splits(len, 1u, d.Hq, d.Hkv, d.Dh, I.gpu_cores, I.bw_gbs, kMaxSplitSlots, BQ);
+            UnifiedAttnParams& u = rp[r];
+            u = UnifiedAttnParams{};
+            u.Q_batch = 1u;
+            u.kv_len = len;
+            u.q_start_pos = p;
+            u.num_splits = row_splits[r];
+            u.scale_log2 = (1.0f / std::sqrt(float(d.Dh))) * 1.4426950408889634f;
+            u.mask_mode = 0u;
+            u.mask_base_pos = p;
+            u.min_q_pos = p;
+            u.max_q_pos = p;
+            u.use_page_table = 0u;
+            u.num_q_heads = d.Hq;
+            u.num_kv_heads = d.Hkv;
+            u.head_dim = d.Dh;
+            u.flags = UATTN_FLAG_HAS_GATE | UATTN_FLAG_OUT_F16;
+            const size_t so = size_t(r) * slots_per_row;
+            const bool split = row_splits[r] > 1u;
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.attn_2d];
+            bind_buffers(enc, {{aq, r * q_bytes}, c.k, c.v, I.dummy, I.dummy, {gate, r * q_bytes}, split ? BufferBinding{I.split_o, so * d.Dh * 2u} : BufferBinding{ao, r * o_bytes},
+                               split ? BufferBinding{I.split_lse, so * 4u} : BufferBinding{I.dummy, 0}});
+            [enc setBytes:&u length:sizeof(u) atIndex:8];
+            [enc setBuffer:(id<MTLBuffer>)I.dummy offset:0 atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d.Hq / d.Hkv, BQ), d.Hkv, row_splits[r]) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+        }
+        bool any_split = false;
+        for (uint32_t r = 0; r < M; ++r) any_split = any_split || row_splits[r] > 1u;
+        if (any_split) {
+            barrier(enc);
+            for (uint32_t r = 0; r < M; ++r) {
+                if (row_splits[r] == 1u) continue;
+                const size_t so = size_t(r) * slots_per_row;
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)I.combine];
+                bind_buffers(enc, {{I.split_o, so * d.Dh * 2u}, {I.split_lse, so * 4u}, {gate, r * q_bytes}, {ao, r * o_bytes}});
+                [enc setBytes:&rp[r] length:sizeof(rp[r]) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(d.Hq, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        }
+        barrier(enc);
+        encode_out(enc, w.o, ao, y, M, h, inject);
+        return;
+    }
+    const uint32_t q_rows = M * (d.Hq / d.Hkv);
     const uint32_t splits = choose_splits(kv_len, M, d.Hq, d.Hkv, d.Dh, I.gpu_cores, I.bw_gbs, kMaxSplitSlots, BQ);
     UnifiedAttnParams up{};
     up.Q_batch = M;
@@ -682,6 +801,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     if (gate_type != "sigmoid" && gate_type != "silu") throw std::runtime_error("qwen4: unsupported output_gate_type " + gate_type);
     bd.gate_sigmoid = (gate_type == "sigmoid");
     bd.max_rows = dm.max_rows;
+    bd.hc = dm.HC;
     const int64_t budget = cfg_int(tc, "indexer_budget", 2048);
     I.ctx_limit = static_cast<int>(std::min<int64_t>(budget, max_seq_len > 0 ? max_seq_len : budget));
     bd.kv_capacity = static_cast<uint32_t>(I.ctx_limit);
@@ -843,9 +963,25 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         }
     }
     embed.gather_f32(tokens, static_cast<int>(M), static_cast<float*>([(id<MTLBuffer>)e contents]));
-    for (auto& p : ples) p->prepare(tokens, M);
-    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+    // Decode and speculative verify (M <= kDecodeRows): the MoE (and for one row the branch too) adds its output into h
+    // itself (the inject is the epilogue of its last dispatch). Outside the debug dump, the work goes out in several
+    // command buffers, committed as soon as each is encoded so the GPU starts while the CPU encodes the rest; the n-gram
+    // gather of a PLE layer runs after the layers before it are committed; and the CPU polls for the end instead of
+    // sleeping (the wake-up after waitUntilCompleted cost ~0.5 ms per token). The model's buffers outlive every command
+    // buffer, so they need no retain.
+    const bool small = M <= q4m::Branches::kDecodeRows;
+    const bool split = small && !dumping;
+    if (!split) for (auto& p : ples) p->prepare(tokens, M);
+    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)(split ? ctx.new_unretained_command_buffer() : ctx.new_command_buffer());
+    std::vector<id<MTLCommandBuffer>> committed;
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    auto flush = [&]() {   // commit what is encoded and continue in a new command buffer
+        [enc endEncoding];
+        [cb commit];
+        committed.push_back(cb);
+        cb = (id<MTLCommandBuffer>)ctx.new_unretained_command_buffer();
+        enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    };
     // Copies activation `kind` of layer li (M rows, as 32-bit words) into the dump buffer, then a barrier.
     auto dump_act = [&](size_t li, int kind, id src) {
         const int s = dumping ? dump.slot[li] : -1;
@@ -859,28 +995,44 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     size_t li = 0;
     for (const Layer& L : layers) {
         if (L.ple >= 0) {   // h += ple(h)
+            if (split) {
+                flush();
+                ples[static_cast<size_t>(L.ple)]->prepare(tokens, M);
+            }
             ples[static_cast<size_t>(L.ple)]->encode(enc, h, M);
             q4m::barrier(enc);
         }
         hc.encode_mix(enc, L.attn_hc, h, x, inject, M);
         q4m::barrier(enc);
         dump_act(li, 1, x);
-        if (L.attn) br.encode_attn(enc, L.at, kv[static_cast<size_t>(L.state)], x, y, M, static_cast<uint32_t>(pos));
-        else        br.encode_gdn(enc, L.gdn, gdn[static_cast<size_t>(L.state)], x, y, M);
+        const bool one = M == 1u;
+        if (L.attn)
+            br.encode_attn(enc, L.at, kv[static_cast<size_t>(L.state)], x, y, M, static_cast<uint32_t>(pos), one ? h : nil,
+                           one ? inject : nil);
+        else
+            br.encode_gdn(enc, L.gdn, gdn[static_cast<size_t>(L.state)], x, y, M, one ? h : nil, one ? inject : nil);
         q4m::barrier(enc);
         dump_act(li, 2, y);
-        hc.encode_inject(enc, h, y, inject, M);
-        q4m::barrier(enc);
+        if (!one) {
+            hc.encode_inject(enc, h, y, inject, M);
+            q4m::barrier(enc);
+        }
         hc.encode_mix(enc, L.mlp_hc, h, x, inject, M);
         q4m::barrier(enc);
         dump_act(li, 3, x);
-        moe.encode(enc, L.moe, x, y, M);
-        q4m::barrier(enc);
+        if (small) {
+            moe.encode_inject(enc, L.moe, x, y, h, inject, M);
+            q4m::barrier(enc);
+        } else {
+            moe.encode(enc, L.moe, x, y, M);
+            q4m::barrier(enc);
+            hc.encode_inject(enc, h, y, inject, M);
+            q4m::barrier(enc);
+        }
         dump_act(li, 4, y);
-        hc.encode_inject(enc, h, y, inject, M);
-        q4m::barrier(enc);
         dump_act(li, 0, h);
         ++li;
+        if (split && (li == 4 || li == 10 || li == 20)) flush();
     }
     if (dumping) {   // logits and argmax of every row, each through the same path as the last row below
         for (uint32_t r = 0; r < M; ++r) {
@@ -893,17 +1045,26 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         }
     }
     if (last) {   // the final mixer on the last row, then the LM head (no final norm)
-        br.encode_copy_f32(enc, h, size_t(M - 1u) * HC * D * 4u, h_last, 0, HC * D);
-        q4m::barrier(enc);
-        hc.encode_final(enc, final_hc, h_last, x, 1u);
+        id hl = h;
+        if (M > 1u) {
+            br.encode_copy_f32(enc, h, size_t(M - 1u) * HC * D * 4u, h_last, 0, HC * D);
+            q4m::barrier(enc);
+            hl = h_last;
+        }
+        hc.encode_final(enc, final_hc, hl, x, 1u);
         q4m::barrier(enc);
         br.encode_head_argmax(enc, lm_head, x, 0, logits, argmax);
     }
     [enc endEncoding];
     [cb commit];
-    [cb waitUntilCompleted];
+    if (split) {
+        while (cb.status < MTLCommandBufferStatusCompleted) {}
+    } else {
+        [cb waitUntilCompleted];
+    }
+    for (id<MTLCommandBuffer> c : committed) MetalContext::check_command_buffer(c, "qwen4 forward");
     MetalContext::check_command_buffer(cb, "qwen4 forward");
-    if (gpu_ms != nullptr) *gpu_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    if (gpu_ms != nullptr) *gpu_ms += (cb.GPUEndTime - (committed.empty() ? cb : committed.front()).GPUStartTime) * 1000.0;
     if (dumping) dump_files(tokens, M);
 }
 

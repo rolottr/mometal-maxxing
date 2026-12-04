@@ -13,6 +13,7 @@
 #import <Metal/Metal.h>
 
 #include "kgen_moe.hpp"
+#include "kgen_q4dec.hpp"
 #include "qwen4_parts.hpp"
 
 #include <algorithm>
@@ -72,6 +73,9 @@ struct Core {
     Dims d;
     kgen::MoeShape shape;
     id<MTLComputePipelineState> pso[kgen::MOE_COUNT] = {};
+    id<MTLComputePipelineState> f_router = nil, f_gu = nil, f_dn = nil;   // decode path with the inject (kgen_q4dec)
+    // Its gate/up and down kernels: output rows per simdgroup and simdgroups per threadgroup.
+    static constexpr uint32_t kGuR = 1, kGuNsg = 4, kDnR = 2, kDnNsg = 4;
     // Scratch (shared storage, sized for d.max_rows rows).
     id<MTLBuffer> logits = nil;   // float [M, E]
     id<MTLBuffer> idx = nil;      // uint [M, K], ascending expert id per token
@@ -110,6 +114,24 @@ struct Core {
             expect(pso[r] != nil, "pipeline " + lib.kernels[r]);
             const NSUInteger need = (r == kgen::MOE_SORT || r == kgen::MOE_SORT8) ? kgen::MOE_SORT_TG : (r == kgen::MOE_REDUCE ? kgen::MOE_RED_TG : 128);
             expect(pso[r].maxTotalThreadsPerThreadgroup >= need, "pipeline " + lib.kernels[r] + " allows fewer than " + std::to_string(need) + " threads");
+        }
+        {   // decode path (M <= 8): router + shared gate + shared expert gate/up, top-k + gate/up, down + inject
+            const std::string nr = "q4d_router", ng = "q4d_gu", nd = "q4d_dn";
+            const std::string src = kgen::prelude() + "\n" + kgen::gemv_helpers() + "\n" + kgen::moe_helpers() + "\n" +
+                                    kgen::q4d_helpers() + "\n" + kgen::q4d_moe_router(nr, shape) + "\n\n" +
+                                    kgen::q4d_moe_gu(ng, shape, kGuR, kGuNsg) + "\n\n" + kgen::q4d_moe_dn(nd, shape, d.HC, kDnR, kDnNsg) + "\n";
+            id<MTLLibrary> fl = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opts error:&err];
+            if (fl == nil) throw std::runtime_error(std::string("qwen4 moe: fused kernel compile: ") + [[err localizedDescription] UTF8String]);
+            auto mk = [&](const std::string& n) {
+                id<MTLFunction> fn = [fl newFunctionWithName:[NSString stringWithUTF8String:n.c_str()]];
+                expect(fn != nil, "no kernel " + n);
+                id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
+                expect(p != nil && p.maxTotalThreadsPerThreadgroup >= 32 * std::max<NSUInteger>({4, kGuNsg, kDnNsg}), "pipeline " + n);
+                return p;
+            };
+            f_router = mk(nr);
+            f_gu = mk(ng);
+            f_dn = mk(nd);
         }
         const size_t R = d.max_rows, K = d.K, slots_n = R * (K + 1);
         max_items = std::max(kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BM), kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BMV));
@@ -237,6 +259,38 @@ struct Core {
         [enc dispatchThreadgroups:MTLSizeMake((d.D / 4 + kgen::MOE_RED_TG - 1) / kgen::MOE_RED_TG, M, 1)
             threadsPerThreadgroup:MTLSizeMake(kgen::MOE_RED_TG, 1, 1)];
     }
+
+    // The decode path (M <= 8) in three dispatches: router logits, the shared-expert gate and the shared expert's
+    // gate/up (which needs no routing); top-k and the routed gate/up; down, the weighted sum in slot order and
+    // h += inject * y. Same results as encode()'s decode path followed by HyperConn::encode_inject.
+    bool encode_inject(id<MTLComputeCommandEncoder> enc, const MoeWeights& w, id x, id y, id h, id inject, uint32_t M) {
+        if (M == 0 || M > kgen::MOE_DECODE_MAX_ROWS || force_path != 0 || stop_after != 0) return false;
+        check_weights(w);
+        const uint32_t rt = M, K = d.K;
+        auto tv = [&](const mi::TensorView& t, NSUInteger i) { [enc setBuffer:(id<MTLBuffer>)t.buffer offset:t.offset atIndex:i]; };
+        auto q4 = [&](const Q4W& q, NSUInteger i) { tv(q.w, i); tv(q.s, i + 1); tv(q.b, i + 2); };
+        auto b = [&](id buf, NSUInteger i) { [enc setBuffer:(id<MTLBuffer>)buf offset:0 atIndex:i]; };
+        auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+        [enc setComputePipelineState:f_router];
+        tv(w.router, 0); b(x, 1); b(logits, 2); q4(w.sh_router, 3); b(sg, 6);
+        [enc setBytes:&rt length:4 atIndex:7];
+        q4(w.sh_gate, 8); q4(w.sh_up, 11); b(mid, 14);
+        [enc dispatchThreadgroups:MTLSizeMake(d.E / kgen::MOE_R1_ROWS + 1 + M * d.SI / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        barrier();
+        [enc setComputePipelineState:f_gu];
+        q4(w.gate, 0); q4(w.up, 3);
+        b(x, 6); b(logits, 7); b(idx, 8); b(wt, 9); b(mid, 10);
+        [enc setBytes:&rt length:4 atIndex:11];
+        [enc dispatchThreadgroups:MTLSizeMake(d.I / (kGuNsg * kGuR), M * K, 1) threadsPerThreadgroup:MTLSizeMake(32 * kGuNsg, 1, 1)];
+        barrier();
+        [enc setComputePipelineState:f_dn];
+        q4(w.down, 0); q4(w.sh_down, 3);
+        b(mid, 6); b(idx, 7); b(wt, 8); b(sg, 9); b(y, 10);
+        [enc setBytes:&rt length:4 atIndex:11];
+        b(h, 12); b(inject, 13);
+        [enc dispatchThreadgroups:MTLSizeMake(d.D / (kDnNsg * kDnR), M, 1) threadsPerThreadgroup:MTLSizeMake(32 * kDnNsg, 1, 1)];
+        return true;
+    }
 };
 
 }  // namespace moe_detail
@@ -252,6 +306,10 @@ void Moe::init(id<MTLDevice> dev, const Dims& d) { impl_->core.init(dev, d); }
 
 void Moe::encode(id<MTLComputeCommandEncoder> enc, const MoeWeights& w, id x, id y, uint32_t M) {
     impl_->core.encode(enc, w, x, y, M);
+}
+
+bool Moe::encode_inject(id<MTLComputeCommandEncoder> enc, const MoeWeights& w, id x, id y, id h, id inject, uint32_t M) {
+    return impl_->core.encode_inject(enc, w, x, y, h, inject, M);
 }
 
 }  // namespace q4m

@@ -113,6 +113,9 @@ public:
     //   + sigmoid(sh_router x) * sh_down(silu(sh_gate x) * sh_up x),
     // top-K by router logits (float32, x in float32), w = softmax of the K selected logits.
     void encode(id<MTLComputeCommandEncoder> enc, const MoeWeights& w, id x, id y, uint32_t M);
+    // encode() for M <= 8 followed by HyperConn::encode_inject(h, y, inject), in three dispatches (the inject is the
+    // epilogue of the last one; y is written too). Returns false and records nothing when M > 8.
+    bool encode_inject(id<MTLComputeCommandEncoder> enc, const MoeWeights& w, id x, id y, id h, id inject, uint32_t M);
 
 private:
     struct Impl;   // defined in the part's .mm; the header stays fixed
