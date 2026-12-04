@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
         @autoreleasepool {
             const std::string model_dir = argv[1], out_dir = argv[2], ref_dir = argv[3];
             mi::MetalContext ctx;
-            mi::Qwen4Model model(ctx, model_dir, 2048);
+            mi::Qwen4Model model(ctx, model_dir);
             const int V = model.info().vocab_size;
             std::fprintf(stderr, "[qwen4_e2e] model loaded in %.0f ms\n", model.info().load_time_ms);
             for (int a = 4; a < argc; ++a) {

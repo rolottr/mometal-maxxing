@@ -46,7 +46,7 @@ static void print_usage() {
         "  mometal build-ane --model <dir> [--out <dir>] [--format auto|hf4|lut4|nf4] [--ane-rows N] [--ane-layout conv4d|linear2d] [--layers all|0-63] [--workers N]\n\n"
         "Options:\n"
         "  --max-tokens N         Max tokens to generate (default: 256)\n"
-        "  --max-seq N            KV cache capacity for full-attention layers (default: 8192)\n"
+        "  --max-seq N            KV cache capacity for full-attention layers (default: 8192; Qwen4: 262144, allocated as the context grows)\n"
         "  --kv-bits N            Full-attention KV cache precision: 16|8|4 (default: 8)\n"
         "  --sparse-kv-budget N   Optional Quest query-aware block-sparse decode budget (0 = exact dense, e.g. 8192 or 12288)\n"
         "  --temp T               Sampling temperature, 0 = greedy (default: 0.0)\n"
@@ -98,6 +98,8 @@ static std::string default_model_id(const std::string& model_dir) {
     return base.empty() ? cleaned : base;
 }
 
+static bool g_max_seq_explicit = false;   // --max-seq given (Qwen4 otherwise uses its own default limit)
+
 static std::unique_ptr<Model> load_model(
     MetalContext& ctx, const std::string& dir, int max_seq, bool exact_nvfp4_act,
     const std::string& mtp_dir, int mtp_depth, bool enable_pld,
@@ -131,9 +133,8 @@ static std::unique_ptr<Model> load_model(
             for (const auto& f : ignored) std::fprintf(stderr, " %s", f.c_str());
             std::fprintf(stderr, " (GPU only, 16-bit KV cache, no MTP or DFlash)\n");
         }
-        if (max_seq > 2048)
-            std::fprintf(stderr, "[mometal] Note: Qwen4 context is limited to 2048 tokens in this build (no QSA indexer)\n");
-        return std::make_unique<Qwen4Model>(ctx, dir, max_seq);
+        // Without --max-seq, Qwen4 takes its own default limit (its KV caches grow with the context).
+        return std::make_unique<Qwen4Model>(ctx, dir, g_max_seq_explicit ? max_seq : Qwen4Model::kDefaultMaxContext);
     }
     if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
         std::vector<std::string> ignored;
@@ -302,7 +303,7 @@ bool Cli::parse_args(int argc, char** argv) {
             else if (a == "--prompt" || a == "-p") prompt = next();
             else if (a == "--system") system_prompt = next();
             else if (a == "--max-tokens" || a == "-n") max_tokens = parse_strict_int(next(), a);
-            else if (a == "--max-seq") max_seq = parse_strict_int(next(), a);
+            else if (a == "--max-seq") { max_seq = parse_strict_int(next(), a); g_max_seq_explicit = true; }
             else if (a == "--kv-bits") { kv_bits = parse_strict_int(next(), a); kv_bits_explicit = true; }
             else if (a == "--temp") sc.temperature = parse_strict_float(next(), a);
             else if (a == "--top-k") sc.top_k = parse_strict_int(next(), a);

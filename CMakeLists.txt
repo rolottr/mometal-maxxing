@@ -39,11 +39,13 @@ add_library(mometal_core STATIC
     src/kgen_hc.cpp
     src/kgen_moe.cpp
     src/kgen_ple.cpp
+    src/kgen_qsa.cpp
     src/qwen38.mm
     src/qwen4.mm
     src/qwen4_hc.mm
     src/qwen4_moe.mm
     src/qwen4_ple.mm
+    src/qwen4_qsa.mm
     src/inkling2.mm
     src/server.cpp
 )
@@ -259,6 +261,15 @@ if(BUILD_TESTING)
         add_test(NAME ${_test}
                  COMMAND sh "${CMAKE_SOURCE_DIR}/tests/qwen4_ref_test.sh" ${_test} $<TARGET_FILE:${_test}> "${CMAKE_SOURCE_DIR}")
     endforeach()
+
+    # Qwen4 QSA indexer and sparse attention: the kernels against a CPU reference on random data (no model weights), and
+    # one attention layer of the real model against mlx-lm when MOMETAL_QWEN4_QSA_REF is set (tests/qwen4_qsa_test.sh).
+    add_executable(test_qwen4_qsa tests/test_qwen4_qsa.mm)
+    target_link_libraries(test_qwen4_qsa PRIVATE mometal_core)
+    mometal_target_defaults(test_qwen4_qsa)
+    target_compile_options(test_qwen4_qsa PRIVATE -Werror)
+    add_test(NAME test_qwen4_qsa COMMAND test_qwen4_qsa --synthetic)
+    add_test(NAME test_qwen4_qsa_layer COMMAND sh "${CMAKE_SOURCE_DIR}/tests/qwen4_qsa_test.sh" $<TARGET_FILE:test_qwen4_qsa>)
 
     # Qwen4 end-to-end harness (not a test): prefill logits, teacher-forced and greedy decode, and perplexity on the full
     # model, written to files for comparison with mlx-lm. See the header of tests/qwen4_e2e.mm.
