@@ -50,6 +50,7 @@ enum HcRole : int {
     HC_DOWNV_F1, HC_DOWNV_F2, HC_DOWNV_F3, HC_DOWNV_F4,   // N = R (final mixer)
     HC_UPV1, HC_UPV2, HC_UPV3, HC_UPV4,
     HC_NORM_C, HC_NORM_F, HC_DOWN_MM_S, HC_DOWN_MM_L, HC_REDUCE, HC_UP_MM_S, HC_UP_MM_L,
+    HC_NORM_CI,   // NORM_C after h += inject * y (the previous branch's inject), h written back
     HC_COUNT
 };
 
@@ -69,7 +70,8 @@ Library hc_library(const HcShape& s, bool aligned, const HcTune& t = {}, std::st
 //   INJECT   H (0), Y f32 [M, D] (1), INJ f32 [M, HC] (2), M (3)
 //   DOWNV    W S B (0-2: down), H (3), norm w (4), A f32 [MR, R] (5), RINV f32 [MR, HC] (6), INJ (7: C only), eps (8: float)
 //   UPV      W S B (0-2: up), A (3), H (4), norm w (5), RINV (6), X half [MR, D] (7)
-//   NORM     H (0), norm w (1), W S B (2-4: down, C only), N half [M, HC * D] (5), RINV (6), INJ (7: C only), eps (8)
+//   NORM     H (0), norm w (1), W S B (2-4: down, C only), N half [M, HC * D] (5), RINV (6), INJ (7: C only), eps (8);
+//            NORM_CI also Y f32 [M, D] (9), and reads INJ (the previous inject) before it writes it
 //   DOWN_MM  W S B (0-2: down), N (3), A half [M, R] (4), M (5), P f32 [splits, M, R] (6)
 //   REDUCE   P (0), A half (1), (M, splits) (2: uint2)
 //   UP_MM    W S B (0-2: up), A half (3), H (4), norm w (5), RINV (6), X (7), M (8)

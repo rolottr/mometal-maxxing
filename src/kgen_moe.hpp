@@ -75,7 +75,8 @@ enum MoeRole : int {
     MOE_SORT8,                            // MOE_SORT with work items of up to MOE_BMV rows
     MOE_GUV_A16, MOE_GUV_U,               // grouped GEMV gate/up + SwiGLU per work item -> mid at sorted positions
     MOE_DNV_A16, MOE_DNV_U,               // grouped GEMV down per work item -> raw slot outputs
-    MOE_SORT64,                           // MOE_SORT with work items of up to MOE_BM64 rows
+    MOE_SORT64,                           // MOE_SORT with work items of MOE_BM64 rows; an expert's last 1..MOE_BM rows
+                                          //   form an item of a second list (for GUT/DNT) instead
     MOE_GUT64_A16, MOE_GUT64_U,           // MOE_GUT on 64-row work items (64 x (32 + 32) tiles)
     MOE_DNT64_A16, MOE_DNT64_U,           // MOE_DNT on 64-row work items (64 x 64 tiles)
     MOE_COUNT
@@ -101,6 +102,7 @@ Library moe_library(const MoeShape& s);
 //   DNT:  0..5 as DN1, 6 mid, 7 sorted, 8 items, 9 n_items, 10 slot outputs float [M * (K + 1), D], 11 MoeRt
 //   REDUCE: 0 slot outputs, 1 w, 2 sg, 3 y, 4 MoeRt
 //   SORT8, GUV, DNV: as SORT, GUT, DNT (SORT8 items hold at most MOE_BMV rows)
-//   SORT64, GUT64, DNT64: as SORT, GUT, DNT (SORT64 items hold at most MOE_BM64 rows)
+//   SORT64, GUT64, DNT64: as SORT, GUT, DNT (SORT64 items hold at most MOE_BM64 rows); SORT64 also takes 6 the second
+//         list uint4 [E + 1] and writes its count to n_items[1]
 
 }  // namespace kgen

@@ -12,7 +12,7 @@ namespace {
 const char* role_tag(int role) {
     static const char* tags[HC_COUNT] = {"tile", "inject", "downv_c1", "downv_c2", "downv_c3", "downv_c4",
                                          "downv_f1", "downv_f2", "downv_f3", "downv_f4", "upv1", "upv2", "upv3", "upv4",
-                                         "norm_c", "norm_f", "down_mm_s", "down_mm_l", "reduce", "up_mm_s", "up_mm_l"};
+                                         "norm_c", "norm_f", "down_mm_s", "down_mm_l", "reduce", "up_mm_s", "up_mm_l", "norm_ci"};
     return tags[role];
 }
 
@@ -188,7 +188,9 @@ std::string k_upv(const std::string& name, const HcShape& s, const HcTune& t, ui
 }
 
 // Large path, RMSNorm per stream: one threadgroup of 256 threads per row.
-std::string k_norm(const std::string& name, const HcShape& s, bool combine) {
+// inj_in (combine only): first h += INJ * Y, the previous branch's inject (INJ, read before this kernel overwrites it),
+// written back to H.
+std::string k_norm(const std::string& name, const HcShape& s, bool combine, bool inj_in = false) {
     std::string inj_decl, inj_acc, inj_out;
     if (combine) {
         inj_decl = "    float ij[HC];\n    HC_UNROLL for (uint j = 0u; j < HC; j++) ij[j] = 0.0f;\n";
@@ -213,17 +215,25 @@ std::string k_norm(const std::string& name, const HcShape& s, bool combine) {
     }
 )K";
     }
-    return F(R"K(kernel void $(const device float* H [[buffer(0)]], const device uchar* WN [[buffer(1)]],
+    std::string load = "        v[i] = h4[i * 256u + t];\n";
+    if (inj_in)
+        load = R"K(        const uint kk = i * 1024u + t * 4u;
+        v[i] = h4[i * 256u + t] + *(const device float4*)(Y + (ulong)m * D + (kk % D)) * ip[(i * 1024u) / D];
+        h4[i * 256u + t] = v[i];
+)K";
+    return F(R"K(kernel void $($ float* H [[buffer(0)]], const device uchar* WN [[buffer(1)]],
     const device uchar* W [[buffer(2)]], const device uchar* S [[buffer(3)]], const device uchar* B [[buffer(4)]],
-    device half* NO [[buffer(5)]], device float* RINV [[buffer(6)]], device float* INJ [[buffer(7)]], constant float& eps [[buffer(8)]],
+    device half* NO [[buffer(5)]], device float* RINV [[buffer(6)]], device float* INJ [[buffer(7)]], constant float& eps [[buffer(8)]],$
     uint m [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr uint D = $u, HC = $u, R = $u, K = HC * D, KB = K / 2u, G = K / 64u, NI = K / 1024u, NSG = 8u;
-    const device float4* h4 = (const device float4*)(H + (ulong)m * K);
+    $ float4* h4 = ($ float4*)(H + (ulong)m * K);
     float4 v[NI];
     float ss[HC];
     HC_UNROLL for (uint s = 0u; s < HC; s++) ss[s] = 0.0f;
-    HC_UNROLL for (uint i = 0u; i < NI; i++) { v[i] = h4[i * 256u + t]; ss[(i * 1024u) / D] += dot(v[i], v[i]); }
+$    HC_UNROLL for (uint i = 0u; i < NI; i++) {
+$        ss[(i * 1024u) / D] += dot(v[i], v[i]);
+    }
     threadgroup float red[HC][NSG];
     HC_UNROLL for (uint s = 0u; s < HC; s++) {
         const float x = simd_sum(ss[s]);
@@ -243,7 +253,10 @@ $    HC_UNROLL for (uint i = 0u; i < NI; i++) {
         *(device half4*)(NO + (ulong)m * K + k) = half4(n);
 $    }
 $})K",
-             name, s.D, s.HC, s.R, inj_decl, inj_acc, inj_out);
+             name, inj_in ? "device" : "const device", inj_in ? "\n    const device float* Y [[buffer(9)]]," : "", s.D, s.HC, s.R,
+             inj_in ? "device" : "const device", inj_in ? "device" : "const device",
+             inj_in ? "    float ip[HC];\n    HC_UNROLL for (uint s = 0u; s < HC; s++) ip[s] = INJ[m * HC + s];\n" : "", load,
+             inj_decl, inj_acc, inj_out);
 }
 
 // Large path GEMM core: BM x BN tile of C = A B^T over K, A half [M, K] (row stride K), B the Q4 rows brow(r) of W.
@@ -454,7 +467,7 @@ HcGrid hc_grid(int role, const HcShape& s, const HcTune& t, uint32_t M) {
             g.threads = s.HC * t.down_sps * 32u; g.x = (s.R + t.down_rb - 1u) / t.down_rb; break;
         case HC_UPV1: case HC_UPV2: case HC_UPV3: case HC_UPV4:
             g.threads = t.up_nsg * 32u; g.x = s.D / (t.up_nsg * (32u / (s.R / 64u))); break;
-        case HC_NORM_C: case HC_NORM_F: g.threads = 256; g.x = M; break;
+        case HC_NORM_C: case HC_NORM_F: case HC_NORM_CI: g.threads = 256; g.x = M; break;
         case HC_DOWN_MM_S: case HC_DOWN_MM_L: {
             const uint32_t bm = role == HC_DOWN_MM_S ? t.mm_down_bm_s : t.mm_down_bm;
             g.threads = 128; g.x = s.R / t.mm_down_bn; g.y = (M + bm - 1u) / bm; g.z = hc_split_k(s, t, M);
@@ -490,6 +503,7 @@ Library hc_library(const HcShape& s, bool aligned, const HcTune& t, std::string*
         else if (role == HC_REDUCE) code = k_reduce(name, s);
         else if (role == HC_UP_MM_S) code = k_up_mm(name, s, t.mm_up_bm_s, t.mm_up_bd_s);
         else if (role == HC_UP_MM_L) code = k_up_mm(name, s, t.mm_up_bm, t.mm_up_bd);
+        else if (role == HC_NORM_CI) code = k_norm(name, s, true, true);
         parts.push_back(code);
         out.kernels.push_back(name);
     }

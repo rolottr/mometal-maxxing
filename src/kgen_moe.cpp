@@ -204,17 +204,21 @@ std::string topk(const std::string& name, const MoeShape& s, bool a16) {
 }
 
 // ---------------------------------------------------------------------------------------------------- bucket sort
-std::string sort(const std::string& name, const MoeShape& s, uint32_t BM) {
+// SMALL > 0: an expert's rows past its last full BM-row item go to a second list (ITEMS_S, count NIT[1]) when there are
+// at most SMALL of them, else to one more BM-row item; the shared expert gets no items (the caller lists them).
+std::string sort(const std::string& name, const MoeShape& s, uint32_t BM, uint32_t SMALL = 0) {
     const uint32_t TG = MOE_SORT_TG;
     check(s.E <= 256 && TG % s.E == 0 && TG > s.E && s.K % 4 == 0, "moe sort: E <= 256 divides 1024, K % 4 == 0");
     check(static_cast<uint64_t>(s.max_rows) * s.K + 4ull * TG + 4ull * s.E + 256 <= 30 * 1024, "moe sort: threadgroup memory (max_rows * K)");
+    check(SMALL < BM, "moe sort: SMALL < BM");
+    const bool sm = SMALL > 0;
     return F(R"K(kernel void $(const device uint* IDX [[buffer(0)]], device uint* SORTED [[buffer(1)]], device uint4* ITEMS [[buffer(2)]],
-    device uint* NIT [[buffer(3)]], device uint* CNT [[buffer(4)]], constant MoeRt& rt [[buffer(5)]],
+    device uint* NIT [[buffer(3)]], device uint* CNT [[buffer(4)]], constant MoeRt& rt [[buffer(5)]],$
     uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr uint E = $u, K = $u, TG = $u, Q = TG / E, MAXW = $u, BM = $u, NSG = TG / 32u;
     threadgroup uint s_idx[MAXW];     // 4 slots per word, one byte each
     threadgroup uint s_cq[Q][E];      // matches per expert in each quarter of the slots
-    threadgroup uint s_t[NSG], s_c[NSG];
+    threadgroup uint s_t[NSG], s_c[NSG]$;
     threadgroup uint s_off[E];
     const uint M = rt.M, S = M * K, SW = S / 4u;
     for (uint i = tid; i < SW; i += TG) {
@@ -232,28 +236,27 @@ std::string sort(const std::string& name, const MoeShape& s, uint32_t BM) {
     }
     s_cq[q][e] = c;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint tot = 0u, ch = 0u;
+    uint tot = 0u, ch = 0u$;
     if (tid < E) {
         for (uint qq = 0u; qq < Q; ++qq) tot += s_cq[qq][tid];
     } else if (tid == E) {
-        tot = M;   // the shared expert: every token
+        tot = $;   // the shared expert: every token$
     }
-    if (tid <= E) ch = (tot + BM - 1u) / BM;
-    const uint pt = simd_prefix_exclusive_sum(tot), pc = simd_prefix_exclusive_sum(ch);
-    if (lane == 31u) { s_t[sg] = pt + tot; s_c[sg] = pc + ch; }
+$    const uint pt = simd_prefix_exclusive_sum(tot), pc = simd_prefix_exclusive_sum(ch)$;
+    if (lane == 31u) { s_t[sg] = pt + tot; s_c[sg] = pc + ch;$ }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
         const uint a = (lane < NSG) ? s_t[lane] : 0u, b = (lane < NSG) ? s_c[lane] : 0u;
         const uint ea = simd_prefix_exclusive_sum(a), eb = simd_prefix_exclusive_sum(b);
         if (lane < NSG) { s_t[lane] = ea; s_c[lane] = eb; }
-    }
+$    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint off = s_t[sg] + pt, ioff = s_c[sg] + pc;
     if (tid <= E) {
         CNT[tid] = tot;
         CNT[E + 1u + tid] = off;
         for (uint j = 0u; j < ch; ++j) ITEMS[ioff + j] = uint4(tid, off + j * BM, min(BM, tot - j * BM), 0u);
-        if (tid < E) s_off[tid] = off;
+$        if (tid < E) s_off[tid] = off;
         else NIT[0] = ioff + ch;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -269,7 +272,23 @@ std::string sort(const std::string& name, const MoeShape& s, uint32_t BM) {
     }
     for (uint i = tid; i < M; i += TG) SORTED[S + i] = S + i;
 })K",
-             name, s.E, s.K, TG, s.max_rows * s.K / 4, BM);
+             name, sm ? " device uint4* ITEMS_S [[buffer(6)]]," : "", s.E, s.K, TG, s.max_rows * s.K / 4, BM, sm ? ", s_s[NSG]" : "",
+             sm ? ", chs = 0u" : "", sm ? "0u" : "M", sm ? " (its items are the caller's)" : "",
+             sm ? F(R"K(    if (tid <= E) {
+        const uint r = tot % BM;
+        ch = tot / BM + (r > $u ? 1u : 0u);
+        chs = (r != 0u && r <= $u) ? 1u : 0u;
+    }
+)K", SMALL, SMALL)
+                : "    if (tid <= E) ch = (tot + BM - 1u) / BM;\n",
+             sm ? ", ps = simd_prefix_exclusive_sum(chs)" : "", sm ? " s_s[sg] = ps + chs;" : "",
+             sm ? R"K(        const uint cs = (lane < NSG) ? s_s[lane] : 0u, ecs = simd_prefix_exclusive_sum(cs);
+        if (lane < NSG) s_s[lane] = ecs;
+)K" : "",
+             sm ? R"K(        const uint ioffs = s_s[sg] + ps;
+        if (chs != 0u) ITEMS_S[ioffs] = uint4(tid, off + (tot / BM) * BM, tot % BM, 0u);
+        if (tid == E) NIT[1] = ioffs + chs;
+)K" : "");
 }
 
 // ---------------------------------------------------------------------------------------------------- decode path
@@ -590,8 +609,8 @@ std::string tiled64(const std::string& name, const MoeShape& s, bool gu, bool a1
     const ulong wrow = tgid.x * 32u + (lr & 31u);
     const bool aok = lr < cnt;
     const uint S = rt.M * KT;
-    uint arow = 0u;
-    if (aok) { const uint sl = SORTED[p0 + lr]; arow = (sl < S) ? sl / KT : sl - S; }
+    uint arow = 0u;   // the shared expert's rows are its slots S.. in order (SORTED is not read for them)
+    if (aok) { const uint sl = sh ? p0 + lr : SORTED[p0 + lr]; arow = (sl < S) ? sl / KT : sl - S; }
     const device half* ap = X + (ulong)arow * KD + lc;
     const uint sg_m = (sg >> 1) * 32u, sg_n = (sg & 1u) * 16u;
 )K";
@@ -728,7 +747,7 @@ $
 )K",
                U);
     } else {
-        o += F(R"K(            device float* yr = SO + (ulong)SORTED[p0 + r] * N + tgid.x * 64u + sg_n;
+        o += F(R"K(            device float* yr = SO + (ulong)(sh ? p0 + r : SORTED[p0 + r]) * N + tgid.x * 64u + sg_n;
             $
             for (uint j = 0u; j < 4u; ++j)
                 *(device float2*)(yr + 8u * j + fn) = float2(acc[i][j].thread_elements()[0], acc[i][j].thread_elements()[1]);
@@ -998,7 +1017,7 @@ Library moe_library(const MoeShape& s) {
     add(MOE_SORT8, sort(moe_name(MOE_SORT8, s), s, MOE_BMV));
     for (bool a : {true, false}) add(a ? MOE_GUV_A16 : MOE_GUV_U, guv(moe_name(a ? MOE_GUV_A16 : MOE_GUV_U, s), s, a));
     for (bool a : {true, false}) add(a ? MOE_DNV_A16 : MOE_DNV_U, dnv(moe_name(a ? MOE_DNV_A16 : MOE_DNV_U, s), s, a));
-    add(MOE_SORT64, sort(moe_name(MOE_SORT64, s), s, MOE_BM64));
+    add(MOE_SORT64, sort(moe_name(MOE_SORT64, s), s, MOE_BM64, MOE_BM));
     for (bool a : {true, false}) add(a ? MOE_GUT64_A16 : MOE_GUT64_U, tiled64(moe_name(a ? MOE_GUT64_A16 : MOE_GUT64_U, s), s, true, a));
     for (bool a : {true, false}) add(a ? MOE_DNT64_A16 : MOE_DNT64_U, tiled64(moe_name(a ? MOE_DNT64_A16 : MOE_DNT64_U, s), s, false, a));
     out.source = join(parts, "\n\n") + "\n";

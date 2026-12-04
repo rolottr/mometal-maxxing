@@ -87,6 +87,9 @@ public:
     void encode_mix(id<MTLComputeCommandEncoder> enc, const HcWeights& w, id h, id x, id inject, uint32_t M);
     // h[m, s, :] += inject[m, s] * y[m, :].
     void encode_inject(id<MTLComputeCommandEncoder> enc, id h, id y, id inject, uint32_t M);
+    // encode_inject, then encode_mix (inject holds the previous inject, then the new one); one pass over h for both above
+    // the small path's row count.
+    void encode_inject_mix(id<MTLComputeCommandEncoder> enc, const HcWeights& w, id h, id y, id x, id inject, uint32_t M);
     // The final mixer (no combine): x as in encode_mix; it is the LM head input (there is no final norm).
     void encode_final(id<MTLComputeCommandEncoder> enc, const HcWeights& w, id h, id x, uint32_t M);
 

@@ -930,6 +930,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     q4m::barrier(enc);
     cut(kProfTile);
     size_t li = 0;
+    bool inject_pending = false;   // the last MoE output (y) is not yet in h
     for (const Layer& L : layers) {
         if (split && !profiling && (li == 1u || (li > 1u && li % 2u == 0u))) flush();
         if (L.ple >= 0 && !ple_ready) {
@@ -937,11 +938,18 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
             ple_ready = true;
         }
         if (L.ple >= 0) {   // h += ple(h)
+            if (inject_pending) {
+                hc.encode_inject(enc, h, y, inject, M);
+                q4m::barrier(enc);
+                inject_pending = false;
+            }
             ples[static_cast<size_t>(L.ple)]->encode(enc, h, M);
             q4m::barrier(enc);
             cut(kProfPle);
         }
-        hc.encode_mix(enc, L.attn_hc, h, x, inject, M);
+        if (inject_pending) hc.encode_inject_mix(enc, L.attn_hc, h, y, x, inject, M);
+        else                hc.encode_mix(enc, L.attn_hc, h, x, inject, M);
+        inject_pending = false;
         q4m::barrier(enc);
         cut(kProfMix);
         dump_act(li, 1, x);
@@ -950,10 +958,14 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         q4m::barrier(enc);
         cut(L.attn ? kProfAttn : kProfGdn);
         dump_act(li, 2, y);
-        hc.encode_inject(enc, h, y, inject, M);
-        q4m::barrier(enc);
-        cut(kProfInject);
-        hc.encode_mix(enc, L.mlp_hc, h, x, inject, M);
+        if (split) {   // prefill: the inject goes into the mix's norm pass
+            hc.encode_inject_mix(enc, L.mlp_hc, h, y, x, inject, M);
+        } else {
+            hc.encode_inject(enc, h, y, inject, M);
+            q4m::barrier(enc);
+            cut(kProfInject);
+            hc.encode_mix(enc, L.mlp_hc, h, x, inject, M);
+        }
         q4m::barrier(enc);
         cut(kProfMix);
         dump_act(li, 3, x);
@@ -961,11 +973,19 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         q4m::barrier(enc);
         cut(kProfMoe);
         dump_act(li, 4, y);
-        hc.encode_inject(enc, h, y, inject, M);
-        q4m::barrier(enc);
-        cut(kProfInject);
+        if (split && (!dumping || dump.slot[li] < 0)) {   // prefill: left to the next layer's mix (or the code after the loop)
+            inject_pending = true;
+        } else {
+            hc.encode_inject(enc, h, y, inject, M);
+            q4m::barrier(enc);
+            cut(kProfInject);
+        }
         dump_act(li, 0, h);
         ++li;
+    }
+    if (inject_pending) {
+        hc.encode_inject(enc, h, y, inject, M);
+        q4m::barrier(enc);
     }
     if (dumping) {   // logits and argmax of every row, each through the same path as the last row below
         const uint32_t r0 = dump.first_kept(M);

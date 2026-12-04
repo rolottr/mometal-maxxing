@@ -7,7 +7,8 @@
 //   8 < M <= 96 (GEMV):   router GEMM -> top-k -> bucket sort by expert (items of <= 8 rows) -> gate/up GEMV per item
 //                         -> down GEMV per item -> reduce of each token's K + 1 slot outputs in slot order (6 dispatches)
 //   M > 96 (tiled):       as above with items of <= 32 rows and simdgroup-matrix GEMMs for gate/up and down; from
-//                         kTiled64MinRows rows, items of <= 64 rows and 64-row tiles
+//                         kTiled64MinRows rows, items of 64 rows (64-row tiles) and each expert's last 1..32 rows as
+//                         an item of the 32-row kernels
 // The shared expert is slot K of each token (expert index E in the kernels). Scratch buffers are owned by the Moe and
 // sized for Dims::max_rows (about 43 MB at 512 rows); one Moe serves every layer as long as its encodes are ordered.
 #import <Foundation/Foundation.h>
@@ -67,7 +68,9 @@ MoeWeights load_moe(const mi::SafetensorsStore& st, const std::string& prefix) {
 
 namespace moe_detail {
 
-constexpr uint32_t kTiled64MinRows = 1024;   // M at or above this: the tiled path on 64-row work items
+constexpr uint32_t kTiled64MinRows = 128;   // M at or above this: the tiled path on 64-row work items (faster from 256 rows on
+                                            // real activations, about the same at 128 where most items are small)
+constexpr uint32_t kSharedEarlyRows = 512;  // M at or above this: the shared expert runs alongside the router and the sort
 
 // The whole block; Moe::Impl holds one. Public so tests can read the intermediate buffers.
 struct Core {
@@ -86,7 +89,8 @@ struct Core {
     id<MTLBuffer> counts = nil;   // uint [2 * (E + 1)] rows and first sorted position per expert, shared last (prefill)
     id<MTLBuffer> mid = nil;      // half [M * (K + 1), I] SwiGLU outputs (decode: slot order; prefill: sorted order)
     id<MTLBuffer> slots = nil;    // float [M * (K + 1), D] raw expert outputs per slot (prefill)
-    uint32_t max_items = 0;
+    uint32_t max_items = 0, small_items = 0, shared_items = 0;
+    uint32_t shared_items_M = 0;   // row count the shared expert items in `items` were written for (0: none)
     int force_path = 0;           // 0: by M; 1: decode path (M <= 8); 2: tiled prefill path; 3: grouped GEMV path;
                                   // 4: tiled prefill path on 64-row work items
     int stop_after = 0;           // > 0: record only the first stop_after dispatches (stage timing in tests)
@@ -118,6 +122,9 @@ struct Core {
         }
         const size_t R = d.max_rows, K = d.K, slots_n = R * (K + 1);
         max_items = std::max(kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BM), kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BMV));
+        small_items = kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BM64);   // the 64-row path's second list starts here,
+        shared_items = small_items + d.E + 1;                                     // then its shared expert items
+        max_items = std::max(max_items, shared_items + (d.max_rows + kgen::MOE_BM64 - 1) / kgen::MOE_BM64);
         auto buf = [&](size_t bytes) {
             id<MTLBuffer> b = [dev newBufferWithLength:(bytes < 16 ? 16 : bytes) options:MTLResourceStorageModeShared];
             expect(b != nil, "buffer allocation (" + std::to_string(bytes) + " bytes)");
@@ -160,7 +167,7 @@ struct Core {
         const int path = force_path != 0 ? force_path
                                          : (M <= kgen::MOE_DECODE_MAX_ROWS ? 1
                                                                           : (M <= kgen::MOE_GEMV_MAX_ROWS ? 3 : (M < kTiled64MinRows ? 2 : 4)));
-        const bool decode = (path == 1);
+        const bool decode = (path == 1), t64 = (path == 4);
         expect(!decode || M <= kgen::MOE_DECODE_MAX_ROWS, "decode path takes at most 8 rows");
         const uint32_t rt = M, K = d.K;
         int n_disp = 0;
@@ -171,6 +178,43 @@ struct Core {
         auto b = [&](id<MTLBuffer> buf, NSUInteger i) { [enc setBuffer:buf offset:0 atIndex:i]; };
         auto pick = [&](int a16_role, bool aligned) { [enc setComputePipelineState:pso[aligned ? a16_role : a16_role + 1]]; };
         const MTLSize t128 = MTLSizeMake(128, 1, 1);
+        const bool gu_al = a16({&w.gate.w, &w.up.w, &w.sh_gate.w, &w.sh_up.w});
+        const bool dn_al = a16({&w.down.w, &w.sh_down.w});
+        // The 64-row path runs the shared expert (every token, slots S.., items listed here) on its own: from
+        // kSharedEarlyRows rows its gate/up alongside the router and its down alongside the sort, below that with the
+        // routed experts' gate/up and down.
+        uint32_t n_sh = 0;
+        const bool sh_early = t64 && M >= kSharedEarlyRows;
+        if (t64) {
+            n_sh = (M + kgen::MOE_BM64 - 1) / kgen::MOE_BM64;
+            if (shared_items_M != M) {   // the GPU is idle or running this chunk's layers, which list the same items
+                uint32_t* it = static_cast<uint32_t*>([items contents]) + size_t(shared_items) * 4;
+                for (uint32_t j = 0; j < n_sh; ++j) {
+                    it[4 * j] = d.E;
+                    it[4 * j + 1] = M * K + j * kgen::MOE_BM64;
+                    it[4 * j + 2] = std::min(kgen::MOE_BM64, M - j * kgen::MOE_BM64);
+                    it[4 * j + 3] = 0;
+                }
+                static_cast<uint32_t*>([nitems contents])[2] = n_sh;
+                shared_items_M = M;
+            }
+        }
+        auto shared_gu = [&]() {
+            pick(kgen::MOE_GUT64_A16, gu_al);
+            q4(w.gate, 0); q4(w.up, 3); q4(w.sh_gate, 6); q4(w.sh_up, 9);
+            [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:12]; b(sorted, 13);
+            [enc setBuffer:items offset:size_t(shared_items) * 16 atIndex:14]; [enc setBuffer:nitems offset:8 atIndex:15]; b(mid, 16);
+            [enc setBytes:&rt length:4 atIndex:17];
+            [enc dispatchThreadgroups:MTLSizeMake(d.I / 32, n_sh, 1) threadsPerThreadgroup:t128];
+        };
+        auto shared_dn = [&]() {
+            pick(kgen::MOE_DNT64_A16, dn_al);
+            q4(w.down, 0); q4(w.sh_down, 3);
+            b(mid, 6); b(sorted, 7); [enc setBuffer:items offset:size_t(shared_items) * 16 atIndex:8]; [enc setBuffer:nitems offset:8 atIndex:9];
+            b(slots, 10);
+            [enc setBytes:&rt length:4 atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(d.D / 64, n_sh, 1) threadsPerThreadgroup:t128];
+        };
 
         // Router logits.
         const bool r_al = a16({&w.router});
@@ -185,6 +229,7 @@ struct Core {
             tv(w.router, 0); [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:1]; b(logits, 2);
             [enc setBytes:&rt length:4 atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(d.E / kgen::MOE_RT_BN, (M + kgen::MOE_RT_BM - 1) / kgen::MOE_RT_BM, 1) threadsPerThreadgroup:t128];
+            if (sh_early) shared_gu();
             if (done()) return;
         }
         barrier();
@@ -196,8 +241,6 @@ struct Core {
         if (done()) return;
         barrier();
 
-        const bool gu_al = a16({&w.gate.w, &w.up.w, &w.sh_gate.w, &w.sh_up.w});
-        const bool dn_al = a16({&w.down.w, &w.sh_down.w});
         if (decode) {
             pick(kgen::MOE_GU1_A16, gu_al);
             q4(w.gate, 0); q4(w.up, 3); q4(w.sh_gate, 6); q4(w.sh_up, 9);
@@ -213,15 +256,19 @@ struct Core {
             [enc dispatchThreadgroups:MTLSizeMake(d.D / (4 * kgen::MOE_DN1_R), M, 1) threadsPerThreadgroup:t128];
             return;
         }
-        // Bucket the slots by expert (work items of up to 32 rows for the tiled path, 8 for the grouped GEMV path).
-        const bool gv = (path == 3), t64 = (path == 4);
+        // Bucket the slots by expert (work items of up to 32 rows for the tiled path, 8 for the grouped GEMV path; for the
+        // 64-row path, items of 64 rows and each expert's last 1..32 rows as a second list run by the 32-row kernels).
+        const bool gv = (path == 3);
         [enc setComputePipelineState:pso[gv ? kgen::MOE_SORT8 : (t64 ? kgen::MOE_SORT64 : kgen::MOE_SORT)]];
         b(idx, 0); b(sorted, 1); b(items, 2); b(nitems, 3); b(counts, 4);
         [enc setBytes:&rt length:4 atIndex:5];
+        if (t64) [enc setBuffer:items offset:small_items * 16 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kgen::MOE_SORT_TG, 1, 1)];
+        if (sh_early) shared_dn();
         if (done()) return;
         barrier();
-        // Grid bound on the work items; threadgroups past the sort's count return at once.
+        // Grid bound on the work items; threadgroups past the sort's count return at once. The two lists of the 64-row
+        // path write different rows of mid and slots, so their dispatches overlap.
         const uint32_t n_items = kgen::moe_max_items(shape, M, gv ? kgen::MOE_BMV : (t64 ? kgen::MOE_BM64 : kgen::MOE_BM));
         pick(gv ? kgen::MOE_GUV_A16 : (t64 ? kgen::MOE_GUT64_A16 : kgen::MOE_GUT_A16), gu_al);
         q4(w.gate, 0); q4(w.up, 3); q4(w.sh_gate, 6); q4(w.sh_up, 9);
@@ -229,6 +276,13 @@ struct Core {
         [enc setBytes:&rt length:4 atIndex:17];
         [enc dispatchThreadgroups:MTLSizeMake(gv ? d.I / (4 * kgen::MOE_GUV_R) : (t64 ? d.I / 32 : d.I / kgen::MOE_GU_BN), n_items, 1)
             threadsPerThreadgroup:t128];
+        if (t64) {
+            pick(kgen::MOE_GUT_A16, gu_al);
+            [enc setBuffer:items offset:small_items * 16 atIndex:14];
+            [enc setBuffer:nitems offset:4 atIndex:15];
+            [enc dispatchThreadgroups:MTLSizeMake(d.I / kgen::MOE_GU_BN, d.E + 1, 1) threadsPerThreadgroup:t128];
+            if (!sh_early) shared_gu();
+        }
         if (done()) return;
         barrier();
         pick(gv ? kgen::MOE_DNV_A16 : (t64 ? kgen::MOE_DNT64_A16 : kgen::MOE_DNT_A16), dn_al);
@@ -237,6 +291,13 @@ struct Core {
         [enc setBytes:&rt length:4 atIndex:11];
         [enc dispatchThreadgroups:MTLSizeMake(gv ? d.D / (4 * kgen::MOE_DNV_R) : (t64 ? d.D / 64 : d.D / kgen::MOE_DN_BN), n_items, 1)
             threadsPerThreadgroup:t128];
+        if (t64) {
+            pick(kgen::MOE_DNT_A16, dn_al);
+            [enc setBuffer:items offset:small_items * 16 atIndex:8];
+            [enc setBuffer:nitems offset:4 atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(d.D / kgen::MOE_DN_BN, d.E + 1, 1) threadsPerThreadgroup:t128];
+            if (!sh_early) shared_dn();
+        }
         if (done()) return;
         barrier();
         [enc setComputePipelineState:pso[kgen::MOE_REDUCE]];

@@ -92,8 +92,9 @@ struct HyperConn::Impl {
             throw std::invalid_argument(combine ? "HyperConn::encode_mix: weight shapes do not match Dims"
                                                 : "HyperConn::encode_final: weight shapes do not match Dims");
     }
+    // y_inj (combine only, M > small_max): h += inject * y_inj first, in the NORM pass.
     void mix(id<MTLComputeCommandEncoder> enc, const HcWeights& w, id<MTLBuffer> h, id<MTLBuffer> x, id<MTLBuffer> inject,
-             uint32_t M, bool combine) const {
+             uint32_t M, bool combine, id<MTLBuffer> y_inj = nil) const {
         check(w, combine, M);
         if (M == 0) return;
         const uint32_t K = d.HC * d.D;
@@ -138,7 +139,8 @@ struct HyperConn::Impl {
         [enc setBuffer:rinv offset:0 atIndex:6];
         [enc setBuffer:inj offset:0 atIndex:7];
         [enc setBytes:&d.eps length:sizeof(float) atIndex:8];
-        dispatch(enc, combine ? kgen::HC_NORM_C : kgen::HC_NORM_F, false, M);
+        if (y_inj != nil) [enc setBuffer:y_inj offset:0 atIndex:9];
+        dispatch(enc, y_inj != nil ? kgen::HC_NORM_CI : (combine ? kgen::HC_NORM_C : kgen::HC_NORM_F), false, M);
         barrier(enc);
         [enc setBuffer:w.down.w.buffer offset:w.down.w.offset atIndex:0];
         [enc setBuffer:w.down.s.buffer offset:w.down.s.offset atIndex:1];
@@ -230,6 +232,18 @@ void HyperConn::encode_inject(id<MTLComputeCommandEncoder> enc, id h, id y, id i
     [enc setBuffer:(id<MTLBuffer>)inject offset:0 atIndex:2];
     [enc setBytes:&M length:sizeof(uint32_t) atIndex:3];
     I.dispatch(enc, kgen::HC_INJECT, false, M);
+}
+
+void HyperConn::encode_inject_mix(id<MTLComputeCommandEncoder> enc, const HcWeights& w, id h, id y, id x, id inject, uint32_t M) {
+    Impl& I = *impl_;
+    if (M <= I.small_max) {
+        encode_inject(enc, h, y, inject, M);
+        Impl::barrier(enc);
+        I.mix(enc, w, (id<MTLBuffer>)h, (id<MTLBuffer>)x, (id<MTLBuffer>)inject, M, true);
+        return;
+    }
+    if (M > I.d.max_rows) throw std::invalid_argument("HyperConn::encode_inject_mix: M above Dims::max_rows");
+    I.mix(enc, w, (id<MTLBuffer>)h, (id<MTLBuffer>)x, (id<MTLBuffer>)inject, M, true, (id<MTLBuffer>)y);
 }
 
 void HyperConn::encode_final(id<MTLComputeCommandEncoder> enc, const HcWeights& w, id h, id x, uint32_t M) {
