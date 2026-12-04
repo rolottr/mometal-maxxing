@@ -82,9 +82,9 @@ struct Core {
     Dims d;
     kgen::MoeShape shape;
     id<MTLComputePipelineState> pso[kgen::MOE_COUNT] = {};
-    id<MTLComputePipelineState> f_router = nil, f_gu = nil, f_dn = nil;   // decode path with the inject (kgen_q4dec)
+    id<MTLComputePipelineState> f_router = nil, f_router1 = nil, f_gu = nil, f_dn = nil;   // decode path with inject
     // Its gate/up and down kernels: output rows per simdgroup and simdgroups per threadgroup.
-    static constexpr uint32_t kGuR = 1, kGuNsg = 4, kDnR = 2, kDnNsg = 4;
+    uint32_t gu_r = 1, gu_nsg = 8, dn_r = 2, dn_nsg = 2;
     // Scratch (shared storage, sized for d.max_rows rows).
     id<MTLBuffer> logits = nil;   // float [M, E]
     id<MTLBuffer> idx = nil;      // uint [M, K], ascending expert id per token
@@ -122,32 +122,42 @@ struct Core {
         NSError* err = nil;
         id<MTLLibrary> ml = [dev newLibraryWithSource:[NSString stringWithUTF8String:lib.source.c_str()] options:opts error:&err];
         if (ml == nil) throw std::runtime_error(std::string("qwen4 moe: kernel compile: ") + [[err localizedDescription] UTF8String]);
+        auto mk_pso = [&](id<MTLLibrary> lib_m, const std::string& n, uint32_t imm_mask = 0u) {
+            id<MTLFunction> fn = [lib_m newFunctionWithName:[NSString stringWithUTF8String:n.c_str()]];
+            expect(fn != nil, "no kernel " + n);
+            MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
+            desc.computeFunction = fn;
+            desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+            for (uint32_t m = imm_mask, idx = 0; m != 0u; m >>= 1, ++idx)
+                if (m & 1u) desc.buffers[idx].mutability = MTLMutabilityImmutable;
+            id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
+            expect(p != nil, "pipeline " + n);
+            return p;
+        };
         for (int r = 0; r < kgen::MOE_COUNT; ++r) {
-            id<MTLFunction> fn = [ml newFunctionWithName:[NSString stringWithUTF8String:lib.kernels[r].c_str()]];
-            expect(fn != nil, "no kernel " + lib.kernels[r]);
-            pso[r] = [dev newComputePipelineStateWithFunction:fn error:&err];
-            expect(pso[r] != nil, "pipeline " + lib.kernels[r]);
+            pso[r] = mk_pso(ml, lib.kernels[r]);
             const NSUInteger need = (r == kgen::MOE_SORT || r == kgen::MOE_SORT8 || r == kgen::MOE_SORT64) ? kgen::MOE_SORT_TG
                                                                                                            : (r == kgen::MOE_REDUCE ? kgen::MOE_RED_TG : 128);
             expect(pso[r].maxTotalThreadsPerThreadgroup >= need, "pipeline " + lib.kernels[r] + " allows fewer than " + std::to_string(need) + " threads");
         }
         {   // decode path (M <= 8): router + shared gate + shared expert gate/up, top-k + gate/up, down + inject
-            const std::string nr = "q4d_router", ng = "q4d_gu", nd = "q4d_dn";
+            const std::string nr = "q4d_router", nr1 = "q4d_router1", ng = "q4d_gu", nd = "q4d_dn";
             const std::string src = kgen::prelude() + "\n" + kgen::gemv_helpers() + "\n" + kgen::moe_helpers() + "\n" +
                                     kgen::q4d_helpers() + "\n" + kgen::q4d_moe_router(nr, shape) + "\n\n" +
-                                    kgen::q4d_moe_gu(ng, shape, kGuR, kGuNsg) + "\n\n" + kgen::q4d_moe_dn(nd, shape, d.HC, kDnR, kDnNsg) + "\n";
+                                    kgen::q4d_moe_router1(nr1, shape) + "\n\n" +
+                                    kgen::q4d_moe_gu(ng, shape, gu_r, gu_nsg) + "\n\n" +
+                                    kgen::q4d_moe_dn(nd, shape, d.HC, dn_r, dn_nsg) + "\n";
             id<MTLLibrary> fl = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opts error:&err];
             if (fl == nil) throw std::runtime_error(std::string("qwen4 moe: fused kernel compile: ") + [[err localizedDescription] UTF8String]);
-            auto mk = [&](const std::string& n) {
-                id<MTLFunction> fn = [fl newFunctionWithName:[NSString stringWithUTF8String:n.c_str()]];
-                expect(fn != nil, "no kernel " + n);
-                id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
-                expect(p != nil && p.maxTotalThreadsPerThreadgroup >= 32 * std::max<NSUInteger>({4, kGuNsg, kDnNsg}), "pipeline " + n);
+            auto mk = [&](const std::string& n, uint32_t imm) {
+                id<MTLComputePipelineState> p = mk_pso(fl, n, imm);
+                expect(p.maxTotalThreadsPerThreadgroup >= 32 * std::max<NSUInteger>({4, gu_nsg, dn_nsg}), "pipeline " + n);
                 return p;
             };
-            f_router = mk(nr);
-            f_gu = mk(ng);
-            f_dn = mk(nd);
+            f_router = mk(nr, 0x3F3Bu);
+            f_router1 = mk(nr1, 0x3F3Bu);
+            f_gu = mk(ng, 0xFFu);
+            f_dn = mk(nd, 0x3FFu);
         }
         const size_t R = d.max_rows, K = d.K, slots_n = R * (K + 1);
         max_items = std::max(kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BM), kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BMV));
@@ -349,24 +359,31 @@ struct Core {
         auto q4 = [&](const Q4W& q, NSUInteger i) { tv(q.w, i); tv(q.s, i + 1); tv(q.b, i + 2); };
         auto b = [&](id buf, NSUInteger i) { [enc setBuffer:(id<MTLBuffer>)buf offset:0 atIndex:i]; };
         auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
-        [enc setComputePipelineState:f_router];
-        tv(w.router, 0); b(x, 1); b(logits, 2); q4(w.sh_router, 3); b(sg, 6);
-        [enc setBytes:&rt length:4 atIndex:7];
-        q4(w.sh_gate, 8); q4(w.sh_up, 11); b(mid, 14);
-        [enc dispatchThreadgroups:MTLSizeMake(d.E / kgen::MOE_R1_ROWS + 1 + M * d.SI / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (M == 1u) {
+            [enc setComputePipelineState:f_router1];
+            tv(w.router, 0); b(x, 1); b(logits, 2); q4(w.sh_router, 3); b(sg, 6);
+            q4(w.sh_gate, 8); q4(w.sh_up, 11); b(mid, 14);
+            [enc dispatchThreadgroups:MTLSizeMake(d.E / 4u + 1u + d.SI / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc setComputePipelineState:f_router];
+            tv(w.router, 0); b(x, 1); b(logits, 2); q4(w.sh_router, 3); b(sg, 6);
+            [enc setBytes:&rt length:4 atIndex:7];
+            q4(w.sh_gate, 8); q4(w.sh_up, 11); b(mid, 14);
+            [enc dispatchThreadgroups:MTLSizeMake(d.E / kgen::MOE_R1_ROWS + 1 + M * d.SI / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
         barrier();
         [enc setComputePipelineState:f_gu];
         q4(w.gate, 0); q4(w.up, 3);
         b(x, 6); b(logits, 7); b(idx, 8); b(wt, 9); b(mid, 10);
         [enc setBytes:&rt length:4 atIndex:11];
-        [enc dispatchThreadgroups:MTLSizeMake(d.I / (kGuNsg * kGuR), M * K, 1) threadsPerThreadgroup:MTLSizeMake(32 * kGuNsg, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(d.I / (gu_nsg * gu_r), M * K, 1) threadsPerThreadgroup:MTLSizeMake(32 * gu_nsg, 1, 1)];
         barrier();
         [enc setComputePipelineState:f_dn];
         q4(w.down, 0); q4(w.sh_down, 3);
         b(mid, 6); b(idx, 7); b(wt, 8); b(sg, 9); b(y, 10);
         [enc setBytes:&rt length:4 atIndex:11];
         b(h, 12); b(inject, 13);
-        [enc dispatchThreadgroups:MTLSizeMake(d.D / (kDnNsg * kDnR), M, 1) threadsPerThreadgroup:MTLSizeMake(32 * kDnNsg, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(d.D / (dn_nsg * dn_r), M, 1) threadsPerThreadgroup:MTLSizeMake(32 * dn_nsg, 1, 1)];
         return true;
     }
 };

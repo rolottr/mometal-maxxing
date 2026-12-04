@@ -32,8 +32,8 @@ struct HcShape {
 // Tile choices. Defaults are what qwen4_hc.mm uses.
 struct HcTune {
     uint32_t down_rb = 4;     // DOWNV: output rows per threadgroup
-    uint32_t down_sps = 2;    // DOWNV: simdgroups per stream (threadgroup = HC * down_sps * 32 threads)
-    uint32_t up_nsg = 2;      // UPV: simdgroups per threadgroup
+    uint32_t down_sps = 4;    // DOWNV: simdgroups per stream (threadgroup = HC * down_sps * 32 threads)
+    uint32_t up_nsg = 16;     // UPV: simdgroups per threadgroup
     uint32_t mm_down_bm = 64, mm_down_bm_s = 16, mm_down_bn = 32;   // DOWN_MM tiles (rows x outputs), large and small M
     uint32_t mm_up_bm = 64, mm_up_bm_s = 16, mm_up_bd = 8, mm_up_bd_s = 8;   // UP_MM tiles (rows x stream columns; HC * bd outputs)
     uint32_t mm_small_max = 48;    // M up to this uses the _S tiles

@@ -81,6 +81,10 @@ public:
     // Opens or creates an on-disk MTLBinaryArchive keyed by (GPU, macOS build, tag, shader SHA-256).
     void load_shader_file(const std::string& tag, const std::string& path);
 
+    // Compiles in-memory Metal 3.0 source under `tag` and opens/creates an on-disk MTLBinaryArchive keyed by
+    // (GPU, macOS build, tag, math mode, source SHA-256). Safe to call from worker threads.
+    void load_shader_source(const std::string& tag, const std::string& source);
+
     // Metal 4.0 shader loader (macOS 26.0+ and Apple9 or Apple10). Does not throw: returns false when
     // Metal 4 is unsupported, the shader is missing or the compile fails, so the caller can fall back to Metal 3.
     bool load_library_metal4(const std::string& tag, const std::string& path);

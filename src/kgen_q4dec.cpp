@@ -7,6 +7,10 @@ using namespace kgen::util;
 
 std::string q4d_helpers() {
     return R"K(struct Q4GdnCoreRt { float eps_qk; float eps_norm; uint Dk; uint Dv; uint M; };
+struct Q4AttnPrepRt {
+    uint M, pos, rotary_dim, proj_stride, k_off, ring_mask, do_q, pad;
+    float rope_theta, eps;
+};
 )K";
 }
 
@@ -106,18 +110,71 @@ std::string q4d_moe_router(const std::string& name, const MoeShape& s) {
     return o;
 }
 
-namespace {
-std::string expert_ptrs(const char* w, const char* sw, const std::string& e, const char* sh) {
-    return F("    const device uchar* W_$ = $ ? WS$ : W$ + (ulong)$ * EW;\n"
-             "    const device uchar* S_$ = $ ? SS$ : S$ + (ulong)$ * ES;\n"
-             "    const device uchar* B_$ = $ ? BS$ : B$ + (ulong)$ * ES;\n",
-             w, sh, sw, w, e, w, sh, sw, w, e, w, sh, sw, w, e);
+std::string q4d_moe_router1(const std::string& name, const MoeShape& s) {
+    check(s.D % 256 == 0 && s.E % 4 == 0 && s.SI % 4 == 0, "q4d router1: D % 256 == 0, E % 4 == 0, SI % 4 == 0");
+    // Fused M=1: router (E/4 TGs) + shared gate (1 TG) + shared expert gate/up (SI/4 TGs), 128 threads/TG, ~20 regs.
+    return F(R"K(kernel void $(const device uchar* WR [[buffer(0)]], const device half* X [[buffer(1)]], device float* L [[buffer(2)]],
+    const device uchar* SW [[buffer(3)]], const device uchar* SS [[buffer(4)]], const device uchar* SB [[buffer(5)]],
+    device float* SG [[buffer(6)]],
+    const device uchar* W_G [[buffer(8)]], const device uchar* S_G [[buffer(9)]], const device uchar* B_G [[buffer(10)]],
+    const device uchar* W_U [[buffer(11)]], const device uchar* S_U [[buffer(12)]], const device uchar* B_U [[buffer(13)]],
+    device half* MID [[buffer(14)]], uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint D = $u, E = $u, G = D / 64u, KT = $u, I = $u, KW = D / 8u, R_TGS = E / 4u;
+    if (tgid > R_TGS) {
+        const ulong o = (tgid - R_TGS - 1u) * 4u + sg;
+        float ag = 0.0f, au = 0.0f;
+        for (uint wi = lane * 4u; wi < KW; wi += 128u) {
+            const uint g = wi >> 3;
+            half4 xv[8];
+            float xs = 0.0f;
+            const device half4* xp = (const device half4*)(X + wi * 8u);
+            $
+            for (uint j = 0u; j < 8u; ++j) { const half4 h = xp[j]; xv[j] = h; xs += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w)); }
+            const uint4 qg = moe_ld16u(W_G + (o * KW + wi) * 4u), qu = moe_ld16u(W_U + (o * KW + wi) * 4u);
+            const float scg = moe_bf(S_G + (o * G + g) * 2u), big = moe_bf(B_G + (o * G + g) * 2u);
+            const float scu = moe_bf(S_U + (o * G + g) * 2u), biu = moe_bf(B_U + (o * G + g) * 2u);
+            ag = fma(scg, dot32(qg, xv), fma(big, xs, ag));
+            au = fma(scu, dot32(qu, xv), fma(biu, xs, au));
+        }
+        const float gv = simd_sum(ag), uv = simd_sum(au);
+        if (lane == 0u) MID[(ulong)KT * I + o] = clamp_h(silu(gv) * uv);
+        return;
+    }
+    if (tgid == R_TGS) {
+        if (sg != 0u) return;
+        float acc = 0.0f;
+        for (uint g = lane; g < G; g += 32u) {
+            const uint4 q0 = moe_ld16u(SW + g * 32u), q1 = moe_ld16u(SW + g * 32u + 16u);
+            const float sc = moe_bf(SS + g * 2u), bi = moe_bf(SB + g * 2u);
+            const device half4* xp = (const device half4*)(X + g * 64u);
+            half4 xv[16];
+            float xs = 0.0f;
+            $
+            for (uint j = 0u; j < 16u; ++j) { const half4 h = xp[j]; xv[j] = h; xs += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w)); }
+            acc += sc * (dot32(q0, xv) + dot32(q1, xv + 8)) + bi * xs;
+        }
+        const float z = simd_sum(acc);
+        if (lane == 0u) SG[0] = 1.0f / (1.0f + precise::exp(-z));
+        return;
+    }
+    const uint e = tgid * 4u + sg;
+    const device uchar* wr = WR + (ulong)e * D * 2u;
+    float acc = 0.0f;
+    for (uint k = lane * 8u; k < D; k += 256u) {
+        const uint4 wv = moe_ld16u(wr + k * 2u);
+        const uint4 xu = *(const device uint4*)(X + k);
+        acc += moe_dot8bf(wv, xu);
+    }
+    const float v = simd_sum(acc);
+    if (lane == 0u) L[e] = v;
+})K",
+             name, s.D, s.E, s.K, s.SI, U, U);
 }
-}  // namespace
 
 std::string q4d_moe_gu(const std::string& name, const MoeShape& s, uint32_t R, uint32_t NSG) {
     check(s.D % 1024 == 0 && s.I % (NSG * R) == 0 && s.E % 32 == 0 && s.K >= 1 && s.K <= 32 && s.K < s.E,
-          "q4d gu: D % 1024 == 0, I % (4 * rows) == 0, E % 32 == 0, K <= 32");
+          "q4d gu: D % 1024 == 0, I % (NSG * rows) == 0, E % 32 == 0, K <= 32");
     std::string body = F(R"K(kernel void $(const device uchar* WG [[buffer(0)]], const device uchar* SG [[buffer(1)]], const device uchar* BG [[buffer(2)]],
     const device uchar* WU [[buffer(3)]], const device uchar* SU [[buffer(4)]], const device uchar* BU [[buffer(5)]],
     const device half* X [[buffer(6)]], const device float* L [[buffer(7)]], device uint* IDX [[buffer(8)]],
@@ -174,9 +231,7 @@ std::string q4d_moe_gu(const std::string& name, const MoeShape& s, uint32_t R, u
     const device uchar* W_U = WU + (ulong)e * EW;
     const device uchar* S_U = SU + (ulong)e * ES;
     const device uchar* B_U = BU + (ulong)e * ES;
-)K",
-                         name, s.D, s.I, s.K, s.E, R, NSG, U, U, U, U, U, U);
-    body += F(R"K(    const uint o0 = (tgid.x * NSG + sg) * R;
+    const uint o0 = (tgid.x * NSG + sg) * R;
     const device half* xr = X + (ulong)m * D;
     float ag[R], au[R];
     $
@@ -205,7 +260,7 @@ std::string q4d_moe_gu(const std::string& name, const MoeShape& s, uint32_t R, u
         if (lane == 0u) MID[(ulong)slot * I + o0 + r] = clamp_h(silu(gv) * uv);
     }
 })K",
-              U, U, U, U, U);
+                         name, s.D, s.I, s.K, s.E, R, NSG, U, U, U, U, U, U, U, U, U, U, U);
     return body;
 }
 
@@ -213,13 +268,12 @@ std::string q4d_moe_dn(const std::string& name, const MoeShape& s, uint32_t HC, 
     check(s.I % 32 == 0 && s.I <= 1024 && 32 % (s.I / 32) == 0, "q4d dn: I in {32, 64, ..., 1024}");
     const uint32_t LPR = s.I / 32, RPP = 32 / LPR;
     check(R % RPP == 0 && s.D % (NSG * R) == 0 && HC >= 1, "q4d dn: rows per simdgroup, D");
-    std::string body = F(R"K(kernel void $(const device uchar* WD [[buffer(0)]], const device uchar* SD [[buffer(1)]], const device uchar* BD [[buffer(2)]],
+    return F(R"K(kernel void $(const device uchar* WD [[buffer(0)]], const device uchar* SD [[buffer(1)]], const device uchar* BD [[buffer(2)]],
     const device uchar* WSD [[buffer(3)]], const device uchar* SSD [[buffer(4)]], const device uchar* BSD [[buffer(5)]],
     const device half* MID [[buffer(6)]], const device uint* IDX [[buffer(7)]], const device float* WT [[buffer(8)]],
     const device float* SGT [[buffer(9)]], device float* Y [[buffer(10)]], constant MoeRt& rt [[buffer(11)]],
     device float* H [[buffer(12)]], const device float* INJ [[buffer(13)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr uint D = $u, I = $u, KT = $u, R = $u, KW = I / 8u, G = I / 64u, LPR = $u, RPP = $u, NP = R / RPP, HC = $u, NSG = $u;
     constexpr ulong EW = (ulong)D * KW * 4u, ES = (ulong)D * G * 2u;
     const uint m = tgid.y, S = rt.M * KT;
@@ -228,32 +282,31 @@ std::string q4d_moe_dn(const std::string& name, const MoeShape& s, uint32_t HC, 
     float acc[NP];
     $
     for (uint p = 0u; p < NP; ++p) acc[p] = 0.0f;
-    $
     for (uint j = 0u; j <= KT; ++j) {
         const bool sh = (j == KT);
-        const uint e = sh ? 0u : IDX[(ulong)m * KT + j];
+        const ulong e = sh ? 0ul : (ulong)IDX[(ulong)m * KT + j];
         const float wj = sh ? SGT[m] : WT[(ulong)m * KT + j];
-)K",
-                         name, s.D, s.I, s.K, R, LPR, RPP, HC, NSG, U, U);
-    body += expert_ptrs("D", "D", "e", "sh");
-    body += F(R"K(        half4 xv[8];
+        const device uchar* W_D = sh ? WSD : WD + e * EW;
+        const device uchar* S_D = sh ? SSD : SD + e * ES;
+        const device uchar* B_D = sh ? BSD : BD + e * ES;
+        half4 xv[8];
         float xs = 0.0f;
-        const device half4* xp = (const device half4*)(MID + (ulong)((j < KT) ? m * KT + j : S + m) * I + hl * 32u);
+        const device half4* xp = (const device half4*)(MID + (ulong)(sh ? S + m : m * KT + j) * I + hl * 32u);
         $
         for (uint t = 0u; t < 8u; ++t) { const half4 h = xp[t]; xv[t] = h; xs += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w)); }
         $
         for (uint p = 0u; p < NP; ++p) {
             const ulong o = ob + p * RPP + sub;
-            const uint4 uq = moe_ld16u(W_D + (o * KW + hl * 4u) * 4u);
+            const uint4 q = moe_ld16u(W_D + (o * KW + hl * 4u) * 4u);
             const float sc = moe_bf(S_D + (o * G + (hl >> 1)) * 2u), bi = moe_bf(B_D + (o * G + (hl >> 1)) * 2u);
-            acc[p] = fma(wj, fma(sc, dot32(uq, xv), bi * xs), acc[p]);
+            acc[p] = fma(wj, fma(sc, dot32(q, xv), bi * xs), acc[p]);
         }
     }
     $
     for (uint p = 0u; p < NP; ++p) {
         float v = acc[p];
         for (ushort off = LPR / 2u; off > 0u; off >>= 1) v += simd_shuffle_xor(v, off);
-        if (hl == 0u) {   // y, and the hyper-connection inject h[m, s, o] += inject[m, s] * y[m, o]
+        if (hl == 0u) {
             const uint o = ob + p * RPP + sub;
             Y[(ulong)m * D + o] = v;
             $
@@ -264,11 +317,274 @@ std::string q4d_moe_dn(const std::string& name, const MoeShape& s, uint32_t HC, 
         }
     }
 })K",
-              U, U, U, U);
-    return body;
+             name, s.D, s.I, s.K, R, LPR, RPP, HC, NSG, U, U, U, U, U);
 }
 
 // ---------------------------------------------------------------------------------------------------- GEMV
+std::string q4d_gemv4(const std::string& name, uint32_t N0, uint32_t N1, uint32_t N2, uint32_t N3, uint32_t K, uint32_t R, uint32_t NSG) {
+    const uint32_t B = R * NSG;
+    check(N0 % B == 0 && N1 % B == 0 && N2 % B == 0 && N3 % B == 0 && K % 32 == 0 && R >= 1 && NSG >= 1,
+          "q4d gemv4: segment rows % (R * NSG) == 0, K % 32 == 0");
+    return F(R"K(kernel void $(
+    const device uchar* W0 [[buffer(0)]], const device uchar* S0 [[buffer(1)]], const device uchar* B0 [[buffer(2)]],
+    const device uchar* W1 [[buffer(3)]], const device uchar* S1 [[buffer(4)]], const device uchar* B1 [[buffer(5)]],
+    const device uchar* W2 [[buffer(6)]], const device uchar* S2 [[buffer(7)]], const device uchar* B2 [[buffer(8)]],
+    const device uchar* W3 [[buffer(9)]], const device uchar* S3 [[buffer(10)]], const device uchar* B3 [[buffer(11)]],
+    const device half* X [[buffer(12)]],
+    device float* Y0 [[buffer(13)]], device float* Y1 [[buffer(14)]], device float* Y2 [[buffer(15)]], device float* Y3 [[buffer(16)]],
+    uint tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint N0 = $u, N1 = $u, N2 = $u, K = $u, KW = K >> 3, KG = K >> 6, R = $u, NSG = $u;
+    const uint row = (tgid * NSG + sg) * R;
+    const device uchar* W;
+    const device uchar* S;
+    const device uchar* B;
+    device float* Y;
+    uint o0;
+    if (row < N0) { W = W0; S = S0; B = B0; Y = Y0; o0 = row; }
+    else if (row < N0 + N1) { W = W1; S = S1; B = B1; Y = Y1; o0 = row - N0; }
+    else if (row < N0 + N1 + N2) { W = W2; S = S2; B = B2; Y = Y2; o0 = row - (N0 + N1); }
+    else { W = W3; S = S3; B = B3; Y = Y3; o0 = row - (N0 + N1 + N2); }
+    float acc[R];
+    $
+    for (uint rr = 0u; rr < R; ++rr) acc[rr] = 0.0f;
+    for (uint wi = lane * 4u; wi < KW; wi += 128u) {
+        const uint k0 = wi << 3, g = wi >> 3;
+        half4 xv[8];
+        float xs = 0.0f;
+        const device half4* xp = (const device half4*)(X + k0);
+        $
+        for (uint j = 0u; j < 8u; ++j) { const half4 v = xp[j]; xv[j] = v; xs += (float(v.x) + float(v.y)) + (float(v.z) + float(v.w)); }
+        $
+        for (uint rr = 0u; rr < R; ++rr) {
+            const uint o = o0 + rr;
+            const uint4 uq = ld_u32x4(W, (ulong)o * KW + wi);
+            const float sc = bf16f(ld_u16(S, (ulong)o * KG + g)), bi = bf16f(ld_u16(B, (ulong)o * KG + g));
+            acc[rr] = fma(sc, dot32(uq, xv), fma(bi, xs, acc[rr]));
+        }
+    }
+    $
+    for (uint rr = 0u; rr < R; ++rr) {
+        const float v = simd_sum(acc[rr]);
+        if (lane == 0u) Y[o0 + rr] = v;
+    }
+})K",
+             name, N0, N1, N2, K, R, NSG, U, U, U, U);
+}
+
+std::string q4d_attn_dec(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh) {
+    check(Dh == 256 && Hkv > 0 && Hq % Hkv == 0 && (Hq / Hkv) <= 32, "q4d attn_dec: Dh == 256, 1 <= GQA <= 32");
+    const uint32_t GQA = Hq / Hkv;
+    return F(R"K(kernel void $(
+    const device float* Q [[buffer(0)]], const device half* K_cache [[buffer(1)]], const device half* V_cache [[buffer(2)]],
+    const device float* Z_gate [[buffer(3)]], device half* Out_or_PartO [[buffer(4)]], device float* Part_LSE [[buffer(5)]],
+    constant UnifiedAttnParams& p [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint HQ = $u, HKV = $u, GQA = $u, D = 256u, BK = 8u;
+    const uint kv_h = tgid.x, sp = tgid.y, qt = tgid.z;
+    const uint qh = kv_h * GQA + sg;
+    const uint kv_end = p.q_start_pos + qt + 1u;
+    const uint S = p.num_splits;
+    const uint chunk = ((p.kv_len + S - 1u) / S + 7u) & ~7u;
+    const uint t_start = min(kv_end, sp * chunk);
+    const uint t_end = min(kv_end, t_start + chunk);
+    const uint d0 = lane * 8u;
+    const ulong q_off = ((ulong)qt * HQ + qh) * D;
+    const float4 q0 = *(const device float4*)(Q + q_off + d0) * p.scale_log2;
+    const float4 q1 = *(const device float4*)(Q + q_off + d0 + 4u) * p.scale_log2;
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    float row_max = -INFINITY, row_sum = 0.0f;
+    threadgroup half sK[BK][D];
+    threadgroup half sV[BK][D];
+    for (uint t0 = t_start; t0 < t_end; t0 += BK) {
+        const uint n_valid = min(BK, t_end - t0);
+        for (uint idx = tid; idx < BK * 32u; idx += GQA * 32u) {
+            const uint b = idx >> 5, l = idx & 31u;
+            if (b < n_valid) {
+                const ulong kv_off = ((ulong)(t0 + b) * HKV + kv_h) * D + l * 8u;
+                *(threadgroup uint4*)(&sK[b][l * 8u]) = *(const device uint4*)(K_cache + kv_off);
+                *(threadgroup uint4*)(&sV[b][l * 8u]) = *(const device uint4*)(V_cache + kv_off);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sc[BK];
+        float tmax = -INFINITY;
+        $
+        for (uint b = 0u; b < BK; ++b) {
+            if (b < n_valid) {
+                const half4 k0 = *(const threadgroup half4*)(&sK[b][d0]);
+                const half4 k1 = *(const threadgroup half4*)(&sK[b][d0 + 4u]);
+                const float s = simd_sum(dot(q0, float4(k0)) + dot(q1, float4(k1)));
+                sc[b] = s;
+                tmax = max(tmax, s);
+            } else {
+                sc[b] = -INFINITY;
+            }
+        }
+        if (tmax > -INFINITY) {
+            if (tmax > row_max) {
+                const float alpha = (row_max > -INFINITY) ? exp2(row_max - tmax) : 0.0f;
+                o0 *= alpha;
+                o1 *= alpha;
+                row_sum *= alpha;
+                row_max = tmax;
+            }
+            $
+            for (uint b = 0u; b < BK; ++b) {
+                if (b < n_valid) {
+                    const float pw = exp2(sc[b] - row_max);
+                    row_sum += pw;
+                    const half4 v0 = *(const threadgroup half4*)(&sV[b][d0]);
+                    const half4 v1 = *(const threadgroup half4*)(&sV[b][d0 + 4u]);
+                    o0 = fma(float4(pw), float4(v0), o0);
+                    o1 = fma(float4(pw), float4(v1), o1);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const bool valid = (row_sum > 0.0f && isfinite(row_max));
+    const float inv_l = valid ? (1.0f / row_sum) : 0.0f;
+    o0 *= inv_l;
+    o1 *= inv_l;
+    if (S == 1u) {
+        const float4 z0 = *(const device float4*)(Z_gate + q_off + d0);
+        const float4 z1 = *(const device float4*)(Z_gate + q_off + d0 + 4u);
+        o0 *= float4(sigmoid(z0.x), sigmoid(z0.y), sigmoid(z0.z), sigmoid(z0.w));
+        o1 *= float4(sigmoid(z1.x), sigmoid(z1.y), sigmoid(z1.z), sigmoid(z1.w));
+        *(device half2*)(Out_or_PartO + q_off + d0)      = clamp_h2(o0.xy);
+        *(device half2*)(Out_or_PartO + q_off + d0 + 2u) = clamp_h2(o0.zw);
+        *(device half2*)(Out_or_PartO + q_off + d0 + 4u) = clamp_h2(o1.xy);
+        *(device half2*)(Out_or_PartO + q_off + d0 + 6u) = clamp_h2(o1.zw);
+    } else {
+        const ulong slot = ((ulong)qt * HQ + qh) * S + sp;
+        if (lane == 0u) Part_LSE[slot] = valid ? (row_max + log2(row_sum)) : -INFINITY;
+        const ulong po = slot * D + d0;
+        *(device half2*)(Out_or_PartO + po)      = clamp_h2(o0.xy);
+        *(device half2*)(Out_or_PartO + po + 2u) = clamp_h2(o0.zw);
+        *(device half2*)(Out_or_PartO + po + 4u) = clamp_h2(o1.xy);
+        *(device half2*)(Out_or_PartO + po + 6u) = clamp_h2(o1.zw);
+    }
+})K",
+             name, Hq, Hkv, GQA, U, U);
+}
+
+std::string q4d_attn_prep(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh, uint32_t qsa_ih, uint32_t qsa_cr) {
+    check(Dh == 256 && Hkv > 0 && Hq % Hkv == 0, "q4d attn_prep: Dh == 256");
+    return F(R"K(inline void q4d_qsa_rope(thread float (&v)[4], uint rotary_dim, float rope_theta, uint pos, uint lane) {
+    const uint rot = min(rotary_dim, 128u) & ~1u;
+    const uint half_rot = rot >> 1;
+    if (half_rot == 0u) return;
+    const float neg_log2_theta = -log2(rope_theta);
+    const float inv_rot = 2.0f / float(rot);
+    const uint hr_blocks = min(half_rot >> 5, 2u);
+    for (uint b = 0u; b < hr_blocks; ++b) {
+        const uint j = b * 32u + lane;
+        const float freq = exp2(neg_log2_theta * (float(j) * inv_rot));
+        float c;
+        const float sn = sincos(float(pos) * freq, c);
+        const float x0 = v[b], x1 = v[b + hr_blocks];
+        v[b]             = fma(x0, c, -x1 * sn);
+        v[b + hr_blocks] = fma(x1, c,  x0 * sn);
+    }
+}
+kernel void $(
+    const device float* q_proj [[buffer(0)]], const device float* k_proj [[buffer(1)]], const device float* v_proj [[buffer(2)]],
+    const device ushort* q_norm [[buffer(3)]], const device ushort* k_norm [[buffer(4)]],
+    device float* q_out [[buffer(5)]], device float* gate_out [[buffer(6)]],
+    device half* k_cache [[buffer(7)]], device half* v_cache [[buffer(8)]],
+    const device float* qsa_proj [[buffer(9)]], const device ushort* qsa_q_ln [[buffer(10)]], const device ushort* qsa_k_ln [[buffer(11)]],
+    device float* qsa_q_out [[buffer(12)]], device float* qsa_ring [[buffer(13)]], device float* qsa_bkeys [[buffer(14)]],
+    constant Q4AttnPrepRt& p [[buffer(15)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint HQ = $u, HKV = $u, D = 256u, IH = $u, ID = 128u, CR = $u;
+    const uint g = tgid.x, t = tgid.y;
+    if (t >= p.M) return;
+    const uint tok = p.pos + t;
+    if (g < HQ) {
+        const device float* src = q_proj + ((ulong)t * HQ + g) * (2u * D);
+        device float* gdst = gate_out + ((ulong)t * HQ + g) * D;
+        float v[8];
+        float sq = 0.0f;
+        for (uint i = 0u; i < 8u; i++) {
+            const uint idx = i * 32u + lane;
+            const float x = src[idx];
+            v[i] = x;
+            sq = fma(x, x, sq);
+            gdst[idx] = src[D + idx];
+        }
+        const float inv_rms = rsqrt(simd_sum(sq) / float(D) + p.eps);
+        for (uint i = 0u; i < 8u; i++) v[i] = v[i] * inv_rms * bf16f(q_norm[i * 32u + lane]);
+        rope_regs(v, p.rotary_dim, p.rope_theta, int(tok), lane);
+        device float* qdst = q_out + ((ulong)t * HQ + g) * D;
+        for (uint i = 0u; i < 8u; i++) qdst[i * 32u + lane] = v[i];
+        return;
+    }
+    if (g < HQ + HKV) {
+        const uint h = g - HQ;
+        const device float* ksrc = k_proj + ((ulong)t * HKV + h) * D;
+        const device float* vsrc = v_proj + ((ulong)t * HKV + h) * D;
+        float kv[8], vv[8];
+        float sq = 0.0f;
+        for (uint i = 0u; i < 8u; i++) {
+            const uint idx = i * 32u + lane;
+            kv[i] = ksrc[idx];
+            vv[i] = vsrc[idx];
+            sq = fma(kv[i], kv[i], sq);
+        }
+        const float inv_rms = rsqrt(simd_sum(sq) / float(D) + p.eps);
+        for (uint i = 0u; i < 8u; i++) kv[i] = kv[i] * inv_rms * bf16f(k_norm[i * 32u + lane]);
+        rope_regs(kv, p.rotary_dim, p.rope_theta, int(tok), lane);
+        const ulong row = (ulong)tok * HKV + h;
+        device half* kh = k_cache + row * D;
+        device half* vh = v_cache + row * D;
+        for (uint i = 0u; i < 8u; i++) {
+            const uint idx = i * 32u + lane;
+            kh[idx] = clamp_h(kv[i]);
+            vh[idx] = clamp_h(vv[i]);
+        }
+        return;
+    }
+    if (IH == 0u || CR == 0u) return;
+    const uint qh = g - (HQ + HKV);
+    float v[4];
+    float sq = 0.0f;
+    if (qh < IH) {
+        if (p.do_q == 0u) return;
+        const device float* src = qsa_proj + (ulong)t * p.proj_stride + qh * ID;
+        for (uint i = 0u; i < 4u; i++) { v[i] = src[i * 32u + lane]; sq = fma(v[i], v[i], sq); }
+        const float inv_rms = rsqrt(simd_sum(sq) / float(ID) + p.eps);
+        for (uint i = 0u; i < 4u; i++) v[i] = v[i] * inv_rms * bf16f(qsa_q_ln[i * 32u + lane]);
+        q4d_qsa_rope(v, p.rotary_dim, p.rope_theta, tok, lane);
+        device float* dst = qsa_q_out + ((ulong)t * IH + qh) * ID;
+        for (uint i = 0u; i < 4u; i++) dst[i * 32u + lane] = v[i];
+        return;
+    }
+    const device float* ksrc = qsa_proj + (ulong)t * p.proj_stride + p.k_off;
+    device float* rdst = qsa_ring + (ulong)(tok & p.ring_mask) * ID;
+    for (uint i = 0u; i < 4u; i++) rdst[i * 32u + lane] = ksrc[i * 32u + lane];
+    if ((tok % CR) != CR - 1u) return;
+    const uint first = tok + 1u - CR;
+    for (uint i = 0u; i < 4u; i++) {
+        float acc = 0.0f;
+        for (uint r = 0u; r < CR; r++) {
+            const uint row = first + r;
+            const float x = (row >= p.pos) ? qsa_proj[(ulong)(row - p.pos) * p.proj_stride + p.k_off + i * 32u + lane]
+                                           : qsa_ring[(ulong)(row & p.ring_mask) * ID + i * 32u + lane];
+            acc = (r == 0u) ? x : acc + x;
+        }
+        v[i] = acc / float(CR);
+        sq = fma(v[i], v[i], sq);
+    }
+    const float inv_rms = rsqrt(simd_sum(sq) / float(ID) + p.eps);
+    for (uint i = 0u; i < 4u; i++) v[i] = v[i] * inv_rms * bf16f(qsa_k_ln[i * 32u + lane]);
+    q4d_qsa_rope(v, p.rotary_dim, p.rope_theta, first, lane);
+    device float* bdst = qsa_bkeys + (ulong)(tok / CR) * ID;
+    for (uint i = 0u; i < 4u; i++) bdst[i * 32u + lane] = v[i];
+})K",
+             name, Hq, Hkv, qsa_ih, qsa_cr);
+}
+
 std::string q4d_gemv(const std::string& name, uint32_t N, uint32_t K, uint32_t R, uint32_t NSG, uint32_t HC) {
     check(N % (R * NSG) == 0 && K % 32 == 0 && R >= 1 && NSG >= 1, "q4d gemv: N % (R * NSG) == 0, K % 32 == 0");
     const bool inj = HC > 0;

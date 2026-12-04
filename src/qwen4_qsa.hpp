@@ -86,6 +86,8 @@ public:
     // ascending, then the own partial block), cnt uint32 [max_rows].
     id sel() const;
     id cnt() const;
+    id q_buf() const;
+    uint32_t ring_mask() const;
     uint32_t sel_stride() const;
 
 private:

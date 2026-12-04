@@ -738,6 +738,90 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
     }
 }
 
+void MetalContext::load_shader_source(const std::string& tag, const std::string& src) {
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (libraries_.count(tag)) return;
+    }
+    id<MTLDevice> dev = (id<MTLDevice>)device_;
+    id<MTLLibrary> lib = nil;
+    std::string shader_sha16;
+    @autoreleasepool {
+        NSString* ns_src = [[NSString alloc] initWithBytes:src.data()
+                                                    length:src.size()
+                                                  encoding:NSUTF8StringEncoding];
+        if (!ns_src) {
+            throw std::runtime_error("Metal shader source is not valid UTF-8: " + tag);
+        }
+        MTLCompileOptions* opts = [MTLCompileOptions new];
+        const char* math_salt = "fast";
+        if (std::getenv("MOMETAL_STRICT_MATH") != nullptr) {
+            opts.mathMode = MTLMathModeSafe;
+            math_salt = "safe";
+        } else if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeRelaxed;
+            opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+            math_salt = "relaxed_fp32fast";
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+        }
+        opts.languageVersion = MTLLanguageVersion3_0;
+        NSError* err = nil;
+        lib = [dev newLibraryWithSource:ns_src options:opts error:&err];
+        if (!lib) {
+            std::string msg = err ? ns_to_std([err localizedDescription]) : "unknown error";
+            throw std::runtime_error("Metal shader compile failed (" + tag + "): " + msg);
+        }
+        shader_sha16 = sha256_hex16(src.data(), src.size(),
+                                    std::string("v1:kgen:m30:") + math_salt + ":");
+    }
+
+    std::shared_ptr<BinaryArchiveState> arch_state;
+    const std::string cache_dir = resolve_pso_cache_dir();
+    if (!cache_dir.empty() && !shader_sha16.empty()) {
+        auto st = std::make_shared<BinaryArchiveState>();
+        st->cache_dir = cache_dir;
+        st->prune_prefix = "pso_archive_" + gpu_slug_ + "_" + os_build_ + "_" + sanitize_slug(tag) + "_m30_";
+        st->final_filename = st->prune_prefix + shader_sha16 + ".metallib";
+        st->final_path = cache_dir + "/" + st->final_filename;
+        @autoreleasepool {
+            id<MTLBinaryArchive> arch = nil;
+            std::error_code ec_f;
+            if (fs::is_regular_file(st->final_path, ec_f) && !ec_f) {
+                NSString* ns_p = [[NSString alloc] initWithBytes:st->final_path.data()
+                                                          length:st->final_path.size()
+                                                        encoding:NSUTF8StringEncoding];
+                if (ns_p) {
+                    MTLBinaryArchiveDescriptor* bdesc = [MTLBinaryArchiveDescriptor new];
+                    bdesc.url = [NSURL fileURLWithPath:ns_p];
+                    NSError* aerr = nil;
+                    arch = [dev newBinaryArchiveWithDescriptor:bdesc error:&aerr];
+                    if (arch) st->has_entries.store(true, std::memory_order_release);
+                }
+            }
+            if (!arch) {
+                MTLBinaryArchiveDescriptor* bdesc = [MTLBinaryArchiveDescriptor new];
+                bdesc.url = nil;
+                NSError* aerr = nil;
+                arch = [dev newBinaryArchiveWithDescriptor:bdesc error:&aerr];
+            }
+            if (arch) {
+                st->archive = arch;
+                arch_state = std::move(st);
+            }
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(mtx_);
+    libraries_.emplace(tag, lib);
+    if (arch_state) {
+        archives_.emplace(tag, std::move(arch_state));
+    }
+}
+
 bool MetalContext::load_library_metal4(const std::string& tag, const std::string& path) {
     if (!supports_metal4_) return false;
     {

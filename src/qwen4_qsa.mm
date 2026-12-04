@@ -62,11 +62,16 @@ id<MTLLibrary> qsa_compile(id<MTLDevice> dev, const std::string& src) {
     return lib;
 }
 
-id<MTLComputePipelineState> qsa_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name) {
+id<MTLComputePipelineState> qsa_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name, uint32_t imm_mask = 0u) {
     id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
     if (fn == nil) throw std::runtime_error("kgen QSA: no kernel " + name);
+    MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
+    desc.computeFunction = fn;
+    desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+    for (uint32_t m = imm_mask, idx = 0; m != 0u; m >>= 1, ++idx)
+        if (m & 1u) desc.buffers[idx].mutability = MTLMutabilityImmutable;
     NSError* err = nil;
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
     if (pso == nil) throw std::runtime_error("kgen QSA: pipeline " + name);
     return pso;
 }
@@ -139,6 +144,8 @@ const QsaDims& Qsa::dims() const { return impl_->d; }
 id Qsa::proj() const { return impl_->proj; }
 id Qsa::sel() const { return impl_->sel; }
 id Qsa::cnt() const { return impl_->cnt; }
+id Qsa::q_buf() const { return impl_->q; }
+uint32_t Qsa::ring_mask() const { return ring_rows(impl_->d) - 1u; }
 uint32_t Qsa::sel_stride() const { return impl_->sel_stride; }
 
 void Qsa::init(id<MTLDevice> dev, const QsaDims& d) {
@@ -153,13 +160,13 @@ void Qsa::init(id<MTLDevice> dev, const QsaDims& d) {
     if (L.source.empty()) throw std::runtime_error("qwen4 QSA: " + why);
     @autoreleasepool {
         id<MTLLibrary> lib = qsa_compile(dev, L.source);
-        I.prep = qsa_pipeline(dev, lib, L.kernels[0]);
-        I.score2 = qsa_pipeline(dev, lib, L.kernels[1]);
-        I.score8 = qsa_pipeline(dev, lib, L.kernels[2]);
-        I.topk = qsa_pipeline(dev, lib, L.kernels[3]);
-        I.attn = qsa_pipeline(dev, lib, L.kernels[4]);
-        I.topk_part = qsa_pipeline(dev, lib, L.kernels[5]);
-        I.topk_merge = qsa_pipeline(dev, lib, L.kernels[6]);
+        I.prep = qsa_pipeline(dev, lib, L.kernels[0], 0x7u);
+        I.score2 = qsa_pipeline(dev, lib, L.kernels[1], 0x3u);
+        I.score8 = qsa_pipeline(dev, lib, L.kernels[2], 0x3u);
+        I.topk = qsa_pipeline(dev, lib, L.kernels[3], 0x1u);
+        I.attn = qsa_pipeline(dev, lib, L.kernels[4], 0x3Fu);
+        I.topk_part = qsa_pipeline(dev, lib, L.kernels[5], 0x1u);
+        I.topk_merge = qsa_pipeline(dev, lib, L.kernels[6], 0x3u);
     }
     for (id<MTLComputePipelineState> ps : {I.topk, I.topk_part, I.topk_merge})
         if ([ps maxTotalThreadsPerThreadgroup] < 1024u) throw std::runtime_error("qwen4 QSA: the top-k kernels need 1024 threads");

@@ -110,6 +110,17 @@ public:
 
     size_t total_mapped_bytes() const { return total_mapped_bytes_; }
     size_t tensor_count() const { return tensors_.size(); }
+    std::vector<id> mtl_buffers() const {
+        std::vector<id> out;
+        for (const auto& s : shards_) {
+            if (s.mtl_buffer != nil) out.push_back(s.mtl_buffer);
+            for (const auto& sr : s.sub_ranges)
+                if (sr.mtl_buffer != nil) out.push_back(sr.mtl_buffer);
+        }
+        for (id b : aligned_copies_)
+            if (b != nil) out.push_back(b);
+        return out;
+    }
 
 private:
     std::vector<MappedShard> shards_;

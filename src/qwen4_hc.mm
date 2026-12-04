@@ -38,11 +38,16 @@ id<MTLLibrary> hc_compile(id<MTLDevice> dev, const std::string& src) {
     return lib;
 }
 
-id<MTLComputePipelineState> hc_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name) {
+id<MTLComputePipelineState> hc_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name, uint32_t imm_mask = 0x7u) {
     id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
     if (fn == nil) throw std::runtime_error("kgen: no kernel " + name);
+    MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
+    desc.computeFunction = fn;
+    desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+    for (uint32_t m = imm_mask, idx = 0; m != 0u; m >>= 1, ++idx)
+        if (m & 1u) desc.buffers[idx].mutability = MTLMutabilityImmutable;
     NSError* err = nil;
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
     if (pso == nil) throw std::runtime_error("kgen pipeline " + name);
     return pso;
 }
@@ -187,7 +192,12 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
         for (int al = 0; al < 2; ++al) {
             const kgen::Library lib = kgen::hc_library(I.shape, al == 1, I.tune);
             id<MTLLibrary> mlib = hc_compile(dev, lib.source);
-            for (int r = 0; r < kgen::HC_COUNT; ++r) I.pso[al][r] = hc_pipeline(dev, mlib, lib.kernels[r]);
+            for (int r = 0; r < kgen::HC_COUNT; ++r) {
+                const uint32_t imm = (r == kgen::HC_TILE || r == kgen::HC_INJECT || r == kgen::HC_REDUCE)
+                                         ? 0u
+                                         : (r == kgen::HC_NORM_C || r == kgen::HC_NORM_F || r == kgen::HC_NORM_CI ? 0x1Eu : 0x7u);
+                I.pso[al][r] = hc_pipeline(dev, mlib, lib.kernels[r], imm);
+            }
         }
     }
     for (int al = 0; al < 2; ++al)

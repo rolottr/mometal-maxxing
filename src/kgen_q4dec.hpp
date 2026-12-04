@@ -37,12 +37,25 @@ namespace kgen {
 //           13 state out (may be the state in buffer: each threadgroup reads its rows before it writes them).
 //           Grid Hv threadgroups of 32 * Q4D_GDN_SG.
 std::string q4d_moe_router(const std::string& name, const MoeShape& s);
-// R rows per simdgroup, NSG simdgroups per threadgroup: GU grid (I / (NSG * R), M * (K + 1)); DN grid (D / (NSG * R), M).
+std::string q4d_moe_router1(const std::string& name, const MoeShape& s);
+// R rows per simdgroup, NSG simdgroups per threadgroup: GU grid (I / (NSG * R), M * K); DN grid (D / (NSG * R), M).
 std::string q4d_moe_gu(const std::string& name, const MoeShape& s, uint32_t R, uint32_t NSG);
 std::string q4d_moe_dn(const std::string& name, const MoeShape& s, uint32_t HC, uint32_t R, uint32_t NSG);
 // 1-row Q4 GEMV y = x W^T with R rows per simdgroup and NSG simdgroups per threadgroup (grid N / (R * NSG)); the
 // per-row arithmetic of kgen gemv1. HC > 0 adds the inject epilogue (buffers 5 h [HC, N] and 6 inject [HC]).
 std::string q4d_gemv(const std::string& name, uint32_t N, uint32_t K, uint32_t R, uint32_t NSG, uint32_t HC);
+// 1-row multi-segment Q4 GEMV fusing up to 4 projections sharing the same input X (N3 == 0 for 3 projections).
+// Buffers: 0..2 (W0,S0,B0), 3..5 (W1,S1,B1), 6..8 (W2,S2,B2), 9..11 (W3,S3,B3), 12 X, 13..16 (Y0..Y3).
+// Grid ((N0 + N1 + N2 + N3) / (R * NSG), 1, 1), threads (32 * NSG, 1, 1).
+std::string q4d_gemv4(const std::string& name, uint32_t N0, uint32_t N1, uint32_t N2, uint32_t N3, uint32_t K, uint32_t R, uint32_t NSG);
+// Dedicated FP32-accumulating GQA FlashDecoding pass for M <= 8 dense full-attention rows (Dh = 256).
+// Buffers: 0 Q f32 [M, Hq, 256], 1 K_cache f16 [cap, Hkv, 256], 2 V_cache f16 [cap, Hkv, 256],
+//          3 Z_gate f32 [M, Hq, 256], 4 Out_or_PartO f16, 5 Part_LSE f32, 6 UnifiedAttnParams.
+// Grid (Hkv, num_splits, M), threads (32 * (Hq / Hkv), 1, 1).
+std::string q4d_attn_dec(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh);
+// Fused attention prep: Q RMSNorm + RoPE + gate split, KV RMSNorm + RoPE + FP16 store, and optional QSA indexer prep.
+// Grid (Hq + Hkv + (has_qsa ? IH + 1 : 0), M, 1), threads (32, 1, 1).
+std::string q4d_attn_prep(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh, uint32_t qsa_ih, uint32_t qsa_cr);
 constexpr uint32_t Q4D_GDN_SG = 32;   // simdgroups per GDN core threadgroup (4 value rows each)
 std::string q4d_gdn_core(const std::string& name, const GdnRestShape& s, bool gate_sigmoid);
 
