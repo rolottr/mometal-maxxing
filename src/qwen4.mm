@@ -1046,9 +1046,6 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 T.bs_ex = buf(size_t(128) * 4, true);
                 T.bs_y = buf(size_t(256) * 4, true);
                 T.bs_parts = buf(size_t(64) * 8, false);
-                uint32_t* ex = static_cast<uint32_t*>([(id<MTLBuffer>)T.bs_ex contents]);
-                for (int t : I.info.eos_token_ids)
-                    if (t >= 0 && static_cast<uint32_t>(t) >= T.bs_vocab && t < vocab && T.bs_extra < 128u) ex[T.bs_extra++] = static_cast<uint32_t>(t);
                 // sign(W) bits and row statistics, once.
                 id<MTLComputePipelineState> build = (id<MTLComputePipelineState>)q4m::make_pipeline(dev, lib, "q4_bs_build");
                 id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
@@ -1063,9 +1060,6 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 MetalContext::check_command_buffer(cb, "qwen4 MTP BitScreen build");
             }
         }
-        std::fprintf(stderr, "[qwen4] MTP draft head: %s\n",
-                     T.bs ? ("BitScreen over " + std::to_string(T.bs_vocab) + " rows, " + std::to_string(T.bs_extra) + " extra ids").c_str()
-                          : "Q4 LM head");
     }
     reset();
 
@@ -1085,6 +1079,17 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     }
     if (std::find(info.eos_token_ids.begin(), info.eos_token_ids.end(), text_eos) == info.eos_token_ids.end())
         info.eos_token_ids.push_back(text_eos);
+    if (I.mtp.on) {   // the EOS ids past the screened rows join every BitScreen candidate list
+        Impl::Mtp& T = I.mtp;
+        if (T.bs) {
+            uint32_t* ex = static_cast<uint32_t*>([(id<MTLBuffer>)T.bs_ex contents]);
+            for (int t : info.eos_token_ids)
+                if (t >= 0 && static_cast<uint32_t>(t) >= T.bs_vocab && t < vocab && T.bs_extra < 128u) ex[T.bs_extra++] = static_cast<uint32_t>(t);
+        }
+        std::fprintf(stderr, "[qwen4] MTP draft head: %s\n",
+                     T.bs ? ("BitScreen over " + std::to_string(T.bs_vocab) + " rows, " + std::to_string(T.bs_extra) + " extra ids").c_str()
+                          : "Q4 LM head");
+    }
     info.mapped_weight_bytes = I.store.total_mapped_bytes();
     info.kv_cache_bytes = size_t(n_attn) * 2u * bd.kv_capacity * bd.Hkv * bd.Dh * 2u +
                           size_t(n_gdn) * (size_t(bd.conv_kernel - 1) * bd.C() + size_t(bd.Hv) * bd.Dv * bd.Dk) * 4u;
