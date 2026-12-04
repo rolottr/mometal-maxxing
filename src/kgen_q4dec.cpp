@@ -321,8 +321,8 @@ std::string q4d_gdn_core(const std::string& name, const GdnRestShape& s, bool ga
     const device float* conv_state_in [[buffer(2)]], device float* conv_state_out [[buffer(3)]],
     const device float* a_in [[buffer(4)]], const device float* b_in [[buffer(5)]],
     const device ushort* A_log [[buffer(6)]], const device ushort* dt_bias [[buffer(7)]],
-    device float* state [[buffer(8)]], const device float* z_in [[buffer(9)]], const device ushort* weight [[buffer(10)]],
-    device half* out [[buffer(11)]], constant Q4GdnCoreRt& p [[buffer(12)]],
+    const device float* state [[buffer(8)]], const device float* z_in [[buffer(9)]], const device ushort* weight [[buffer(10)]],
+    device half* out [[buffer(11)]], constant Q4GdnCoreRt& p [[buffer(12)]], device float* state_out [[buffer(13)]],
     uint hv [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr uint HK = $u, DK = $u, HV = $u, DV = $u, C = $u, KEY = HK * DK, GQ = HV / HK, NV = DV / 32u;
@@ -403,10 +403,10 @@ std::string q4d_gdn_core(const std::string& name, const GdnRestShape& s, bool ga
             }
         }
     }
-    *((device float4*)(state + st_base))           = s0;
-    *((device float4*)(state + st_base + DK))      = s1;
-    *((device float4*)(state + st_base + 2u * DK)) = s2;
-    *((device float4*)(state + st_base + 3u * DK)) = s3;
+    *((device float4*)(state_out + st_base))           = s0;
+    *((device float4*)(state_out + st_base + DK))      = s1;
+    *((device float4*)(state_out + st_base + 2u * DK)) = s2;
+    *((device float4*)(state_out + st_base + 3u * DK)) = s3;
     if (tid < 3u * 128u && (part == 2u || hv % GQ == 0u)) {
         conv_state_out[c] = t0;
         conv_state_out[C + c] = t1;

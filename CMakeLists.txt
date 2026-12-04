@@ -42,6 +42,8 @@ add_library(mometal_core STATIC
     src/kgen_q4dec.cpp
     src/kgen_qsa.cpp
     src/kgen_ane.cpp
+    src/kgen_rows.cpp
+    src/kgen_head.cpp
     src/qwen38.mm
     src/qwen4.mm
     src/qwen4_hc.mm
@@ -279,6 +281,10 @@ if(BUILD_TESTING)
     add_executable(qwen4_e2e tests/qwen4_e2e.mm)
     target_link_libraries(qwen4_e2e PRIVATE mometal_core)
     mometal_target_defaults(qwen4_e2e)
+    # Qwen4 MTP speculative decoding harness (not a test): greedy ids with and without the MTP head. See its header.
+    add_executable(qwen4_mtp_e2e tests/qwen4_mtp_e2e.mm)
+    target_link_libraries(qwen4_mtp_e2e PRIVATE mometal_core)
+    mometal_target_defaults(qwen4_mtp_e2e)
 
     # End-to-end test: a small synthetic model through load, prefill, decode, the tokenizer and the HTTP server.
     add_executable(test_e2e_synthetic tests/test_e2e_synthetic.mm)

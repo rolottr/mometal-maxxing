@@ -154,6 +154,16 @@ public:
     // GPU: h += ple(h) for the M prepared tokens (query from h, key and value from the n-gram rows, gated, plus the
     // dilated short conv over the gated result); advances the conv state.
     void encode(id<MTLComputeCommandEncoder> enc, id h, uint32_t M);
+    // Speculative verify. mark() before the prepare() of a verify call; after that call's encode, keep(n) and then
+    // encode_keep(enc) leave the layer as if only the first n of its rows had been run: keep (CPU, before the next
+    // prepare) resets the token history to the marked one advanced by those n tokens; encode_keep (before the next
+    // encode) records the conv state's recomputation from the state before the call and those rows (no write to h).
+    void mark();
+    void keep(uint32_t n);
+    void encode_keep(id<MTLComputeCommandEncoder> enc);
+    // After mark() and the prepare() of M tokens (encoded or not, the GPU not yet run): the same M tokens with a new
+    // last one. Recomputes the history and rewrites that row's n-gram embeddings in the prepared slot.
+    void refill_last(const int* tokens, uint32_t M);
 
 private:
     struct Impl;   // defined in the part's .mm; the header stays fixed

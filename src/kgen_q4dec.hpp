@@ -32,8 +32,9 @@ namespace kgen {
 //           13 inject float [M, HC]. Grid (D / (4 * MOE_DN1_R), M).
 //   GEMV_INJ: 0..2 w/s/b, 3 x half [K], 4 y float [N], 5 h float [HC, N], 6 inject float [HC]. Grid N / 8, 128 threads.
 //   GDN_CORE: 0 qkv float [M, C], 1 conv_w bf16 [C, 4], 2 conv state in float [3, C], 3 conv state out, 4 a float
-//           [M, Hv], 5 b float [M, Hv], 6 A_log bf16, 7 dt_bias bf16, 8 state float [Hv, Dv, Dk] (in place), 9 z float
-//           [M, Hv Dv], 10 norm weight bf16 [Dv], 11 out half [M, Hv Dv], 12 Q4GdnCoreRt (M tokens, run one after another).
+//           [M, Hv], 5 b float [M, Hv], 6 A_log bf16, 7 dt_bias bf16, 8 state in float [Hv, Dv, Dk], 9 z float
+//           [M, Hv Dv], 10 norm weight bf16 [Dv], 11 out half [M, Hv Dv], 12 Q4GdnCoreRt (M tokens, run one after another),
+//           13 state out (may be the state in buffer: each threadgroup reads its rows before it writes them).
 //           Grid Hv threadgroups of 32 * Q4D_GDN_SG.
 std::string q4d_moe_router(const std::string& name, const MoeShape& s);
 // R rows per simdgroup, NSG simdgroups per threadgroup: GU grid (I / (NSG * R), M * (K + 1)); DN grid (D / (NSG * R), M).

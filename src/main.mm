@@ -61,7 +61,7 @@ static void print_usage() {
         "  --raw                  Skip chat template, tokenize prompt directly\n"
         "  --synthetic            Use uniform random token IDs as the bench prompt\n"
         "  --mtp MODE             MTP speculative decoding: auto|off|<path> (default: auto)\n"
-        "  --mtp-depth N          Number of speculative draft tokens per round (default: auto [5 Qwen, 3 Inkling])\n"
+        "  --mtp-depth N          Number of speculative draft tokens per round (default: auto [5 Qwen3.8, 2 Qwen4, 3 Inkling])\n"
         "  --dflash [DIR]         DFlash 2 speculative drafter: auto|off|<dir> (default: auto; falls back to MTP)\n"
         "  --no-dflash            Disable DFlash 2 speculative drafter (use built-in MTP)\n"
         "  --no-pld               Disable suffix-cache & Wide-DAG prompt-lookup speculative drafting\n"
@@ -121,11 +121,10 @@ static std::unique_ptr<Model> load_model(
                                              ane_conv4d, ane_share_explicit);
     }
     if (mtype == "qwen4_moe" || mtype == "qwen4_moe_text") {
-        // Qwen4-35B-A3B runs with a 16-bit KV cache and no speculative decoding: report the options given for other models
-        // and go on without them.
+        // Qwen4-35B-A3B runs with a 16-bit KV cache; speculative decoding with its MTP head (--mtp DIR: the mtp.* tensors
+        // as a separate 4-bit directory or file; --mtp auto: see Qwen4Model). Report the other options given for other
+        // models and go on without them.
         std::vector<std::string> ignored;
-        if (!mtp_dir.empty() && mtp_dir != "auto" && mtp_dir != "off" && mtp_dir != "none") ignored.push_back("--mtp");
-        if (mtp_depth > 0) ignored.push_back("--mtp-depth");
         if (dflash_explicit && !dflash_dir.empty() && dflash_dir != "auto" && dflash_dir != "off" && dflash_dir != "none")
             ignored.push_back("--dflash");
         if (kv_bits_explicit && kv_bits != 16) ignored.push_back("--kv-bits");
@@ -133,7 +132,7 @@ static std::unique_ptr<Model> load_model(
         if (!ignored.empty()) {
             std::fprintf(stderr, "[mometal] Warning: Qwen4 does not support these options and ignores them:");
             for (const auto& f : ignored) std::fprintf(stderr, " %s", f.c_str());
-            std::fprintf(stderr, " (16-bit KV cache, no MTP or DFlash)\n");
+            std::fprintf(stderr, " (16-bit KV cache, no DFlash)\n");
         }
         // ANE prefill: the input projections run as CoreML packs, a separate copy of those weights (FP16 by default, --ane-tag
         // i8 for int8 per output row), built into the cache directory on first use. Qwen4 has no single-copy ANE-share mode:
@@ -188,7 +187,8 @@ static std::unique_ptr<Model> load_model(
             }
         }
         // Without --max-seq, Qwen4 takes its own default limit (its KV caches grow with the context).
-        return std::make_unique<Qwen4Model>(ctx, dir, g_max_seq_explicit ? max_seq : Qwen4Model::kDefaultMaxContext, acfg);
+        return std::make_unique<Qwen4Model>(ctx, dir, g_max_seq_explicit ? max_seq : Qwen4Model::kDefaultMaxContext, acfg, mtp_dir,
+                                            mtp_depth);
     }
     if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
         std::vector<std::string> ignored;
@@ -286,7 +286,7 @@ struct Cli {
     int max_disk_cache_gb = 6;
     int min_disk_cache_tokens = 1024;
     std::vector<std::string> suffix_dirs;
-    int mtp_depth = 0; // 0 = auto per arch (5 Qwen, 3 Inkling)
+    int mtp_depth = 0; // 0 = auto per arch (5 Qwen3.8, 2 Qwen4, 3 Inkling)
     int port = 8089;
     int max_tokens = 256;
     int max_seq = 8192;

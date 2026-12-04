@@ -62,6 +62,12 @@ struct GdnState {
     id ssm = nil;
     id conv_next = nil;
 };
+// One recurrent layer's buffers for a speculative verify call (up to kVerifyRows rows), kept until its commit: the
+// projections qkv float32 [rows, C], a and b float32 [rows, Hv] (the commit runs the core again over the kept rows from
+// them), and the conv taps float32 [K - 1, C] and delta-rule state float32 [Hv, Dv, Dk] after all rows.
+struct GdnVerify {
+    id qkv = nil, a = nil, b = nil, conv = nil, ssm = nil;
+};
 // KV cache of one attention layer: half [cap, Hkv, Dh] each; K after k_norm and RoPE. idx: the QSA indexer state.
 struct KvCache {
     id k = nil;
@@ -94,13 +100,20 @@ public:
     KvCache new_kv_cache(uint32_t tokens = 0);
     void grow_kv(KvCache& c, uint32_t tokens, uint32_t valid, id blit);
     static size_t kv_bytes(const BranchDims& d, uint32_t tokens);
+    GdnVerify new_gdn_verify();
     static void zero(const GdnState& s);   // CPU memset; the GPU must not be using the buffers
     Qsa& qsa();
+    static constexpr uint32_t kVerifyRows = 8;   // rows of a speculative verify call (GdnVerify sizing)
 
     // y (float32 [M, D]) = GatedDeltaNet(x), x half [M, D]; advances the conv and delta-rule state by M tokens.
     // With h and inject (M = 1 only), also h[s, :] += inject[s] * y (HyperConn::encode_inject) in the last dispatch.
+    // With v (speculative verify, M <= kVerifyRows): s is left unchanged; what encode_gdn_commit needs goes to v.
     void encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, id y, uint32_t M, id h = nil,
-                    id inject = nil);
+                    id inject = nil, GdnVerify* v = nullptr);
+    // After a verify call of M rows into v: advances s by the first `keep` of those rows (for keep == M by swapping
+    // buffers with v, nothing recorded; for keep < M by running the core again over the kept rows).
+    void encode_gdn_commit(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, GdnVerify& v, uint32_t keep,
+                           uint32_t M);
     // y (float32 [M, D]) = Attention(x) for the M tokens at positions pos..pos+M-1 (causal over the cache, or over the QSA
     // selection once a token has more than topk complete blocks); writes their K and V into rows pos..pos+M-1 of the
     // cache and their indexer keys into c.idx. Throws when pos + M > c.cap. h and inject as in encode_gdn.
@@ -126,6 +139,12 @@ public:
     // at argmax_off).
     void encode_head_argmax(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, size_t x_off, id logits, id argmax_out,
                             size_t logits_off = 0, size_t argmax_off = 0);
+    // The same for M <= kVerifyRows rows of x (half [M, D]): logits float32 [M, V], argmax uint32 [M] (gemv_rows, the
+    // weights read once per chunk of kRowsMax rows, each chunk with its own argmax scratch: no barrier between them).
+    void encode_head_argmax_rows(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, id logits, id argmax_out, uint32_t M);
+    void encode_head_argmax_rows_at(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, size_t x_off, id logits,
+                                    size_t logits_off, id argmax_out, size_t argmax_off, uint32_t M);
+    static constexpr uint32_t kRowsMax = 4;   // rows per chunk of the verify head (gemv_rows)
     // dst[0..n) = src[0..n) (float32, byte offsets).
     void encode_copy_f32(id<MTLComputeCommandEncoder> enc, id src, size_t src_off, id dst, size_t dst_off, uint32_t n);
 
@@ -136,6 +155,9 @@ private:
     void encode_out(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, id y, uint32_t M, id h, id inject);
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    // encode_gdn for a speculative verify call (see GdnVerify).
+    void encode_gdn_verify(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, const GdnState& s, id x, id y, uint32_t M,
+                           const GdnVerify& v);
     // encode_attn_core past the Q/KV/indexer prep of a chunk that selects: the selection and the sparse pass into core_out().
     void encode_attn_sparse(id<MTLComputeCommandEncoder> enc, const KvCache& c, uint32_t M, uint32_t pos);
 };
@@ -162,8 +184,11 @@ public:
     // grow with the context (each forward call reserves its tokens plus a quarter, at least 4096): about 20 KB per token
     // for the KV and 1.3 KB per token for the indexer block keys (5.7 GB at 262144 tokens). With ane.dir set, also loads
     // the ANE packs; if they cannot be loaded the model warns and runs on the GPU only.
+    // mtp_dir: the MTP head (a directory of .safetensors or one file with the mtp.* tensors, 4-bit g64 as the model),
+    // "auto" (see find_mtp) or "" / "off" (none); mtp_depth: draft tokens per round (0: 2).
     static constexpr int kDefaultMaxContext = 262144;
-    Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = kDefaultMaxContext, const Qwen4AneConfig& ane = {});
+    Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = kDefaultMaxContext, const Qwen4AneConfig& ane = {},
+               const std::string& mtp_dir = "", int mtp_depth = 0);
     ~Qwen4Model() override;
 
     const ModelInfo& info() const override;
@@ -173,8 +198,30 @@ public:
     // next call) and its argmax. Throws when the context would pass the limit or a token id is outside the vocabulary.
     const float* forward(const int* tokens, int n_tokens, int* out_argmax = nullptr, StepStats* stats = nullptr) override;
     int forward_greedy(int token, StepStats* stats = nullptr) override;
+    // MTP speculative decoding (greedy): drafts from the MTP head, verified in one main-model call of up to kVerifyRows
+    // rows; the emitted tokens are the verify's argmax rows (the accepted drafts and the token after them).
+    bool has_mtp() const override;
+    int mtp_depth() const override;
+    void forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
+    // Sampled speculative decoding: the same greedy drafts (a point-mass draft distribution), each verify row accepted
+    // with probability p(draft) under the sampler's distribution and otherwise resampled from p without the draft
+    // (Sampler::sample_or_accept_draft_dist), so the emitted tokens follow the sampler's distribution exactly.
+    bool supports_mtp_sampled() const override;
+    void forward_mtp_sampled(int anchor_token, Sampler& sampler, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
+    void set_max_spec_tokens(int max_tokens) override;
+
+    // Where --mtp auto looks for the MTP head of the model in model_dir, in this order (the first that exists):
+    //   model_dir/model-mtp.safetensors
+    //   model_dir-mtp/                       (a sibling directory)
+    //   ~/.cache/mometal/mtp/<name>/         (name: the Hugging Face repo name for a hub snapshot, such as
+    //                                         Qwen4-35B-A3B-4bit, else the basename of model_dir)
+    // scripts/qwen4_mtp_fetch.py and scripts/qwen4_mtp_quantize.py create the last one. Returns "" when none exists.
+    static std::string find_mtp(const std::string& model_dir);
+    static std::string mtp_cache_dir(const std::string& model_dir);   // the ~/.cache/mometal/mtp/<name> above
 
 private:
+    // One speculative round; sampler null: greedy acceptance.
+    void mtp_round(int anchor_token, Sampler* sampler, std::vector<int>& out_tokens, StepStats* stats);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
