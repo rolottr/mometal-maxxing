@@ -1,0 +1,68 @@
+// Qwen4 input projections on the Neural Engine (prefill): one CoreML pack per decoder layer, built by
+// mi::build_ane_linear_packs (mi::qwen4_ane_linear_packs: "L<i>_in" holds Gated DeltaNet in_proj_qkv + in_proj_z, or
+// attention q_proj + k_proj + v_proj), run on IOSurface-backed buffers that the GPU reads and writes as MTLBuffers. The
+// packs are a separate copy of these weights; the GPU keeps its own MLX 4-bit weights for everything else and for decode.
+//
+// Layout: a pack's input and output are FP16 planes [channel][token] of rows() tokens with a row stride (stride(), in
+// elements). A prefill chunk in flight owns a slot; a chunk of up to subs() * rows() tokens uses sub-blocks 0..n-1.
+//
+// Ordering: per slot, the GPU raises gpu_event(slot) once a pack's input is written (encodeSignalEvent); submit() has a
+// listener queue the pack's sub-blocks on the ANE when that value is reached, and raises ane_event(slot) to `signal` when
+// all of them are done (also on error, so the GPU never waits forever; check take_error() afterwards). A slot's packs run
+// one after another, so its two events only grow.
+#pragma once
+
+#import <Metal/Metal.h>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace q4m {
+
+class AneProj {
+public:
+    enum Plane { IN_X = 0, OUT_GDN = 1, OUT_ATTN = 2, PLANES = 3 };
+    static constexpr int kSlots = 2;
+
+    // Loads the packs <dir>/L<i>_in_<fmt>.mlmodelc of the is_attn.size() layers (CoreML, CPU and Neural Engine), creates
+    // the IO planes for chunks of up to max_chunk tokens and runs every pack once. channels[p] is the channel count of
+    // plane p: D, the GDN projections (C + Hv Dv), the attention ones (2 Hq Dh + 2 Hkv Dh). Throws on failure.
+    AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& fmt, const std::vector<bool>& is_attn,
+            const uint32_t channels[PLANES], int max_chunk);
+    ~AneProj();
+    AneProj(const AneProj&) = delete;
+    AneProj& operator=(const AneProj&) = delete;
+
+    int rows() const { return rows_; }
+    int subs() const { return subs_; }
+    double load_ms() const { return load_ms_; }
+    // The MTLBuffer over plane p of (slot, sub), and its row stride in FP16 elements.
+    id buffer(Plane p, int slot, int sub) const;
+    uint32_t stride(Plane p) const { return stride_[p]; }
+
+    id gpu_event(int slot) const;
+    id ane_event(int slot) const;
+    // Next values of the slot's events (counters kept here, so values grow across forward calls).
+    uint64_t next_gpu_value(int slot) { return ++gpu_val_[slot]; }
+    uint64_t next_ane_value(int slot) { return ++ane_val_[slot]; }
+
+    // Runs layer's pack on sub-blocks 0..n_subs-1 of `slot` once gpu_event(slot) >= wait, then sets ane_event(slot) to
+    // `signal`.
+    void submit(int layer, int slot, int n_subs, uint64_t wait, uint64_t signal);
+    // The first error since the last call ("" if none).
+    std::string take_error();
+    // Releases every GPU wait on the ane events (after a failure, so command buffers can finish).
+    void release_waits();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    int rows_ = 256, subs_ = 2;
+    double load_ms_ = 0.0;
+    uint32_t stride_[PLANES] = {};
+    uint64_t gpu_val_[kSlots] = {}, ane_val_[kSlots] = {};
+};
+
+}  // namespace q4m

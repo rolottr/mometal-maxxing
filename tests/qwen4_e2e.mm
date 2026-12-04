@@ -1,7 +1,10 @@
 // Qwen4-35B-A3B end-to-end harness: runs the full model on reference prompts and writes the engine's outputs to files,
 // for comparison with mlx-lm's reference dump. Not a ctest: it loads the whole model.
 //
-//   qwen4_e2e MODEL_DIR OUT_DIR REF_DIR PROMPT...
+//   qwen4_e2e [--ane PACK_DIR [--ane-min N]] MODEL_DIR OUT_DIR REF_DIR PROMPT...
+//
+// --ane runs prefill with the dense projections on the Neural Engine (Qwen4AneConfig, packs from mometal build-ane), for
+// forward calls of at least N tokens (default 640).
 //
 // REF_DIR/PROMPT holds prefill_tokens.i32 and decode_inputs.i32 (int32, little-endian), as the reference dump writes
 // them. For each PROMPT it writes into OUT_DIR/PROMPT:
@@ -52,15 +55,22 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    mi::Qwen4AneConfig ane;
+    while (argc > 2 && (std::string(argv[1]) == "--ane" || std::string(argv[1]) == "--ane-min")) {
+        if (std::string(argv[1]) == "--ane") ane.dir = argv[2];
+        else ane.min_tokens = std::atoi(argv[2]);
+        argv += 2;
+        argc -= 2;
+    }
     if (argc < 5) {
-        std::fprintf(stderr, "usage: %s MODEL_DIR OUT_DIR REF_DIR PROMPT...\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [--ane PACK_DIR [--ane-min N]] MODEL_DIR OUT_DIR REF_DIR PROMPT...\n", argv[0]);
         return 2;
     }
     try {
         @autoreleasepool {
             const std::string model_dir = argv[1], out_dir = argv[2], ref_dir = argv[3];
             mi::MetalContext ctx;
-            mi::Qwen4Model model(ctx, model_dir, 2048);
+            mi::Qwen4Model model(ctx, model_dir, 2048, ane);
             const int V = model.info().vocab_size;
             std::fprintf(stderr, "[qwen4_e2e] model loaded in %.0f ms\n", model.info().load_time_ms);
             for (int a = 4; a < argc; ++a) {

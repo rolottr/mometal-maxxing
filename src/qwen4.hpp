@@ -88,6 +88,17 @@ public:
     // and V into rows pos..pos+M-1 of the cache. Throws when pos + M > kv_capacity.
     void encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, id y, uint32_t M,
                      uint32_t pos);
+    // The parts of encode_gdn and encode_attn between the projections, for callers that compute the projections elsewhere
+    // (the ANE). They read the projections from proj_buf(): GDN 0 = qkv float32 [M, C], 1 = z [M, Hv Dv]; attention
+    // 0 = q_proj [M, 2 Hq Dh], 1 = k_proj, 2 = v_proj [M, Hkv Dh]. encode_gdn_core also reads x (in_proj_a and in_proj_b run
+    // here). Both leave the output projection's input, half [M, Hv Dv] or [M, Hq Dh], in core_out().
+    void encode_gdn_core(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, const GdnState& s, id x, uint32_t M);
+    void encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, uint32_t M, uint32_t pos);
+    id proj_buf(bool attn, int i) const;
+    id core_out() const;
+    // dst[c * ds + r] = src[r * ss + c] for r < R, c < C (byte offsets src_off, dst_off); src half, dst half or float32.
+    void encode_transpose(id<MTLComputeCommandEncoder> enc, bool to_float, id src, size_t src_off, uint32_t ss, id dst, size_t dst_off,
+                          uint32_t ds, uint32_t R, uint32_t C);
     // y (float32 [M, out]) = x W^T, x half [M, in] at x_off. One dispatch (two when M > 64 is not a multiple of 64).
     void encode_linear(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, size_t x_off, id y, size_t y_off, uint32_t M);
     // logits (float32 [V] at logits_off) of the one row x (half [D] at x_off), then their argmax into argmax_out (uint32
@@ -106,12 +117,23 @@ private:
 
 namespace mi {
 
+// Prefill on the Neural Engine: the input projections of every layer (Gated DeltaNet in_proj_qkv and in_proj_z,
+// attention q_proj, k_proj and v_proj) run as CoreML packs built by build_ane_linear_packs (qwen4_ane_linear_packs), a
+// separate copy of those weights, with two prefill chunks in flight so the GPU works on one while the ANE runs the other's
+// packs. Decode and everything else stay on the GPU's MLX 4-bit weights.
+struct Qwen4AneConfig {
+    std::string dir;              // pack directory; empty: GPU only
+    std::string format;           // pack format (bundle suffix: f16 or i8); empty: the first of these found in dir
+    int min_tokens = 640;         // forward calls run on the ANE while at least this many of their tokens remain
+};
+
 class Qwen4Model : public Model {
 public:
     // Loads config.json and the weights of model_dir (skipping the vision tower, embed_tokens, which is read on the CPU,
     // and the n-gram tables, which the PLE part opens), and compiles the kernels. The context is at most
-    // min(max_seq_len, indexer_budget = 2048) tokens.
-    Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = 2048);
+    // min(max_seq_len, indexer_budget = 2048) tokens. With ane.dir set, also loads the ANE packs; if they cannot be
+    // loaded the model warns and runs on the GPU only.
+    Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = 2048, const Qwen4AneConfig& ane = {});
     ~Qwen4Model() override;
 
     const ModelInfo& info() const override;
