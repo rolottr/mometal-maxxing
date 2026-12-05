@@ -3298,6 +3298,10 @@ std::vector<AneLinearPack> qwen4_ane_linear_packs(const std::string& model_dir) 
     const std::string mt = cfg["model_type"].is_string() ? cfg["model_type"].as_string() : "";
     if (mt != "qwen4_moe" && mt != "qwen4_moe_text") return packs;
     const auto wmap = read_weight_map(model_dir);
+    const std::string lp = (wmap.count("language_model.model.layers.0.linear_attn.in_proj_qkv.weight") ||
+                            wmap.count("language_model.model.layers.0.self_attn.q_proj.weight"))
+                               ? "language_model."
+                               : "";
     const Json& tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
     const int n = static_cast<int>(tc["num_hidden_layers"].as_int(0));
     const Json::Array& lt = tc["layer_types"].as_array();
@@ -3308,7 +3312,7 @@ std::vector<AneLinearPack> qwen4_ane_linear_packs(const std::string& model_dir) 
             const std::string& t = lt[static_cast<size_t>(i)].as_string();
             attn = (t == "full_attention" || t == "indexed_attention");
         }
-        const std::string p = "model.layers." + std::to_string(i);
+        const std::string p = lp + "model.layers." + std::to_string(i);
         AneLinearPack in;
         in.name = "L" + std::to_string(i) + "_in";
         if (attn) {

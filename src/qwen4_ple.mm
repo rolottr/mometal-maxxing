@@ -25,6 +25,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -181,6 +185,264 @@ private:
     size_t page_ = 16384;
 };
 
+// Shared-mmap CPU reader for sharded Q4_g64 PLE tables (mlx-vlm layout: ...ngram_embedding.shards.0..S-1).
+// Maps each underlying safetensors file once (no Metal buffers, no kernel read-ahead) and supports MADV_WILLNEED advice.
+class ShardedMmapQ4Table {
+public:
+    ShardedMmapQ4Table() = default;
+    ShardedMmapQ4Table(const ShardedMmapQ4Table&) = delete;
+    ShardedMmapQ4Table& operator=(const ShardedMmapQ4Table&) = delete;
+    ~ShardedMmapQ4Table() { close(); }
+
+    static float read_scalar(const uint8_t* ptr, mi::DType dt, size_t idx) {
+        if (dt == mi::DType::BF16) {
+            uint16_t b = 0;
+            std::memcpy(&b, ptr + idx * 2u, 2);
+            const uint32_t u = static_cast<uint32_t>(b) << 16;
+            float v = 0.0f;
+            std::memcpy(&v, &u, 4);
+            return v;
+        }
+        if (dt == mi::DType::F16) {
+            __fp16 h = 0;
+            std::memcpy(&h, ptr + idx * 2u, 2);
+            return static_cast<float>(h);
+        }
+        float v = 0.0f;
+        std::memcpy(&v, ptr + idx * 4u, 4);
+        return v;
+    }
+
+    bool open(const std::string& model_dir, const std::string& shard_prefix, const std::vector<uint64_t>& head_offsets,
+              const std::vector<uint64_t>& head_sizes, uint32_t row_dim) {
+        close();
+        try {
+            page_ = static_cast<size_t>(getpagesize());
+            std::ifstream f(model_dir + "/model.safetensors.index.json", std::ios::binary);
+            if (!f) return false;
+            std::stringstream ss;
+            ss << f.rdbuf();
+            const mi::Json idx = mi::JsonParser(ss.str()).parse();
+            if (!idx.is_object() || !idx.contains("weight_map") || !idx["weight_map"].is_object()) return false;
+            const auto& wm = idx["weight_map"].as_object();
+            if (wm.find(shard_prefix + "0.weight") == wm.end()) return false;
+
+            std::map<std::string, std::pair<const uint8_t*, mi::Json>> files;
+            auto load_file = [&](const std::string& rel) -> std::pair<const uint8_t*, mi::Json>* {
+                if (rel.empty() || rel.find('/') != std::string::npos || rel.find("..") != std::string::npos) return nullptr;
+                const std::string path = model_dir + "/" + rel;
+                auto it = files.find(path);
+                if (it != files.end()) return &it->second;
+                const int fd = ::open(path.c_str(), O_RDONLY);
+                if (fd < 0) return nullptr;
+                struct stat st{};
+                if (fstat(fd, &st) != 0 || st.st_size < 16) { ::close(fd); return nullptr; }
+#ifdef F_RDAHEAD
+                (void)fcntl(fd, F_RDAHEAD, 0);
+#endif
+                void* p = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED, fd, 0);
+                if (p == MAP_FAILED) p = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+                ::close(fd);
+                if (p == MAP_FAILED) return nullptr;
+                madvise(p, static_cast<size_t>(st.st_size), MADV_RANDOM);
+                maps_.emplace_back(p, static_cast<size_t>(st.st_size));
+                uint64_t hlen = 0;
+                std::memcpy(&hlen, p, 8);
+                if (hlen == 0 || hlen > static_cast<uint64_t>(st.st_size) - 8) return nullptr;
+                const uint8_t* data = static_cast<const uint8_t*>(p) + 8 + hlen;
+                mi::Json hdr = mi::JsonParser(std::string_view(static_cast<const char*>(p) + 8, static_cast<size_t>(hlen))).parse();
+                if (!hdr.is_object()) return nullptr;
+                return &files.emplace(path, std::make_pair(data, std::move(hdr))).first->second;
+            };
+
+            auto parse_tensor = [&](const std::string& key, const uint8_t*& ptr, size_t& nbytes, mi::DType& dt,
+                                    std::vector<int64_t>& shape) -> bool {
+                auto it = wm.find(key);
+                if (it == wm.end() || !it->second.is_string()) return false;
+                auto* mf = load_file(it->second.as_string());
+                if (!mf || !mf->second.contains(key)) return false;
+                const mi::Json& t = mf->second[key];
+                dt = mi::parse_dtype(t["dtype"].as_string());
+                const int64_t a = t["data_offsets"][0].as_int(-1), b = t["data_offsets"][1].as_int(-1);
+                if (a < 0 || b < a) return false;
+                shape.clear();
+                for (const mi::Json& d : t["shape"].as_array()) shape.push_back(d.as_int(-1));
+                ptr = mf->first + static_cast<size_t>(a);
+                nbytes = static_cast<size_t>(b - a);
+                return true;
+            };
+
+            auto is_float_dt = [](mi::DType d) { return d == mi::DType::BF16 || d == mi::DType::F16 || d == mi::DType::F32; };
+            uint64_t total_rows = 0;
+            bool uniform = true;
+            uint64_t first_rows = 0;
+            for (size_t s = 0;; ++s) {
+                const std::string base = shard_prefix + std::to_string(s);
+                if (wm.find(base + ".weight") == wm.end()) break;
+                Shard sh{};
+                std::vector<int64_t> wsh, ssh, bsh;
+                mi::DType wdt = mi::DType::UNKNOWN;
+                if (!parse_tensor(base + ".weight", sh.w_ptr, sh.w_bytes, wdt, wsh) || wdt != mi::DType::U32 || wsh.size() != 2 ||
+                    !parse_tensor(base + ".scales", sh.s_ptr, sh.s_bytes, sh.s_dtype, ssh) || ssh.size() != 2 ||
+                    !parse_tensor(base + ".biases", sh.b_ptr, sh.b_bytes, sh.b_dtype, bsh) || bsh != ssh ||
+                    !is_float_dt(sh.s_dtype) || !is_float_dt(sh.b_dtype) || wsh[0] <= 0 || ssh[0] != wsh[0] ||
+                    static_cast<uint64_t>(wsh[1]) * 8ull != row_dim || ssh[1] <= 0) {
+                    close();
+                    return false;
+                }
+                if (s == 0) {
+                    in_dim_ = row_dim;
+                    groups_per_row_ = static_cast<uint32_t>(ssh[1]);
+                    if ((in_dim_ % groups_per_row_) != 0 || ((in_dim_ / groups_per_row_) & 7u) != 0u) { close(); return false; }
+                    first_rows = static_cast<uint64_t>(wsh[0]);
+                } else {
+                    if (static_cast<uint32_t>(ssh[1]) != groups_per_row_) { close(); return false; }
+                    if (static_cast<uint64_t>(wsh[0]) != first_rows) uniform = false;
+                }
+                sh.rows = static_cast<uint64_t>(wsh[0]);
+                shard_offsets_.push_back(total_rows);
+                total_rows += sh.rows;
+                shards_.push_back(sh);
+            }
+            if (shards_.empty()) { close(); return false; }
+            for (size_t h = 0; h < head_offsets.size(); ++h) {
+                if (head_offsets[h] + head_sizes[h] > total_rows) { close(); return false; }
+            }
+            head_offsets_ = head_offsets;
+            head_sizes_ = head_sizes;
+            uniform_rows_ = uniform ? first_rows : 0ull;
+            total_rows_ = total_rows;
+            return true;
+        } catch (...) {
+            close();
+            return false;
+        }
+    }
+
+    void close() {
+        for (auto& [p, n] : maps_) munmap(p, n);
+        maps_.clear();
+        shards_.clear();
+        shard_offsets_.clear();
+        head_offsets_.clear();
+        head_sizes_.clear();
+        in_dim_ = 0;
+        groups_per_row_ = 0;
+        uniform_rows_ = 0;
+        total_rows_ = 0;
+    }
+
+    bool ok() const { return !shards_.empty(); }
+
+    void locate(uint32_t h, int r, size_t& si, uint64_t& lr) const {
+        const uint64_t rr = (r >= 0 && static_cast<uint64_t>(r) < head_sizes_[h]) ? static_cast<uint64_t>(r) : 0ull;
+        const uint64_t g = head_offsets_[h] + rr;
+        if (uniform_rows_ > 0) {
+            si = static_cast<size_t>(g / uniform_rows_);
+            lr = g - static_cast<uint64_t>(si) * uniform_rows_;
+        } else {
+            auto it = std::upper_bound(shard_offsets_.begin(), shard_offsets_.end(), g);
+            si = static_cast<size_t>((it - shard_offsets_.begin()) - 1);
+            lr = g - shard_offsets_[si];
+        }
+    }
+
+    void gather_row_f32(uint32_t h, int r, float* dst) const {
+        size_t si = 0;
+        uint64_t lr = 0;
+        locate(h, r, si, lr);
+        const Shard& sh = shards_[si];
+        const uint32_t words_per_row = in_dim_ >> 3;
+        const uint32_t gsize = in_dim_ / groups_per_row_;
+        const uint32_t words_per_g = gsize >> 3;
+        const uint8_t* wr = sh.w_ptr + static_cast<size_t>(lr) * words_per_row * 4u;
+        for (uint32_t g = 0; g < groups_per_row_; ++g) {
+            const size_t sidx = static_cast<size_t>(lr) * groups_per_row_ + g;
+            const float sc = read_scalar(sh.s_ptr, sh.s_dtype, sidx);
+            const float bi = read_scalar(sh.b_ptr, sh.b_dtype, sidx);
+            const uint8_t* wg = wr + static_cast<size_t>(g) * words_per_g * 4u;
+            float* dg = dst + static_cast<size_t>(g) * gsize;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+            const float32x4_t vsc = vdupq_n_f32(sc);
+            const float32x4_t vbi = vdupq_n_f32(bi);
+            const uint8x8_t vmask = vdup_n_u8(0x0Fu);
+            uint32_t wi = 0;
+            for (; wi + 2u <= words_per_g; wi += 2u) {
+                uint8x8_t raw = vld1_u8(wg + static_cast<size_t>(wi) * 4u);
+                uint8x8_t lo = vand_u8(raw, vmask);
+                uint8x8_t hi = vshr_n_u8(raw, 4);
+                uint16x8_t u16_0 = vmovl_u8(vzip1_u8(lo, hi));
+                uint16x8_t u16_1 = vmovl_u8(vzip2_u8(lo, hi));
+                float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_0)));
+                float32x4_t f1 = vcvtq_f32_u32(vmovl_high_u16(u16_0));
+                float32x4_t f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_1)));
+                float32x4_t f3 = vcvtq_f32_u32(vmovl_high_u16(u16_1));
+                vst1q_f32(dg + wi * 8u + 0u,  vfmaq_f32(vbi, f0, vsc));
+                vst1q_f32(dg + wi * 8u + 4u,  vfmaq_f32(vbi, f1, vsc));
+                vst1q_f32(dg + wi * 8u + 8u,  vfmaq_f32(vbi, f2, vsc));
+                vst1q_f32(dg + wi * 8u + 12u, vfmaq_f32(vbi, f3, vsc));
+            }
+            if (wi < words_per_g) {
+                uint8_t tail[8] = {};
+                std::memcpy(tail, wg + static_cast<size_t>(wi) * 4u, 4);
+                uint8x8_t raw = vld1_u8(tail);
+                uint8x8_t lo = vand_u8(raw, vmask);
+                uint8x8_t hi = vshr_n_u8(raw, 4);
+                uint16x8_t u16_0 = vmovl_u8(vzip1_u8(lo, hi));
+                float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_0)));
+                float32x4_t f1 = vcvtq_f32_u32(vmovl_high_u16(u16_0));
+                vst1q_f32(dg + wi * 8u + 0u, vfmaq_f32(vbi, f0, vsc));
+                vst1q_f32(dg + wi * 8u + 4u, vfmaq_f32(vbi, f1, vsc));
+            }
+#else
+            for (uint32_t wi = 0; wi < words_per_g; ++wi) {
+                uint32_t word = 0;
+                std::memcpy(&word, wg + static_cast<size_t>(wi) * 4u, 4);
+                for (uint32_t b = 0; b < 8u; ++b) dg[wi * 8u + b] = static_cast<float>((word >> (4u * b)) & 0xFu) * sc + bi;
+            }
+#endif
+        }
+    }
+
+    void advise(uint32_t h, const int* rows, uint32_t n) const {
+        const size_t w_rb = in_dim_ / 2u;
+        for (uint32_t i = 0; i < n; ++i) {
+            size_t si = 0;
+            uint64_t lr = 0;
+            locate(h, rows[i], si, lr);
+            const Shard& sh = shards_[si];
+            const size_t s_rb = static_cast<size_t>(groups_per_row_) * mi::dtype_size(sh.s_dtype);
+            const size_t b_rb = static_cast<size_t>(groups_per_row_) * mi::dtype_size(sh.b_dtype);
+            auto adv = [&](const uint8_t* base, size_t bytes, size_t rb) {
+                const size_t off = static_cast<size_t>(lr) * rb;
+                if (off + rb > bytes) return;
+                const uintptr_t a = reinterpret_cast<uintptr_t>(base + off), lo = a & ~(page_ - 1);
+                madvise(reinterpret_cast<void*>(lo), a + rb - lo, MADV_WILLNEED);
+            };
+            adv(sh.w_ptr, sh.w_bytes, w_rb);
+            adv(sh.s_ptr, sh.s_bytes, s_rb);
+            adv(sh.b_ptr, sh.b_bytes, b_rb);
+        }
+    }
+
+private:
+    struct Shard {
+        const uint8_t* w_ptr = nullptr;
+        const uint8_t* s_ptr = nullptr;
+        const uint8_t* b_ptr = nullptr;
+        size_t w_bytes = 0, s_bytes = 0, b_bytes = 0;
+        uint64_t rows = 0;
+        mi::DType s_dtype = mi::DType::BF16;
+        mi::DType b_dtype = mi::DType::BF16;
+    };
+    std::vector<Shard> shards_;
+    std::vector<uint64_t> shard_offsets_, head_offsets_, head_sizes_;
+    std::vector<std::pair<void*, size_t>> maps_;
+    uint32_t in_dim_ = 0, groups_per_row_ = 0;
+    uint64_t uniform_rows_ = 0, total_rows_ = 0;
+    size_t page_ = 16384;
+};
+
 constexpr uint32_t kSlots = 3;          // staging buffers for the gathered rows: up to 3 chunks in flight (run_triple)
 constexpr uint32_t kGatherRows = 32;    // rows per CPU task of the gather
 constexpr uint32_t kMaxRowDim = 256;    // floats per table row the gather's stack scratch holds
@@ -194,7 +456,9 @@ struct Ple::Impl {
     std::unique_ptr<kgen::PleHash> hash;
     std::vector<std::unique_ptr<mi::CpuMmapQ4Weight>> tables;
     std::vector<mi::CpuMmapQ4Weight*> table_ptrs;   // the same, for the gather tasks
+    std::unique_ptr<ShardedMmapQ4Table> sharded;    // non-null when loaded from mlx-vlm ngram_embedding.shards.0..S-1
     std::unique_ptr<TableReadahead> readahead;      // null when off or when the tables could not be located
+    bool sharded_readahead = false;
     uint64_t cold_ticks = 0;                        // mach_absolute_time ticks of a row read that took a hard fault
     std::atomic<bool> saw_cold{false};              // the last prepare met a cold row
     uint32_t heads = 0, row_dim = 0, E = 0, C = 0, NS = 0;
@@ -249,10 +513,18 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
     I.NS = (c.conv_kernel - 1) * c.ngram_size;
 
     const std::string pre = "model.layers." + std::to_string(c.layer) + ".ple.";
+    const bool allow_readahead = (std::getenv("MOMETAL_PLE_NO_READAHEAD") == nullptr);
+    bool opened_per_head = true;
     for (uint32_t h = 0; h < I.heads; ++h) {
         auto t = std::make_unique<mi::CpuMmapQ4Weight>();
         const std::string name = pre + "ple_embedding.ngram_embedding." + std::to_string(h);
-        if (!t->open(model_dir, name)) throw std::runtime_error("Ple: cannot open n-gram table " + name + " in " + model_dir);
+        if (!t->open(model_dir, name)) {
+            if (h == 0) {
+                opened_per_head = false;
+                break;
+            }
+            throw std::runtime_error("Ple: cannot open n-gram table " + name + " in " + model_dir);
+        }
         if (t->out_dim() != I.hash->sizes[h] || t->in_dim() != I.row_dim)
             throw std::runtime_error("Ple: " + name + " is [" + std::to_string(t->out_dim()) + ", " + std::to_string(t->in_dim()) +
                                      "], the hash expects [" + std::to_string(I.hash->sizes[h]) + ", " + std::to_string(I.row_dim) + "]");
@@ -260,10 +532,20 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
         I.table_ptrs.push_back(t.get());
         I.tables.push_back(std::move(t));
     }
-
-    if (std::getenv("MOMETAL_PLE_NO_READAHEAD") == nullptr) {
-        I.readahead = std::make_unique<TableReadahead>();
-        if (!I.readahead->open(model_dir, pre + "ple_embedding.ngram_embedding.", I.heads, I.row_dim)) I.readahead.reset();
+    if (opened_per_head) {
+        if (allow_readahead) {
+            I.readahead = std::make_unique<TableReadahead>();
+            if (!I.readahead->open(model_dir, pre + "ple_embedding.ngram_embedding.", I.heads, I.row_dim)) I.readahead.reset();
+        }
+    } else {
+        for (uint32_t h = 0; h < I.heads; ++h)
+            if (I.hash->sizes[h] > 0x7FFFFFFFull) throw std::runtime_error("Ple: table rows exceed the gather's int row index");
+        auto sh = std::make_unique<ShardedMmapQ4Table>();
+        if (!sh->open(model_dir, pre + "ple_embedding.ngram_embedding.shards.", I.hash->offsets, I.hash->sizes, I.row_dim) &&
+            !sh->open(model_dir, "language_model." + pre + "ple_embedding.ngram_embedding.shards.", I.hash->offsets, I.hash->sizes, I.row_dim))
+            throw std::runtime_error("Ple: cannot open n-gram table " + pre + "ple_embedding.ngram_embedding.{0..|shards.0..} in " + model_dir);
+        I.sharded = std::move(sh);
+        I.sharded_readahead = allow_readahead;
     }
     mach_timebase_info_data_t tb{};
     mach_timebase_info(&tb);
@@ -345,20 +627,26 @@ void Ple::prepare(const int* tokens, uint32_t M) {
     __fp16* dst = static_cast<__fp16*>([I.emb[slot] contents]);
     const int* rows = reinterpret_cast<const int*>(I.rows.data());   // every row < 2^31 (checked in init)
     mi::CpuMmapQ4Weight* const* tabs = I.table_ptrs.data();
+    const ShardedMmapQ4Table* sh = I.sharded.get();
     const TableReadahead* ra = I.readahead.get();
+    const bool has_ra = (sh != nullptr) ? I.sharded_readahead : (ra != nullptr);
     const uint32_t heads = I.heads, rd = I.row_dim, E = I.E;
     const uint32_t chunks = (M + kGatherRows - 1) / kGatherRows;
     const uint64_t cold_ticks = I.cold_ticks;
     // After a prepare that met a cold row, advise every row up front (the faults of a row's weight, scales and biases
     // pages then overlap, which is what a 1-row decode step can gain); otherwise only on a task's first cold row.
-    const bool advise_all = (ra != nullptr) && I.saw_cold.load(std::memory_order_relaxed);
+    const bool advise_all = has_ra && I.saw_cold.load(std::memory_order_relaxed);
     I.saw_cold.store(false, std::memory_order_relaxed);
     std::atomic<bool>* saw_cold = &I.saw_cold;
     // A few rows (decode): issue every page's read from here before the tasks start, so all of them are in flight
     // together (advice calls from the tasks serialize behind their page faults).
     const bool advise_here = advise_all && M <= kAdviseHereRows;
-    if (advise_here)
-        for (uint32_t h = 0; h < heads; ++h) ra->advise(h, rows + static_cast<size_t>(h) * M, M);
+    if (advise_here) {
+        for (uint32_t h = 0; h < heads; ++h) {
+            if (sh != nullptr) sh->advise(h, rows + static_cast<size_t>(h) * M, M);
+            else ra->advise(h, rows + static_cast<size_t>(h) * M, M);
+        }
+    }
     // One task per (chunk of rows, head); the heads of a chunk are adjacent so concurrent tasks read different tables,
     // which keeps several page faults in flight on a cold page cache. A task reads its rows one by one; the first row
     // that takes a hard page fault (longer than cold_ticks) makes it start the reads of all its remaining rows at once.
@@ -368,21 +656,24 @@ void Ple::prepare(const int* tokens, uint32_t M) {
         const uint32_t m0 = ch * kGatherRows, cnt = std::min(kGatherRows, M - m0);
         const int* r = rows + static_cast<size_t>(h) * M + m0;
         float tmp[kMaxRowDim];
-        bool advised = (ra == nullptr) || advise_here;
+        bool advised = !has_ra || advise_here;
         if (advise_all && !advised) {
-            ra->advise(h, r, cnt);
+            if (sh != nullptr) sh->advise(h, r, cnt);
+            else ra->advise(h, r, cnt);
             advised = true;
         }
         bool cold = false;
         for (uint32_t i = 0; i < cnt; ++i) {
             const uint64_t t0 = mach_absolute_time();
-            tabs[h]->gather_f32(r + i, 1, tmp);
+            if (sh != nullptr) sh->gather_row_f32(h, r[i], tmp);
+            else tabs[h]->gather_f32(r + i, 1, tmp);
             if (!cold && mach_absolute_time() - t0 > cold_ticks) {
                 cold = true;
                 saw_cold->store(true, std::memory_order_relaxed);
             }
             if (cold && !advised && i + 1 < cnt) {
-                ra->advise(h, r + i + 1, cnt - i - 1);
+                if (sh != nullptr) sh->advise(h, r + i + 1, cnt - i - 1);
+                else ra->advise(h, r + i + 1, cnt - i - 1);
                 advised = true;
             }
             __fp16* o = dst + static_cast<size_t>(m0 + i) * E + static_cast<size_t>(h) * rd;
@@ -479,7 +770,8 @@ void Ple::refill_last(const int* tokens, uint32_t M) {
     float tmp[kMaxRowDim];
     for (uint32_t hd = 0; hd < I.heads; ++hd) {
         const int r = static_cast<int>(rows[static_cast<size_t>(hd) * M + (M - 1)]);
-        I.table_ptrs[hd]->gather_f32(&r, 1, tmp);
+        if (I.sharded) I.sharded->gather_row_f32(hd, r, tmp);
+        else I.table_ptrs[hd]->gather_f32(&r, 1, tmp);
         __fp16* o = dst + static_cast<size_t>(hd) * I.row_dim;
         for (uint32_t j = 0; j < I.row_dim; ++j) o[j] = static_cast<__fp16>(tmp[j]);
     }

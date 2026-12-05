@@ -2309,6 +2309,14 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     init_byte_level_tables();
 
     std::string tok_path = model_dir + "/tokenizer.json";
+    {
+        std::ifstream tf(tok_path, std::ios::binary);
+        if (!tf) {
+            std::string compat_path = model_dir + "/tokenizer-compat/tokenizer.json";
+            std::ifstream cf(compat_path, std::ios::binary);
+            if (cf) tok_path = std::move(compat_path);
+        }
+    }
     TokMmapFile mm(tok_path);
     std::string_view src = mm.view();
 
@@ -2676,22 +2684,26 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     // and preserve_thinking.
     if (arch_ != "inkling2") {
         std::string tpl;
-        {
-            std::ifstream f(model_dir + "/chat_template.jinja", std::ios::binary);
+        for (const char* rel : {"/chat_template.jinja", "/tokenizer-compat/chat_template.jinja"}) {
+            std::ifstream f(model_dir + rel, std::ios::binary);
             if (f) {
                 tpl.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                if (!tpl.empty()) break;
             }
         }
         if (tpl.empty()) {
-            std::ifstream f(model_dir + "/tokenizer_config.json", std::ios::binary);
-            if (f) {
-                std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-                try {
-                    Json tc = parse_json(raw);
-                    if (tc.is_object() && tc.contains("chat_template") && tc["chat_template"].is_string()) {
-                        tpl = tc["chat_template"].as_string();
-                    }
-                } catch (...) {}
+            for (const char* rel : {"/tokenizer_config.json", "/tokenizer-compat/tokenizer_config.json"}) {
+                std::ifstream f(model_dir + rel, std::ios::binary);
+                if (f) {
+                    std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                    try {
+                        Json tc = parse_json(raw);
+                        if (tc.is_object() && tc.contains("chat_template") && tc["chat_template"].is_string()) {
+                            tpl = tc["chat_template"].as_string();
+                            if (!tpl.empty()) break;
+                        }
+                    } catch (...) {}
+                }
             }
         }
         if (!tpl.empty()) {

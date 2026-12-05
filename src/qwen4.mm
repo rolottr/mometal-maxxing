@@ -1628,6 +1628,199 @@ int test_throw_layer() {
     return (e != nullptr && *e != 0) ? std::atoi(e) : -1;
 }
 
+// Normalizes mlx-vlm Qwen4 checkpoints in-memory so downstream loaders see the standard mlx-lm layout:
+//  1) Strips the "language_model." prefix.
+//  2) Concatenates separate block_inject_weight.{weight,scales,biases} onto input_mix_weight_down.
+//  3) Folds +1.0 into Gemma-style RMSNorm weights (all norms except linear_attn.norm) when block_inject_weight was unfused.
+//  4) Dequantizes quantized mlp.gate routers (e.g. 8-bit g64) to BF16 and re-packs 8-bit mlp.shared_expert_gate to Q4_g64.
+void normalize_qwen4_vlm_weights(id<MTLDevice> dev, SafetensorsStore& store, int n_layers, const std::vector<bool>& is_attn,
+                                 const std::vector<int>& ple_layers) {
+    const bool stripped_vlm = store.has("language_model.lm_head.weight") ||
+                              store.has("language_model.model.hyper_connection_mixer.hc_norm.weight");
+    if (stripped_vlm) store.strip_key_prefix("language_model.");
+
+    auto bf16_to_f32 = [](uint16_t b) -> float {
+        const uint32_t u = static_cast<uint32_t>(b) << 16;
+        float v = 0.0f;
+        std::memcpy(&v, &u, 4);
+        return v;
+    };
+    auto f32_to_bf16 = [](float v) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return static_cast<uint16_t>(u >> 16);
+    };
+    auto read_sb = [&](const TensorView& tv, size_t idx) -> float {
+        if (tv.dtype == DType::BF16) {
+            uint16_t b = 0;
+            std::memcpy(&b, tv.host_ptr + idx * 2u, 2);
+            return bf16_to_f32(b);
+        }
+        if (tv.dtype == DType::F16) {
+            __fp16 h = 0;
+            std::memcpy(&h, tv.host_ptr + idx * 2u, 2);
+            return static_cast<float>(h);
+        }
+        float v = 0.0f;
+        std::memcpy(&v, tv.host_ptr + idx * 4u, 4);
+        return v;
+    };
+    auto dequant_affine_g64 = [&](const TensorView& w, const TensorView& s, const TensorView& b,
+                                  std::vector<float>& out, uint32_t& rows, uint32_t& cols) {
+        if (w.dtype != DType::U32 || w.shape.size() != 2 || s.shape.size() != 2 || b.shape != s.shape || s.shape[0] != w.shape[0])
+            throw std::runtime_error("qwen4: unsupported quantized router tensor shape/dtype");
+        rows = static_cast<uint32_t>(w.shape[0]);
+        const uint32_t groups = static_cast<uint32_t>(s.shape[1]);
+        const uint32_t w_words = static_cast<uint32_t>(w.shape[1]);
+        cols = groups * 64u;
+        if (cols == 0 || (w_words * 32u) % cols != 0) throw std::runtime_error("qwen4: quantized router width mismatch");
+        const uint32_t bits = (w_words * 32u) / cols;
+        if (bits != 8u && bits != 4u) throw std::runtime_error("qwen4: unsupported router quantization bits " + std::to_string(bits));
+        const uint32_t per_word = 32u / bits;
+        const uint32_t mask = (1u << bits) - 1u;
+        const uint32_t words_per_g = 64u / per_word;
+        out.resize(static_cast<size_t>(rows) * cols);
+        for (uint32_t r = 0; r < rows; ++r) {
+            const uint8_t* wr = w.host_ptr + static_cast<size_t>(r) * w_words * 4u;
+            float* dst = out.data() + static_cast<size_t>(r) * cols;
+            for (uint32_t g = 0; g < groups; ++g) {
+                const float sc = read_sb(s, static_cast<size_t>(r) * groups + g);
+                const float bi = read_sb(b, static_cast<size_t>(r) * groups + g);
+                for (uint32_t wi = 0; wi < words_per_g; ++wi) {
+                    uint32_t word = 0;
+                    std::memcpy(&word, wr + (static_cast<size_t>(g) * words_per_g + wi) * 4u, 4);
+                    for (uint32_t k = 0; k < per_word; ++k) {
+                        const uint32_t q = (word >> (k * bits)) & mask;
+                        dst[g * 64u + wi * per_word + k] = static_cast<float>(q) * sc + bi;
+                    }
+                }
+            }
+        }
+    };
+
+    int fused_hc = 0, folded_norms = 0, deq_gates = 0, req_sh = 0;
+    for (int i = 0; i < n_layers; ++i) {
+        const std::string p = "model.layers." + std::to_string(i);
+        for (const char* sub : {".attn_hyper_connection", ".mlp_hyper_connection"}) {
+            const std::string hc = p + sub;
+            if (!store.has(hc + ".block_inject_weight.weight")) continue;
+            for (const char* sfx : {".weight", ".scales", ".biases"}) {
+                const TensorView dn = store.get(hc + ".input_mix_weight_down" + sfx);
+                const TensorView ij = store.get(hc + ".block_inject_weight" + sfx);
+                if (dn.dtype != ij.dtype || dn.shape.size() != 2 || ij.shape.size() != 2 || dn.shape[1] != ij.shape[1])
+                    throw std::runtime_error("qwen4: " + hc + " input_mix_weight_down and block_inject_weight shape/dtype mismatch");
+                std::vector<uint8_t> cat(dn.nbytes + ij.nbytes);
+                std::memcpy(cat.data(), dn.host_ptr, dn.nbytes);
+                std::memcpy(cat.data() + dn.nbytes, ij.host_ptr, ij.nbytes);
+                store.add_owned_tensor(dev, hc + ".input_mix_weight_down" + sfx, dn.dtype, {dn.shape[0] + ij.shape[0], dn.shape[1]},
+                                       cat.data(), cat.size());
+            }
+            ++fused_hc;
+        }
+    }
+
+    if (fused_hc > 0) {
+        auto fold_norm = [&](const std::string& key) {
+            if (!store.has(key)) return;
+            const TensorView tv = store.get(key);
+            if (tv.dtype != DType::BF16) throw std::runtime_error("qwen4: expected bf16 norm weight for " + key);
+            const size_t n = static_cast<size_t>(tv.numel());
+            std::vector<uint16_t> out(n);
+            for (size_t j = 0; j < n; ++j) {
+                uint16_t b = 0;
+                std::memcpy(&b, tv.host_ptr + j * 2u, 2);
+                out[j] = f32_to_bf16(bf16_to_f32(b) + 1.0f);
+            }
+            store.add_owned_tensor(dev, key, DType::BF16, tv.shape, out.data(), out.size() * 2u);
+            ++folded_norms;
+        };
+        fold_norm("model.hyper_connection_mixer.hc_norm.weight");
+        for (int i = 0; i < n_layers; ++i) {
+            const std::string p = "model.layers." + std::to_string(i);
+            fold_norm(p + ".attn_hyper_connection.hc_norm.weight");
+            fold_norm(p + ".mlp_hyper_connection.hc_norm.weight");
+            if (is_attn[static_cast<size_t>(i)]) {
+                fold_norm(p + ".self_attn.q_norm.weight");
+                fold_norm(p + ".self_attn.k_norm.weight");
+                fold_norm(p + ".self_attn.indexer.q_layernorm.weight");
+                fold_norm(p + ".self_attn.indexer.k_layernorm.weight");
+            }
+        }
+        for (int l : ple_layers) {
+            const std::string pl = "model.layers." + std::to_string(l) + ".ple.";
+            fold_norm(pl + "norm_key.weight");
+            fold_norm(pl + "norm_query.weight");
+            fold_norm(pl + "norm_conv.weight");
+        }
+    }
+
+    for (int i = 0; i < n_layers; ++i) {
+        const std::string p = "model.layers." + std::to_string(i);
+        const std::string gpre = p + ".mlp.gate";
+        if (store.has(gpre + ".scales") && store.get(gpre + ".weight").dtype == DType::U32) {
+            std::vector<float> f32;
+            uint32_t rows = 0, cols = 0;
+            dequant_affine_g64(store.get(gpre + ".weight"), store.get(gpre + ".scales"), store.get(gpre + ".biases"), f32, rows, cols);
+            std::vector<uint16_t> bf16(f32.size());
+            for (size_t j = 0; j < f32.size(); ++j) bf16[j] = f32_to_bf16(f32[j]);
+            store.add_owned_tensor(dev, gpre + ".weight", DType::BF16, {rows, cols}, bf16.data(), bf16.size() * 2u);
+            ++deq_gates;
+        }
+        const std::string spre = p + ".mlp.shared_expert_gate";
+        if (store.has(spre + ".scales")) {
+            const TensorView sw = store.get(spre + ".weight"), ss = store.get(spre + ".scales"), sb = store.get(spre + ".biases");
+            if (sw.dtype == DType::U32 && sw.shape.size() == 2 && ss.shape.size() == 2 && sw.shape[1] * 8 != ss.shape[1] * 64) {
+                std::vector<float> f32;
+                uint32_t rows = 0, cols = 0;
+                dequant_affine_g64(sw, ss, sb, f32, rows, cols);
+                const uint32_t groups = cols / 64u, words = cols / 8u;
+                std::vector<uint32_t> q4w(static_cast<size_t>(rows) * words, 0u);
+                std::vector<uint16_t> q4s(static_cast<size_t>(rows) * groups, 0u);
+                std::vector<uint16_t> q4b(static_cast<size_t>(rows) * groups, 0u);
+                for (uint32_t r = 0; r < rows; ++r) {
+                    for (uint32_t g = 0; g < groups; ++g) {
+                        const float* src = f32.data() + static_cast<size_t>(r) * cols + g * 64u;
+                        float lo = src[0], hi = src[0];
+                        for (uint32_t j = 1; j < 64u; ++j) {
+                            lo = std::min(lo, src[j]);
+                            hi = std::max(hi, src[j]);
+                        }
+                        const float sc_raw = (hi > lo) ? ((hi - lo) / 15.0f) : 0.0f;
+                        const uint16_t sc_bf = f32_to_bf16(sc_raw), bi_bf = f32_to_bf16(lo);
+                        q4s[static_cast<size_t>(r) * groups + g] = sc_bf;
+                        q4b[static_cast<size_t>(r) * groups + g] = bi_bf;
+                        const float sc_q = bf16_to_f32(sc_bf), bi_q = bf16_to_f32(bi_bf);
+                        for (uint32_t wi = 0; wi < 8u; ++wi) {
+                            uint32_t word = 0u;
+                            for (uint32_t k = 0; k < 8u; ++k) {
+                                const float v = src[wi * 8u + k];
+                                uint32_t q = 0u;
+                                if (sc_q > 0.0f) {
+                                    long qi = std::lround((v - bi_q) / sc_q);
+                                    q = static_cast<uint32_t>(std::clamp<long>(qi, 0L, 15L));
+                                }
+                                word |= (q << (4u * k));
+                            }
+                            q4w[static_cast<size_t>(r) * words + g * 8u + wi] = word;
+                        }
+                    }
+                }
+                store.add_owned_tensor(dev, spre + ".weight", DType::U32, {rows, words}, q4w.data(), q4w.size() * 4u);
+                store.add_owned_tensor(dev, spre + ".scales", DType::BF16, {rows, groups}, q4s.data(), q4s.size() * 2u);
+                store.add_owned_tensor(dev, spre + ".biases", DType::BF16, {rows, groups}, q4b.data(), q4b.size() * 2u);
+                ++req_sh;
+            }
+        }
+    }
+
+    if (stripped_vlm || fused_hc > 0 || deq_gates > 0 || req_sh > 0) {
+        std::fprintf(stderr, "[qwen4] normalized mlx-vlm layout (prefix=%s, fused_hc=%d, folded_norms=%d, deq_gates=%d, q4_sh_gates=%d)\n",
+                     stripped_vlm ? "language_model." : "none", fused_hc, folded_norms, deq_gates, req_sh);
+    }
+}
+
 }  // namespace
 
 Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len, const Qwen4AneConfig& ane_cfg,
@@ -1750,10 +1943,15 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
 
     // ---- weights
     std::vector<std::string> skip = {"model.vision_tower.", "model.visual.", "vision_tower.", "visual.", "mtp.", "model.mtp.",
-                                     "model.embed_tokens."};
-    for (int l : ple_layers) skip.push_back("model.layers." + std::to_string(l) + ".ple.ple_embedding.ngram_embedding.");
+                                     "model.embed_tokens.", "language_model.model.embed_tokens."};
+    for (int l : ple_layers) {
+        skip.push_back("model.layers." + std::to_string(l) + ".ple.ple_embedding.");
+        skip.push_back("language_model.model.layers." + std::to_string(l) + ".ple.ple_embedding.");
+    }
     I.store.load_dir(ctx.device(), model_dir, skip, /*prefetch_now=*/true, /*allow_unaligned_q4=*/true);
-    if (!I.embed.open(model_dir, "model.embed_tokens")) throw std::runtime_error("qwen4: model.embed_tokens not found in " + model_dir);
+    normalize_qwen4_vlm_weights(dev, I.store, n_layers, is_attn, ple_layers);
+    if (!I.embed.open(model_dir, "model.embed_tokens") && !I.embed.open(model_dir, "language_model.model.embed_tokens"))
+        throw std::runtime_error("qwen4: model.embed_tokens not found in " + model_dir);
     if (I.embed.in_dim() != dm.D || static_cast<int>(I.embed.out_dim()) != vocab)
         throw std::runtime_error("qwen4: embed_tokens is " + std::to_string(I.embed.out_dim()) + " x " + std::to_string(I.embed.in_dim()) +
                                  ", config.json implies " + std::to_string(vocab) + " x " + std::to_string(dm.D));
@@ -2015,13 +2213,28 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     info.hidden_size = static_cast<int>(dm.D);
     info.num_layers = n_layers;
     info.max_seq_len = I.ctx_limit;
-    if (cfg["eos_token_id"].is_array()) {
-        for (const Json& v : cfg["eos_token_id"].as_array()) info.eos_token_ids.push_back(static_cast<int>(v.as_int(0)));
-    } else if (cfg["eos_token_id"].is_number()) {
-        info.eos_token_ids.push_back(static_cast<int>(cfg["eos_token_id"].as_int(0)));
+    auto add_eos = [&](int id) {
+        if (id >= 0 && std::find(info.eos_token_ids.begin(), info.eos_token_ids.end(), id) == info.eos_token_ids.end())
+            info.eos_token_ids.push_back(id);
+    };
+    auto add_eos_json = [&](const Json& j) {
+        if (!j.is_object() || !j.contains("eos_token_id")) return;
+        const Json& e = j["eos_token_id"];
+        if (e.is_array()) {
+            for (const Json& v : e.as_array()) add_eos(static_cast<int>(v.as_int(-1)));
+        } else if (e.is_number()) {
+            add_eos(static_cast<int>(e.as_int(-1)));
+        }
+    };
+    add_eos_json(cfg);
+    {
+        std::error_code ec;
+        const std::string gcfg_path = model_dir + "/generation_config.json";
+        if (std::filesystem::is_regular_file(gcfg_path, ec) && !ec) {
+            try { add_eos_json(parse_json(read_file_to_string(gcfg_path))); } catch (...) {}
+        }
     }
-    if (std::find(info.eos_token_ids.begin(), info.eos_token_ids.end(), text_eos) == info.eos_token_ids.end())
-        info.eos_token_ids.push_back(text_eos);
+    add_eos(text_eos);
     if (I.mtp.on) {   // the EOS ids past the screened rows join every BitScreen candidate list
         Impl::Mtp& T = I.mtp;
         if (T.bs) {
@@ -3292,7 +3505,9 @@ void Qwen4Model::Impl::load_mtp(const std::string& model_dir, const std::string&
     T.moe = q4m::load_moe(T.store, "mtp.layers.0.mlp");
     // The token embedding table on the GPU (pages of the model's own shard, no copy) for the rows whose token the GPU
     // chose.
-    T.estore.load_dir_only(ctx.device(), model_dir, {"model.embed_tokens."}, /*prefetch_now=*/false, /*allow_unaligned_q4=*/true);
+    T.estore.load_dir_only(ctx.device(), model_dir, {"model.embed_tokens.", "language_model.model.embed_tokens."},
+                           /*prefetch_now=*/false, /*allow_unaligned_q4=*/true);
+    if (T.estore.has("language_model.model.embed_tokens.weight")) T.estore.strip_key_prefix("language_model.");
     T.emb = q4m::load_q4w(T.estore, "model.embed_tokens");
     if (T.emb.in != D) throw std::runtime_error("qwen4: model.embed_tokens is not [vocab, hidden_size] (4-bit g64)");
     T.depth = depth > 0 ? depth : 1;   // one draft per round: as fast as two (tau2 0.7-0.9) on the 4 greedy prompts, simpler

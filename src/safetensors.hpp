@@ -108,6 +108,14 @@ public:
     bool has(const std::string& name) const;
     const TensorView& get(const std::string& name) const;
 
+    // Strips a leading prefix (e.g. "language_model.") from every matching key in the tensor table.
+    void strip_key_prefix(const std::string& prefix);
+
+    // Allocates a shared untracked Metal buffer owned by this store, copies `nbytes` from `data`, and
+    // inserts or replaces `name` in the tensor table (used for load-time layout normalization).
+    TensorView add_owned_tensor(id device, const std::string& name, DType dtype,
+                                const std::vector<int64_t>& shape, const void* data, size_t nbytes);
+
     size_t total_mapped_bytes() const { return total_mapped_bytes_; }
     size_t tensor_count() const { return tensors_.size(); }
     std::vector<id> mtl_buffers() const {

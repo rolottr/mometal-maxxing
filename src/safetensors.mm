@@ -958,6 +958,54 @@ const TensorView& SafetensorsStore::get(const std::string& name) const {
     return it->second;
 }
 
+void SafetensorsStore::strip_key_prefix(const std::string& prefix) {
+    if (prefix.empty()) return;
+    std::unordered_map<std::string, TensorView> renamed;
+    renamed.reserve(tensors_.size());
+    for (auto& [k, tv] : tensors_) {
+        if (k.rfind(prefix, 0) == 0) {
+            renamed[k.substr(prefix.size())] = std::move(tv);
+        } else {
+            renamed[k] = std::move(tv);
+        }
+    }
+    tensors_ = std::move(renamed);
+}
+
+TensorView SafetensorsStore::add_owned_tensor(id device_id, const std::string& name, DType dtype,
+                                              const std::vector<int64_t>& shape, const void* data, size_t nbytes) {
+    id<MTLDevice> device = device_id;
+    const size_t alloc_len = std::max<size_t>(nbytes, 16u);
+    id<MTLBuffer> buf =
+        [device newBufferWithLength:alloc_len
+                            options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)];
+    if (!buf) {
+        throw std::runtime_error("SafetensorsStore::add_owned_tensor: Metal buffer allocation failed for " + name);
+    }
+    uint8_t* dst = reinterpret_cast<uint8_t*>([buf contents]);
+    if (!dst) {
+        throw std::runtime_error("SafetensorsStore::add_owned_tensor: null buffer contents for " + name);
+    }
+    if (nbytes > 0 && data != nullptr) {
+        std::memcpy(dst, data, nbytes);
+    }
+    if (alloc_len > nbytes) {
+        std::memset(dst + nbytes, 0, alloc_len - nbytes);
+    }
+    aligned_copies_.push_back(buf);
+    total_mapped_bytes_ += alloc_len;
+
+    TensorView tv;
+    tv.buffer = buf;
+    tv.offset = 0;
+    tv.nbytes = nbytes;
+    tv.host_ptr = dst;
+    tv.dtype = dtype;
+    tv.shape = shape;
+    tensors_[name] = tv;
+    return tv;
+}
+
 // ---------------------------------------------------------------------------
 // CpuMmapQ4Weight: CPU-only Q4_g64 reader with no Metal buffers (for embed_tokens)
 // ---------------------------------------------------------------------------
