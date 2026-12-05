@@ -72,7 +72,7 @@ struct HyperConn::Impl {
     Dims d;
     kgen::HcShape shape;
     kgen::HcTune tune;
-    uint32_t small_max = kgen::HC_MAX_MR;
+    uint32_t small_max = 2u;
     id<MTLDevice> dev = nil;
     id<MTLComputePipelineState> pso[2][kgen::HC_COUNT] = {};   // [aligned]
     id<MTLBuffer> a = nil, rinv = nil, n = nil, part = nil, inj_dummy = nil;
@@ -131,6 +131,36 @@ struct HyperConn::Impl {
                 dispatch(enc, kgen::HC_UPV1 + static_cast<int>(mr - 1), al_u, mr);
                 if (m0 + mr < M) barrier(enc);   // the next chunk reuses a and rinv
             }
+            return;
+        }
+        if (M <= 8u) {
+            [enc setBuffer:h offset:0 atIndex:0];
+            [enc setBuffer:w.norm.buffer offset:w.norm.offset atIndex:1];
+            [enc setBuffer:n offset:0 atIndex:2];
+            [enc setBytes:&d.eps length:sizeof(float) atIndex:3];
+            if (y_inj != nil) {
+                [enc setBuffer:y_inj offset:0 atIndex:4];
+                [enc setBuffer:inj offset:0 atIndex:5];
+            }
+            dispatch(enc, y_inj != nil ? kgen::HC_NORM_CI8 : kgen::HC_NORM_M8, false, M);
+            barrier(enc);
+            [enc setBuffer:w.down.w.buffer offset:w.down.w.offset atIndex:0];
+            [enc setBuffer:w.down.s.buffer offset:w.down.s.offset atIndex:1];
+            [enc setBuffer:w.down.b.buffer offset:w.down.b.offset atIndex:2];
+            [enc setBuffer:n offset:0 atIndex:3];
+            [enc setBuffer:a offset:0 atIndex:4];
+            [enc setBuffer:inj offset:0 atIndex:5];
+            [enc setBytes:&M length:sizeof(uint32_t) atIndex:6];
+            dispatch(enc, combine ? kgen::HC_DOWN_C8 : kgen::HC_DOWN_F8, al_d, M);
+            barrier(enc);
+            [enc setBuffer:w.up.w.buffer offset:w.up.w.offset atIndex:0];
+            [enc setBuffer:w.up.s.buffer offset:w.up.s.offset atIndex:1];
+            [enc setBuffer:w.up.b.buffer offset:w.up.b.offset atIndex:2];
+            [enc setBuffer:a offset:0 atIndex:3];
+            [enc setBuffer:n offset:0 atIndex:4];
+            [enc setBuffer:x offset:0 atIndex:5];
+            [enc setBytes:&M length:sizeof(uint32_t) atIndex:6];
+            dispatch(enc, kgen::HC_UP_M8, al_u, M);
             return;
         }
         const bool small = kgen::hc_mm_small(tune, M);   // else the 64 x 64 tile kernels DOWN_T and UP_T
@@ -193,9 +223,13 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
             const kgen::Library lib = kgen::hc_library(I.shape, al == 1, I.tune);
             id<MTLLibrary> mlib = hc_compile(dev, lib.source);
             for (int r = 0; r < kgen::HC_COUNT; ++r) {
-                const uint32_t imm = (r == kgen::HC_TILE || r == kgen::HC_INJECT || r == kgen::HC_REDUCE)
-                                         ? 0u
-                                         : (r == kgen::HC_NORM_C || r == kgen::HC_NORM_F || r == kgen::HC_NORM_CI ? 0x1Eu : 0x7u);
+                uint32_t imm = 0x7u;
+                if (r == kgen::HC_TILE || r == kgen::HC_INJECT || r == kgen::HC_REDUCE) imm = 0u;
+                else if (r == kgen::HC_NORM_C || r == kgen::HC_NORM_F || r == kgen::HC_NORM_CI) imm = 0x1Eu;
+                else if (r == kgen::HC_NORM_M8) imm = 0x3u;
+                else if (r == kgen::HC_NORM_CI8) imm = 0x32u;
+                else if (r == kgen::HC_DOWN_C8 || r == kgen::HC_DOWN_F8) imm = 0xFu;
+                else if (r == kgen::HC_UP_M8) imm = 0x1Fu;
                 I.pso[al][r] = hc_pipeline(dev, mlib, lib.kernels[r], imm);
             }
         }

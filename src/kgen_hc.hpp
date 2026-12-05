@@ -52,6 +52,7 @@ enum HcRole : int {
     HC_NORM_C, HC_NORM_F, HC_DOWN_MM_S, HC_DOWN_MM_L, HC_REDUCE, HC_UP_MM_S, HC_UP_MM_L,
     HC_NORM_CI,   // NORM_C after h += inject * y (the previous branch's inject), h written back
     HC_DOWN_T, HC_UP_T,   // DOWN_MM and UP_MM on 64 x 64 tiles (DOWN_T split-K: hc_split_k_t)
+    HC_NORM_M8, HC_NORM_CI8, HC_DOWN_C8, HC_DOWN_F8, HC_UP_M8,   // fast register-MMA path for M = 5..8
     HC_COUNT
 };
 
@@ -78,5 +79,9 @@ Library hc_library(const HcShape& s, bool aligned, const HcTune& t = {}, std::st
 //   REDUCE   P (0), A half (1), (M, splits) (2: uint2)
 //   UP_MM    W S B (0-2: up), A half (3), H (4), norm w (5), RINV (6), X (7), M (8)
 //   DOWN_T, UP_T: as DOWN_MM, UP_MM
+//   NORM_M8  H (0), norm w (1), N half [M, HC * D] (2), eps (3: float);
+//            NORM_CI8 also Y f32 [M, D] (4) and INJ f32 [M, HC] (5), updating H += Y * INJ in place
+//   DOWN_C8/F8 W S B (0-2: down), N (3), A half [M, R] (4), INJ f32 [M, HC] (5: C8 only), M (6: uint)
+//   UP_M8    W S B (0-2: up), A half [M, R] (3), N half [M, HC * D] (4), X half [M, D] (5), M (6: uint)
 
 }  // namespace kgen

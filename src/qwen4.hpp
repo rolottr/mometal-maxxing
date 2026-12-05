@@ -65,11 +65,15 @@ struct GdnState {
     id ssm = nil;
     id conv_next = nil;
 };
-// One recurrent layer's buffers for a speculative verify call (up to kVerifyRows rows), kept until its commit: the
-// projections qkv float32 [rows, C], a and b float32 [rows, Hv] (the commit runs the core again over the kept rows from
-// them), and the conv taps float32 [K - 1, C] and delta-rule state float32 [Hv, Dv, Dk] after all rows.
+// One recurrent layer's verify-tape buffers for speculative verify (up to kVerifyRows rows):
+//   qkv[2]:  float32 [kVerifyRows, C] (bank 0) and [kDecodeRows, C] (bank 1) for O(1) conv-tap advance
+//   tape[2]: float32 [kVerifyRows, Hk*Dk + Hv*Dv + 2*Hv] (bank 0) and [kDecodeRows, ...] (bank 1)
+//            holding per-row (k_norm, v_silu, g, beta) for in-register replay at the start of the next call.
+//   cur:     active bank holding the last verify call's rows.
 struct GdnVerify {
-    id qkv = nil, a = nil, b = nil, conv = nil, ssm = nil;
+    id qkv[2] = {nil, nil};
+    id tape[2] = {nil, nil};
+    uint32_t cur = 0;
 };
 // GPU pointer table for one paged attention layer (binary-compatible prefix with KvSlabTableRW/RO, plus bk_slab).
 struct Q4KvSlabTableHost {
@@ -126,12 +130,15 @@ public:
     static constexpr uint32_t kVerifyRows = 32;  // rows of a speculative verify call (GdnVerify sizing)
 
     // y (float32 [M, D]) = GatedDeltaNet(x), x half [M, D]; advances the conv and delta-rule state by M tokens.
-    // With h and inject (M = 1 only), also h[s, :] += inject[s] * y (HyperConn::encode_inject) in the last dispatch.
-    // With v (speculative verify, M <= kVerifyRows): s is left unchanged; what encode_gdn_commit needs goes to v.
+    // With h and inject (M <= 3), also h[s, :] += inject[s] * y (HyperConn::encode_inject) in the last dispatch.
+    // With v (speculative verify, M <= kVerifyRows): s is left unchanged (except committing flush_keep from the
+    // previous verify's tape in registers when flush_keep > 0), and the M new rows are recorded into v's tape.
+    // With flush_keep > 0 and flush_v != nullptr (non-verify call): replays flush_keep rows from flush_v in registers
+    // before running the M new rows.
     void encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, id y, uint32_t M, id h = nil,
-                    id inject = nil, GdnVerify* v = nullptr);
-    // After a verify call of M rows into v: advances s by the first `keep` of those rows (for keep == M by swapping
-    // buffers with v, nothing recorded; for keep < M by running the core again over the kept rows).
+                    id inject = nil, GdnVerify* v = nullptr, uint32_t flush_keep = 0, GdnVerify* flush_v = nullptr);
+    // Standalone tape flush after a verify call of M rows into v (for prefill, snapshots, or disk saves): replays the
+    // first `keep` rows from v's tape into s.ssm and advances s.conv in O(1).
     void encode_gdn_commit(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, GdnVerify& v, uint32_t keep,
                            uint32_t M);
     // y (float32 [M, D]) = Attention(x) for the M tokens at positions pos..pos+M-1 (causal over the cache, or over the QSA
@@ -145,7 +152,8 @@ public:
     // in_proj_b run here, and in_proj_z unless z_ready; z_ready is required up to kDecodeRows rows); encode_attn_core also
     // reads x (the QSA indexer projection runs here). proj_barrier: the q/k/v projections were recorded with no barrier
     // after them. Both leave the output projection's input, half [M, Hv Dv] or [M, Hq Dh], in core_out().
-    void encode_gdn_core(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, uint32_t M, bool z_ready);
+    void encode_gdn_core(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, uint32_t M, bool z_ready,
+                         uint32_t flush_keep = 0, GdnVerify* flush_v = nullptr);
     void encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, uint32_t M, uint32_t pos,
                           bool proj_barrier = false, bool idx_ready = false, id phys_pt = nil);
     // Paged KV COW page copy and paged <-> flat transfer (for MICACHE3 disk checkpoints).
@@ -183,8 +191,8 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     // encode_gdn for a speculative verify call (see GdnVerify).
-    void encode_gdn_verify(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, const GdnState& s, id x, id y, uint32_t M,
-                           const GdnVerify& v, id h, id inject);
+    void encode_gdn_verify(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, id y, uint32_t M,
+                           GdnVerify& v, id h, id inject, uint32_t flush_keep);
     // encode_attn_core past the Q/KV/indexer prep of a chunk that selects: the selection and the sparse pass into core_out().
     void encode_attn_sparse(id<MTLComputeCommandEncoder> enc, const KvCache& c, uint32_t M, uint32_t pos, id phys_pt = nil);
 };

@@ -792,7 +792,7 @@ void Ple::encode_keep(id<MTLComputeCommandEncoder> enc) {
     bind_buffers(enc, {I.keep_h, I.key_buf, I.val_buf, I.sig_buf, I.cw, I.state[I.st_cur ^ 1u], I.state[I.st_cur]});
     [enc setBytes:&rt length:sizeof(rt) atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(I.C / kgen::PLE_CONV_TG, n + I.NS, 1) threadsPerThreadgroup:MTLSizeMake(kgen::PLE_CONV_TG, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     I.keep_n = 0;
 }
 

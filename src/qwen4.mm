@@ -64,6 +64,7 @@ struct GdnConvRt { uint32_t M, C; };
 struct GdnRecRt { uint32_t M, Hk, Hv, Dk, Dv, C; };
 struct GdnNormRt { uint32_t M, Hv, Dv; float eps; };
 struct GdnWyRt { uint32_t M, Hk, Hv, Dk, Dv, num_chunks, sr_salt, flags; };
+struct Q4GdnCoreRtHost { float eps_qk, eps_norm; uint32_t Dk, Dv, M, flush_keep, flags, _pad; };
 struct FullAttnParams {
     uint32_t M, Hq, Hkv, D, rotary_dim, pos, kv_len;
     float rope_theta, eps, scale;
@@ -229,7 +230,7 @@ struct Branches::Impl {
         __strong id g1 = nil;   // kgen_q4dec GEMV, one row
     };
     std::vector<LinSet> lins;
-    id ab8 = nil, ab16 = nil, head_max = nil, argmax2 = nil, copy = nil;
+    id ab8 = nil, ab16 = nil, head_max = nil, head_mma8 = nil, argmax2 = nil, copy = nil;
     __strong id head_rows_m[5] = {};   // MR in {2, 3, 4, 8, 16}
     uint32_t head_n = 0, head_k = 0;
     id gdn_prework = nil, gdn_conv = nil, gdn_rec = nil, gdn_norm = nil, gdn_wy_factor = nil, gdn_wy_rec = nil;
@@ -255,22 +256,23 @@ struct Branches::Impl {
     id split_o = nil, split_lse = nil, parts = nil, dummy = nil, wy_decay = nil;
     mutable Qsa qsa;   // keeps scratch and pipelines; encode_* run from const paths
     bool has_qsa = false;
-    id replay_out = nil;   // encode_gdn_commit: the discarded output of the kept rows' core replay
 
-    // LM head on M <= kVerifyRows rows (gemv_rows with the argmax epilogue, then argmax2 per row).
+    // LM head on M <= kVerifyRows rows (head_mma_max for M = 4..8, gemv_rows otherwise, then argmax2 per row).
     void head_rows_impl(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, size_t x_off, id logits, size_t logits_off,
                         id argmax_out, size_t argmax_off, uint32_t M, uint32_t parts_row0, bool write_logits) const {
         if (head_rows_m[0] == nil || head.out != head_n || head.in != head_k)
             throw std::runtime_error("qwen4: the LM head kernels were not generated for this weight");
         if (parts_row0 + M > kVerifyRows) throw std::runtime_error("qwen4: LM head rows past the argmax scratch");
-        const uint32_t n_tg = ceil_div(head.out, 8u);
-        const size_t parts_off = size_t(parts_row0) * n_tg * 8u;   // ArgmaxOut is 8 bytes
+        const bool use_mma8 = (M >= 4u && M <= 8u && head_mma8 != nil);
+        const uint32_t n_tg = use_mma8 ? (head.out / 32u) : ceil_div(head.out, 8u);
+        const size_t parts_off = size_t(parts_row0) * ceil_div(head.out, 8u) * 8u;   // ArgmaxOut is 8 bytes
         const QmmParams qp{M, head.out, head.in, write_logits ? 0u : 1u};
-        id pso = (M == 1u) ? head_max : head_rows_m[head_bucket(M)];
+        id pso = use_mma8 ? head_mma8 : ((M == 1u) ? head_max : head_rows_m[head_bucket(M)]);
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
         bind_buffers(enc, {head.w, head.s, head.b, {x, x_off}, {logits, logits_off}, {parts, parts_off}});
         [enc setBytes:&qp length:sizeof(qp) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1)
+            threadsPerThreadgroup:use_mma8 ? MTLSizeMake(256, 1, 1) : MTLSizeMake(32, 4, 1)];
         barrier(enc);
         [enc setComputePipelineState:(id<MTLComputePipelineState>)argmax2];
         bind_buffers(enc, {{parts, parts_off}, {argmax_out, argmax_off}});
@@ -338,14 +340,18 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
                  kgen::argmax2("q4_argmax2") + "\n\n" + copy_f32_kernel("q4_copy_f32") + "\n\n" +
                  kgen::ane_transpose("q4_ane_tr_h2h", "half", "half") + "\n\n" + kgen::ane_transpose("q4_ane_tr_h2f", "half", "float") +
                  "\n";
-    // LM head: gemv1 with the argmax epilogue for one row; gemv_rows specialized for MR in {2, 3, 4, 8, 16} for verify.
-    std::string head_name, head_rows_names[5];
+    // LM head: gemv1 with the argmax epilogue for one row; head_mma_max for 4..8 rows; gemv_rows for 2, 3, and fallback.
+    std::string head_name, head_mma_name, head_rows_names[5];
     if (head != nullptr) {
         if (head->in != d.D || head->out % 8u != 0u) throw std::runtime_error("qwen4: lm_head must be [V, hidden] with V % 8 == 0");
         I.head_n = head->out;
         I.head_k = head->in;
         head_name = "q4_head_max_n" + std::to_string(head->out) + "_k" + std::to_string(head->in);
         L1.source += "\n\n" + kgen::gemv1(head_name, head->out, head->in, 1, 1, "argmax") + "\n";
+        if (head->out % 32u == 0u && head->in % 64u == 0u) {
+            head_mma_name = "q4_head_mma8_n" + std::to_string(head->out) + "_k" + std::to_string(head->in);
+            L1.source += "\n" + kgen::head_mma_max(head_mma_name, head->out, head->in, aligned16(*head)) + "\n";
+        }
         for (uint32_t bi = 0; bi < 5u; ++bi) {
             const uint32_t mr = Impl::kHeadRowsMr[bi];
             head_rows_names[bi] = "q4_head_rows" + std::to_string(mr) + "_n" + std::to_string(head->out) + "_k" + std::to_string(head->in);
@@ -477,6 +483,7 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         I.tr_h2f = make_pipeline(dev, lib1, "q4_ane_tr_h2f", 0x1u);
         if (head != nullptr) {
             I.head_max = make_pipeline(dev, lib1, head_name, 0xFu);
+            if (!head_mma_name.empty()) I.head_mma8 = make_pipeline(dev, lib1, head_mma_name, 0xFu);
             for (uint32_t bi = 0; bi < 5u; ++bi) I.head_rows_m[bi] = make_pipeline(dev, lib1, head_rows_names[bi], 0xFu);
         }
 
@@ -496,7 +503,7 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         I.q_prep = make_pipeline(dev, lib4, "q4_q_prep", 0x3u);
         I.combine = make_pipeline(dev, lib4, "q4_attn_combine", 0x7u);
 
-        I.gdn_core = make_pipeline(dev, lib5, "q4d_gdn_core", 0x6F7u);   // qkv(0), conv_w(1), conv_in(2), a(4), b(5), A_log(6), dt_bias(7), z(9), norm(10)
+        I.gdn_core = make_pipeline(dev, lib5, "q4d_gdn_core", 0xC6F7u);  // qkv(0), conv_w(1), conv_in(2), a(4), b(5), A_log(6), dt_bias(7), z(9), norm(10), qkv_prev(14), tape_prev(15)
         I.attn_dec = make_pipeline(dev, lib5, "q4d_attn_dec", 0xFu);     // Q(0), K/slabs(1), V/pt(2), Z_gate(3)
         I.attn_dec_m2 = make_pipeline(dev, lib5, "q4d_attn_dec_m2", 0xFu);
         I.attn_prep = make_pipeline(dev, lib5, "q4d_attn_prep", 0xE1Fu); // q/k/v_proj(0..2), q/k_norm(3..4), qsa_proj/ln(9..11)
@@ -569,7 +576,6 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     I.split_o = I.buffer(size_t(kMaxSplitSlots) * d.Dh * 2);
     I.split_lse = I.buffer(size_t(kMaxSplitSlots) * 4);
     I.parts = I.buffer(size_t(kVerifyRows) * std::max(1u, ceil_div(I.head_n, 8u)) * 8);
-    I.replay_out = I.buffer(size_t(kVerifyRows) * VD * 2);
     I.dummy = I.buffer(256);
     I.wy_decay = I.buffer(size_t(ceil_div(d.max_rows, 64u)) * d.Hv * 132u * 4u);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -589,13 +595,14 @@ GdnState Branches::new_gdn_state() {
 
 GdnVerify Branches::new_gdn_verify() {
     const BranchDims& d = impl_->d;
-    const size_t R = kVerifyRows, C = d.C();
+    const size_t C = d.C();
+    const size_t tape_row = size_t(d.Hk) * d.Dk + size_t(d.Hv) * d.Dv + 2u * d.Hv;
     GdnVerify v;
-    v.qkv = impl_->buffer(R * C * 4);
-    v.a = impl_->buffer(R * d.Hv * 4);
-    v.b = impl_->buffer(R * d.Hv * 4);
-    v.conv = impl_->buffer(size_t(d.conv_kernel - 1) * C * 4, true);
-    v.ssm = impl_->buffer(size_t(d.Hv) * d.Dv * d.Dk * 4, true);
+    v.qkv[0] = impl_->buffer(size_t(kVerifyRows) * C * 4);
+    v.qkv[1] = impl_->buffer(size_t(kDecodeRows) * C * 4);
+    v.tape[0] = impl_->buffer(size_t(kVerifyRows) * tape_row * 4);
+    v.tape[1] = impl_->buffer(size_t(kDecodeRows) * tape_row * 4);
+    v.cur = 0;
     return v;
 }
 
@@ -705,7 +712,7 @@ void Branches::encode_linear(id<MTLComputeCommandEncoder> enc, const Q4W& w, id 
 }
 
 void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, id y, uint32_t M, id h,
-                          id inject, GdnVerify* v) {
+                          id inject, GdnVerify* v, uint32_t flush_keep, GdnVerify* flush_v) {
     const Impl& I = *impl_;
     const BranchDims& d = I.d;
     if (M == 0 || M > d.max_rows) throw std::runtime_error("qwen4: encode_gdn row count " + std::to_string(M) + " outside 1.." +
@@ -715,7 +722,7 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
     if (h != nil && M > kDecodeRows) throw std::runtime_error("qwen4: encode_gdn fuses the inject only up to kDecodeRows rows");
     if (v != nullptr) {
         if (M > kVerifyRows) throw std::runtime_error("qwen4: a verify call takes at most " + std::to_string(kVerifyRows) + " rows");
-        encode_gdn_verify(enc, w, s, x, y, M, *v, h, inject);
+        encode_gdn_verify(enc, w, s, x, y, M, *v, h, inject, flush_keep);
         return;
     }
 
@@ -735,11 +742,13 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
             [enc dispatchThreadgroups:MTLSizeMake(total_n / (I.g1_r * I.g1_nsg), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * I.g1_nsg, 1, 1)];
         }
         barrier(enc);
-        const struct { float eps_qk, eps_norm; uint32_t Dk, Dv, M; } cp{1e-6f / float(d.Dk), d.eps, d.Dk, d.Dv, M};
+        const bool has_flush = (flush_keep > 0u && flush_v != nullptr);
+        const Q4GdnCoreRtHost cp{1e-6f / float(d.Dk), d.eps, d.Dk, d.Dv, M, has_flush ? flush_keep : 0u, 2u, 0u};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_core];
         bind_buffers(enc, {I.qkv, w.conv_w, s.conv, s.conv_next, I.a, I.b, w.A_log, w.dt_bias, s.ssm, I.z, w.norm, I.gn});
         [enc setBytes:&cp length:sizeof(cp) atIndex:12];
-        [enc setBuffer:(id<MTLBuffer>)s.ssm offset:0 atIndex:13];
+        bind_buffers(enc, {s.ssm, has_flush ? flush_v->qkv[flush_v->cur] : I.dummy,
+                           has_flush ? flush_v->tape[flush_v->cur] : I.dummy, I.dummy}, 13);
         [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(32u * kgen::Q4D_GDN_SG, 1, 1)];
         std::swap(s.conv, s.conv_next);
         barrier(enc);
@@ -747,54 +756,72 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
         return;
     }
 
+    if (M > kDecodeRows && flush_keep > 0u && flush_v != nullptr) {
+        encode_gdn_commit(enc, w, s, *flush_v, flush_keep, kVerifyRows);
+        barrier(enc);
+        flush_keep = 0u;
+    }
+
     // Projections: qkv [M, C], z [M, Hv Dv] (float32). With the chunkwise recurrence, z runs alongside the recurrence over
     // the chunks (few threadgroups, one chunk after another) instead of here.
     const bool wy = M >= kWyMinRows;
     encode_linear(enc, w.qkv, x, 0, I.qkv, 0, M);
     if (!wy) encode_linear(enc, w.z, x, 0, I.z, 0, M);
-    encode_gdn_core(enc, w, s, x, M, /*z_ready=*/!wy);
+    encode_gdn_core(enc, w, s, x, M, /*z_ready=*/!wy, flush_keep, flush_v);
     encode_out(enc, w.out, I.gn, y, M, h, inject);
 }
 
-// A speculative verify call: the projections qkv, a and b go to v (kept for the commit), the fused core reads s and writes
-// the conv taps and the state after all M rows to v.conv and v.ssm; s is unchanged.
-void Branches::encode_gdn_verify(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, const GdnState& s, id x, id y, uint32_t M,
-                                 const GdnVerify& v, id h, id inject) {
+// A speculative verify call: qkv goes to v.qkv[next_bank] and the compact recurrence tape (k_norm, v_silu, g, beta) goes
+// to v.tape[next_bank]. When flush_keep > 0, the previous verify's accepted rows are replayed in registers from
+// v.tape[prev_bank] into s.ssm and s.conv is advanced in O(1) before running the M new rows (no shadow ssm buffer).
+void Branches::encode_gdn_verify(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, id y, uint32_t M,
+                                 GdnVerify& v, id h, id inject, uint32_t flush_keep) {
     const Impl& I = *impl_;
     const BranchDims& d = I.d;
+    const uint32_t prev_bank = v.cur;
+    const uint32_t next_bank = (M <= kDecodeRows) ? (v.cur ^ 1u) : 0u;
+    if (flush_keep > 0u && next_bank == prev_bank) {
+        encode_gdn_commit(enc, w, s, v, flush_keep, kVerifyRows);
+        barrier(enc);
+        flush_keep = 0u;
+    }
+    id qkv_dst = v.qkv[next_bank];
     if (M <= 2u && I.gdn_in != nil) {
         const uint32_t total_n = d.C() + d.Hv * d.Dv + 2u * d.Hv;
         if (M == 1u) {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in];
             bind_buffers(enc, {w.qkv.w, w.qkv.s, w.qkv.b, w.z.w, w.z.s, w.z.b, w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b,
-                               x, v.qkv, I.z, v.a, v.b});
+                               x, qkv_dst, I.z, I.a, I.b});
             [enc dispatchThreadgroups:MTLSizeMake(total_n / (I.g1_r * I.g1_nsg), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * I.g1_nsg, 1, 1)];
         } else {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in_m2];
             bind_buffers(enc, {w.qkv.w, w.qkv.s, w.qkv.b, w.z.w, w.z.s, w.z.b, w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b,
-                               x, v.qkv, I.z, v.a, v.b});
+                               x, qkv_dst, I.z, I.a, I.b});
             [enc setBytes:&M length:sizeof(uint32_t) atIndex:17];
             [enc dispatchThreadgroups:MTLSizeMake(total_n / (I.g1_r * I.g1_nsg), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * I.g1_nsg, 1, 1)];
         }
     } else {
-        encode_linear(enc, w.qkv, x, 0, v.qkv, 0, M);
+        encode_linear(enc, w.qkv, x, 0, qkv_dst, 0, M);
         encode_linear(enc, w.z, x, 0, I.z, 0, M);
         {
             const QmmParams qp{M, d.Hv, d.D, 0u};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)(M <= 8u ? I.ab8 : I.ab16)];
-            bind_buffers(enc, {w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b, x, v.a, v.b});
+            bind_buffers(enc, {w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b, x, I.a, I.b});
             [enc setBytes:&qp length:sizeof(qp) atIndex:9];
             [enc dispatchThreadgroups:MTLSizeMake(2u * ceil_div(d.Hv, 8u), M <= 8u ? 1u : ceil_div(M, 16u), 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
     }
     barrier(enc);
-    const struct { float eps_qk, eps_norm; uint32_t Dk, Dv, M; } cp{1e-6f / float(d.Dk), d.eps, d.Dk, d.Dv, M};
+    const Q4GdnCoreRtHost cp{1e-6f / float(d.Dk), d.eps, d.Dk, d.Dv, M, flush_keep, 1u, 0u};
     [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_core];
-    bind_buffers(enc, {v.qkv, w.conv_w, s.conv, v.conv, v.a, v.b, w.A_log, w.dt_bias, s.ssm, I.z, w.norm, I.gn});
+    bind_buffers(enc, {qkv_dst, w.conv_w, s.conv, s.conv_next, I.a, I.b, w.A_log, w.dt_bias, s.ssm, I.z, w.norm, I.gn});
     [enc setBytes:&cp length:sizeof(cp) atIndex:12];
-    [enc setBuffer:(id<MTLBuffer>)v.ssm offset:0 atIndex:13];
+    bind_buffers(enc, {s.ssm, flush_keep > 0u ? v.qkv[prev_bank] : I.dummy,
+                       flush_keep > 0u ? v.tape[prev_bank] : I.dummy, v.tape[next_bank]}, 13);
     [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(32u * kgen::Q4D_GDN_SG, 1, 1)];
+    if (flush_keep > 0u) std::swap(s.conv, s.conv_next);
+    v.cur = next_bank;
     barrier(enc);
     encode_out(enc, w.out, I.gn, y, M, h, inject);
 }
@@ -804,23 +831,18 @@ void Branches::encode_gdn_commit(id<MTLComputeCommandEncoder> enc, const GdnWeig
     const Impl& I = *impl_;
     const BranchDims& d = I.d;
     if (keep == 0 || keep > M || M > kVerifyRows) throw std::runtime_error("qwen4: encode_gdn_commit keep/M out of range");
-    if (keep == M) {   // the verify's conv taps and state are the ones after all rows
-        std::swap(s.conv, v.conv);
-        std::swap(s.ssm, v.ssm);
-        return;
-    }
-    // The core again over the kept rows from the state before the call (state in place, conv taps to conv_next);
-    // eps_norm = -1 skips the discarded output norm/write so all layers can replay concurrently without touching replay_out.
-    const struct { float eps_qk, eps_norm; uint32_t Dk, Dv, M; } cp{1e-6f / float(d.Dk), -1.0f, d.Dk, d.Dv, keep};
+    // Standalone tape flush: replay `keep` rows from v.tape[v.cur] into s.ssm and advance s.conv in O(1) (M = 0).
+    const Q4GdnCoreRtHost cp{1e-6f / float(d.Dk), -1.0f, d.Dk, d.Dv, 0u, keep, 0u, 0u};
     [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_core];
-    bind_buffers(enc, {v.qkv, w.conv_w, s.conv, s.conv_next, v.a, v.b, w.A_log, w.dt_bias, s.ssm, I.z, w.norm, I.replay_out});
+    bind_buffers(enc, {I.dummy, w.conv_w, s.conv, s.conv_next, I.dummy, I.dummy, w.A_log, w.dt_bias, s.ssm, I.dummy, w.norm, I.dummy});
     [enc setBytes:&cp length:sizeof(cp) atIndex:12];
-    [enc setBuffer:(id<MTLBuffer>)s.ssm offset:0 atIndex:13];
+    bind_buffers(enc, {s.ssm, v.qkv[v.cur], v.tape[v.cur], I.dummy}, 13);
     [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(32u * kgen::Q4D_GDN_SG, 1, 1)];
     std::swap(s.conv, s.conv_next);
 }
 
-void Branches::encode_gdn_core(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, uint32_t M, bool z_ready) {
+void Branches::encode_gdn_core(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, uint32_t M, bool z_ready,
+                               uint32_t flush_keep, GdnVerify* flush_v) {
     const Impl& I = *impl_;
     const BranchDims& d = I.d;
     const uint32_t C = d.C();
@@ -837,11 +859,13 @@ void Branches::encode_gdn_core(id<MTLComputeCommandEncoder> enc, const GdnWeight
     barrier(enc);
 
     if (M <= kDecodeRows) {   // one dispatch for the core of all M tokens; the new conv taps go to conv_next
-        const struct { float eps_qk, eps_norm; uint32_t Dk, Dv, M; } cp{1e-6f / float(d.Dk), d.eps, d.Dk, d.Dv, M};
+        const bool has_flush = (flush_keep > 0u && flush_v != nullptr);
+        const Q4GdnCoreRtHost cp{1e-6f / float(d.Dk), d.eps, d.Dk, d.Dv, M, has_flush ? flush_keep : 0u, 2u, 0u};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_core];
         bind_buffers(enc, {I.qkv, w.conv_w, s.conv, s.conv_next, I.a, I.b, w.A_log, w.dt_bias, s.ssm, I.z, w.norm, I.gn});
         [enc setBytes:&cp length:sizeof(cp) atIndex:12];
-        [enc setBuffer:(id<MTLBuffer>)s.ssm offset:0 atIndex:13];   // the state in place
+        bind_buffers(enc, {s.ssm, has_flush ? flush_v->qkv[flush_v->cur] : I.dummy,
+                           has_flush ? flush_v->tape[flush_v->cur] : I.dummy, I.dummy}, 13);
         [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(32u * kgen::Q4D_GDN_SG, 1, 1)];
         std::swap(s.conv, s.conv_next);
         barrier(enc);
@@ -1283,9 +1307,10 @@ void Branches::encode_head_argmax_rows_at(id<MTLComputeCommandEncoder> enc, cons
                                           size_t logits_off, id argmax_out, size_t argmax_off, uint32_t M, bool write_logits) {
     if (M == 0 || M > kVerifyRows) throw std::runtime_error("qwen4: encode_head_argmax_rows takes 1.." + std::to_string(kVerifyRows) + " rows");
     const size_t D = impl_->head_k, V = impl_->head_n;
-    for (uint32_t m0 = 0; m0 < M; m0 += 16u)
+    const uint32_t step = (impl_->head_mma8 != nil) ? 8u : 16u;
+    for (uint32_t m0 = 0; m0 < M; m0 += step)
         impl_->head_rows_impl(enc, head, x, x_off + size_t(m0) * D * 2u, logits, logits_off + size_t(m0) * V * 4u, argmax_out,
-                              argmax_off + size_t(m0) * 4u, std::min(16u, M - m0), m0, write_logits);
+                              argmax_off + size_t(m0) * 4u, std::min(step, M - m0), m0, write_logits);
 }
 
 void Branches::encode_copy_f32(id<MTLComputeCommandEncoder> enc, id src, size_t src_off, id dst, size_t dst_off, uint32_t n) {
@@ -2197,7 +2222,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                                  I.mtp.logits, I.mtp.argmax, I.mtp.dtok, I.mtp.nacc, I.mtp.vlogits, I.mtp.vargmax,
                                  I.mtp.bs_w, I.mtp.bs_meta, I.mtp.bs_w_small, I.mtp.bs_meta_small,
                                  I.mtp.bs_xbp, I.mtp.bs_xpc, I.mtp.bs_top2, I.mtp.bs_cands, I.mtp.bs_cnt, I.mtp.bs_ex, I.mtp.bs_y, I.mtp.bs_parts});
-            for (const q4m::GdnVerify& gv : I.mtp.gv) I.register_resident({gv.qkv, gv.a, gv.b, gv.conv, gv.ssm});
+            for (const q4m::GdnVerify& gv : I.mtp.gv) I.register_resident({gv.qkv[0], gv.qkv[1], gv.tape[0], gv.tape[1]});
         }
         ctx.add_resident_allocations(I.res_allocs, /*commit_now=*/true);
     }
@@ -2395,12 +2420,6 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     });
     const int throw_at = test_throw_layer();
     cb = new_cb();
-    if (mtp.commit && mtp.keep < mtp.vM && serial_dec) {
-        // All 30 GDN replay dispatches and PLE keeps are independent: run them concurrently across all GPU cores.
-        enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        encode_commit(enc);
-        end_enc();
-    }
     enc = [cb computeCommandEncoderWithDispatchType:enc_type];
     // Copies activation `kind` of layer li (M rows, as 32-bit words) into the dump buffer, then a barrier.
     auto dump_act = [&](size_t li, int kind, id src) {
@@ -2410,10 +2429,17 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
                            static_cast<uint32_t>(dump.row_bytes(kind, dims) * M / 4u));
         q4m::barrier(enc);
     };
-    if (mtp.commit) {   // pointer-swap commit (keep == vM) or non-serial path
-        const bool replay = (mtp.keep < mtp.vM);
-        encode_commit(enc);
-        if (replay) {
+    uint32_t gdn_flush_keep = 0u;
+    bool ple_flush = false;
+    if (mtp.commit) {
+        if (small) {
+            // Fuse the previous verify's GDN tape replay directly into each recurrent layer's q4d_gdn_core dispatch
+            // (zero extra ssm read/write pass), and run each PLE layer's keep right before its encode.
+            gdn_flush_keep = mtp.keep;
+            ple_flush = (mtp.keep < mtp.vM);
+            mtp.commit = false;
+        } else {
+            encode_commit(enc);
             q4m::barrier(enc);
             cut(kProfCommit);
         }
@@ -2439,6 +2465,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
                 q4m::barrier(enc);
                 inject_pending = false;
             }
+            if (ple_flush) ples[static_cast<size_t>(L.ple)]->encode_keep(enc);
             ples[static_cast<size_t>(L.ple)]->encode(enc, h, M);
             q4m::barrier(enc);
             cut(kProfPle);
@@ -2457,8 +2484,9 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
             br.encode_attn(enc, L.at, kc, x, y, M, static_cast<uint32_t>(pos), br_inj ? h : nil,
                            br_inj ? inject : nil, buf_kv_pt);
         } else {
+            q4m::GdnVerify* gv_ptr = (verify || gdn_flush_keep > 0u) ? &mtp.gv[static_cast<size_t>(L.state)] : nullptr;
             br.encode_gdn(enc, L.gdn, gdn[static_cast<size_t>(L.state)], x, y, M, br_inj ? h : nil, br_inj ? inject : nil,
-                          verify ? &mtp.gv[static_cast<size_t>(L.state)] : nullptr);
+                          verify ? gv_ptr : nullptr, gdn_flush_keep, gdn_flush_keep ? gv_ptr : nullptr);
         }
         q4m::barrier(enc);
         cut(L.attn ? kProfAttn : kProfGdn);
@@ -3686,10 +3714,6 @@ double Qwen4Model::Impl::run_mtp_step(uint32_t pos0, int token, bool from_pend, 
     embed.gather_f32(&token, 1, static_cast<float*>([(id<MTLBuffer>)T.e contents]));
     id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_unretained_command_buffer();
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
-    if (T.commit) {
-        encode_commit(enc);
-        q4m::barrier(enc);
-    }
     br.encode_copy_f32(enc, from_pend ? T.hpend : T.hlast, 0, T.hin, 0, row);
     q4m::barrier(enc);
     encode_mtp_layer(enc, 1u, pos0, 0);
