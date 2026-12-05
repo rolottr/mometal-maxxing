@@ -3889,7 +3889,10 @@ static size_t compute_qwen_last_query_index(const std::vector<ChatMessage>& mess
 // xhigh and max -> xhigh. Message text is encoded as ordinary text, so it cannot produce control tokens.
 static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vector<ChatMessage>& messages,
                                           bool add_generation_prompt, const std::string& reasoning_effort,
-                                          const std::vector<std::string>& tools_json) {
+                                          const std::vector<std::string>& tools_json,
+                                          size_t* out_system_prefix_len,
+                                          std::vector<size_t>* out_cache_breakpoints,
+                                          const std::vector<size_t>& tool_breakpoint_indices) {
     std::string effort = "high";
     if (reasoning_effort == "none" || reasoning_effort == "off") effort = "off";
     else if (reasoning_effort == "low" || reasoning_effort == "minimal") effort = "low";
@@ -3907,6 +3910,12 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
         flush();
         const std::vector<int> ids = tok.encode(tag, /*parse_special=*/true);
         out.insert(out.end(), ids.begin(), ids.end());
+    };
+    auto push_bp = [&](size_t pos) {
+        if (out_cache_breakpoints && pos > 0 &&
+            (out_cache_breakpoints->empty() || out_cache_breakpoints->back() != pos)) {
+            out_cache_breakpoints->push_back(pos);
+        }
     };
     auto content = [&](const ChatMessage& m, bool trim) {
         if (m.parts.empty()) {
@@ -3938,6 +3947,9 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
     }
     special("<|im_end|>");
     text += "\n";
+    flush();
+    size_t sys_prefix_len = !tools_json.empty() ? out.size() : 0u;
+    if (!tools_json.empty() && !tool_breakpoint_indices.empty()) push_bp(out.size());
 
     // Tool results: a run of tool messages is put in the order of the latest assistant message's call ids when each of
     // them names one of those ids and has text content only; otherwise it keeps its order.
@@ -3973,6 +3985,7 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
     }
     drain();
 
+    bool in_leading_sys = true;
     for (const ChatMessage* mp : order) {
         const ChatMessage& m = *mp;
         if (m.role == "system" || m.role == "developer" || m.role == "user") {
@@ -3981,7 +3994,14 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
             content(m, /*trim=*/false);
             special("<|im_end|>");
             text += "\n";
+            flush();
+            if (in_leading_sys && (m.role == "system" || m.role == "developer")) {
+                sys_prefix_len = out.size();
+            } else {
+                in_leading_sys = false;
+            }
         } else if (m.role == "assistant") {
+            in_leading_sys = false;
             special("<|im_start|>");
             text += "assistant\n";
             special("<think>");
@@ -4008,15 +4028,21 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
             }
             special("<|im_end|>");
             text += "\n";
+            flush();
         } else if (m.role == "tool") {
+            in_leading_sys = false;
             special("<|im_start|>");
             text += "tool\n";
             content(m, /*trim=*/false);
             text += "\n";
             special("<|im_end|>");
             text += "\n";
+            flush();
         }
+        const bool end_bp = m.cache_breakpoint || (!m.parts.empty() && m.parts.back().cache_breakpoint);
+        if (end_bp) push_bp(out.size());
     }
+    if (out_system_prefix_len) *out_system_prefix_len = sys_prefix_len;
     if (add_generation_prompt) {
         special("<|im_start|>");
         text += "assistant\n";
@@ -4060,8 +4086,10 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
 ) const {
     if (out_system_prefix_len) *out_system_prefix_len = 0;
     if (out_cache_breakpoints) out_cache_breakpoints->clear();
-    // Qwen4 has its own format; it keeps no token cache (the model has no prefix-cache state to reuse).
-    if (arch_ == "qwen4") return encode_qwen4_chat(*this, messages, add_generation_prompt, reasoning_effort, tools_json);
+    if (arch_ == "qwen4") {
+        return encode_qwen4_chat(*this, messages, add_generation_prompt, reasoning_effort, tools_json,
+                                 out_system_prefix_len, out_cache_breakpoints, tool_breakpoint_indices);
+    }
 
     constexpr size_t kMaxCachedTokens = 262144u;
     const bool track_bps = (out_cache_breakpoints != nullptr);
