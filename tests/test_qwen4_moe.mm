@@ -5,10 +5,9 @@
 //   clang++ -std=c++20 -O2 -fobjc-arc -Wall -Wextra -Isrc tests/test_qwen4_moe.mm src/kgen_moe.cpp src/kgen.cpp \
 //       src/safetensors.mm -framework Metal -framework Foundation -o /tmp/test_qwen4_moe
 // Run:
-//   test_qwen4_moe [--refdir DIR] [--model DIR] [--layers 0,3,21] [--unaligned 0|1] [--iso DIR] [--time 0|1] [--out DIR]
-// DIR defaults: the qwen4 scratch refdump_f32 / refdump next to each other (REFDIR/../refdump for the bf16 dump).
-// --iso DIR reads <DIR>/L<i>_bf16_<key>.f32 (mlx-lm's SparseMoeBlock run in bf16 on the same float32 input, written by
-// the scratch script wf/moe/moe_iso.py) for a third column; without them the bar is the bf16 dump alone. The bar per
+//   test_qwen4_moe --refdir DIR --model DIR [--layers 0,3,21] [--unaligned 0|1] [--iso DIR] [--time 0|1] [--out DIR]
+// --refdir names refdump_f32 (with sibling refdump/ for bf16). --iso DIR reads <DIR>/L<i>_bf16_<key>.f32 (optional
+// mlx-lm bf16 single-block MoE reference) for a third column; without it the bar is the bf16 dump alone. The bar per
 // tensor: max abs and relative L2 against refdump_f32 no larger than mlx-lm bf16's (the smaller of dump and block).
 // Exit code 0 when every check passes.
 #include "../src/qwen4_moe.mm"
@@ -27,10 +26,7 @@
 
 namespace {
 
-std::string g_scratch =
-    "/private/tmp/claude-501/-Users-rijadtinjak-Projects-mometal/124e718c-3d86-4937-93f7-e17d7b40c63f/scratchpad/qwen4";
-std::string g_model =
-    "/Users/rijadtinjak/.cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-4bit/snapshots/8f55c0174eea7d6ee46ccaefdc1b59b219800209";
+std::string g_model;
 int g_fail = 0;
 
 template <class T>
@@ -265,7 +261,7 @@ double active_bytes(const Out& o, uint32_t M) {
 
 int main(int argc, char** argv) {
     @autoreleasepool {
-        std::string refdir = g_scratch + "/refdump_f32", bfdir, isodir = g_scratch + "/wf/moe/iso", outdir = g_scratch + "/wf/moe/out";
+        std::string refdir, bfdir, isodir, outdir = "/tmp/mometal_test_qwen4_moe";
         std::vector<int> layers = {0, 3, 21};
         bool unaligned = true, timing = true;
         for (int i = 1; i + 1 < argc; i += 2) {
@@ -281,6 +277,10 @@ int main(int argc, char** argv) {
                 std::stringstream ss(v);
                 for (std::string t; std::getline(ss, t, ',');) layers.push_back(std::stoi(t));
             }
+        }
+        if (refdir.empty() || g_model.empty()) {
+            std::fprintf(stderr, "usage: %s --refdir REFDUMP_F32 --model MODEL_DIR [--layers 0,3,21] [--iso DIR] [--time 0|1] [--out DIR]\n", argv[0]);
+            return 2;
         }
         if (bfdir.empty()) bfdir = refdir.substr(0, refdir.rfind('/')) + "/refdump";
         std::system(("mkdir -p '" + outdir + "'").c_str());

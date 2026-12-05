@@ -1,6 +1,6 @@
 # mometal
 
-A local LLM inference engine for Apple Silicon (M1–M5), written in C++20, Objective-C++ and Metal with no runtime dependencies. It serves hybrid linear/full-attention models (Qwen3.5/3.8 with vision, Inkling 2 Mini) through an OpenAI- and Anthropic-compatible HTTP server. The Neural Engine reads the prompt, the GPU generates, and in single-copy mode both read the same physical weight pages, so Neural Engine prefill adds almost no memory.
+A local LLM inference engine for Apple Silicon (M1–M5), written in C++20, Objective-C++ and Metal with no runtime dependencies. It serves hybrid linear/full-attention models (Qwen4-35B-A3B MoE, Qwen3.5/3.8 with vision, Inkling 2 Mini) through an OpenAI- and Anthropic-compatible HTTP server. The Neural Engine reads the prompt, the GPU generates, and in single-copy mode (Qwen3.5/3.8) both read the same physical weight pages, so Neural Engine prefill adds almost no memory.
 
 Write-up of the design and the measurements: [starmo.ai/reports/mometal-ane-share](https://starmo.ai/reports/mometal-ane-share).
 
@@ -100,7 +100,35 @@ Checks:
   - Optional opt-in **Quest** query-aware block-sparse decode (`--sparse-kv-budget 8192` / `12288`, `59.3 tok/s` at `128k` with `7/7` non-sink needles recalled and `KL=0.0070` at `32k` Quest-12k).
   - 6-slot in-RAM GDN/KV/DFlash snapshot ring (`0.8–2.9 ms` rollback/fork across agent turns) + 16-byte-aligned zero-copy `mmap` checksummed **`MICACHE3`** disk prefix caching (`--cache-dir`, backward-compatible with `MICACHE1/2`, `142 ms` restore for `18.2k` tokens / `721 MiB`, configurable `--max-disk-cache-gb`).
 - **Built-In OpenAI & Anthropic HTTP Server (`mometal serve`) & Native Tokenizer**: Native C++20 UTF-8 / UAX#15 NFC tokenizer (`2.56 ms` cold on `132k` tokens; `0/8,728` mismatches vs HuggingFace across `4.1M` tokens). Supports OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`), native Anthropic (`/v1/messages`, `/v1/messages/count_tokens` in `0.4–0.5 ms`, `thinking`, `tool_use`/`tool_result`, `cache_control` breakpoints, vision with cached ViT embeddings), preemptible shadow pre-prefill (`/v1/messages/prewarm`, `/v1/prewarm`, `~24 ms` preemption), mid-prefill disconnect cancellation (`TCP FIN` & `RST`) with partial prefix salvage, coalesced RFC 3629 UTF-8 streaming SSE, and `/health`.
-- **Zero External Runtime Dependencies & Regression Suite**: Pure C++20 + Objective-C++ + Apple frameworks (`Metal`, `Foundation`, `CoreML`, `ImageIO`). No Python, no MLX, no external JSON/HTTP libraries. Verified by a CPU/GPU `ctest` regression and numerical-parity suite: 5 test programs with 41 named checks, plus a syntax check of the Python scripts (`ctest --test-dir build --output-on-failure`).
+- **Qwen4-35B-A3B (`qwen4_moe` / `mlx-vlm`)**: Load-time generated Metal kernels (`kgen`), 4-stream HyperConnections, 256-expert MoE, 3-gram PLE, Gated DeltaNet with a fused ping-pong FP32 verify tape, QSA sparse attention up to 1M tokens on paged KV8/KV4/FP16 Radix KV slabs, 3-slot two-phase CoreML ANE prefill (SIP-safe, up to `2,618 tok/s` at 32k), causal **DFlash 2** speculative decoding (`RadixArk/Qwen4-35B-A3B-Dflash2`, adaptive MMA draft head, up to `315 tok/s` on M4 Max), fallback 1-layer **MTP** (`BitScreen`) + SuffixCache, RAM COW snapshots + `MICACHE3` disk prefix caching, native `mlx-vlm` checkpoint support (e.g. `Shiftedx/Qwen4-35B-A3B-MLX-4bit-Abliterated`), and opt-in Open-Channel **recurrent-depth looping** (`--loop`, `sliderforthewin/Looped-Qwen4-35B-A3B`, `T=2/3` + `LoopCD-Hidden`).
+- **Zero External Runtime Dependencies & Regression Suite**: Pure C++20 + Objective-C++ + Apple frameworks (`Metal`, `Foundation`, `CoreML`, `ImageIO`). No Python, no MLX, no external JSON/HTTP libraries. Verified by a 20-test CPU/GPU `ctest` regression and numerical-parity suite (`ctest --test-dir build --output-on-failure`; reference-dump tests skip cleanly when `MOMETAL_QWEN4_REF` is unset).
+
+## Qwen4-35B-A3B Measurements (Apple M4 Max, 48 GiB, KV8)
+
+Measured with `build/mometal` on an Apple M4 Max (`546 GB/s`, 40 GPU cores, KV8 default) using `mlx-community/Qwen4-35B-A3B-4bit`, `Shiftedx/Qwen4-35B-A3B-MLX-4bit-Abliterated`, `RadixArk/Qwen4-35B-A3B-Dflash2`, and `sliderforthewin/Looped-Qwen4-35B-A3B` (`mlx/default_t2`, `mlx/default_t3`):
+
+| Workload | Plain (`M=1`) | MTP-1 (`--no-dflash --mtp auto`) | **DFlash 2 (default)** | DFlash 2 `AL` / Accept |
+|---|---:|---:|---:|---:|
+| LRU cache in Python (`--effort medium`, 512 tok, greedy) | `167.0 tok/s` | `229.2 tok/s` | **`303.8 – 315.4 tok/s`** | `4.96 tok/rnd` (`56.6%`) |
+| LRU cache in Python (no-think, 512 tok, greedy) | `166.5 tok/s` | `238.0 tok/s` | **`264.7 tok/s`** | `4.33 tok/rnd` (`47.8%`) |
+| LRU cache (`--effort medium`, `T=0.7, top_p=0.95, top_k=20`) | — | — | **`237.2 tok/s`** | `3.98 tok/rnd` (`42.8%`) |
+| GSM8K (`--effort medium`, 141 tok, greedy) | `164.7 tok/s` | `232.1 tok/s` | **`291.0 tok/s`** | `4.83 tok/rnd` (`55.2%`) |
+| Abliterated Qwen4 LRU (`--effort medium`, 512 tok, greedy) | `162.3 tok/s` | — | **`282.6 tok/s`** | `4.87 tok/rnd` (`55.9%`) |
+| `bench` 1k / 4k / 32k prompt (256 gen, raw prose) | — | `199.9` / `198.7` / `204.1 tok/s` | `190.1` / `147.6` / `163.8 tok/s` | `3.20` / `2.51` / `2.75 tok/rnd` |
+| `bench` 1k / 4k / 32k prefill (3-slot ANE) | — | `1,997` / `1,868` / `2,618 tok/s` | `1,883` / `2,454` / `2,576 tok/s` | — |
+
+With Open-Channel recurrent-depth looping (`--loop`, looping `L12..27` for `T=2` = `56` layer visits or `T=3` = `72` visits, `--effort medium`, greedy, DFlash 2 enabled):
+
+| Model + Loop Mode | Visits | Plain (`M=1`) | **DFlash 2** | DFlash 2 `AL` / Accept |
+|---|---:|---:|---:|---:|
+| Base Qwen4 `--loop --loop-depth 2` (LRU 512 tok) | 56 | — | **`215.3 tok/s`** | `4.73 tok/rnd` (`54.2%`) |
+| Base Qwen4 `--loop` (`T=3`, LRU 512 tok) | 72 | `93.0 tok/s` | **`182.3 tok/s`** | `4.91 tok/rnd` (`56.5%`) |
+| Base Qwen4 `--loop --loop-cd-omega 0.15` (`T=3`, LRU 512 tok) | 72 | — | **`175.4 tok/s`** | `4.69 tok/rnd` (`53.4%`) |
+| Abliterated Qwen4 `--loop --loop-depth 2` (LRU 512 tok) | 56 | — | **`212.0 tok/s`** | `4.78 tok/rnd` (`54.4%`) |
+| Abliterated Qwen4 `--loop` (`T=3`, LRU 512 tok) | 72 | `93.9 tok/s` | **`173.3 tok/s`** | `4.73 tok/rnd` (`53.7%`) |
+| Abliterated Qwen4 `--loop --loop-cd-omega 0.15` (`T=3`, LRU 512 tok) | 72 | — | **`178.2 tok/s`** | `4.82 tok/rnd` (`54.6%`) |
+
+On low-acceptance raw prose continuations (`mometal bench`, `AL < 3.0`), 1-token MTP (`--no-dflash --mtp auto`) stays slightly faster (`199–204 tok/s`); on coding, math, and reasoning workloads (`AL = 4.3–5.6`), DFlash 2 leads by `+25%` to `+38%`.
 
 ## How Single-Copy ANE Weight Sharing Works
 
@@ -178,7 +206,7 @@ Requires macOS 15+ on Apple Silicon (M1–M5), Xcode Command Line Tools, and CMa
 # Build Release binary (ThinLTO, zero runtime dependencies)
 cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 
-# Run the CPU/GPU regression and numerical-parity suite (6 ctest tests, 41 named checks)
+# Run the CPU/GPU regression and numerical-parity suite (20 ctest tests; reference-dump tests skip cleanly unless MOMETAL_QWEN4_REF is set)
 ctest --test-dir build --output-on-failure
 
 # Optional: install binary and Metal shaders (resolved relative to the executable)
@@ -187,10 +215,22 @@ cmake --install build --prefix /usr/local
 
 ## Quickstart
 
-Download any compatible 4-bit MLX checkpoint (e.g., [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit)) and optional DFlash 2 drafter (e.g., [`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)):
+Download any compatible 4-bit MLX checkpoint — e.g., [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit) (with optional [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) and [`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)) or [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit) (with optional [`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)):
 
 ```bash
-# 1. Serve with single-copy ANE-Share + DFlash 2 (auto-builds r256-c4d ANE pack on first run)
+# Qwen4-35B-A3B: serve with 3-slot ANE prefill + DFlash 2 + KV8 (auto-discovers DFlash 2, works with SIP on)
+./build/mometal serve \
+  --model /path/to/Qwen4-35B-A3B-4bit \
+  --cache-dir ~/.cache/mometal-prefix \
+  --host 127.0.0.1 --port 8089
+
+# Qwen4-35B-A3B (base or mlx-vlm abliterated) with recurrent-depth looping (T=3; add --loop-cd-omega 0.15 or --loop-depth 2)
+./build/mometal serve \
+  --model /path/to/Qwen4-35B-A3B-4bit \
+  --loop \
+  --host 127.0.0.1 --port 8089
+
+# Qwen3.8-27B: serve with single-copy ANE-Share + DFlash 2 (auto-builds r256-c4d ANE pack on first run)
 ./build/mometal serve \
   --model /path/to/Qwen3.8-27B-4bit \
   --dflash /path/to/Qwen3.8-27B-DFlash2 \
@@ -233,11 +273,15 @@ Download any compatible 4-bit MLX checkpoint (e.g., [`mlx-community/Qwen3.8-27B-
 |---|---|
 | `--model <dir>` | Path to model directory containing `config.json` and `.safetensors` |
 | `--model-name <id>` | Model ID returned by HTTP endpoints (default: basename of `--model`) |
-| `--max-seq <N>` | Maximum full-attention KV capacity (default: `8192`; lazy-grown via Radix KV slabs) |
+| `--max-seq <N>` | Maximum full-attention KV capacity (default: `8192` for Qwen3.8, `1048576` for Qwen4; lazy-grown via Radix KV slabs) |
 | `--kv-bits 16\|8\|4` | Full-attention KV cache precision (default: `8`) |
 | `--sparse-kv-budget <N>` | Opt-in Quest block-sparse decode budget (`0` = exact dense, e.g. `8192` or `12288`) |
 | `--dflash [auto\|off\|dir]` | DFlash 2 drafter (`--no-dflash` falls back to built-in 1-layer MTP) |
 | `--mtp [auto\|off\|dir]` | Built-in MTP speculative decoding (`--mtp off` disables drafter completely) |
+| `--loop [auto\|off\|dir]` | Qwen4 Open-Channel recurrent-depth loop adapter (default: `off`; `--loop` or `--loop auto` discovers `sliderforthewin/Looped-Qwen4-35B-A3B`) |
+| `--loop-depth <N>` | Qwen4 loop passes `T` (default: adapter default, e.g. `3`; `2` uses `default_t2`, `1` disables looping) |
+| `--loop-cd-omega <F>` | Qwen4 `LoopCD-Hidden` extrapolation weight (default: adapter default `0.0`, e.g. `0.15`) |
+| `--loop-cd-ref first\|prev` | Qwen4 `LoopCD-Hidden` reference pass (default: adapter default `first`) |
 | `--no-pld` | Disable SuffixCache & Wide-DAG prompt-lookup speculative drafting |
 | `--suffix-dir <dir>` | Index code/text files into SuffixCache for speculative drafting (repeatable) |
 | `--ane-share` / `--no-ane-share` | Enable/disable single-copy ANE-Share (`--no-ane-share` uses SIP-safe CoreML ANE prefill with auto-build; auto-enabled on `>=36 GiB` Macs when SIP is on; combine with `--ane-models off` for pure GPU) |
@@ -272,7 +316,7 @@ Download any compatible 4-bit MLX checkpoint (e.g., [`mlx-community/Qwen3.8-27B-
 - `MI_ALLOW_LOCAL_IMAGE_PATHS=1`: Opt in to loading local filesystem image paths in multimodal API requests (disabled by default for safety; `data:` base64 URIs always work).
 - `MOMETAL_QWEN4_REF=/path`: Run the Qwen4 single-layer reference tests in `ctest` (`test_qwen4_{hc,moe,ple,layers,ane}`; `test_qwen4_ane` also uses the Neural Engine); the directory holds mlx-lm's `refdump_f32/` and `refdump/` activation dumps (see `tests/qwen4_ref_test.sh`). Without it these tests pass with a "skipped" message.
 - `MOMETAL_QWEN4_QSA_REF=/path`: Run the Qwen4 QSA single-layer check in `ctest` (`test_qwen4_qsa_layer`): one attention layer fed mlx-lm's float32 inputs at a long context, its block selection and output against mlx-lm's (see `tests/qwen4_qsa_test.sh`). `test_qwen4_qsa --synthetic` checks the QSA kernels against a CPU reference without weights.
-- `MOMETAL_QWEN4_DUMP=/dir` (Qwen4 debug): every forward call also writes its input ids, the argmax of every position and the logits of the last `MOMETAL_QWEN4_DUMP_LAST` (default 64) positions to `/dir/f<k>_*`, `k` counting calls since the last reset; `MOMETAL_QWEN4_DUMP_LAYERS=all` (or `0,3,39`) adds per-layer activations. `MOMETAL_QWEN4_CHUNK=N` caps the prefill chunk (default 2048). `MOMETAL_QWEN4_PROFILE=1` runs each prefill stage in its own command buffer and prints the GPU time per stage. `build/qwen4_e2e` (`tests/qwen4_e2e.mm`) drives these for prefill, teacher-forced and greedy decode.
+- `MOMETAL_QWEN4_DUMP=/dir` (Qwen4 debug): every forward call also writes its input ids, the argmax of every position and the logits of the last `MOMETAL_QWEN4_DUMP_LAST` (default 64) positions to `/dir/f<k>_*`, `k` counting calls since the last reset; `MOMETAL_QWEN4_DUMP_LAYERS=all` (or `0,3,39`) adds per-layer activations. `MOMETAL_QWEN4_CHUNK=N` caps the prefill chunk (default 2048). `MOMETAL_QWEN4_PROFILE=1` (or `2` to also profile speculative verify rounds) runs each stage in its own command buffer and prints GPU time per stage. `MOMETAL_QWEN4_DF_VOCAB=N` overrides the DFlash 2 adaptive draft vocabulary size (default `98304` + special/EOS rows, auto-switching to full `248320` on non-Latin scripts; `0` forces full vocabulary). `MOMETAL_QWEN4_BKEYS_F32=1` keeps QSA block keys in FP32 instead of FP16. `build/qwen4_e2e` (`tests/qwen4_e2e.mm`) drives these for prefill, teacher-forced and greedy decode.
 - Qwen4 MTP (`--mtp`): `MOMETAL_QWEN4_MTP_TAU=p` sets the draft-probability cut (default 0.4; 0 always drafts `--mtp-depth` tokens), `MOMETAL_QWEN4_MTP_TAU2=p` the first draft's probability from which `--mtp-depth 2` drafts a second token (default 0.7; that step then runs on the GPU while the CPU records the verify call), `MOMETAL_QWEN4_MTP_HEAD=q4` scores drafts with the full Q4 LM head instead of BitScreen, `MOMETAL_QWEN4_MTP_BS_VOCAB=n` sizes the smaller BitScreen table (default 98304 rows, used while at most 1/64 of the context's token ids lie past it; `n` at or above the vocabulary size turns it off), `MOMETAL_QWEN4_MTP_TRACE=1` prints one line per round (drafts, accepted, draft and verify times, the verify's CPU encode time, draft probabilities; sampled rounds also the GPU's greedy count and the MTP rows run again).
 
 ## Caveats & Operational Notes
@@ -285,8 +329,8 @@ Download any compatible 4-bit MLX checkpoint (e.g., [`mlx-community/Qwen3.8-27B-
   ```
   `list` on a directory and `read` on a file are the same macOS right, so files inherit read access; `read` is spelled out only for clarity. Both conditions are needed: with SIP enabled the ACL alone is not enough.
   With SIP enabled, `mometal` detects `EACCES` immediately at startup and automatically enables SIP-safe CoreML ANE prefill (`r256-c4d`) on Macs with sufficient RAM headroom (`>= 36 GiB` for 27B), or stays GPU-only on `16–32 GiB` Macs and M5 (`Apple10` Metal 4); pass `--ane-models off` explicitly to force pure GPU without ANE wiring.
-- **Qwen4-35B-A3B (`qwen4_moe`)**: 16-bit KV cache; no DFlash, vision or prefix-cache state files. Context up to 262144 tokens by default (`--max-seq N` sets another limit, at most `max_position_embeddings`); the KV caches grow with the context, about 21 KB per token with the QSA indexer's block keys (5.7 GB at 262144). Up to `indexer_budget` (2048) tokens attention is dense causal; past it each query attends to the 512 four-token blocks the QSA indexer scores highest plus its own partial block, as mlx-lm's `qwen4_exp` with `sparse_attention` on. Prefill of 640 tokens or more runs each layer's input projections (Gated DeltaNet `in_proj_qkv`/`in_proj_z`, attention `q/k/v_proj`) on the Neural Engine through CoreML, two chunks in flight, while the GPU runs the rest; the packs are a separate FP16 copy of those weights (1.9 GB, built into `~/.cache/mometal/ane/` on first use; `--ane-tag i8` builds int8 per output row instead, half the size and less exact), so decode keeps the GPU's 4-bit weights and it works with SIP on. Measured against the GPU-only prefill (wall clock, M4 Max): even at 512 tokens, +4% at 640, +13% at 1024, +20% at 2048, +12% at 8192; running only the Gated DeltaNet projections on the ANE gained less at every length. Each bundle carries a 64-bit hash of every byte of its files (`mometal.sum`), written at build time and checked before CoreML loads it: a truncated, edited or missing file, changed weights, or a sum from before full-file hashing makes the model fall back to the GPU (in the default cache directory the packs are then rebuilt). The check reads the 1.8 GB of packs on all cores: 0.38 s with the files outside the page cache, 0.03 s inside it (M4 Max). It is on by default when the weights, the packs and 4 GB fit in 85% of the RAM; `--ane-models off` keeps prefill on the GPU, and `--ane-share` / `--no-ane-share` both select this path (Qwen4 has no single-copy mode). Reasoning effort maps onto the model's `xhigh|high|low|off` (`none` → `off`, `minimal` → `low`, `medium` → `high`).
-- **Qwen4 MTP speculative decoding (`--mtp`)**: the mlx 4-bit conversion drops the MTP head; `scripts/qwen4_mtp_fetch.py` and `scripts/qwen4_mtp_quantize.py` fetch its `mtp.*` tensors from `Qwen/Qwen4-35B-A3B` (pinned revision) and quantize them as mlx-lm converts the main model (`DIR/manifest.json` records how). `--mtp DIR` loads them from DIR; `--mtp auto` (the default) looks for `<model>/model-mtp.safetensors`, then a sibling `<model>-mtp/` directory, then `~/.cache/mometal/mtp/<name>/` (`<name>`: the Hugging Face repo name of a hub snapshot, such as `Qwen4-35B-A3B-4bit`, else the model directory's name), and runs without MTP when none exists (MTP is on whenever it is found). The head follows SGLang's `Qwen4ExpForCausalLMMTP`: one attention decoder layer with its own KV cache (and its own QSA indexer past 2048 tokens), fed the main model's hyper-connection streams and the next token, then its own final mixer and the target's LM head, scored as drafts with a BitScreen pre-filter. Each round drafts up to `--mtp-depth` tokens (default 1 for Qwen4, none when the draft's probability is below 0.4; depth 2 drafts a second token only after a first one at probability 0.7 or more, and deeper settings stop at a draft whose cumulative probability is under 0.4; on the 4 greedy test prompts depth 1 and 2 ran within 1% of each other) and verifies them in one main-model call. The emitted tokens are that call's argmax rows (greedy) or the sampler's draws from its rows (sampled: each draft accepted with the target probability, otherwise resampled without it), so MTP never changes what the verify computed; the verify rows run on the multi-row decode kernels, whose rounding differs from one-token steps, so greedy MTP output can differ from plain greedy output. Over 384 greedy tokens on 7 test prompts (GPU prefill), 6 diverged from plain greedy; at the first divergence plain decoding's top-1/top-2 logit margin was 0.03-0.41 on 5 of them and 1.10 on the sixth, where MTP emitted plain's third choice. Prefill also runs the MTP layer over the prompt (about 3% slower prefill). Measured with `mometal bench --prompt-tokens 1024 --gen-tokens 256` on an M4 Max: decode 143 tok/s without MTP, 179 tok/s with it.
+- **Qwen4-35B-A3B (`qwen4_moe`)**: Paged Radix KV pool with `KV8` default (`--kv-bits 16|8|4`), context up to `1,048,576` tokens (`--max-seq N` sets another cap), 6-slot RAM COW snapshots, and `MICACHE3` disk prefix caching (`--cache-dir`); no vision tower yet. Native `mlx-vlm` checkpoint normalization supports unprefixed and `language_model.`-prefixed checkpoints (including unfused `block_inject_weight`, `1+w` norms, 8-bit routers, and sharded PLE). Up to `indexer_budget` (`2048`) tokens attention is dense causal; past it each query attends to the 512 four-token blocks scored highest by the QSA indexer plus its own partial block. Prefill of 640+ tokens uses CoreML ANE packs (2-chunk pair or 3-chunk two-phase schedule with `L_in`, `L_sh`, and `L_out` packs built into `~/.cache/mometal/ane/` on first use; FP16 default, `--ane-tag i8` for int8), working with SIP on while decode keeps the GPU's 4-bit weights. Each bundle carries a 64-bit full-file hash (`mometal.sum`) verified before CoreML loads it. `--dflash auto` (the default) discovers `RadixArk/Qwen4-35B-A3B-Dflash2` (causal block-8 drafter tapping `[19, 23, 27, 31, 35]`, adaptive MMA draft head, greedy + Leviathan rejection sampling) and falls back to MTP when absent; `--no-dflash` or explicit `--mtp auto` selects MTP. `--loop` loads `sliderforthewin/Looped-Qwen4-35B-A3B` (`mlx/` or `sushi/` bundles, full `v4` `delta_rms_match`, optional `--loop-cd-omega`) to loop `L12..27` (`T=2` or `T=3`) with per-pass GDN/KV states, GDN verify tape, final-pass DFlash 2 taps, and multi-turn RAM snapshots (looped mode runs GPU prefill and skips ANE pack loading). Reasoning effort maps onto `xhigh|high|low|off` (`none` → `off`, `minimal` → `low`, `medium` → `high`).
+- **Qwen4 MTP speculative decoding (`--mtp`)**: the mlx 4-bit conversion drops the MTP head; `scripts/qwen4_mtp_fetch.py` and `scripts/qwen4_mtp_quantize.py` fetch its `mtp.*` tensors from `Qwen/Qwen4-35B-A3B` (pinned revision) and quantize them as mlx-lm converts the main model (`DIR/manifest.json` records how). `--mtp DIR` loads them from DIR; `--mtp auto` looks for `<model>/model-mtp.safetensors`, then `<model>-mtp/`, then `~/.cache/mometal/mtp/<name>/` (falling back to plain decode when absent). The head follows SGLang's `Qwen4ExpForCausalLMMTP` (one attention decoder layer with its own paged KV cache and QSA indexer, BitScreen draft head, and SuffixCache prompt-lookup) and shares the fused GDN verify tape with DFlash 2. Pass `--no-dflash --mtp auto` to prefer 1-token MTP over DFlash 2 (useful on low-accept prose workloads).
 - **Single-Lane Interactive Serving**: The built-in HTTP server serializes active inference through a single-lane mutex optimized for low-latency single-user workflows and coding agents (with preemptible `/v1/messages/prewarm` and mid-prefill `TCP FIN`/`RST` disconnect cancellation), rather than multi-tenant continuous batching.
 - **Cross-Chip Verification Scope**: `lut4` / `nf4` 4-bit ANE layouts were verified bit-exact across `h13g` (M1) through `h17g` (M5) via `ANECompiler.framework`; live end-to-end throughput numbers above were measured on an Apple M4 Max (48 GiB).
 

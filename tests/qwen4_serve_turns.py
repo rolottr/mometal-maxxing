@@ -4,7 +4,7 @@
 Not a ctest (it starts two full-model servers, one after the other). Run it under the machine's GPU lock if it has one:
 
     python3 tests/qwen4_serve_turns.py --mometal build/mometal --model MODEL_DIR [--port 8118]
-        [--default-flags "..."] [--ref-flags "--ane-models off --mtp off"] [--text FILE] [--chars 3800]
+        [--default-flags "..."] [--ref-flags "--ane-models off --no-dflash --mtp off"] [--text FILE] [--chars 3800]
 
 For each of six short prompts it sends turn 1 (greedy, up to 100 tokens), then turn 2: that conversation plus a long
 user message (the first --chars characters of --text, default this repository's README.md: about 1900 tokens) and a
@@ -127,7 +127,7 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--port", type=int, default=8118)
     ap.add_argument("--default-flags", default="", help="extra flags of the default-setup server")
-    ap.add_argument("--ref-flags", default="--ane-models off --mtp off")
+    ap.add_argument("--ref-flags", default="--ane-models off --no-dflash --mtp off")
     ap.add_argument("--text", default=os.path.join(here, "..", "README.md"))
     ap.add_argument("--chars", type=int, default=3800)
     ap.add_argument("--logdir", default=".")

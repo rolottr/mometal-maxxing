@@ -591,9 +591,7 @@ static void test_timing(Gpu& g, const std::string& model, const RefData& r, cons
 }
 
 int main(int argc, char** argv) {
-    std::string model = "/Users/rijadtinjak/.cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-4bit/snapshots/"
-                        "8f55c0174eea7d6ee46ccaefdc1b59b219800209";
-    std::string ref, ref_bf16, hash_file;
+    std::string model, ref, ref_bf16, hash_file;
     bool net = true, timing = true, gpu = true;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -607,8 +605,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-gpu") gpu = false;
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
-    if (hash_file.empty() || (gpu && (ref.empty() || ref_bf16.empty()))) {
-        std::fprintf(stderr, "usage: %s --hash FILE [--model DIR] --ref REFDUMP_F32 --ref-bf16 REFDUMP_BF16 [--no-net] [--no-timing] [--no-gpu]\n", argv[0]);
+    if (hash_file.empty() || (gpu && (model.empty() || ref.empty() || ref_bf16.empty()))) {
+        std::fprintf(stderr, "usage: %s --hash FILE --model DIR --ref REFDUMP_F32 --ref-bf16 REFDUMP_BF16 [--no-net] [--no-timing] [--no-gpu]\n", argv[0]);
         return 2;
     }
     try {
