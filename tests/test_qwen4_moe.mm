@@ -397,6 +397,46 @@ int main(int argc, char** argv) {
                 for (int r = 0; r < static_cast<int>(NROW); ++r)
                     for (uint32_t i = 0; i < D; ++i) d1.add(dec.y[r * D + i], o37.y[r * D + i]);
                 std::printf("    decode M = 1 vs tiled path M = 37 on the same 33 rows: out max abs diff %.3e, rel %.3e\n", d1.max_abs, d1.rel());
+                // Fused decode encode_inject (M = 1, 2, 3, 4) vs decode encode() + h += inject * y.
+                c.core.force_path = 0;
+                c.core.stop_after = 0;
+                for (uint32_t m_inj : {1u, 2u, 3u, 4u}) {
+                    std::vector<int> rr;
+                    for (uint32_t m = 0; m < m_inj; ++m) rr.push_back(static_cast<int>(m));
+                    id<MTLBuffer> x_in = half_rows(c, f32.in, rr);
+                    const Out ref_o = run(c, w, x_in, m_inj, 1);
+                    c.core.force_path = 0;
+                    c.core.stop_after = 0;
+                    const size_t h_elems = size_t(m_inj) * 4u * D;
+                    id<MTLBuffer> y_in = [c.dev newBufferWithLength:size_t(m_inj) * D * 4 options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> h_in = [c.dev newBufferWithLength:h_elems * 4 options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> inj_b = [c.dev newBufferWithLength:size_t(m_inj) * 4u * 4 options:MTLResourceStorageModeShared];
+                    float* hp = static_cast<float*>([h_in contents]);
+                    float* ip = static_cast<float*>([inj_b contents]);
+                    std::vector<float> h0(h_elems);
+                    for (size_t i = 0; i < h_elems; ++i) h0[i] = hp[i] = 0.01f * float((i % 97) - 48);
+                    for (uint32_t i = 0; i < m_inj * 4u; ++i) ip[i] = 0.5f + 0.1f * float(i % 7);
+                    id<MTLCommandBuffer> cb = [c.q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    const bool ok_inj = c.core.encode_inject(enc, w, x_in, y_in, h_in, inj_b, m_inj);
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (!ok_inj || cb.error) { std::printf("    encode_inject M=%u FAILED\n", m_inj); ++g_fail; continue; }
+                    const float* yp = static_cast<const float*>([y_in contents]);
+                    Err ey, eh;
+                    for (size_t i = 0; i < size_t(m_inj) * D; ++i) ey.add(yp[i], ref_o.y[i]);
+                    for (uint32_t m = 0; m < m_inj; ++m)
+                        for (uint32_t s = 0; s < 4u; ++s)
+                            for (uint32_t d = 0; d < D; ++d) {
+                                const size_t hi = (size_t(m) * 4u + s) * D + d;
+                                eh.add(hp[hi], h0[hi] + ref_o.y[size_t(m) * D + d] * ip[m * 4u + s]);
+                            }
+                    const bool pass_inj = ey.rel() <= 1e-4 && eh.rel() <= 1e-4;
+                    std::printf("    encode_inject M = %u vs decode: y max %.3e rel %.3e | h max %.3e rel %.3e | %s\n",
+                                m_inj, ey.max_abs, ey.rel(), eh.max_abs, eh.rel(), pass_inj ? "ok" : "FAIL");
+                    if (!pass_inj) ++g_fail;
+                }
             }
         }
 
@@ -503,6 +543,111 @@ int main(int argc, char** argv) {
             stages("M = 512 tiled [router, topk, sort, gate/up, down, reduce]", 512, 2, {half_rows(c, rnd, iota_rows(512, 512))}, 6);
             stages("M = 37 grouped GEMV [router, topk, sort, gate/up, down, reduce]", 37, 3, {half_rows(c, f32.in, iota_rows(37, NROW))}, 6);
             time_case("M = 1 (decode path)", 1, 0, x1);
+            // Fused encode_inject timing (what Qwen4Model actually runs for M = 1..4 decode/verify).
+            {
+                id<MTLBuffer> h_b = [c.dev newBufferWithLength:8ull * 4u * D * 4 options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> inj_b = [c.dev newBufferWithLength:8ull * 4u * 4 options:MTLResourceStorageModePrivate];
+                auto time_inj = [&](const char* label, uint32_t M, const std::vector<id<MTLBuffer>>& xs) {
+                    c.core.force_path = 0;
+                    c.core.stop_after = 0;
+                    const int N = 200;
+                    double warm = 1e30;
+                    for (int rep = 0; rep < 3; ++rep) {
+                        id<MTLCommandBuffer> cb = [c.q commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+                        for (int i = 0; i < N; ++i) c.core.encode_inject(enc, w, xs[i % xs.size()], y, h_b, inj_b, M);
+                        [enc endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        warm = std::min(warm, (cb.GPUEndTime - cb.GPUStartTime) * 1e6 / N);
+                    }
+                    std::vector<double> cold;
+                    for (int i = 0; i < 15; ++i) {
+                        flush();
+                        id<MTLCommandBuffer> cb = [c.q commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+                        c.core.encode_inject(enc, w, xs[i % xs.size()], y, h_b, inj_b, M);
+                        [enc endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        cold.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e6);
+                    }
+                    std::sort(cold.begin(), cold.end());
+                    const Out o = run(c, w, xs[0], M, 1);
+                    c.core.force_path = 0;
+                    const double bytes = active_bytes(o, M), bound = bytes / 400e9 * 1e6;
+                    std::printf("  %-34s warm %8.1f us   cold median %8.1f us   active weights %6.1f MB -> bound %7.1f us   (cold / bound %.2f)\n",
+                                label, warm, cold[cold.size() / 2], bytes / 1e6, bound, cold[cold.size() / 2] / bound);
+                };
+                // Also cold-time the 3 individual dispatches of encode_inject (M=1 and M=2).
+                auto time_inj_stages = [&](uint32_t M, const std::vector<id<MTLBuffer>>& xs) {
+                    const uint32_t rt = M, K_ = dims.K;
+                    auto tv = [](id<MTLComputeCommandEncoder> enc, const mi::TensorView& t, NSUInteger i) { [enc setBuffer:(id<MTLBuffer>)t.buffer offset:t.offset atIndex:i]; };
+                    auto q4 = [&](id<MTLComputeCommandEncoder> enc, const q4m::Q4W& q, NSUInteger i) { tv(enc, q.w, i); tv(enc, q.s, i + 1); tv(enc, q.b, i + 2); };
+                    auto b = [](id<MTLComputeCommandEncoder> enc, id buf, NSUInteger i) { [enc setBuffer:(id<MTLBuffer>)buf offset:0 atIndex:i]; };
+                    double prev = 0.0;
+                    std::printf("  cold stages, M = %u encode_inject [router+sh_gu, gu, dn]:", M);
+                    for (int stg = 1; stg <= 3; ++stg) {
+                        std::vector<double> cold;
+                        for (int i = 0; i < 11; ++i) {
+                            flush();
+                            id<MTLCommandBuffer> cb = [c.q commandBuffer];
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+                            id x0 = xs[i % xs.size()];
+                            if (M == 1u) {
+                                [enc setComputePipelineState:c.core.f_router1];
+                                tv(enc, w.router, 0); b(enc, x0, 1); b(enc, c.core.logits, 2); q4(enc, w.sh_router, 3); b(enc, c.core.sg, 6);
+                                q4(enc, w.sh_gate, 8); q4(enc, w.sh_up, 11); b(enc, c.core.mid, 14);
+                                [enc dispatchThreadgroups:MTLSizeMake(dims.E / 4u + 1u + dims.SI / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            } else {
+                                [enc setComputePipelineState:c.core.f_router_m[0]];
+                                tv(enc, w.router, 0); b(enc, x0, 1); b(enc, c.core.logits, 2); q4(enc, w.sh_router, 3); b(enc, c.core.sg, 6);
+                                [enc setBytes:&rt length:4 atIndex:7]; q4(enc, w.sh_gate, 8); q4(enc, w.sh_up, 11); b(enc, c.core.mid, 14);
+                                [enc dispatchThreadgroups:MTLSizeMake(dims.E / 4u + 1u + dims.SI / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            }
+                            if (stg >= 2) {
+                                [enc setComputePipelineState:c.core.f_gu];
+                                q4(enc, w.gate, 0); q4(enc, w.up, 3);
+                                b(enc, x0, 6); b(enc, c.core.logits, 7); b(enc, c.core.idx, 8); b(enc, c.core.wt, 9); b(enc, c.core.mid, 10);
+                                [enc setBytes:&rt length:4 atIndex:11];
+                                [enc dispatchThreadgroups:MTLSizeMake(dims.I / (c.core.gu_nsg * c.core.gu_r), M * K_, 1) threadsPerThreadgroup:MTLSizeMake(32 * c.core.gu_nsg, 1, 1)];
+                            }
+                            if (stg >= 3) {
+                                [enc setComputePipelineState:c.core.f_dn];
+                                q4(enc, w.down, 0); q4(enc, w.sh_down, 3);
+                                b(enc, c.core.mid, 6); b(enc, c.core.idx, 7); b(enc, c.core.wt, 8); b(enc, c.core.sg, 9); b(enc, y, 10);
+                                [enc setBytes:&rt length:4 atIndex:11]; b(enc, h_b, 12); b(enc, inj_b, 13);
+                                [enc dispatchThreadgroups:MTLSizeMake(dims.D / (c.core.dn_nsg * c.core.dn_r), M, 1) threadsPerThreadgroup:MTLSizeMake(32 * c.core.dn_nsg, 1, 1)];
+                            }
+                            [enc endEncoding];
+                            [cb commit];
+                            [cb waitUntilCompleted];
+                            cold.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e6);
+                        }
+                        std::sort(cold.begin(), cold.end());
+                        const double med = cold[cold.size() / 2];
+                        std::printf(" +%.1f", med - prev);
+                        prev = med;
+                    }
+                    std::printf(" us (total %.1f)\n", prev);
+                };
+                time_inj_stages(1, x1);
+                {
+                    std::vector<id<MTLBuffer>> xs2;
+                    for (int s = 0; s < 8; ++s) xs2.push_back(half_rows(c, f32.in, {(s * 2) % int(NROW), (s * 2 + 1) % int(NROW)}));
+                    time_inj_stages(2, xs2);
+                }
+                time_inj("M = 1 (encode_inject)", 1, x1);
+                for (uint32_t M : {2u, 3u, 4u}) {
+                    std::vector<id<MTLBuffer>> xs;
+                    for (int s = 0; s < 8; ++s) {
+                        std::vector<int> rr;
+                        for (uint32_t m = 0; m < M; ++m) rr.push_back(static_cast<int>((s * M + m) % NROW));
+                        xs.push_back(half_rows(c, f32.in, rr));
+                    }
+                    time_inj(("M = " + std::to_string(M) + " (encode_inject)").c_str(), M, xs);
+                }
+            }
             for (uint32_t M : {2u, 4u, 8u}) {
                 std::vector<id<MTLBuffer>> xs;
                 for (int s = 0; s < 8; ++s) {

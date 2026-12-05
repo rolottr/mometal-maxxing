@@ -397,21 +397,21 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     const bool has_gdn_in = (d.C() % g1_blk == 0u && (d.Hv * d.Dv) % g1_blk == 0u && d.Hv % g1_blk == 0u);
     if (has_gdn_in) {
         l5.push_back(kgen::q4d_gemv4("q4d_gdn_in", d.C(), d.Hv * d.Dv, d.Hv, d.Hv, d.D, I.g1_r, I.g1_nsg));
-        l5.push_back(kgen::q4d_gemv4_m("q4d_gdn_in_m2", d.C(), d.Hv * d.Dv, d.Hv, d.Hv, d.D, I.g1_nsg, 2u));
+        l5.push_back(kgen::q4d_gemv4_m("q4d_gdn_in_m2", d.C(), d.Hv * d.Dv, d.Hv, d.Hv, d.D, I.g1_r, I.g1_nsg, 2u));
     }
     const uint32_t qn = 2u * d.Hq * d.Dh, kvn = d.Hkv * d.Dh;
     const bool has_attn_in3 = (qn % g1_blk == 0u && kvn % g1_blk == 0u);
     if (has_attn_in3) {
         l5.push_back(kgen::q4d_gemv4("q4d_attn_in3", qn, kvn, kvn, 0u, d.D, I.g1_r, I.g1_nsg));
-        l5.push_back(kgen::q4d_gemv4_m("q4d_attn_in3_m2", qn, kvn, kvn, 0u, d.D, I.g1_nsg, 2u));
+        l5.push_back(kgen::q4d_gemv4_m("q4d_attn_in3_m2", qn, kvn, kvn, 0u, d.D, I.g1_r, I.g1_nsg, 2u));
     }
     const bool has_attn_in_qsa = has_attn_in3 && d.qsa && (d.qsa_dims.ID % g1_blk == 0u) &&
                                  (((d.qsa_dims.IH + 1u) * d.qsa_dims.ID) % g1_blk == 0u);
     if (has_attn_in_qsa) {
         l5.push_back(kgen::q4d_gemv4("q4d_attn_in_dense", qn, kvn, kvn, d.qsa_dims.ID, d.D, I.g1_r, I.g1_nsg));
         l5.push_back(kgen::q4d_gemv4("q4d_attn_in_sparse", qn, kvn, kvn, (d.qsa_dims.IH + 1u) * d.qsa_dims.ID, d.D, I.g1_r, I.g1_nsg));
-        l5.push_back(kgen::q4d_gemv4_m("q4d_attn_in_dense_m2", qn, kvn, kvn, d.qsa_dims.ID, d.D, I.g1_nsg, 2u));
-        l5.push_back(kgen::q4d_gemv4_m("q4d_attn_in_sparse_m2", qn, kvn, kvn, (d.qsa_dims.IH + 1u) * d.qsa_dims.ID, d.D, I.g1_nsg, 2u));
+        l5.push_back(kgen::q4d_gemv4_m("q4d_attn_in_dense_m2", qn, kvn, kvn, d.qsa_dims.ID, d.D, I.g1_r, I.g1_nsg, 2u));
+        l5.push_back(kgen::q4d_gemv4_m("q4d_attn_in_sparse_m2", qn, kvn, kvn, (d.qsa_dims.IH + 1u) * d.qsa_dims.ID, d.D, I.g1_r, I.g1_nsg, 2u));
     }
     for (uint32_t k : inj_k) {
         l5.push_back(kgen::q4d_gemv(inj_name(k), I.out_inj_n, k, I.g1_r, I.g1_nsg, d.hc));
@@ -730,7 +730,7 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
             bind_buffers(enc, {w.qkv.w, w.qkv.s, w.qkv.b, w.z.w, w.z.s, w.z.b, w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b,
                                x, I.qkv, I.z, I.a, I.b});
             [enc setBytes:&M length:sizeof(uint32_t) atIndex:17];
-            [enc dispatchThreadgroups:MTLSizeMake(total_n / I.g1_nsg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * I.g1_nsg, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(total_n / (I.g1_r * I.g1_nsg), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * I.g1_nsg, 1, 1)];
         }
         barrier(enc);
         const struct { float eps_qk, eps_norm; uint32_t Dk, Dv, M; } cp{1e-6f / float(d.Dk), d.eps, d.Dk, d.Dv, M};
@@ -772,7 +772,7 @@ void Branches::encode_gdn_verify(id<MTLComputeCommandEncoder> enc, const GdnWeig
             bind_buffers(enc, {w.qkv.w, w.qkv.s, w.qkv.b, w.z.w, w.z.s, w.z.b, w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b,
                                x, v.qkv, I.z, v.a, v.b});
             [enc setBytes:&M length:sizeof(uint32_t) atIndex:17];
-            [enc dispatchThreadgroups:MTLSizeMake(total_n / I.g1_nsg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * I.g1_nsg, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(total_n / (I.g1_r * I.g1_nsg), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * I.g1_nsg, 1, 1)];
         }
     } else {
         encode_linear(enc, w.qkv, x, 0, v.qkv, 0, M);
@@ -925,7 +925,7 @@ void Branches::encode_out(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, 
     [enc setComputePipelineState:(id<MTLComputePipelineState>)found->pso_m[bi]];
     bind_buffers(enc, {w.w, w.s, w.b, x, y, h, inject});
     [enc setBytes:&qp length:sizeof(qp) atIndex:7];
-    [enc dispatchThreadgroups:MTLSizeMake(w.out / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(w.out / (M == 2u ? 8u : 4u), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, id y, uint32_t M,
@@ -956,7 +956,7 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
             bind_buffers(enc, {w.q.w, w.q.s, w.q.b, w.k.w, w.k.s, w.k.b, w.v.w, w.v.s, w.v.b, iw.w, iw.s, iw.b,
                                x, qp, kp, vp, qsa ? I.qsa.proj() : I.dummy});
             [enc setBytes:&M length:sizeof(uint32_t) atIndex:17];
-            [enc dispatchThreadgroups:MTLSizeMake(total_n / I.g1_nsg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * I.g1_nsg, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(total_n / (I.g1_r * I.g1_nsg), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * I.g1_nsg, 1, 1)];
         }
         barrier(enc);
         // Core with Q/K/V and index_qk_proj already projected: single fused prep dispatch.
@@ -1464,8 +1464,9 @@ struct Qwen4Model::Impl {
     } dump;
 
     // Stage profile (MOMETAL_QWEN4_PROFILE, see run_chunk()).
-    enum { kProfTile = 0, kProfPle, kProfMix, kProfGdn, kProfAttn, kProfInject, kProfMoe, kProfHead, kProfCount };
+    enum { kProfCommit = 0, kProfTile, kProfPle, kProfMix, kProfGdn, kProfAttn, kProfInject, kProfMoe, kProfHead, kProfMtp, kProfCount };
     bool prof_on = false;
+    bool prof_verify = false;
     double prof_ms[kProfCount] = {};
 
     // Multi-token prediction (speculative decoding). The MTP head (SGLang Qwen4ExpForCausalLMMTP) runs one attention
@@ -2112,7 +2113,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     // layer's mix (encode_inject_mix).
     const bool small = M <= q4m::Branches::kDecodeRows;
     if (verify && M > q4m::Branches::kVerifyRows) throw std::logic_error("qwen4: a verify call takes at most kVerifyRows rows");
-    const bool profiling = prof_on && !verify;
+    const bool profiling = prof_on && (!verify || prof_verify);
     const bool dsplit = small && !dumping && !profiling, psplit = !small;
     if (verify) {
         for (auto& p : ples) p->mark();
@@ -2187,6 +2188,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     if (mtp.commit) {   // the last verify call's kept rows
         encode_commit(enc);
         q4m::barrier(enc);
+        cut(kProfCommit);
     }
     hc.encode_tile(enc, e, h, M);
     q4m::barrier(enc);
@@ -2294,7 +2296,8 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         br.encode_head_argmax(enc, lm_head, x, 0, logits, argmax);
     }
     if (mtp.on) {
-        q4m::barrier(enc);
+        if (profiling) cut(kProfHead);
+        else q4m::barrier(enc);
         encode_mtp_sync(enc, tokens, M, static_cast<uint32_t>(pos), last, verify, h);
     }
     end_enc();
@@ -2317,7 +2320,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
             for (id<MTLCommandBuffer> c : committed) *gpu_ms += (c.GPUEndTime - c.GPUStartTime) * 1000.0;
         }
     }
-    if (profiling) prof_ms[kProfHead] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    if (profiling) prof_ms[mtp.on ? kProfMtp : kProfHead] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
     mtp_after(last, verify);
     if (dumping) dump_files(tokens, M);
 }
@@ -2668,8 +2671,9 @@ void Qwen4Model::Impl::dump_alloc(uint32_t M) {
         if (b == nil) throw std::runtime_error("qwen4: debug dump buffer allocation of " + std::to_string(bytes) + " bytes failed");
         return b;
     };
-    // argmax: every row of the call's chunk (two chunks with the ANE); logits: the kept rows, then one row for the others.
-    const size_t arg_rows = size_t(dims.max_rows) * (ane ? 2u : 1u), V = static_cast<size_t>(info.vocab_size);
+    // argmax: every row of the call's chunk (up to three chunks with the ANE); logits: the kept rows, then one row for the others.
+    const size_t arg_rows = std::max<size_t>(M, size_t(dims.max_rows) * (ane ? (ane->has_out() ? 3u : 2u) : 1u));
+    const size_t V = static_cast<size_t>(info.vocab_size);
     if (dump.argmax == nil) dump.argmax = shared(arg_rows * 4u);
     const uint32_t rows = static_cast<uint32_t>(std::min<size_t>(dump.keep, arg_rows)) + 1u;
     if (rows > dump.logit_rows) {
@@ -3597,7 +3601,9 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
     OnUnwind on_fail([&]() { I.fail_reset(); });
     I.prepare_kv_write(old_pos, n_tokens, /*is_mtp=*/false);
     if (I.mtp.on) I.prepare_kv_write(mtp_start, old_pos + n_tokens - mtp_start, /*is_mtp=*/true);
-    I.prof_on = std::getenv("MOMETAL_QWEN4_PROFILE") != nullptr;
+    const char* prof_env = std::getenv("MOMETAL_QWEN4_PROFILE");
+    I.prof_on = prof_env != nullptr;
+    I.prof_verify = prof_env != nullptr && std::string(prof_env) == "2";
     std::fill(std::begin(I.prof_ms), std::end(I.prof_ms), 0.0);
     // With the ANE loaded, prefill runs two chunks at a time (run_pair) while at least ane_min tokens remain; the layer
     // activation dump and the stage profile run on the GPU only.
@@ -3685,7 +3691,7 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
         I.sync_page_table_gpu(true, static_cast<size_t>(std::max(0, mtp_start) >> RadixKvPool::PAGE_SHIFT));
     }
     if (I.prof_on) {
-        static const char* names[Impl::kProfCount] = {"tile", "ple", "hc mix", "gdn", "attn", "hc inject", "moe", "head"};
+        static const char* names[Impl::kProfCount] = {"commit", "tile", "ple", "hc mix", "gdn", "attn", "hc inject", "moe", "head", "mtp"};
         std::fprintf(stderr, "[qwen4 profile] %d tokens, GPU ms:", n_tokens);
         for (int k = 0; k < Impl::kProfCount; ++k) std::fprintf(stderr, " %s %.2f", names[k], I.prof_ms[k]);
         std::fprintf(stderr, " | sum %.2f\n", gpu_ms);
@@ -3888,7 +3894,18 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
     I.prepare_kv_write(old_pos, static_cast<int>(M), /*is_mtp=*/true);
     const double draft_gpu = ms;
     const auto w1 = std::chrono::steady_clock::now();
+    const char* prof_env = std::getenv("MOMETAL_QWEN4_PROFILE");
+    I.prof_on = prof_env != nullptr;
+    I.prof_verify = prof_env != nullptr && std::string(prof_env) == "2";
+    if (I.prof_verify) std::fill(std::begin(I.prof_ms), std::end(I.prof_ms), 0.0);
     I.run_chunk(vt.data(), M, true, &ms, /*verify=*/true, fill_last, /*write_vlogits=*/(sampler != nullptr));
+    if (I.prof_verify) {
+        static const char* names[Impl::kProfCount] = {"commit", "tile", "ple", "hc mix", "gdn", "attn", "hc inject", "moe", "head", "mtp"};
+        double sum = 0.0;
+        std::fprintf(stderr, "[qwen4 profile verify] M=%u, GPU ms:", M);
+        for (int kk = 0; kk < Impl::kProfCount; ++kk) { std::fprintf(stderr, " %s %.2f", names[kk], I.prof_ms[kk]); sum += I.prof_ms[kk]; }
+        std::fprintf(stderr, " | sum %.2f\n", sum);
+    }
     const uint32_t* a = static_cast<const uint32_t*>([(id<MTLBuffer>)T.vargmax contents]);
     const uint32_t n_gpu = *static_cast<const uint32_t*>([(id<MTLBuffer>)T.nacc contents]);   // the greedy count
     int n = 0;

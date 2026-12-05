@@ -47,15 +47,17 @@ std::string q4d_moe_dn(const std::string& name, const MoeShape& s, uint32_t HC, 
 // per-row arithmetic of kgen gemv1. HC > 0 adds the inject epilogue (buffers 5 h [HC, N] and 6 inject [HC]).
 std::string q4d_gemv(const std::string& name, uint32_t N, uint32_t K, uint32_t R, uint32_t NSG, uint32_t HC);
 // Multi-row (M <= MR) Q4 output projection with fused HC inject: y[m] = x[m] W^T, h[m, s] += inj[m, s] * y[m].
-// Buffers: 0..2 W/S/B, 3 X [M, K], 4 Y [M, N], 5 H [M, HC, N], 6 INJ [M, HC], 7 QmmParams. Grid (N / 4, 1, 1), 128 threads.
+// Buffers: 0..2 W/S/B, 3 X [M, K], 4 Y [M, N], 5 H [M, HC, N], 6 INJ [M, HC], 7 QmmParams.
+// MR == 2 uses R = 2 rows/simdgroup (grid N / 8, 128 threads); MR >= 3 uses R = 1 (grid N / 4, 128 threads).
 std::string q4d_gemv_rows_inj(const std::string& name, uint32_t N, uint32_t K, uint32_t MR, uint32_t HC);
 // 1-row multi-segment Q4 GEMV fusing up to 4 projections sharing the same input X (N3 == 0 for 3 projections).
 // Buffers: 0..2 (W0,S0,B0), 3..5 (W1,S1,B1), 6..8 (W2,S2,B2), 9..11 (W3,S3,B3), 12 X, 13..16 (Y0..Y3).
 // Grid ((N0 + N1 + N2 + N3) / (R * NSG), 1, 1), threads (32 * NSG, 1, 1).
 std::string q4d_gemv4(const std::string& name, uint32_t N0, uint32_t N1, uint32_t N2, uint32_t N3, uint32_t K, uint32_t R, uint32_t NSG);
 // Multi-row (M <= MR) multi-segment Q4 GEMV fusing up to 4 projections sharing X [M, K], reading weights once.
-// Buffers: 0..16 as q4d_gemv4, 17 constant uint& M. Grid ((N0 + N1 + N2 + N3) / NSG, 1, 1), threads (32 * NSG, 1, 1).
-std::string q4d_gemv4_m(const std::string& name, uint32_t N0, uint32_t N1, uint32_t N2, uint32_t N3, uint32_t K, uint32_t NSG, uint32_t MR);
+// Buffers: 0..16 as q4d_gemv4, 17 constant uint& M.
+// Grid ((N0 + N1 + N2 + N3) / (R * NSG), 1, 1), threads (32 * NSG, 1, 1).
+std::string q4d_gemv4_m(const std::string& name, uint32_t N0, uint32_t N1, uint32_t N2, uint32_t N3, uint32_t K, uint32_t R, uint32_t NSG, uint32_t MR);
 // Dedicated FP32-accumulating GQA FlashDecoding pass for M <= 8 dense full-attention rows (Dh = 256).
 // Flat (paged=false, kv_bits=16): 1 K_cache f16, 2 V_cache f16.
 // Paged (paged=true, kv_bits in {16, 8, 4}): 1 KvSlabTableRO, 2 phys_page_table.

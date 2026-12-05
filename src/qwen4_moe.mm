@@ -88,7 +88,7 @@ struct Core {
     static constexpr uint32_t kRouterMMr[kRouterMBuckets] = {2, 3, 4, 8};
     id<MTLComputePipelineState> f_router_m[kRouterMBuckets] = {};
     // Its gate/up and down kernels: output rows per simdgroup and simdgroups per threadgroup.
-    uint32_t gu_r = 1, gu_nsg = 8, dn_r = 2, dn_nsg = 2;
+    uint32_t gu_r = 1, gu_nsg = 8, dn_r = 4, dn_nsg = 2;
     // Scratch (shared storage, sized for d.max_rows rows).
     id<MTLBuffer> logits = nil;   // float [M, E]
     id<MTLBuffer> idx = nil;      // uint [M, K], ascending expert id per token
@@ -462,11 +462,12 @@ struct Core {
             return true;
         }
         const uint32_t bi = (M <= 2u) ? 0u : (M <= 3u ? 1u : (M <= 4u ? 2u : 3u));
+        const uint32_t router_tgs = (M == 2u) ? (d.E / 4u) : (d.E / kgen::MOE_R1_ROWS);
         [enc setComputePipelineState:f_router_m[bi]];
         tv(w.router, 0); b(x, 1); b(logits, 2); q4(w.sh_router, 3); b(sg, 6);
         [enc setBytes:&rt length:4 atIndex:7];
         q4(w.sh_gate, 8); q4(w.sh_up, 11); b(mid, 14);
-        [enc dispatchThreadgroups:MTLSizeMake(d.E / kgen::MOE_R1_ROWS + 1u + d.SI / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(router_tgs + 1u + d.SI / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         barrier();
         [enc setComputePipelineState:f_gu];
         q4(w.gate, 0); q4(w.up, 3);

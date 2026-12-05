@@ -54,6 +54,39 @@ std::string gemv_rows(const std::string& name, uint32_t N, uint32_t K, uint32_t 
     }
     const std::string extra = (epi == "argmax") ? "device ArgmaxOut* parts [[buffer(5)]], constant QmmParams& p [[buffer(6)]], "
                                                 : "constant QmmParams& p [[buffer(5)]], ";
+    if (MR == 2u) {
+        return F(R"K(kernel void $($const device half* X [[buffer(3)]], device float* Y [[buffer(4)]], $
+    uint3 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint N = $u, K = $u, KW = K >> 3, KG = K >> 6, MR = 2u;
+    const uint M = p.M;
+    const uint o0 = (tgid.x * 4u + sg) * 2u;
+    float acc[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+    for (uint wi = lane * 4u; wi < KW; wi += 128u) {
+        const uint k0 = wi << 3, g = wi >> 3;
+        half4 xv0[8], xv1[8];
+        float xs0 = 0.0f, xs1 = 0.0f;
+        const device half4* xp0 = (const device half4*)(X + k0);
+        const device half4* xp1 = (const device half4*)(X + (ulong)K + k0);
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; j++) {
+            const half4 v0 = xp0[j]; xv0[j] = v0; xs0 += (float(v0.x) + float(v0.y)) + (float(v0.z) + float(v0.w));
+            const half4 v1 = xp1[j]; xv1[j] = v1; xs1 += (float(v1.x) + float(v1.y)) + (float(v1.z) + float(v1.w));
+        }
+        #pragma clang loop unroll(full)
+        for (uint rr = 0u; rr < 2u; rr++) {
+            const uint o = o0 + rr;
+            const uint4 uq = ld_u32x4(W0, (ulong)o * KW + wi);
+            const float sc = bf16f(ld_u16(S0, (ulong)o * KG + g)), bi = bf16f(ld_u16(B0, (ulong)o * KG + g));
+            float d0, d1;
+            dot32_m2(uq, xv0, xv1, d0, d1);
+            acc[0][rr] = fma(sc, d0, fma(bi, xs0, acc[0][rr]));
+            acc[1][rr] = fma(sc, d1, fma(bi, xs1, acc[1][rr]));
+        }
+    }
+$
+})K",
+                 name, wargs(1), extra, N, K, out);
+    }
     return F(R"K(kernel void $($const device half* X [[buffer(3)]], device float* Y [[buffer(4)]], $
     uint3 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr uint N = $u, K = $u, KW = K >> 3, KG = K >> 6, MR = $u;

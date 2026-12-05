@@ -342,6 +342,23 @@ inline void unpack8_h4(uint u, thread half4& qlo, thread half4& qhi) {
     qlo = half4(h0.x, h1.x, h2.x, h3.x);
     qhi = half4(h0.y, h1.y, h2.y, h3.y);
 }
+inline void dot32_m2(uint4 uq, const thread half4* xv0, const thread half4* xv1, thread float& d0, thread float& d1) {
+    float4 a00 = float4(0.0f), a01 = float4(0.0f), a10 = float4(0.0f), a11 = float4(0.0f);
+    const uint ws[4] = {uq.x, uq.y, uq.z, uq.w};
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < 4u; ++t) {
+        half4 qlo, qhi;
+        unpack8_h4(ws[t], qlo, qhi);
+        const float4 fl = float4(qlo), fh = float4(qhi);
+        a00 = fma(fl, float4(xv0[2u * t]), a00);
+        a01 = fma(fh, float4(xv0[2u * t + 1u]), a01);
+        a10 = fma(fl, float4(xv1[2u * t]), a10);
+        a11 = fma(fh, float4(xv1[2u * t + 1u]), a11);
+    }
+    const float4 s0 = a00 + a01, s1 = a10 + a11;
+    d0 = (s0.x + s0.y) + (s0.z + s0.w);
+    d1 = (s1.x + s1.y) + (s1.z + s1.w);
+}
 )K";
 }
 
