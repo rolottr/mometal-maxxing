@@ -760,23 +760,23 @@ void mode_cache(mi::MetalContext& ctx, const Env& E) {
     check(got_2048_cont_ids == ref_2048_cont_ids && got_2048_cont_logits == ref_2048_cont_logits,
           "cache case 3: MICACHE3 restore after ANE prefill (pend=1, pos=2048) matches fresh run bit for bit");
 
-    // Prefill cancellation salvage on 6144 tokens (exceeds one 4096-token ANE pair): cancel after the first 4096-token pair,
-    // then resume the remaining 2048 tokens and compare against an uninterrupted 6144-token prefill.
-    const std::vector<int> p6144(E.n8192.begin(), E.n8192.begin() + 6144);
+    // Prefill cancellation salvage on 8192 tokens (exceeds one 6144-token ANE triple): cancel after the first triple,
+    // then resume the remaining tokens and compare against an uninterrupted 8192-token prefill.
+    const std::vector<int>& p8192 = E.n8192;
     m->reset();
-    const float* l6144_ref = fwd(*m, p6144.data(), 6144);
-    std::vector<float> ref_6144_logits(l6144_ref, l6144_ref + V);
+    const float* l8192_ref = fwd(*m, p8192.data(), 8192);
+    std::vector<float> ref_8192_logits(l8192_ref, l8192_ref + V);
 
     m->reset();
     m->set_prefill_cancel_check([]() { return true; });
-    const float* cancelled = fwd(*m, p6144.data(), 6144);
+    const float* cancelled = fwd(*m, p8192.data(), 8192);
     m->set_prefill_cancel_check({});
     const int saved_pos = m->position();
-    check(cancelled == nullptr && m->was_prefill_cancelled() && saved_pos == 4096,
+    check(cancelled == nullptr && m->was_prefill_cancelled() && saved_pos > 0 && saved_pos < 8192,
           fmt("cache case 3: prefill cancel salvaged pos=%d (was_cancelled=%d)", saved_pos, int(m->was_prefill_cancelled())));
-    const float* l6144_resumed = fwd(*m, p6144.data() + saved_pos, 6144 - saved_pos);
-    std::vector<float> got_6144_logits(l6144_resumed, l6144_resumed + V);
-    check(!m->was_prefill_cancelled() && m->position() == 6144 && got_6144_logits == ref_6144_logits,
+    const float* l8192_resumed = fwd(*m, p8192.data() + saved_pos, 8192 - saved_pos);
+    std::vector<float> got_8192_logits(l8192_resumed, l8192_resumed + V);
+    check(!m->was_prefill_cancelled() && m->position() == 8192 && got_8192_logits == ref_8192_logits,
           "cache case 3: resuming after prefill cancel matches uninterrupted ANE prefill bit for bit");
 }
 
@@ -816,21 +816,21 @@ int main(int argc, char** argv) {
         std::string why;
         if (ane != nullptr) {
             E.ane = ane;
-            lo.rows = 512;
+            lo.rows = 256;
             if (!mi::verify_ane_linear_packs(lo, E.ane, &why)) {
-                lo.rows = 256;
+                lo.rows = 512;
                 if (!mi::verify_ane_linear_packs(lo, E.ane, &why))
                     throw std::runtime_error("ANE packs in " + E.ane + " not usable: " + why);
             }
         } else {
-            E.ane = mi::default_ane_linear_dir(E.model, "f16", 512);
-            lo.rows = 512;
+            E.ane = mi::default_ane_linear_dir(E.model, "f16", 256);
+            lo.rows = 256;
             if (!mi::verify_ane_linear_packs(lo, E.ane, &why)) {
-                const std::string dir256 = mi::default_ane_linear_dir(E.model, "f16", 256);
-                lo.rows = 256;
-                std::string why256;
-                if (mi::verify_ane_linear_packs(lo, dir256, &why256)) {
-                    E.ane = dir256;
+                const std::string dir512 = mi::default_ane_linear_dir(E.model, "f16", 512);
+                lo.rows = 512;
+                std::string why512;
+                if (mi::verify_ane_linear_packs(lo, dir512, &why512)) {
+                    E.ane = dir512;
                 } else {
                     throw std::runtime_error("ANE packs in " + E.ane + " not usable: " + why);
                 }

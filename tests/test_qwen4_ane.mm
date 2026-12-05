@@ -75,13 +75,13 @@ int main(int argc, char** argv) {
             const q4m::AttnWeights aw = q4m::load_attn(st, "model.layers.3.self_attn");
             q4m::BranchDims bd;
             q4m::Branches br;
-            br.init(dev, bd, {&gw.qkv, &gw.z, &aw.q, &aw.k, &aw.v}, nullptr, ctx.estimated_gpu_cores(), ctx.estimated_bandwidth_gbs());
-            const uint32_t D = bd.D;
+            br.init(dev, bd, {&gw.qkv, &gw.z, &gw.out, &aw.q, &aw.k, &aw.v, &aw.o}, nullptr, ctx.estimated_gpu_cores(), ctx.estimated_bandwidth_gbs());
+            const uint32_t D = bd.D, out_in = gw.out.in;
             const std::vector<const q4m::Q4W*> gdn_w = {&gw.qkv, &gw.z}, attn_w = {&aw.q, &aw.k, &aw.v};
             uint32_t gdn_out = 0, attn_out = 0;
             for (const q4m::Q4W* w : gdn_w) gdn_out += w->out;
             for (const q4m::Q4W* w : attn_w) attn_out += w->out;
-            const uint32_t ch[q4m::AneProj::PLANES] = {D, gdn_out, attn_out};
+            const uint32_t ch[q4m::AneProj::PLANES] = {D, gdn_out, attn_out, D, out_in};
             const uint32_t max_rows = 512;
 
             // Inputs: the reference activations of p_chat (31 rows), and 300 unit-variance random rows.
@@ -94,7 +94,7 @@ int main(int argc, char** argv) {
             inputs[1].resize(size_t(300) * D);
             for (float& v : inputs[1]) v = nd(rng);
 
-            id<MTLBuffer> xb = [dev newBufferWithLength:size_t(max_rows) * D * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> xb = [dev newBufferWithLength:size_t(max_rows) * std::max(D, out_in) * 2 options:MTLResourceStorageModeShared];
             id<MTLBuffer> yg = [dev newBufferWithLength:size_t(max_rows) * gdn_out * 4 options:MTLResourceStorageModeShared];
             id<MTLBuffer> ya = [dev newBufferWithLength:size_t(max_rows) * gdn_out * 4 options:MTLResourceStorageModeShared];
 
@@ -106,11 +106,15 @@ int main(int argc, char** argv) {
                 lo.out_dir = dir + "/" + fmt;
                 lo.format = fmt;
                 lo.rows = 256;
-                lo.packs.resize(2);
+                lo.packs.resize(4);
                 lo.packs[0].name = "L0_in";
                 lo.packs[0].tensors = {"model.layers.0.linear_attn.in_proj_qkv", "model.layers.0.linear_attn.in_proj_z"};
                 lo.packs[1].name = "L1_in";
                 lo.packs[1].tensors = {"model.layers.3.self_attn.q_proj", "model.layers.3.self_attn.k_proj", "model.layers.3.self_attn.v_proj"};
+                lo.packs[2].name = "L0_out";
+                lo.packs[2].tensors = {"model.layers.0.linear_attn.out_proj"};
+                lo.packs[3].name = "L1_out";
+                lo.packs[3].tensors = {"model.layers.3.self_attn.o_proj"};
                 const mi::AneBuildResult b = mi::build_ane_linear_packs(lo);
                 if (!b.ok) throw std::runtime_error(std::string("build ") + fmt + ": " + b.error);
                 std::string why;
@@ -241,6 +245,46 @@ int main(int argc, char** argv) {
                                         layer ? 3 : 0, layer ? "attention q,k,v" : "GDN qkv,z", M, slot, err, bar);
                         }
                     }
+                    // Also check L<i>_out (K=4096 split into 2x2048 in MIL) on 300 random rows.
+                    const q4m::Q4W& ow = layer ? aw.o : gw.out;
+                    const uint32_t M = 300u;
+                    __fp16* xh = static_cast<__fp16*>([xb contents]);
+                    for (size_t i = 0; i < size_t(M) * out_in; ++i) xh[i] = static_cast<__fp16>(nd(rng));
+                    const int nsub = static_cast<int>((M + R - 1) / R);
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    br.encode_linear(enc, ow, xb, 0, yg, 0, M);
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    cb = [queue commandBuffer];
+                    enc = [cb computeCommandEncoder];
+                    for (int s = 0; s < nsub; ++s) {
+                        const uint32_t m0 = uint32_t(s) * R, rows = std::min(R, M - m0);
+                        br.encode_transpose(enc, false, xb, size_t(m0) * out_in * 2, out_in, ane.buffer(q4m::AneProj::IN_OUT, 0, s), 0,
+                                            ane.stride(q4m::AneProj::IN_OUT), rows, out_in);
+                    }
+                    [enc endEncoding];
+                    const uint64_t gv = ane.next_gpu_value(0), av = ane.next_ane_value(0);
+                    [cb encodeSignalEvent:(id<MTLSharedEvent>)ane.gpu_event(0) value:gv];
+                    ane.submit(layer, 0, nsub, gv, av, q4m::AneProj::PACK_OUT);
+                    [cb encodeWaitForEvent:(id<MTLSharedEvent>)ane.ane_event(0) value:av];
+                    enc = [cb computeCommandEncoder];
+                    for (int s = 0; s < nsub; ++s) {
+                        const uint32_t m0 = uint32_t(s) * R, rows = std::min(R, M - m0);
+                        br.encode_transpose(enc, true, ane.buffer(q4m::AneProj::OUT_D, 0, s), 0, ane.stride(q4m::AneProj::OUT_D), ya,
+                                            size_t(m0) * D * 4, D, D, rows);
+                    }
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (const std::string e = ane.take_error(); !e.empty()) throw std::runtime_error("ANE out: " + e);
+                    const double err = rel_l2(static_cast<const float*>([ya contents]), static_cast<const float*>([yg contents]),
+                                              size_t(M) * D);
+                    const bool ok = ane.has_out() && std::isfinite(err) && err <= bar;
+                    if (!ok) ++failures;
+                    std::printf("%s %-4s L%d (%s) %3u rows: rel L2 vs GPU %.2e (bar %.0e)\n", ok ? "ok  " : "FAIL", fmt,
+                                layer ? 3 : 0, layer ? "attention o_proj" : "GDN out_proj", M, err, bar);
                 }
             }
             std::error_code ec;

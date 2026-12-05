@@ -3038,10 +3038,13 @@ std::string linear_meta_string(const std::string& canon_model_dir, const std::st
     return oss.str();
 }
 
-// Encodes one or more stacked weight matrices of shape [O, K] into f16 or per-row i8 (+ f16 scales) blobs.
+// Encodes one or more stacked weight matrices of shape [O, K] (or column slice [k_start, k_start + k_len)) into f16 or
+// per-row i8 (+ f16 scales) blobs.
 bool encode_linear_blobs(const ShardPool& pool, const std::unordered_map<std::string, std::string>& wmap,
                          const std::vector<std::string>& tensors, uint32_t O, uint32_t K, bool is_f16,
-                         WorkerScratch& ws, BlobWriter& bw, uint64_t& d_off, uint64_t& s_off, std::string& err) {
+                         WorkerScratch& ws, BlobWriter& bw, uint64_t& d_off, uint64_t& s_off, std::string& err,
+                         uint32_t k_start = 0u, uint32_t k_len = 0u) {
+    if (k_len == 0u) k_len = K;
     std::vector<RawWeightRef> refs(tensors.size());
     for (size_t t = 0; t < tensors.size(); ++t) {
         uint32_t o = 0, k = 0;
@@ -3051,24 +3054,24 @@ bool encode_linear_blobs(const ShardPool& pool, const std::unordered_map<std::st
             return false;
         }
     }
-    std::vector<uint8_t> data(is_f16 ? size_t(O) * K * 2u : size_t(O) * K);
+    std::vector<uint8_t> data(is_f16 ? size_t(O) * k_len * 2u : size_t(O) * k_len);
     std::vector<uint16_t> scale(is_f16 ? 0u : O);
-    ws.row_f32.resize(K);
+    ws.row_f32.resize(k_len);
     uint32_t r_out = 0;
     for (const RawWeightRef& ref : refs) {
         for (uint32_t r = 0; r < ref.O; ++r, ++r_out) {
             float mn = 0, mx = 0, mean = 0, rms = 0;
-            dequant_row_slice_scaled(ref, r, 0u, K, nullptr, 1.0f, ws.row_f32.data(), mn, mx, mean, rms);
+            dequant_row_slice_scaled(ref, r, k_start, k_len, nullptr, 1.0f, ws.row_f32.data(), mn, mx, mean, rms);
             if (is_f16) {
-                uint16_t* dst = reinterpret_cast<uint16_t*>(data.data()) + size_t(r_out) * K;
-                for (uint32_t k = 0; k < K; ++k) dst[k] = f32_to_f16_bits(ws.row_f32[k]);
+                uint16_t* dst = reinterpret_cast<uint16_t*>(data.data()) + size_t(r_out) * k_len;
+                for (uint32_t k = 0; k < k_len; ++k) dst[k] = f32_to_f16_bits(ws.row_f32[k]);
             } else {
                 const float amax = std::max(std::fabs(mn), std::fabs(mx));
                 const uint16_t sh = scale_to_f16_bits(amax > 0.0f ? amax / 127.0f : 1e-6f);
                 const float inv = 1.0f / f16_bits_to_scale(sh);
                 scale[r_out] = sh;
-                int8_t* dst = reinterpret_cast<int8_t*>(data.data()) + size_t(r_out) * K;
-                for (uint32_t k = 0; k < K; ++k)
+                int8_t* dst = reinterpret_cast<int8_t*>(data.data()) + size_t(r_out) * k_len;
+                for (uint32_t k = 0; k < k_len; ++k)
                     dst[k] = static_cast<int8_t>(std::clamp(std::nearbyintf(ws.row_f32[k] * inv), -127.0f, 127.0f));
             }
         }
@@ -3139,6 +3142,30 @@ bool build_one_linear_pack(const ShardPool& pool, const std::unordered_map<std::
             << "            tensor<fp16, " << m_sh << "> act = mul(x = s, y = u)[name = string(\"act\")];\n"
             << "            tensor<fp16, " << sh4(1, O, 1, uint32_t(rows)) << "> y = conv(dilations = conv_dilations, groups = conv_groups, "
             << "pad = conv_pad, pad_type = conv_pad_type, strides = conv_strides, weight = w_down, x = act)[name = string(\"y\")];\n"
+            << "        } -> (y);\n"
+            << "}\n";
+    } else if (K == 4096u) {
+        // Split K=4096 into two 2048-channel convs to avoid the M4 ANE power-of-2 SRAM bank-conflict cliff.
+        uint64_t d0 = 0, s0 = 0, d1 = 0, s1 = 0;
+        if (!encode_linear_blobs(pool, wmap, pk.tensors, O, K, is_f16, ws, ws.bw, d0, s0, err, 0u, 2048u) ||
+            !encode_linear_blobs(pool, wmap, pk.tensors, O, K, is_f16, ws, ws.bw, d1, s1, err, 2048u, 2048u)) {
+            err = "pack " + pk.name + ": " + err;
+            return false;
+        }
+        emit_w(mil, "w0", O, 2048u, d0, s0);
+        emit_w(mil, "w1", O, 2048u, d1, s1);
+        const std::string h_sh = sh4(1, 2048u, 1, uint32_t(rows));
+        const std::string o_sh = sh4(1, O, 1, uint32_t(rows));
+        mil << "            tensor<int32, [4]> b0 = const()[name = string(\"b0\"), val = tensor<int32, [4]>([0, 0, 0, 0])];\n"
+            << "            tensor<int32, [4]> b1 = const()[name = string(\"b1\"), val = tensor<int32, [4]>([0, 2048, 0, 0])];\n"
+            << "            tensor<int32, [4]> sz = const()[name = string(\"sz\"), val = tensor<int32, [4]>([1, 2048, 1, " << rows << "])];\n"
+            << "            tensor<fp16, " << h_sh << "> x0 = slice_by_size(x = x, begin = b0, size = sz)[name = string(\"x0\")];\n"
+            << "            tensor<fp16, " << h_sh << "> x1 = slice_by_size(x = x, begin = b1, size = sz)[name = string(\"x1\")];\n"
+            << "            tensor<fp16, " << o_sh << "> y0 = conv(dilations = conv_dilations, groups = conv_groups, pad = conv_pad, "
+            << "pad_type = conv_pad_type, strides = conv_strides, weight = w0, x = x0)[name = string(\"y0\")];\n"
+            << "            tensor<fp16, " << o_sh << "> y1 = conv(dilations = conv_dilations, groups = conv_groups, pad = conv_pad, "
+            << "pad_type = conv_pad_type, strides = conv_strides, weight = w1, x = x1)[name = string(\"y1\")];\n"
+            << "            tensor<fp16, " << o_sh << "> y = add(x = y0, y = y1)[name = string(\"y\")];\n"
             << "        } -> (y);\n"
             << "}\n";
     } else {
@@ -3292,6 +3319,14 @@ std::vector<AneLinearPack> qwen4_ane_linear_packs(const std::string& model_dir) 
             in.tensors = {p + ".linear_attn.in_proj_qkv", p + ".linear_attn.in_proj_z"};
         }
         packs.push_back(std::move(in));
+
+        const std::string out_t = attn ? (p + ".self_attn.o_proj") : (p + ".linear_attn.out_proj");
+        if (wmap.count(out_t + ".weight")) {
+            AneLinearPack op;
+            op.name = "L" + std::to_string(i) + "_out";
+            op.tensors = {out_t};
+            packs.push_back(std::move(op));
+        }
 
         const std::string sh_g = p + ".mlp.shared_expert.gate_proj";
         if (wmap.count(sh_g + ".weight")) {

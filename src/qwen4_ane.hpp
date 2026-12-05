@@ -23,14 +23,14 @@ namespace q4m {
 
 class AneProj {
 public:
-    enum Plane { IN_X = 0, OUT_GDN = 1, OUT_ATTN = 2, OUT_D = 3, PLANES = 4 };
-    enum PackKind { PACK_IN = 0, PACK_SH = 1 };
-    static constexpr int kSlots = 2;
+    enum Plane { IN_X = 0, OUT_GDN = 1, OUT_ATTN = 2, OUT_D = 3, IN_OUT = 4, PLANES = 5 };
+    enum PackKind { PACK_IN = 0, PACK_SH = 1, PACK_OUT = 2 };
+    static constexpr int kSlots = 3;
 
-    // Loads the packs <dir>/L<i>_in_<fmt>.mlmodelc (plus optional L<i>_sh when present and channels[OUT_D] > 0) of the
-    // is_attn.size() layers (CoreML, CPU and Neural Engine), creates the IO planes for chunks of up to max_chunk tokens
-    // and runs every pack once. channels[p] is the channel count of plane p: D, GDN in-proj (C + Hv Dv), attention
-    // in-proj (2 Hq Dh + 2 Hkv Dh [+ (IH + 1) ID]), and D (output of L_sh). Throws on failure.
+    // Loads the packs <dir>/L<i>_in_<fmt>.mlmodelc (plus optional L<i>_sh and L<i>_out when present and their planes are
+    // sized) of the is_attn.size() layers (CoreML, CPU and Neural Engine), creates the IO planes for chunks of up to
+    // max_chunk tokens and runs every pack once. channels[p] is the channel count of plane p: D, GDN in-proj (C + Hv Dv),
+    // attention in-proj (2 Hq Dh + 2 Hkv Dh [+ (IH + 1) ID]), D (output of L_sh / L_out), and core_out dim (input of L_out).
     AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& fmt, const std::vector<bool>& is_attn,
             const uint32_t channels[PLANES], int max_chunk, bool skip_bundle_check = false);
     ~AneProj();
@@ -41,6 +41,7 @@ public:
     int subs() const { return subs_; }
     double load_ms() const { return load_ms_; }
     bool has_sh() const { return has_sh_; }
+    bool has_out() const { return has_out_; }
     uint32_t plane_channels(Plane p) const { return channels_[p]; }
     // The MTLBuffer over plane p of (slot, sub), and its row stride in FP16 elements.
     id buffer(Plane p, int slot, int sub) const;
@@ -71,7 +72,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     int rows_ = 256, subs_ = 2;
-    bool has_sh_ = false;
+    bool has_sh_ = false, has_out_ = false;
     double load_ms_ = 0.0;
     uint32_t channels_[PLANES] = {};
     uint32_t stride_[PLANES] = {};

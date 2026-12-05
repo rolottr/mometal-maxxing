@@ -181,7 +181,7 @@ private:
     size_t page_ = 16384;
 };
 
-constexpr uint32_t kSlots = 2;          // staging buffers for the gathered rows: prepare k + 1 may overlap encode k
+constexpr uint32_t kSlots = 3;          // staging buffers for the gathered rows: up to 3 chunks in flight (run_triple)
 constexpr uint32_t kGatherRows = 32;    // rows per CPU task of the gather
 constexpr uint32_t kMaxRowDim = 256;    // floats per table row the gather's stack scratch holds
 constexpr uint32_t kAdviseHereRows = 4; // up to this many rows, prepare issues the read-ahead itself before the gather

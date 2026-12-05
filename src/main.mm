@@ -145,7 +145,7 @@ static std::unique_ptr<Model> load_model(
                                  "(its own copy of the input projections, works with SIP on)%s\n",
                          models_off ? ", which --ane-models off turns off" : "");
         if (!models_off) {
-            const int q4_ane_rows = ane_rows_explicit ? ane_rows : 512;
+            const int q4_ane_rows = ane_rows_explicit ? ane_rows : 256;
             AneLinearBuildOptions lo;
             lo.model_dir = dir;
             lo.format = (ane_tag == "auto" || ane_tag.empty()) ? "f16" : ane_tag;

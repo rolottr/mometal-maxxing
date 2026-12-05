@@ -84,6 +84,7 @@ struct AneProj::Impl {
     std::vector<Plane> planes;   // [plane][slot][sub]
     std::vector<Pack> packs_in;  // [layer]
     std::vector<Pack> packs_sh;  // [layer] (empty if !has_sh_)
+    std::vector<Pack> packs_out; // [layer] (empty if !has_out_)
     int n_subs = 2;
     id<MTLSharedEvent> gpu_ev[kSlots] = {}, ane_ev[kSlots] = {};
     MTLSharedEventListener* listener = nil;
@@ -130,7 +131,9 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
         return n_layers > 0;
     };
     has_sh_ = channels_[OUT_D] > 0 && all_exist("_sh_");
-    if (!has_sh_) channels_[OUT_D] = 0;
+    has_out_ = channels_[OUT_D] > 0 && channels_[IN_OUT] > 0 && all_exist("_out_");
+    if (!has_sh_ && !has_out_) channels_[OUT_D] = 0;
+    if (!has_out_) channels_[IN_OUT] = 0;
 
     for (int L = 0; L < n_layers; ++L) {
         if (is_attn[size_t(L)]) {
@@ -149,14 +152,18 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
     };
     I.packs_in.resize(size_t(n_layers));
     if (has_sh_) I.packs_sh.resize(size_t(n_layers));
+    if (has_out_) I.packs_out.resize(size_t(n_layers));
     std::vector<PackJob> jobs;
-    jobs.reserve(size_t(n_layers) * (has_sh_ ? 2u : 1u));
+    jobs.reserve(size_t(n_layers) * (1u + (has_sh_ ? 1u : 0u) + (has_out_ ? 1u : 0u)));
     for (int L = 0; L < n_layers; ++L) {
         jobs.push_back({dir + "/L" + std::to_string(L) + "_in_" + fmt + ".mlmodelc", "L" + std::to_string(L) + "_in",
                         &I.packs_in[size_t(L)], IN_X, is_attn[size_t(L)] ? OUT_ATTN : OUT_GDN});
         if (has_sh_)
             jobs.push_back({dir + "/L" + std::to_string(L) + "_sh_" + fmt + ".mlmodelc", "L" + std::to_string(L) + "_sh",
                             &I.packs_sh[size_t(L)], IN_X, OUT_D});
+        if (has_out_)
+            jobs.push_back({dir + "/L" + std::to_string(L) + "_out_" + fmt + ".mlmodelc", "L" + std::to_string(L) + "_out",
+                            &I.packs_out[size_t(L)], IN_OUT, OUT_D});
     }
 
     // Every bundle must match the integrity sum written when it was built unless already verified by verify_ane_linear_packs.
@@ -363,7 +370,7 @@ void AneProj::ping() {
 
 void AneProj::submit(int layer, int slot, int n_subs, uint64_t wait, uint64_t signal, PackKind kind) {
     Impl* I = impl_.get();
-    auto& vec = (kind == PACK_IN) ? I->packs_in : I->packs_sh;
+    auto& vec = (kind == PACK_IN) ? I->packs_in : ((kind == PACK_SH) ? I->packs_sh : I->packs_out);
     if (layer < 0 || size_t(layer) >= vec.size() || slot < 0 || slot >= kSlots || n_subs < 1 || n_subs > subs_)
         throw std::out_of_range("AneProj::submit: bad layer, kind, slot or sub-block count");
     Impl::Pack* pk = &vec[size_t(layer)];
