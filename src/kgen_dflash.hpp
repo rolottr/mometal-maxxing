@@ -61,6 +61,7 @@ struct DflashShapes {
     uint32_t n_targets = 0;  // target_layer_ids.size(); fc in_dim = n_targets * H
     uint32_t R = 0;          // selector_rank
     uint32_t top_k = 32;     // df_sel_top_k_
+    bool is_causal = false;  // causal mask within the draft block (Qwen4 DFlash2)
 };
 
 // One kernel per role. _A16 roles need 8-byte aligned W and 2-byte aligned S and B; _U roles load bytes.

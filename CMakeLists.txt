@@ -32,6 +32,7 @@ add_library(mometal_core STATIC
     src/kgen_attn_rest.cpp
     src/kgen_d1.cpp
     src/kgen_dflash.cpp
+    src/kgen_dflash_rest.cpp
     src/kgen_gdn.cpp
     src/kgen_gdn_rest.cpp
     src/kgen_attn_kv.cpp

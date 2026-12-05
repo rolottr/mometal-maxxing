@@ -32,6 +32,7 @@ struct DFlashConfig {
     int conv_kernel_size = 2;
     int selector_rank = 256;
     int selector_top_k = 16;
+    bool is_causal = false;
     std::vector<int> target_layer_ids; // 0-indexed target layer IDs, e.g. {5, 19, 33, 47, 61}
 };
 

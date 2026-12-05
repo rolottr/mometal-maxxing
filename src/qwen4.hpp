@@ -224,7 +224,8 @@ public:
     // "auto" (see find_mtp) or "" / "off" (none); mtp_depth: draft tokens per round (0: 1).
     static constexpr int kDefaultMaxContext = 1048576;
     Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = kDefaultMaxContext, const Qwen4AneConfig& ane = {},
-               const std::string& mtp_dir = "", int mtp_depth = 0, bool enable_pld = true, int kv_bits = 8);
+               const std::string& mtp_dir = "", int mtp_depth = 0, bool enable_pld = true, int kv_bits = 8,
+               const std::string& dflash_dir = "");
     ~Qwen4Model() override;
 
     const ModelInfo& info() const override;
@@ -282,10 +283,12 @@ public:
     // scripts/qwen4_mtp_fetch.py and scripts/qwen4_mtp_quantize.py create the last one. Returns "" when none exists.
     static std::string find_mtp(const std::string& model_dir);
     static std::string mtp_cache_dir(const std::string& model_dir);   // the ~/.cache/mometal/mtp/<name> above
+    static std::string find_dflash(const std::string& model_dir);
 
 private:
     // One speculative round; sampler null: greedy acceptance.
     void mtp_round(int anchor_token, Sampler* sampler, std::vector<int>& out_tokens, StepStats* stats);
+    void dflash_round(int anchor_token, Sampler* sampler, std::vector<int>& out_tokens, StepStats* stats);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

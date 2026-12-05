@@ -938,6 +938,14 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
         cfg_.conv_kernel_size = read_dflash_int("conv_kernel_size", 2);
         cfg_.selector_rank    = read_dflash_int("selector_rank", 256);
         cfg_.selector_top_k   = read_dflash_int("selector_top_k", 16);
+        if (dc_ptr && dc_ptr->contains("is_causal") && (*dc_ptr)["is_causal"].is_bool())
+            cfg_.is_causal = (*dc_ptr)["is_causal"].as_bool(false);
+        else if (mc.contains("is_causal") && mc["is_causal"].is_bool())
+            cfg_.is_causal = mc["is_causal"].as_bool(false);
+        else if (cfg.contains("is_causal") && cfg["is_causal"].is_bool())
+            cfg_.is_causal = cfg["is_causal"].as_bool(false);
+        else
+            cfg_.is_causal = false;
         cfg_.target_layer_ids.clear();
         const Json* tids_arr = nullptr;
         if (dc_ptr && dc_ptr->contains("target_layer_ids") && (*dc_ptr)["target_layer_ids"].is_array()) {
@@ -1262,6 +1270,10 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
             fp = fnv1a_update(fp, &cfg_.selector_top_k, sizeof(cfg_.selector_top_k));
             if (!cfg_.target_layer_ids.empty()) {
                 fp = fnv1a_update(fp, cfg_.target_layer_ids.data(), cfg_.target_layer_ids.size() * sizeof(int));
+            }
+            if (cfg_.is_causal) {
+                const uint8_t c = 1u;
+                fp = fnv1a_update(fp, &c, 1);
             }
             fingerprint_ = fp;
         }

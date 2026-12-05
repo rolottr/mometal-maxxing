@@ -145,9 +145,18 @@ inline void dfr_warp_bitonic_sort16_desc(thread float& v, thread uint& id, uint 
 }
 
 // ------------------------------------------------------------------------------------------------ draft-step attention
-std::string df_attn_p1(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh, uint32_t window) {
+std::string df_attn_p1(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh, uint32_t window, bool is_causal) {
     check(Dh == kAttnD && Hkv > 0 && Hq > 0 && Hq % Hkv == 0 && window > 0, "df_attn_p1 (head_dim 128, Hq % Hkv == 0, window > 0)");
     const bool pow2 = (window & (window - 1)) == 0;
+    const std::string interior_cond = is_causal
+        ? "(tile_valid_k == BK) && (kv_base_tok + BK <= n_ring && (ring_k_begin + kv_base_tok) >= q_min_max)"
+        : "(tile_valid_k == BK) &&\n                ((kv_base_tok >= n_ring) || (kv_base_tok + BK <= n_ring && (ring_k_begin + kv_base_tok) >= q_min_max))";
+    const std::string ok0_expr = is_causal
+        ? "q_ok && (c < tile_valid_k) &&\n                                         (v0 >= n_ring ? ((v0 - n_ring) <= qt) : ((ring_k_begin + v0) >= q_min && (ring_k_begin + v0) < p.kv_len))"
+        : "q_ok && (c < tile_valid_k) &&\n                                         (v0 >= n_ring || ((ring_k_begin + v0) >= q_min && (ring_k_begin + v0) < p.kv_len))";
+    const std::string ok1_expr = is_causal
+        ? "q_ok && (c + 1u < tile_valid_k) &&\n                                         (v1 >= n_ring ? ((v1 - n_ring) <= qt) : ((ring_k_begin + v1) >= q_min && (ring_k_begin + v1) < p.kv_len))"
+        : "q_ok && (c + 1u < tile_valid_k) &&\n                                         (v1 >= n_ring || ((ring_k_begin + v1) >= q_min && (ring_k_begin + v1) < p.kv_len))";
     return F(R"K(// Draft-step attention pass 1 (mask_mode 2): query rows q_row = qt * GQA + head-in-group of KV head tgid.y, against the
 // ring rows ring_k_begin .. kv_len - 1 (visible from q_min of the row's position) and every block row (always visible).
 // Grid (ceil(Q_batch * GQA / 16), Hkv, num_splits), 128 threads.
@@ -257,8 +266,7 @@ $
         // V tile into sKV; simdgroup 0 runs the online softmax (base 2) from S_part + sRed0 + sRed1 + sRed2 meanwhile.
 $
         if (sg == 0u) {
-            const bool interior = (tile_valid_k == BK) &&
-                ((kv_base_tok >= n_ring) || (kv_base_tok + BK <= n_ring && (ring_k_begin + kv_base_tok) >= q_min_max));
+            const bool interior = $;
             if (interior) {
                 #pragma clang loop unroll(full)
                 for (uint qi = 0u; qi < N_Q8; ++qi) {
@@ -297,7 +305,8 @@ $
                     const uint r = qi * 8u + fm;
                     const uint q_row = q_row_base + r;
                     const bool q_ok = (q_row < total_q_rows);
-                    const uint qp = p.q_start_pos + (q_ok ? (q_row / GQA) : 0u);
+                    const uint qt = q_ok ? (q_row / GQA) : 0u;
+                    const uint qp = p.q_start_pos + qt;
                     const uint q_min = max((qp + 1u > WIN) ? (qp + 1u - WIN) : 0u, p.sink_tokens);
                     float sc0[N_K8], sc1[N_K8];
                     float rmax = -INFINITY;
@@ -306,10 +315,8 @@ $
                         const uint c = ki * 8u + fn;
                         const uint idx0 = r * BK + c, idx1 = idx0 + 1u;
                         const uint v0 = kv_base_tok + c, v1 = v0 + 1u;
-                        const bool ok0 = q_ok && (c < tile_valid_k) &&
-                                         (v0 >= n_ring || ((ring_k_begin + v0) >= q_min && (ring_k_begin + v0) < p.kv_len));
-                        const bool ok1 = q_ok && (c + 1u < tile_valid_k) &&
-                                         (v1 >= n_ring || ((ring_k_begin + v1) >= q_min && (ring_k_begin + v1) < p.kv_len));
+                        const bool ok0 = $;
+                        const bool ok1 = $;
                         const float raw0 = S_part[qi][ki].thread_elements()[0] + sRed0[idx0] + sRed1[idx0] + sRed2[idx0];
                         const float raw1 = S_part[qi][ki].thread_elements()[1] + sRed0[idx1] + sRed1[idx1] + sRed2[idx1];
                         sc0[ki] = ok0 ? raw0 : -INFINITY;
@@ -398,7 +405,8 @@ $
         }
     }
 })K",
-             name, Dh, Hq / Hkv, Hq, Hkv, window, attn_tile_load("K_ring", "K_extra", pow2), attn_tile_load("V_ring", "V_extra", pow2));
+             name, Dh, Hq / Hkv, Hq, Hkv, window, attn_tile_load("K_ring", "K_extra", pow2), attn_tile_load("V_ring", "V_extra", pow2),
+             interior_cond, ok0_expr, ok1_expr);
 }
 
 std::string df_attn_combine(const std::string& name, uint32_t Hq, uint32_t Dh) {
@@ -794,7 +802,7 @@ $
 // ------------------------------------------------------------------------------------------------ library
 std::string df_rest_name(int role, const DflashShapes& s) {
     switch (role) {
-        case DFR_ATTN_P1: return F("g_df_attn_p1_q$_kv$_d$_w$", s.Hq, s.Hkv, s.Dh, s.window);
+        case DFR_ATTN_P1: return F("g_df_attn_p1_q$_kv$_d$_w$$", s.Hq, s.Hkv, s.Dh, s.window, s.is_causal ? "_c" : "");
         case DFR_ATTN_P2: return F("g_df_attn_p2_q$_d$", s.Hq, s.Dh);
         case DFR_LMHEAD_A16: return F("g_df_lmhead_k$_a16", s.H);
         case DFR_LMHEAD_U: return F("g_df_lmhead_k$_u", s.H);
@@ -825,7 +833,7 @@ Library dflash_rest_library(const DflashShapes& s, std::string* why_not) {
         const std::string n = df_rest_name(role, s);
         std::string code;
         switch (role) {
-            case DFR_ATTN_P1: code = df_attn_p1(n, s.Hq, s.Hkv, s.Dh, s.window); break;
+            case DFR_ATTN_P1: code = df_attn_p1(n, s.Hq, s.Hkv, s.Dh, s.window, s.is_causal); break;
             case DFR_ATTN_P2: code = df_attn_combine(n, s.Hq, s.Dh); break;
             case DFR_LMHEAD_A16: code = df_lmhead_q4(n, s.H, true); break;
             case DFR_LMHEAD_U: code = df_lmhead_q4(n, s.H, false); break;

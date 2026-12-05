@@ -28,7 +28,7 @@ std::string dflash_rest_helpers();
 //      FC_KV_QUANT_MODE = 0, and mometal_unified_attn_combine_p2 with FC_HEAD_DIM = Dh), specialized on the drafter's
 //      dispatch: mask_mode 2 (bidirectional over FP16 ring slots [Hkv, window, Dh] plus the block rows K_extra/V_extra
 //      [Hkv, Q_batch, Dh]), Q half [Hq, 8, Dh], half output, no gate, no paging.
-std::string df_attn_p1(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh, uint32_t window);
+std::string df_attn_p1(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh, uint32_t window, bool is_causal = false);
 std::string df_attn_combine(const std::string& name, uint32_t Hq, uint32_t Dh);
 
 // ---- lm_head over V_eff rows (direct or through a row map) into FP32 logits [M, V_eff], then a per-2048-column
