@@ -504,4 +504,30 @@ void Ple::encode_keep(id<MTLComputeCommandEncoder> enc) {
     I.keep_n = 0;
 }
 
+size_t Ple::conv_state_bytes() const {
+    const Impl& I = *impl_;
+    return std::max<size_t>(I.NS, 1) * I.C * sizeof(float);
+}
+
+id Ple::conv_state_buf() const {
+    const Impl& I = *impl_;
+    return I.state[I.st_cur];
+}
+
+void Ple::get_host_state(std::vector<int64_t>& hist, bool& valid) const {
+    const Impl& I = *impl_;
+    hist = I.hist;
+    valid = I.state_valid;
+}
+
+void Ple::set_host_state(const std::vector<int64_t>& hist, bool valid) {
+    Impl& I = *impl_;
+    I.hist = hist;
+    I.state_valid = valid;
+    I.prepared = false;
+    I.prepared_M = 0;
+    I.marked = false;
+    I.keep_n = 0;
+}
+
 }  // namespace q4m

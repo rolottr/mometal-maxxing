@@ -31,6 +31,9 @@ namespace kgen {
 struct QsaShape {
     uint32_t IH = 4, ID = 128, compress = 4;   // indexer_n_heads, indexer_head_dim, indexer_compress_ratio
     uint32_t Hq = 16, Hkv = 2, D = 256;        // the attention's heads and head_dim
+    uint32_t kv_bits = 16;                     // 16 (FP16), 8 (Q8_G64), or 4 (Q4_G64)
+    bool paged = false;                        // paged RadixKvPool slabs (Q4KvSlabTable) + phys_pt
+    bool bkeys_f16 = false;                    // store QSA queries and block keys in FP16
 };
 bool qsa_supported(const QsaShape& s, std::string* why_not = nullptr);
 

@@ -13,6 +13,9 @@ bool qsa_supported(const QsaShape& s, std::string* why_not) {
     else if (s.compress == 0u || 16u % s.compress != 0u) bad = "QSA attention needs compress_ratio dividing 16";
     else if (s.D != 256) bad = "QSA attention needs head_dim 256";
     else if (s.Hkv == 0u || s.Hq % s.Hkv != 0u || s.Hq / s.Hkv > 8u) bad = "QSA attention needs Hq a multiple of Hkv, at most 8 per KV head";
+    else if (s.kv_bits != 16u && s.kv_bits != 8u && s.kv_bits != 4u) bad = "QSA attention needs kv_bits in {16, 8, 4}";
+    else if (s.paged && s.compress != 4u) bad = "QSA paged slabs need compress_ratio 4 (8 blocks per 32-token page)";
+    else if (!s.paged && s.kv_bits != 16u) bad = "QSA flat attention supports 16-bit KV only";
     if (bad != nullptr && why_not != nullptr) *why_not = bad;
     return bad == nullptr;
 }
@@ -21,6 +24,10 @@ std::string qsa_structs() {
     return R"K(struct QsaParams { uint M; uint pos; uint row0; uint n_blocks; uint stride; uint ring_mask; uint topk; uint sel_stride;
                    uint num_splits; uint proj_stride; uint k_off; uint do_q; uint rotary_dim; float rope_theta; float eps;
                    float score_div; float scale_log2; uint slice; uint cand_stride; uint pad2; };
+struct Q4KvSlabTableRW { device uchar* k_slab[16]; device uchar* v_slab[16]; device half2* ks_slab[16];
+                         device half2* vs_slab[16]; device uchar* bk_slab[16]; };
+struct Q4KvSlabTableRO { const device uchar* k_slab[16]; const device uchar* v_slab[16]; const device half2* ks_slab[16];
+                         const device half2* vs_slab[16]; const device uchar* bk_slab[16]; };
 // Radix key of a score: scores are sums of relu values, so the float bits of a positive score order like the values;
 // zero, -0 and NaN map to 0.
 inline uint qsa_key(float s) { return s > 0.0f ? as_type<uint>(s) : 0u; }
@@ -115,6 +122,16 @@ std::string qsa_compact(const std::string& write) {
 
 std::string qsa_prep(const std::string& name, const QsaShape& s) {
     check(qsa_supported(s), "qsa_prep");
+    const char* ty = s.bkeys_f16 ? "half" : "float";
+    const char* cvt = s.bkeys_f16 ? "clamp_h(v[i])" : "v[i]";
+    const std::string bk_arg = s.paged ? "constant Q4KvSlabTableRW& slabs [[buffer(5)]], constant QsaParams& p [[buffer(6)]], const device uint* phys_pt [[buffer(7)]]"
+                                       : F("device $* bkeys [[buffer(5)]], constant QsaParams& p [[buffer(6)]]", ty);
+    const std::string bk_dst = s.paged
+        ? F(R"K(    const uint blk = tok / CR;
+    const uint entry = phys_pt[blk >> 3];
+    const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, bk_in_pg = blk & 7u;
+    device $* bdst = (device $*)(slabs.bk_slab[sidx]) + ((ulong)pg_s * 8ul + bk_in_pg) * ID;)K", ty, ty)
+        : F("    device $* bdst = bkeys + (ulong)(tok / CR) * ID;", ty);
     return F(R"K(// NeoX RoPE on v[0..3] (32 lanes x 4 = 128 dims), rotary_dim a multiple of 64.
 inline void qsa_rope(thread float (&v)[4], uint rotary_dim, float rope_theta, uint pos, uint lane) {
     const uint rot = min(rotary_dim, 128u) & ~1u;
@@ -133,16 +150,10 @@ inline void qsa_rope(thread float (&v)[4], uint rotary_dim, float rope_theta, ui
         v[b + hr_blocks] = fma(x1, c,  x0 * sn);
     }
 }
-// Indexer prep of token t (position pos + t). Threadgroups h < IH: query head h of the projection (row stride
-// proj_stride), RMSNorm with q_layernorm and RoPE, into q_out [M, IH, ID] (only when do_q). Threadgroup IH: the raw key
-// (at k_off) into ring row (pos + t) & ring_mask and, when the token ends a block, the block key: the mean of its CR raw
-// keys (earlier chunks' rows from the ring), RMSNorm with k_layernorm, RoPE at the block's first position, into
-// bkeys [block, ID]. The ring rows this grid reads (before pos) and writes (pos..pos+M-1) differ while M + CR - 1 is
-// below the ring size. Grid (IH + 1, M), 32 threads.
+// Indexer prep of token t (position pos + t). Grid (IH + 1, M), 32 threads.
 kernel void $(const device float* proj [[buffer(0)]], const device ushort* q_ln [[buffer(1)]],
-    const device ushort* k_ln [[buffer(2)]], device float* q_out [[buffer(3)]], device float* ring [[buffer(4)]],
-    device float* bkeys [[buffer(5)]], constant QsaParams& p [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const device ushort* k_ln [[buffer(2)]], device $* q_out [[buffer(3)]], device float* ring [[buffer(4)]],
+    $, uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint IH = $u, ID = 128u, CR = $u;
     const uint h = tgid.x, t = tgid.y;
     if (t >= p.M || h > IH) return;
@@ -159,8 +170,8 @@ kernel void $(const device float* proj [[buffer(0)]], const device ushort* q_ln 
         const float inv_rms = rsqrt(simd_sum(sq) / float(ID) + p.eps);
         for (uint i = 0u; i < 4u; i++) v[i] = v[i] * inv_rms * bf16f(q_ln[i * 32u + lane]);
         qsa_rope(v, p.rotary_dim, p.rope_theta, tok, lane);
-        device float* dst = q_out + ((ulong)t * IH + h) * ID;
-        for (uint i = 0u; i < 4u; i++) dst[i * 32u + lane] = v[i];
+        device $* dst = q_out + ((ulong)t * IH + h) * ID;
+        for (uint i = 0u; i < 4u; i++) dst[i * 32u + lane] = $;
         return;
     }
     const device float* ksrc = proj + (ulong)t * p.proj_stride + p.k_off;
@@ -182,21 +193,28 @@ kernel void $(const device float* proj [[buffer(0)]], const device ushort* q_ln 
     const float inv_rms = rsqrt(simd_sum(sq) / float(ID) + p.eps);
     for (uint i = 0u; i < 4u; i++) v[i] = v[i] * inv_rms * bf16f(k_ln[i * 32u + lane]);
     qsa_rope(v, p.rotary_dim, p.rope_theta, first, lane);
-    device float* bdst = bkeys + (ulong)(tok / CR) * ID;
-    for (uint i = 0u; i < 4u; i++) bdst[i * 32u + lane] = v[i];
+$
+    for (uint i = 0u; i < 4u; i++) bdst[i * 32u + lane] = $;
 })K",
-             name, s.IH, s.compress);
+             name, ty, bk_arg, s.IH, s.compress, ty, cvt, bk_dst, cvt);
 }
 
 std::string qsa_score(const std::string& name, const QsaShape& s, uint32_t TQ) {
     check(qsa_supported(s) && (TQ == 2u || TQ == 4u || TQ == 8u) && (TQ * s.IH) % 8u == 0u, "qsa_score");
     const uint32_t NQ8 = TQ * s.IH / 8u, TPF = 8u / s.IH;   // fragments, tokens per fragment
-    return F(R"K(// Indexer scores of rows row0 .. row0 + M - 1 for TQ tokens x 32 blocks per threadgroup: S = Q K^T on 8x8 float
-// simdgroup matrices (fragment rows: token x indexer head), then the sum over the heads of relu(S) / score_div into
-// scores [M, stride] (row m - row0... local row m). Columns at or past a token's complete blocks are left unwritten.
+    const char* ty = s.bkeys_f16 ? "half" : "float";
+    const char* mty = s.bkeys_f16 ? "simdgroup_half8x8" : "simdgroup_float8x8";
+    const std::string kb_arg = s.paged
+        ? "const device Q4KvSlabTableRO* slabs [[buffer(1)]], device float* scores [[buffer(2)]], constant QsaParams& p [[buffer(3)]], const device uint* phys_pt [[buffer(4)]]"
+        : F("const device $* bkeys [[buffer(1)]], device float* scores [[buffer(2)]], constant QsaParams& p [[buffer(3)]]", ty);
+    const std::string kb_ptr = s.paged
+        ? F(R"K(    const uint entry = phys_pt[j0 >> 3];
+    const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu;
+    const device $* kb = (const device $*)(slabs->bk_slab[sidx]) + (ulong)pg_s * 8ul * ID;)K", ty, ty)
+        : F("    const device $* kb = bkeys + (ulong)j0 * ID;", ty);
+    return F(R"K(// Indexer scores of rows row0 .. row0 + M - 1 for TQ tokens x 32 blocks per threadgroup.
 // Grid (ceil(n_blocks / 32), ceil(M / TQ)), 128 threads.
-kernel void $(const device float* q [[buffer(0)]], const device float* bkeys [[buffer(1)]], device float* scores [[buffer(2)]],
-    constant QsaParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+kernel void $(const device $* q [[buffer(0)]], $, uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr uint IH = $u, ID = 128u, CR = $u, TQ = $u, NQ8 = $u, TPF = $u;
     threadgroup float sS[4][NQ8][64];
@@ -208,14 +226,14 @@ kernel void $(const device float* q [[buffer(0)]], const device float* bkeys [[b
     simdgroup_float8x8 acc[NQ8];
     #pragma clang loop unroll(full)
     for (uint qi = 0u; qi < NQ8; ++qi) acc[qi] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    const device float* qb = q + (ulong)(p.row0 + m0) * IH * ID;
-    const device float* kb = bkeys + (ulong)j0 * ID;
+    const device $* qb = q + (ulong)(p.row0 + m0) * IH * ID;
+$
     for (uint d = 0u; d < ID; d += 8u) {
-        simdgroup_float8x8 kf;
+        $ kf;
         simdgroup_load(kf, kb + d, ID, ulong2(0, 0), true);
         #pragma clang loop unroll(full)
         for (uint qi = 0u; qi < NQ8; ++qi) {
-            simdgroup_float8x8 qf;
+            $ qf;
             simdgroup_load(qf, qb + qi * 8u * ID + d, ID);
             simdgroup_multiply_accumulate(acc[qi], qf, kf, acc[qi]);
         }
@@ -235,7 +253,7 @@ kernel void $(const device float* q [[buffer(0)]], const device float* bkeys [[b
         }
     }
 })K",
-             name, s.IH, s.compress, TQ, NQ8, TPF);
+             name, ty, kb_arg, s.IH, s.compress, TQ, NQ8, TPF, ty, kb_ptr, mty, mty);
 }
 
 std::string qsa_topk(const std::string& name, const QsaShape& s, TopkStage stage) {
@@ -321,12 +339,103 @@ $$)K",
 
 std::string qsa_attn(const std::string& name, const QsaShape& s) {
     check(qsa_supported(s), "qsa_attn");
-    return F(R"K(// Sparse attention of token qt over the blocks listed in sel (cnt entries: the picked blocks, then its own partial block)
-// for one KV head and one split of the list: the GQA query heads of the KV head as the 8 rows (rows past GQA are zero),
-// 4 simdgroups as D quarters, 16 keys (16 / CR blocks) per step, FP32 partial scores and P V accumulators, online softmax
-// in base 2 with Q scaled by scale * log2(e) as half; a key is visible when its block is listed and its position is at
-// most the token's. Gated half output [M, Hq, D] (one split) or the split's normalized half output and LSE for
-// attn_combine. Grid (M, Hkv, splits), 128 threads.
+    auto load_row = [&](char kv_ch) -> std::string {
+        const std::string C(1, kv_ch);
+        if (!s.paged) {
+            const char* buf = (kv_ch == 'k') ? "K_cache" : "V_cache";
+            return F(R"K(            threadgroup uint4* dst_u4 = (threadgroup uint4*)(sKV + kr * KV_STRIDE + sub32 * 32u);
+            if (tokv >= 0) {
+                const device uint4* hp = (const device uint4*)($ + ((ulong)tokv * HKV + kv_h) * 512ul + sub32 * 64u);
+                dst_u4[0] = hp[0]; dst_u4[1] = hp[1]; dst_u4[2] = hp[2]; dst_u4[3] = hp[3];
+            } else {
+                dst_u4[0] = uint4(0u); dst_u4[1] = uint4(0u); dst_u4[2] = uint4(0u); dst_u4[3] = uint4(0u);
+            })K",
+                     buf);
+        }
+        if (s.kv_bits == 16u) {
+            return F(R"K(            threadgroup uint4* dst_u4 = (threadgroup uint4*)(sKV + kr * KV_STRIDE + sub32 * 32u);
+            if (tokv >= 0) {
+                const device uint4* hp = (const device uint4*)(slabs->$_slab[sidx] + kv_row * 512ul + sub32 * 64u);
+                dst_u4[0] = hp[0]; dst_u4[1] = hp[1]; dst_u4[2] = hp[2]; dst_u4[3] = hp[3];
+            } else {
+                dst_u4[0] = uint4(0u); dst_u4[1] = uint4(0u); dst_u4[2] = uint4(0u); dst_u4[3] = uint4(0u);
+            })K",
+                     C);
+        }
+        if (s.kv_bits == 8u) {
+            return F(R"K(            if (tokv >= 0) {
+                const half2 sb = slabs->$s_slab[sidx][kv_row * 4ul + (sub32 >> 1)];
+                const half4 hs = half4(sb.x), hb = half4(sb.y);
+                const device uint4* qp = (const device uint4*)(slabs->$_slab[sidx] + kv_row * 256ul + sub32 * 32u);
+                threadgroup half4* dst = (threadgroup half4*)(sKV + kr * KV_STRIDE + sub32 * 32u);
+                const uint4 u0 = qp[0], u1 = qp[1];
+                dst[0] = fma(half4(as_type<uchar4>(u0.x)), hs, hb);
+                dst[1] = fma(half4(as_type<uchar4>(u0.y)), hs, hb);
+                dst[2] = fma(half4(as_type<uchar4>(u0.z)), hs, hb);
+                dst[3] = fma(half4(as_type<uchar4>(u0.w)), hs, hb);
+                dst[4] = fma(half4(as_type<uchar4>(u1.x)), hs, hb);
+                dst[5] = fma(half4(as_type<uchar4>(u1.y)), hs, hb);
+                dst[6] = fma(half4(as_type<uchar4>(u1.z)), hs, hb);
+                dst[7] = fma(half4(as_type<uchar4>(u1.w)), hs, hb);
+            } else {
+                threadgroup uint4* dst_u4 = (threadgroup uint4*)(sKV + kr * KV_STRIDE + sub32 * 32u);
+                dst_u4[0] = uint4(0u); dst_u4[1] = uint4(0u); dst_u4[2] = uint4(0u); dst_u4[3] = uint4(0u);
+            })K",
+                     C, C);
+        }
+        return F(R"K(            if (tokv >= 0) {
+                const uint grp64 = sub32 >> 1, half16 = sub32 & 1u;
+                const half2 sb = slabs->$s_slab[sidx][kv_row * 4ul + grp64];
+                const half4 hs = half4(sb.x), hb = half4(sb.y);
+                const uint4 u = ((const device uint4*)(slabs->$_slab[sidx] + kv_row * 128ul + grp64 * 32u))[half16];
+                threadgroup half4* dst_lo = (threadgroup half4*)(sKV + kr * KV_STRIDE + grp64 * 64u + half16 * 16u);
+                threadgroup half4* dst_hi = dst_lo + 8u;
+                const uchar4 b0 = as_type<uchar4>(u.x), b1 = as_type<uchar4>(u.y);
+                const uchar4 b2 = as_type<uchar4>(u.z), b3 = as_type<uchar4>(u.w);
+                dst_lo[0] = fma(half4(b0 & uchar4(0x0Fu)), hs, hb);
+                dst_lo[1] = fma(half4(b1 & uchar4(0x0Fu)), hs, hb);
+                dst_lo[2] = fma(half4(b2 & uchar4(0x0Fu)), hs, hb);
+                dst_lo[3] = fma(half4(b3 & uchar4(0x0Fu)), hs, hb);
+                dst_hi[0] = fma(half4(b0 >> uchar4(4u)),   hs, hb);
+                dst_hi[1] = fma(half4(b1 >> uchar4(4u)),   hs, hb);
+                dst_hi[2] = fma(half4(b2 >> uchar4(4u)),   hs, hb);
+                dst_hi[3] = fma(half4(b3 >> uchar4(4u)),   hs, hb);
+            } else {
+                threadgroup uint4* dst_u4 = (threadgroup uint4*)(sKV + kr * KV_STRIDE + sub32 * 32u);
+                dst_u4[0] = uint4(0u); dst_u4[1] = uint4(0u); dst_u4[2] = uint4(0u); dst_u4[3] = uint4(0u);
+            })K",
+                 C, C);
+    };
+    const std::string paged_init = s.paged
+        ? "    const device Q4KvSlabTableRO* slabs = (const device Q4KvSlabTableRO*)K_cache;\n"
+          "    const device uint* phys_pt = (const device uint*)V_cache;\n"
+        : "";
+    const std::string paged_lookup = s.paged
+        ? R"K(        uint sidx = 0u;
+        ulong kv_row = 0ul;
+        {
+            const uint li = vt * BPT + kr / CR;
+            if (li < n_list) {
+                const uint t = list[li] * CR + (kr % CR);
+                if (t <= q_pos) {
+                    tokv = int(t);
+                    const uint entry = phys_pt[t >> 5];
+                    sidx = (entry >> 16) & 15u;
+                    kv_row = ((ulong)(entry & 0xFFFFu) * HKV + kv_h) * 32ul + (t & 31u);
+                }
+            }
+            if (sub32 == 0u) sTok[kr] = tokv;
+)K"
+        : R"K(        {
+            const uint li = vt * BPT + kr / CR;
+            if (li < n_list) {
+                const uint t = list[li] * CR + (kr % CR);
+                if (t <= q_pos) tokv = int(t);
+            }
+            if (sub32 == 0u) sTok[kr] = tokv;
+)K";
+    return F(R"K(// Sparse attention of token qt over the blocks listed in sel (cnt entries: the picked blocks, then its own partial block).
+// Grid (M, Hkv, splits), 128 threads.
 kernel void $(const device float* Q [[buffer(0)]], const device uchar* K_cache [[buffer(1)]],
     const device uchar* V_cache [[buffer(2)]], const device uint* sel [[buffer(3)]], const device uint* cnt [[buffer(4)]],
     const device float* Z_gate [[buffer(5)]], device half* Out_or_PartO [[buffer(6)]], device float* Part_LSE [[buffer(7)]],
@@ -344,7 +453,7 @@ kernel void $(const device float* Q [[buffer(0)]], const device uchar* K_cache [
     const uint n_tiles = (n_list + BPT - 1u) / BPT;
     const uint per_split = (n_tiles + p.num_splits - 1u) / p.num_splits;
     const uint v_start = min(n_tiles, split_idx * per_split), v_end = min(n_tiles, v_start + per_split);
-    simdgroup_half8x8  Q_reg[N_D8];
+$    simdgroup_half8x8  Q_reg[N_D8];
     simdgroup_float8x8 O_acc[N_D8];
     {   // Q once, through the arena, scaled by scale * log2(e)
         threadgroup half* sQ_init = (threadgroup half*)sArena;
@@ -381,20 +490,7 @@ kernel void $(const device float* Q [[buffer(0)]], const device uchar* K_cache [
     for (uint vt = v_start; vt < v_end; ++vt) {
         if (vt > v_start) threadgroup_barrier(mem_flags::mem_threadgroup);
         int tokv = -1;
-        {
-            const uint li = vt * BPT + kr / CR;
-            if (li < n_list) {
-                const uint t = list[li] * CR + (kr % CR);
-                if (t <= q_pos) tokv = int(t);
-            }
-            if (sub32 == 0u) sTok[kr] = tokv;
-            threadgroup uint4* dst_u4 = (threadgroup uint4*)(sKV + kr * KV_STRIDE + sub32 * 32u);
-            if (tokv >= 0) {
-                const device uint4* hp = (const device uint4*)(K_cache + ((ulong)tokv * HKV + kv_h) * 512ul + sub32 * 64u);
-                dst_u4[0] = hp[0]; dst_u4[1] = hp[1]; dst_u4[2] = hp[2]; dst_u4[3] = hp[3];
-            } else {
-                dst_u4[0] = uint4(0u); dst_u4[1] = uint4(0u); dst_u4[2] = uint4(0u); dst_u4[3] = uint4(0u);
-            }
+$$
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_float8x8 S_part[N_K8];
@@ -420,13 +516,7 @@ kernel void $(const device float* Q [[buffer(0)]], const device uchar* K_cache [
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         {   // V of the same rows over K
-            threadgroup uint4* dst_u4 = (threadgroup uint4*)(sKV + kr * KV_STRIDE + sub32 * 32u);
-            if (tokv >= 0) {
-                const device uint4* hp = (const device uint4*)(V_cache + ((ulong)tokv * HKV + kv_h) * 512ul + sub32 * 64u);
-                dst_u4[0] = hp[0]; dst_u4[1] = hp[1]; dst_u4[2] = hp[2]; dst_u4[3] = hp[3];
-            } else {
-                dst_u4[0] = uint4(0u); dst_u4[1] = uint4(0u); dst_u4[2] = uint4(0u); dst_u4[3] = uint4(0u);
-            }
+$
         }
         if (sg == 0u) {
             const uint r = fm;
@@ -532,7 +622,7 @@ kernel void $(const device float* Q [[buffer(0)]], const device uchar* K_cache [
         }
     }
 })K",
-             name, s.Hq / s.Hkv, s.Hq, s.Hkv, s.compress);
+             name, s.Hq / s.Hkv, s.Hq, s.Hkv, s.compress, paged_init, paged_lookup, load_row('k'), load_row('v'));
 }
 
 Library qsa_library(const QsaShape& s, std::string* why_not) {

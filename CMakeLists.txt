@@ -268,7 +268,7 @@ if(BUILD_TESTING)
     endforeach()
     # The whole model in the default setup (ANE prefill and MTP) against the GPU-only model: follow-up turns after MTP
     # rounds, ANE pair splits, the MTP head's effect on prefill, and failed calls (see tests/test_qwen4_model.mm).
-    foreach(_mode IN ITEMS turns pairs mtphead abort)
+    foreach(_mode IN ITEMS turns pairs mtphead abort cache)
         add_test(NAME test_qwen4_model_${_mode}
                  COMMAND sh "${CMAKE_SOURCE_DIR}/tests/qwen4_ref_test.sh" test_qwen4_model_${_mode} $<TARGET_FILE:test_qwen4_model>
                          "${CMAKE_SOURCE_DIR}")

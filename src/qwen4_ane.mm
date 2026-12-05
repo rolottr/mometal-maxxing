@@ -351,6 +351,16 @@ void AneProj::abandon() {
     take_error();
 }
 
+void AneProj::ping() {
+    Impl& I = *impl_;
+    if (I.packs_in.empty() || I.in_flight.load() > 0) return;
+    @autoreleasepool {
+        Impl::Pack& pk = I.packs_in[0];
+        NSError* e = nil;
+        (void)[pk.model predictionFromFeatures:pk.calls[0][0].prov options:pk.calls[0][0].opts error:&e];
+    }
+}
+
 void AneProj::submit(int layer, int slot, int n_subs, uint64_t wait, uint64_t signal, PackKind kind) {
     Impl* I = impl_.get();
     auto& vec = (kind == PACK_IN) ? I->packs_in : I->packs_sh;

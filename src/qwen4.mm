@@ -28,21 +28,30 @@
 #include "kgen_q4dec.hpp"
 #include "kgen_rows.hpp"
 #include "metal_bind.hpp"
+#include "prefix_cache.hpp"
 #include "qwen4_ane.hpp"
+#include "radix_kv.hpp"
 #include "sampler.hpp"
 #include "suffix_cache.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fcntl.h>
 #include <filesystem>
 #include <functional>
 #include <stdexcept>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
+#include <unordered_set>
 
 namespace q4m {
 
@@ -133,7 +142,7 @@ id make_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name,
 
 // The KV split count of an attention pass: a roofline model of the pass and the combine (qwen38.mm choose_split_kv).
 uint32_t choose_splits(uint32_t kv_len, uint32_t Q_batch, uint32_t Hq, uint32_t Hkv, uint32_t D, uint32_t gpu_cores, double bw_gbs,
-                       uint32_t max_split_slots, uint32_t BQ) {
+                       uint32_t max_split_slots, uint32_t BQ, uint32_t kv_bits = 16u) {
     const uint32_t BK = 16u;
     const uint32_t gqa = std::max(1u, Hq / std::max(1u, Hkv));
     const uint32_t G_q = Hkv * ((Q_batch * gqa + BQ - 1u) / BQ);
@@ -144,7 +153,8 @@ uint32_t choose_splits(uint32_t kv_len, uint32_t Q_batch, uint32_t Hq, uint32_t 
     if (S_hard_max <= 1u) return 1u;
     const uint32_t target_slots = 4u * std::max(1u, gpu_cores);
     if (G_q >= 2u * target_slots) return 1u;
-    const double bytes_kv_total = 2.0 * double(Hkv) * double(kv_len) * double(D) * 2.0;
+    const double kv_row_bytes = (kv_bits == 16u) ? (double(D) * 2.0) : ((kv_bits == 8u) ? (double(D) + 16.0) : (double(D) * 0.5 + 16.0));
+    const double bytes_kv_total = 2.0 * double(Hkv) * double(kv_len) * kv_row_bytes;
     const double flops_total = 4.0 * double(Q_batch) * double(Hq) * double(kv_len) * double(D);
     const double bw_bytes_per_us = std::max(50.0, bw_gbs) * 820.0;
     const double alu_flops_per_us = double(std::max(1u, gpu_cores)) * 410.0e3 * 0.55;
@@ -227,6 +237,7 @@ struct Branches::Impl {
     // Decode: fused GDN core (M <= kDecodeRows), output projections with HC inject, and fused multi-segment input GEMVs.
     id gdn_core = nil, gdn_in = nil, attn_in3 = nil, attn_in_dense = nil, attn_in_sparse = nil, attn_dec = nil, attn_prep = nil;
     id gdn_in_m2 = nil, attn_in3_m2 = nil, attn_in_dense_m2 = nil, attn_in_sparse_m2 = nil;   // M = 2 fused input GEMV
+    id kv_copy_page = nil, kv_paged_transfer = nil;   // paged KV COW copy and MICACHE3 transfer
     uint32_t g1_r = kG1R, g1_nsg = kG1NSG;
     struct OutInjSet {
         uint32_t k = 0;
@@ -296,7 +307,11 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     if (d.conv_kernel != 4) throw std::runtime_error("qwen4: the GDN templates need linear_conv_kernel_dim 4");
     if (d.Dh != 256 || d.rotary_dim % 64 != 0 || d.rotary_dim > d.Dh || d.Hkv == 0 || d.Hq % d.Hkv != 0)
         throw std::runtime_error("qwen4: the attention templates need head_dim 256, rotary_dim a multiple of 64 and Hq % Hkv == 0");
-    if (d.max_rows == 0 || d.max_rows % 64u != 0 || d.kv_capacity == 0)
+    if (d.kv_bits != 16u && d.kv_bits != 8u && d.kv_bits != 4u)
+        throw std::runtime_error("qwen4: unsupported kv_bits (expected 16, 8, or 4)");
+    if (!d.paged_kv && d.kv_bits != 16u)
+        throw std::runtime_error("qwen4: flat KV cache supports 16-bit only (enable paged_kv for 8-bit or 4-bit)");
+    if (d.max_rows == 0 || d.max_rows % 64u != 0 || (!d.paged_kv && d.kv_capacity == 0))
         throw std::runtime_error("qwen4: max_rows must be a positive multiple of 64 and kv_capacity positive");
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -351,9 +366,10 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
                                             kgen::gdn_gated_norm(n_norm, gs, /*f16_in=*/false, d.gate_sigmoid ? "sigmoid" : "silu"),
                                             kgen::gdn_wy_factor(n_wyf, gs, /*f32=*/true), kgen::gdn_wy_recurrence(n_wyr, gs, /*f32=*/true)});
 
-    // Library 3: KV prep into the flat 16-bit cache and the flat 24-row attention pass.
-    const uint32_t ak_roles = (1u << kgen::AK_KV_PREP_FLAT_SEQ) | (1u << kgen::AK_FLAT_2D);
-    const kgen::Library L3 = kgen::attn_kv_library(16, d.Hq, d.Hkv, d.Dh, d.rotary_dim, ak_roles, &why);
+    // Library 3: KV prep and the 24-row attention pass (flat FP16 or paged KV16/KV8/KV4).
+    const uint32_t ak_roles = d.paged_kv ? ((1u << kgen::AK_KV_PREP_SEQ) | (1u << kgen::AK_2D))
+                                         : ((1u << kgen::AK_KV_PREP_FLAT_SEQ) | (1u << kgen::AK_FLAT_2D));
+    const kgen::Library L3 = kgen::attn_kv_library(d.kv_bits, d.Hq, d.Hkv, d.Dh, d.rotary_dim, ak_roles, &why);
     if (L3.source.empty()) throw std::runtime_error("qwen4: attention shape not supported by the generator: " + why);
 
     // Library 4: Q prep and the split combine.
@@ -362,7 +378,7 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
 
     // Library 5: decode kernels: the fused GDN core (1..kDecodeRows tokens), the 1-row output projections D x (Hv Dv) and
     // D x (Hq Dh) with the HC inject epilogue, fused 1-row GDN & attention input projections, dedicated GQA FlashDecoding
-    // pass for M <= kDecodeRows, and a 1-row GEMV per linear shape.
+    // pass for M <= kDecodeRows, paged KV COW/transfer kernels, and a 1-row GEMV per linear shape.
     I.out_inj_n = d.D;
     std::vector<uint32_t> inj_k = {d.Hv * d.Dv};
     if (d.Hq * d.Dh != d.Hv * d.Dv) inj_k.push_back(d.Hq * d.Dh);
@@ -370,9 +386,13 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     auto inj_m_name = [](uint32_t k, uint32_t mr) { return "q4d_out_inj_m" + std::to_string(mr) + "_k" + std::to_string(k); };
     std::vector<std::string> l5 = {kgen::prelude(), kgen::gemv_helpers(), kgen::attn_structs(), kgen::q4d_helpers(),
                                    kgen::q4d_gdn_core("q4d_gdn_core", gs, d.gate_sigmoid),
-                                   kgen::q4d_attn_dec("q4d_attn_dec", d.Hq, d.Hkv, d.Dh),
+                                   kgen::q4d_attn_dec("q4d_attn_dec", d.Hq, d.Hkv, d.Dh, d.kv_bits, d.paged_kv),
                                    kgen::q4d_attn_prep("q4d_attn_prep", d.Hq, d.Hkv, d.Dh, d.qsa ? d.qsa_dims.IH : 0u,
-                                                       d.qsa ? d.qsa_dims.compress : 0u)};
+                                                       d.qsa ? d.qsa_dims.compress : 0u, d.kv_bits, d.paged_kv, d.bkeys_f16)};
+    if (d.paged_kv) {
+        l5.push_back(kgen::q4d_kv_copy_page("q4d_kv_copy_page", d.Hkv, d.Dh, d.kv_bits, d.bkeys_f16));
+        l5.push_back(kgen::q4d_kv_paged_transfer("q4d_kv_paged_transfer", d.Hkv, d.Dh, d.kv_bits, d.bkeys_f16));
+    }
     const uint32_t g1_blk = I.g1_r * I.g1_nsg;
     const bool has_gdn_in = (d.C() % g1_blk == 0u && (d.Hv * d.Dv) % g1_blk == 0u && d.Hv % g1_blk == 0u);
     if (has_gdn_in) {
@@ -466,9 +486,9 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         I.gdn_wy_factor = make_pipeline(dev, lib2, n_wyf, 0x1Fu);
         I.gdn_wy_rec = make_pipeline(dev, lib2, n_wyr, 0x3Fu);
 
-        auto ak = [&](int role, uint32_t imm) { return make_pipeline(dev, lib3, kgen::attn_kv_name(role, 16, d.Hq, d.Hkv, d.Dh), imm); };
-        I.kv_prep = ak(kgen::AK_KV_PREP_FLAT_SEQ, 0x7u);
-        I.attn_2d = ak(kgen::AK_FLAT_2D, 0x3Fu);
+        auto ak = [&](int role, uint32_t imm) { return make_pipeline(dev, lib3, kgen::attn_kv_name(role, d.kv_bits, d.Hq, d.Hkv, d.Dh), imm); };
+        I.kv_prep = ak(d.paged_kv ? kgen::AK_KV_PREP_SEQ : kgen::AK_KV_PREP_FLAT_SEQ, 0x7u);
+        I.attn_2d = ak(d.paged_kv ? kgen::AK_2D : kgen::AK_FLAT_2D, 0x3Fu);
         if ([(id<MTLComputePipelineState>)I.attn_2d maxTotalThreadsPerThreadgroup] < 192u)
             throw std::runtime_error("qwen4: the attention pass needs 192 threads per threadgroup");
 
@@ -476,8 +496,12 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         I.combine = make_pipeline(dev, lib4, "q4_attn_combine", 0x7u);
 
         I.gdn_core = make_pipeline(dev, lib5, "q4d_gdn_core", 0x6F7u);   // qkv(0), conv_w(1), conv_in(2), a(4), b(5), A_log(6), dt_bias(7), z(9), norm(10)
-        I.attn_dec = make_pipeline(dev, lib5, "q4d_attn_dec", 0xFu);     // Q(0), K(1), V(2), Z_gate(3)
+        I.attn_dec = make_pipeline(dev, lib5, "q4d_attn_dec", 0xFu);     // Q(0), K/slabs(1), V/pt(2), Z_gate(3)
         I.attn_prep = make_pipeline(dev, lib5, "q4d_attn_prep", 0xE1Fu); // q/k/v_proj(0..2), q/k_norm(3..4), qsa_proj/ln(9..11)
+        if (d.paged_kv) {
+            I.kv_copy_page = make_pipeline(dev, lib5, "q4d_kv_copy_page", 0x1u);
+            I.kv_paged_transfer = make_pipeline(dev, lib5, "q4d_kv_paged_transfer", 0x3u);
+        }
         if (has_gdn_in) {
             I.gdn_in = make_pipeline(dev, lib5, "q4d_gdn_in", 0x1FFFu);
             I.gdn_in_m2 = make_pipeline(dev, lib5, "q4d_gdn_in_m2", 0x1FFFu);
@@ -516,6 +540,9 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         qd.rope_theta = d.rope_theta;
         qd.eps = d.eps;
         qd.max_rows = d.max_rows;
+        qd.kv_bits = d.kv_bits;
+        qd.paged = d.paged_kv;
+        qd.bkeys_f16 = d.bkeys_f16;
         I.qsa.init(dev, qd);
         I.has_qsa = true;
     }
@@ -572,9 +599,19 @@ GdnVerify Branches::new_gdn_verify() {
 
 KvCache Branches::new_kv_cache(uint32_t tokens) {
     const BranchDims& d = impl_->d;
+    KvCache c;
+    if (d.paged_kv) {
+        c.buf_slab_table = impl_->buffer(sizeof(Q4KvSlabTableHost), true);
+        std::memset([(id<MTLBuffer>)c.buf_slab_table contents], 0, sizeof(Q4KvSlabTableHost));
+        c.cap = 0;
+        if (impl_->has_qsa) {
+            c.idx = impl_->qsa.new_state(0);
+            c.idx.bkeys = c.buf_slab_table;
+        }
+        return c;
+    }
     if (tokens == 0) tokens = d.kv_capacity;
     const size_t bytes = size_t(tokens) * d.Hkv * d.Dh * 2;
-    KvCache c;
     c.k = impl_->buffer(bytes, true);
     c.v = impl_->buffer(bytes, true);
     std::memset([(id<MTLBuffer>)c.k contents], 0, bytes);
@@ -586,7 +623,7 @@ KvCache Branches::new_kv_cache(uint32_t tokens) {
 
 void Branches::grow_kv(KvCache& c, uint32_t tokens, uint32_t valid, id blit) {
     const BranchDims& d = impl_->d;
-    if (tokens <= c.cap) return;
+    if (d.paged_kv || tokens <= c.cap) return;
     const size_t row = size_t(d.Hkv) * d.Dh * 2, bytes = size_t(tokens) * row, keep = size_t(std::min(valid, c.cap)) * row;
     auto grow = [&](id old) {
         id nb = impl_->buffer(bytes, true);
@@ -603,10 +640,14 @@ void Branches::grow_kv(KvCache& c, uint32_t tokens, uint32_t valid, id blit) {
 
 size_t Branches::kv_bytes(const BranchDims& d, uint32_t tokens) {
     QsaDims qd = d.qsa_dims;
-    return size_t(tokens) * d.Hkv * d.Dh * 2u * 2u + (d.qsa ? Qsa::state_bytes(qd, tokens) : 0u);
+    qd.max_rows = d.max_rows;
+    qd.bkeys_f16 = d.bkeys_f16;
+    const size_t row_bytes = (d.kv_bits == 16u) ? (size_t(d.Dh) * 2u) : ((d.kv_bits == 8u) ? (size_t(d.Dh) + 16u) : (size_t(d.Dh) / 2u + 16u));
+    return size_t(tokens) * d.Hkv * row_bytes * 2u + (d.qsa ? Qsa::state_bytes(qd, tokens) : 0u);
 }
 
 Qsa& Branches::qsa() { return impl_->qsa; }
+const Qsa& Branches::qsa() const { return impl_->qsa; }
 
 void Branches::zero(const GdnState& s) {
     for (id b : {s.conv, s.ssm}) std::memset([(id<MTLBuffer>)b contents], 0, [(id<MTLBuffer>)b length]);
@@ -888,7 +929,7 @@ void Branches::encode_out(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, 
 }
 
 void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, id y, uint32_t M,
-                           uint32_t pos, id h, id inject) {
+                           uint32_t pos, id h, id inject, id phys_pt) {
     const Impl& I = *impl_;
     const BranchDims& d = I.d;
     if (M == 0 || M > d.max_rows) throw std::runtime_error("qwen4: encode_attn row count " + std::to_string(M) + " outside 1.." +
@@ -898,6 +939,8 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
     if (h != nil && M > kDecodeRows) throw std::runtime_error("qwen4: encode_attn fuses the inject only up to kDecodeRows rows");
     id qp = I.qkv, kp = I.q, vp = I.k;   // aliases, see Impl and encode_attn_core
     const bool qsa = I.has_qsa && w.idx.proj.out != 0, sparse = qsa && I.qsa.sparse(pos, M);
+    id kv0 = d.paged_kv ? c.buf_slab_table : c.k;
+    id kv1 = d.paged_kv ? phys_pt : c.v;
     if (M <= 2u && ((qsa && I.attn_in_dense != nil && I.attn_in_sparse != nil) || (!qsa && I.attn_in3 != nil))) {
         const Q4W& iw = qsa ? (sparse ? w.idx.proj : w.idx.proj_k) : w.v;
         const uint32_t total_n = w.q.out + w.k.out + w.v.out + (qsa ? iw.out : 0u);
@@ -933,10 +976,10 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
               d.eps};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)I.attn_prep];
         if (qsa) {
-            bind_buffers(enc, {qp, kp, vp, w.q_norm, w.k_norm, I.yg, I.z, c.k, c.v, I.qsa.proj(), w.idx.q_ln, w.idx.k_ln,
-                               I.qsa.q_buf(), c.idx.ring, c.idx.bkeys});
+            bind_buffers(enc, {qp, kp, vp, w.q_norm, w.k_norm, I.yg, I.z, kv0, kv1, I.qsa.proj(), w.idx.q_ln, w.idx.k_ln,
+                               I.qsa.q_buf(), c.idx.ring, d.paged_kv ? I.dummy : c.idx.bkeys});
         } else {
-            bind_buffers(enc, {qp, kp, vp, w.q_norm, w.k_norm, I.yg, I.z, c.k, c.v, I.dummy, I.dummy, I.dummy,
+            bind_buffers(enc, {qp, kp, vp, w.q_norm, w.k_norm, I.yg, I.z, kv0, kv1, I.dummy, I.dummy, I.dummy,
                                I.dummy, I.dummy, I.dummy});
         }
         [enc setBytes:&apr length:sizeof(apr) atIndex:15];
@@ -944,7 +987,7 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         barrier(enc);
         if (sparse) {
-            encode_attn_sparse(enc, c, M, pos);
+            encode_attn_sparse(enc, c, M, pos, phys_pt);
         } else {
             uint32_t splits = 1u;
             if (kv_len > 64u) {
@@ -961,12 +1004,13 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
             up.q_start_pos = pos;
             up.num_splits = splits;
             up.scale_log2 = (1.0f / std::sqrt(float(d.Dh))) * 1.4426950408889634f;
+            up.use_page_table = d.paged_kv ? 1u : 0u;
             up.num_q_heads = d.Hq;
             up.num_kv_heads = d.Hkv;
             up.head_dim = d.Dh;
             up.flags = UATTN_FLAG_HAS_GATE | UATTN_FLAG_OUT_F16;
             [enc setComputePipelineState:(id<MTLComputePipelineState>)I.attn_dec];
-            bind_buffers(enc, {I.yg, c.k, c.v, I.z, splits == 1u ? I.gn : I.split_o, splits == 1u ? I.dummy : I.split_lse});
+            bind_buffers(enc, {I.yg, kv0, kv1, I.z, splits == 1u ? I.gn : I.split_o, splits == 1u ? I.dummy : I.split_lse});
             [enc setBytes:&up length:sizeof(up) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(d.Hkv, splits, M) threadsPerThreadgroup:MTLSizeMake(32u * (d.Hq / d.Hkv), 1, 1)];
             if (splits > 1u) {
@@ -984,22 +1028,24 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
     encode_linear(enc, w.q, x, 0, qp, 0, M);
     encode_linear(enc, w.k, x, 0, kp, 0, M);
     encode_linear(enc, w.v, x, 0, vp, 0, M);
-    encode_attn_core(enc, w, c, x, M, pos, /*proj_barrier=*/true);
+    encode_attn_core(enc, w, c, x, M, pos, /*proj_barrier=*/true, /*idx_ready=*/false, phys_pt);
     encode_out(enc, w.o, I.gn, y, M, h, inject);
 }
 
 // proj_barrier: the caller recorded the q/k/v projections without a barrier after them (this records the indexer projection
 // next to them, then the barrier); else it put a barrier after them (the indexer projection gets its own).
 void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, uint32_t M, uint32_t pos,
-                                bool proj_barrier, bool idx_ready) {
+                                bool proj_barrier, bool idx_ready, id phys_pt) {
     Impl& I = *impl_;
     const BranchDims& d = I.d;
     if (M == 0 || M > d.max_rows) throw std::runtime_error("qwen4: encode_attn row count " + std::to_string(M) + " outside 1.." +
                                                            std::to_string(d.max_rows));
-    if (uint64_t(pos) + M > c.cap)
+    if (!d.paged_kv && uint64_t(pos) + M > c.cap)
         throw std::runtime_error("qwen4: attention at positions " + std::to_string(pos) + ".." + std::to_string(pos + M - 1) +
                                  " is past the KV cache capacity of " + std::to_string(c.cap) + " tokens");
     id qp = I.qkv, kp = I.q, vp = I.k, aq = I.yg, gate = I.z, ao = I.gn;   // aliases, see Impl
+    id kv0 = d.paged_kv ? c.buf_slab_table : c.k;
+    id kv1 = d.paged_kv ? phys_pt : c.v;
     const uint32_t kv_len = pos + M;
     // QSA: the full index_qk_proj when this chunk selects, else only its key rows (the block keys are kept from the start).
     const bool qsa = I.has_qsa && w.idx.proj.out != 0, sparse = qsa && I.qsa.sparse(pos, M);
@@ -1022,10 +1068,10 @@ void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeig
               d.eps};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)I.attn_prep];
         if (qsa) {
-            bind_buffers(enc, {qp, kp, vp, w.q_norm, w.k_norm, aq, gate, c.k, c.v, I.qsa.proj(), w.idx.q_ln, w.idx.k_ln,
-                               I.qsa.q_buf(), c.idx.ring, c.idx.bkeys});
+            bind_buffers(enc, {qp, kp, vp, w.q_norm, w.k_norm, aq, gate, kv0, kv1, I.qsa.proj(), w.idx.q_ln, w.idx.k_ln,
+                               I.qsa.q_buf(), c.idx.ring, d.paged_kv ? I.dummy : c.idx.bkeys});
         } else {
-            bind_buffers(enc, {qp, kp, vp, w.q_norm, w.k_norm, aq, gate, c.k, c.v, I.dummy, I.dummy, I.dummy,
+            bind_buffers(enc, {qp, kp, vp, w.q_norm, w.k_norm, aq, gate, kv0, kv1, I.dummy, I.dummy, I.dummy,
                                I.dummy, I.dummy, I.dummy});
         }
         [enc setBytes:&apr length:sizeof(apr) atIndex:15];
@@ -1039,24 +1085,26 @@ void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeig
         bind_buffers(enc, {qp, w.q_norm, aq, gate});
         [enc setBytes:&fp length:sizeof(fp) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(d.Hq, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        // k_norm and RoPE, then K and V as half into cache rows pos..pos+M-1.
+        // k_norm and RoPE, then K and V into flat or paged KV slabs.
         [enc setComputePipelineState:(id<MTLComputePipelineState>)I.kv_prep];
         bind_buffers(enc, {kp, vp, w.k_norm});
         [enc setBytes:&fp length:sizeof(fp) atIndex:3];
-        bind_buffers(enc, {c.k, c.v}, 4);
+        if (d.paged_kv) {
+            [enc setBuffer:(id<MTLBuffer>)c.buf_slab_table offset:0 atIndex:8];
+            [enc setBuffer:(id<MTLBuffer>)phys_pt offset:0 atIndex:9];
+        } else {
+            bind_buffers(enc, {c.k, c.v}, 4);
+        }
         [enc dispatchThreadgroups:MTLSizeMake(d.Hkv, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        if (qsa) I.qsa.encode_prep(enc, w.idx, c.idx, M, pos, sparse);
+        if (qsa) I.qsa.encode_prep(enc, w.idx, c.idx, M, pos, sparse, phys_pt);
     }
     barrier(enc);
     if (sparse) {
-        encode_attn_sparse(enc, c, M, pos);
+        encode_attn_sparse(enc, c, M, pos, phys_pt);
         return;
     }
 
-    // Causal attention over kv_len keys, out * sigmoid(gate) as half [M, Hq Dh], at every row count with the 24-row pass:
-    // its scores and P V accumulate in FP32. The 8-row and 48-row passes accumulate the 64-dim partial scores (and the
-    // 48-row one P V) in FP16, which on layer 3 of p_chat gave 4.5x the error against the float32 reference (relative
-    // L2 1.7e-3 against 3.7e-4) at the same speed.
+    // Causal attention over kv_len keys, out * sigmoid(gate) as half [M, Hq Dh].
     const uint32_t BQ = 24u;
     if (M <= kDecodeRows) {
         // Dedicated FP32-accumulating GQA FlashDecoding pass (all M rows in one dispatch).
@@ -1075,12 +1123,13 @@ void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeig
         up.q_start_pos = pos;
         up.num_splits = splits;
         up.scale_log2 = (1.0f / std::sqrt(float(d.Dh))) * 1.4426950408889634f;
+        up.use_page_table = d.paged_kv ? 1u : 0u;
         up.num_q_heads = d.Hq;
         up.num_kv_heads = d.Hkv;
         up.head_dim = d.Dh;
         up.flags = UATTN_FLAG_HAS_GATE | UATTN_FLAG_OUT_F16;
         [enc setComputePipelineState:(id<MTLComputePipelineState>)I.attn_dec];
-        bind_buffers(enc, {aq, c.k, c.v, gate, splits == 1u ? ao : I.split_o, splits == 1u ? I.dummy : I.split_lse});
+        bind_buffers(enc, {aq, kv0, kv1, gate, splits == 1u ? ao : I.split_o, splits == 1u ? I.dummy : I.split_lse});
         [enc setBytes:&up length:sizeof(up) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(d.Hkv, splits, M) threadsPerThreadgroup:MTLSizeMake(32u * (d.Hq / d.Hkv), 1, 1)];
         if (splits > 1u) {
@@ -1094,7 +1143,7 @@ void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeig
         return;
     }
     const uint32_t q_rows = M * (d.Hq / d.Hkv);
-    const uint32_t splits = choose_splits(kv_len, M, d.Hq, d.Hkv, d.Dh, I.gpu_cores, I.bw_gbs, kMaxSplitSlots, BQ);
+    const uint32_t splits = choose_splits(kv_len, M, d.Hq, d.Hkv, d.Dh, I.gpu_cores, I.bw_gbs, kMaxSplitSlots, BQ, d.kv_bits);
     UnifiedAttnParams up{};
     up.Q_batch = M;
     up.kv_len = kv_len;
@@ -1105,13 +1154,13 @@ void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeig
     up.mask_base_pos = pos;
     up.min_q_pos = pos;
     up.max_q_pos = pos + M - 1u;
-    up.use_page_table = 0u;
+    up.use_page_table = d.paged_kv ? 1u : 0u;
     up.num_q_heads = d.Hq;
     up.num_kv_heads = d.Hkv;
     up.head_dim = d.Dh;
     up.flags = UATTN_FLAG_HAS_GATE | UATTN_FLAG_OUT_F16;
     [enc setComputePipelineState:(id<MTLComputePipelineState>)I.attn_2d];
-    bind_buffers(enc, {aq, c.k, c.v, I.dummy, I.dummy, gate, splits == 1u ? ao : I.split_o, splits == 1u ? I.dummy : I.split_lse});
+    bind_buffers(enc, {aq, kv0, kv1, I.dummy, I.dummy, gate, splits == 1u ? ao : I.split_o, splits == 1u ? I.dummy : I.split_lse});
     [enc setBytes:&up length:sizeof(up) atIndex:8];
     [enc setBuffer:(id<MTLBuffer>)I.dummy offset:0 atIndex:9];
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(q_rows, BQ), d.Hkv, splits) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
@@ -1123,6 +1172,35 @@ void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeig
         [enc dispatchThreadgroups:MTLSizeMake(d.Hq, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
     barrier(enc);
+}
+
+void Branches::encode_kv_copy_page(id<MTLComputeCommandEncoder> enc, const KvCache& c, uint32_t src_entry, uint32_t dst_entry,
+                                   uint32_t num_tokens, bool copy_bkeys) {
+    const Impl& I = *impl_;
+    if (I.kv_copy_page == nil || num_tokens == 0u) return;
+    const struct { uint32_t src_entry, dst_entry, num_tokens, copy_bkeys; } cp{
+        src_entry, dst_entry, num_tokens, copy_bkeys ? 1u : 0u};
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)I.kv_copy_page];
+    [enc setBuffer:(id<MTLBuffer>)c.buf_slab_table offset:0 atIndex:0];
+    [enc setBytes:&cp length:sizeof(cp) atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake(I.d.Hkv, num_tokens, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
+void Branches::encode_kv_paged_transfer(id<MTLComputeCommandEncoder> enc, const KvCache& c, id phys_pt, id flat_buf, size_t k_off,
+                                        size_t v_off, size_t ks_off, size_t vs_off, size_t bk_off, uint32_t start_tok,
+                                        uint32_t num_tokens, bool load, bool has_bkeys) {
+    const Impl& I = *impl_;
+    if (I.kv_paged_transfer == nil || num_tokens == 0u) return;
+    const struct { uint32_t start_tok, num_tokens, dir, has_bkeys; } tp{
+        start_tok, num_tokens, load ? 1u : 0u, has_bkeys ? 1u : 0u};
+    const bool has_sb = I.d.kv_bits < 16u;
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)I.kv_paged_transfer];
+    bind_buffers(enc, {c.buf_slab_table, phys_pt, {flat_buf, k_off}, {flat_buf, v_off}});
+    [enc setBuffer:(id<MTLBuffer>)(has_sb ? flat_buf : I.dummy) offset:(has_sb ? ks_off : 0u) atIndex:4];
+    [enc setBuffer:(id<MTLBuffer>)(has_sb ? flat_buf : I.dummy) offset:(has_sb ? vs_off : 0u) atIndex:5];
+    [enc setBuffer:(id<MTLBuffer>)(has_bkeys ? flat_buf : I.dummy) offset:(has_bkeys ? bk_off : 0u) atIndex:6];
+    [enc setBytes:&tp length:sizeof(tp) atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(I.d.Hkv, num_tokens, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
 id Branches::proj_buf(bool attn, int i) const {
@@ -1143,17 +1221,19 @@ void Branches::encode_transpose(id<MTLComputeCommandEncoder> enc, bool to_float,
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(C, 32u), ceil_div(R, 32u), 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
 }
 
-void Branches::encode_attn_sparse(id<MTLComputeCommandEncoder> enc, const KvCache& c, uint32_t M, uint32_t pos) {
+void Branches::encode_attn_sparse(id<MTLComputeCommandEncoder> enc, const KvCache& c, uint32_t M, uint32_t pos, id phys_pt) {
     Impl& I = *impl_;
     const BranchDims& d = I.d;
     id aq = I.yg, gate = I.z, ao = I.gn;   // as in encode_attn
-    I.qsa.encode_select(enc, c.idx, M, pos);
+    I.qsa.encode_select(enc, c.idx, M, pos, 3, phys_pt);
     barrier(enc);
     // Each token reads at most topk + 1 blocks; one threadgroup per (token, KV head) and split.
     const QsaDims& qd = I.qsa.dims();
     const uint32_t splits = choose_splits((qd.topk + 1u) * qd.compress, M, d.Hq, d.Hkv, d.Dh, I.gpu_cores, I.bw_gbs, kMaxSplitSlots,
-                                          d.Hq / d.Hkv);
-    I.qsa.encode_attn(enc, aq, c.k, c.v, gate, splits == 1u ? ao : I.split_o, splits == 1u ? I.dummy : I.split_lse, M, pos, splits);
+                                          d.Hq / d.Hkv, d.kv_bits);
+    id kv0 = d.paged_kv ? c.buf_slab_table : c.k;
+    id kv1 = d.paged_kv ? phys_pt : c.v;
+    I.qsa.encode_attn(enc, aq, kv0, kv1, gate, splits == 1u ? ao : I.split_o, splits == 1u ? I.dummy : I.split_lse, M, pos, splits);
     if (splits > 1u) {
         barrier(enc);
         UnifiedAttnParams up{};
@@ -1217,11 +1297,26 @@ namespace mi {
 struct Qwen4Model::Impl {
     explicit Impl(MetalContext& c) : ctx(c) {}
     ~Impl() {
-        if (ctx.supports_residency_set() && !res_allocs.empty())
-            ctx.remove_resident_allocations(res_allocs, /*commit_now=*/true);
+        wait_pending_save();
+        for (auto& s : ram_snapshots) {
+            s.save_cb = nil;
+            kv_pool.release_pages(s.page_slots);
+            mtp_pool.release_pages(s.mtp_page_slots);
+        }
+        ram_snapshots.clear();
+        kv_pool.release_pages(active_kv_pages);
+        mtp_pool.release_pages(mtp_kv_pages);
+        if (ctx.supports_residency_set()) {
+            std::vector<id> all_dead;
+            all_dead.reserve(res_allocs.size() + resident_slab_bufs.size());
+            all_dead.insert(all_dead.end(), res_allocs.begin(), res_allocs.end());
+            all_dead.insert(all_dead.end(), resident_slab_bufs.begin(), resident_slab_bufs.end());
+            if (!all_dead.empty()) ctx.remove_resident_allocations(all_dead, /*commit_now=*/true);
+        }
     }
     MetalContext& ctx;
-    std::vector<id> res_allocs;   // buffers registered in ctx.residency_set()
+    std::vector<id> res_allocs;           // non-slab buffers registered in ctx.residency_set()
+    std::vector<id> resident_slab_bufs;   // paged KV/bkeys slab buffers registered in ctx.residency_set()
     void register_resident(std::initializer_list<id> bufs) {
         if (!ctx.supports_residency_set()) return;
         std::vector<id> add;
@@ -1259,6 +1354,51 @@ struct Qwen4Model::Impl {
     std::vector<q4m::KvCache> kv;
     id e = nil, h = nil, x = nil, y = nil, inject = nil, h_last = nil, logits = nil, argmax = nil;
     int pos = 0;
+
+    // Paged COW RadixKvPool (main attention layers + independent 1-layer pool for MTP).
+    RadixKvPool kv_pool, mtp_pool;
+    std::vector<uint32_t> active_kv_pages, synced_kv_pt;
+    std::vector<uint32_t> mtp_kv_pages, synced_mtp_pt;
+    id buf_kv_pt = nil, buf_mtp_pt = nil;
+    bool mtp_has_qsa = false;
+
+    // 6-slot RAM COW snapshot ring.
+    static constexpr size_t MAX_RAM_SNAPSHOTS = 6u;
+    struct RamSnapshot {
+        std::vector<int> tokens;
+        int position = 0;
+        std::vector<uint32_t> page_slots;
+        std::vector<uint32_t> mtp_page_slots;
+        id state_buf = nil;          // GPU private: GDN conv+ssm, PLE conv_state, MTP hlast+hpend
+        id save_cb = nil;            // async blit CB
+        std::vector<float> qsa_ring_tails;   // min(pos, CR) rows per attn layer (+ MTP)
+        std::vector<std::vector<int64_t>> ple_hist;
+        std::vector<uint8_t> ple_valid;
+        bool mtp_on = false;
+        int mtp_pend = 0, mtp_guess = -1, mtp_d1 = -1;
+        float mtp_c1 = 1.0f;
+        uint64_t mtp_n_seen = 0, mtp_n_high = 0;
+        int pin_priority = 0;
+        uint64_t last_used_seq = 0;
+        bool valid = false;
+    };
+    std::vector<RamSnapshot> ram_snapshots;
+    uint64_t ram_snap_seq = 0;
+
+    // Async MICACHE3 disk writer state.
+    std::thread save_thread;
+    std::atomic<bool> save_in_flight{false};
+    std::atomic<uint64_t> save_tmp_seq{0};
+    void wait_pending_save() {
+        if (save_thread.joinable()) save_thread.join();
+        save_in_flight.store(false, std::memory_order_release);
+    }
+
+    // Keep-warm ANE throttle and prefill cancellation.
+    std::chrono::steady_clock::time_point last_ane_warm{};
+    bool has_ane_warm = false;
+    std::function<bool()> prefill_cancel_fn;
+    bool prefill_cancelled = false;
 
     // Suffix cache (prompt-lookup & repo-indexed speculative drafting).
     SuffixCache suffix;
@@ -1408,7 +1548,17 @@ struct Qwen4Model::Impl {
     void run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify = false,
                    const std::function<void()>& before_commit = nullptr, bool write_vlogits = true);
     double enc_ms = 0.0;   // CPU time of the last run_chunk up to its last commit (MOMETAL_QWEN4_MTP_TRACE)
-    void ensure_capacity(uint32_t tokens);
+    bool alloc_kv_slab(uint32_t slab_idx, uint32_t num_pages, bool is_mtp);
+    void trim_empty_kv_slabs(uint32_t min_keep_slabs, bool is_mtp);
+    void sync_page_table_gpu(bool is_mtp, size_t dirty_from = 0);
+    bool evict_lru_ram_snapshot_for_kv(bool is_mtp);
+    void prepare_kv_write(int start_pos, int n_tokens, bool is_mtp);
+    void use_kv_slab_resources(id enc_id, const q4m::KvCache& c, uint32_t num_slabs, bool write) const;
+    void flush_pending_commit();
+    void update_kv_cache_bytes();
+    void copy_ring_tails_out(uint32_t n_pos, std::vector<float>& out) const;
+    void copy_ring_tails_in(uint32_t n_pos, const float* src);
+    void rebuild_suffix_from_history();
     // Two chunks of MA and MB tokens with input and shared-expert projections on the ANE (see run_pair's comment).
     void run_pair(const int* tokens, uint32_t MA, uint32_t MB, bool last, double* gpu_ms);
     void dump_files(const int* tokens, uint32_t M);
@@ -1471,9 +1621,11 @@ int test_throw_layer() {
 }  // namespace
 
 Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len, const Qwen4AneConfig& ane_cfg,
-                       const std::string& mtp_dir, int mtp_depth, bool enable_pld)
+                       const std::string& mtp_dir, int mtp_depth, bool enable_pld, int kv_bits)
     : impl_(std::make_unique<Impl>(ctx)) {
     Impl& I = *impl_;
+    if (kv_bits != 16 && kv_bits != 8 && kv_bits != 4)
+        throw std::runtime_error("Unsupported --kv-bits value for Qwen4 (expected 16, 8, or 4): " + std::to_string(kv_bits));
     I.pld_enabled = enable_pld;
     const auto t0 = std::chrono::steady_clock::now();
     id<MTLDevice> dev = (id<MTLDevice>)ctx.device();
@@ -1518,7 +1670,10 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     bd.gate_sigmoid = (gate_type == "sigmoid");
     bd.max_rows = dm.max_rows;
     bd.hc = dm.HC;
-    // QSA indexer (one key head: indexer_kv_heads 1). The KV caches start at 4096 tokens and grow (ensure_capacity).
+    bd.kv_bits = static_cast<uint32_t>(kv_bits);
+    bd.paged_kv = true;
+    bd.bkeys_f16 = (std::getenv("MOMETAL_QWEN4_BKEYS_F32") == nullptr);
+    // QSA indexer (one key head: indexer_kv_heads 1). Paged KV slabs grow lazily via RadixKvPool up to 1M tokens.
     q4m::QsaDims& qd = bd.qsa_dims;
     qd.IH = static_cast<uint32_t>(cfg_int(tc, "indexer_n_heads", 4));
     qd.ID = static_cast<uint32_t>(cfg_int(tc, "indexer_head_dim", 128));
@@ -1528,7 +1683,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     const int64_t max_pos = cfg_int(tc, "max_position_embeddings", 1048576);
     I.ctx_limit = static_cast<int>(std::min<int64_t>(max_seq_len > 0 ? max_seq_len : kDefaultMaxContext, max_pos));
     if (I.ctx_limit <= 0) throw std::runtime_error("qwen4: the context limit must be positive");
-    bd.kv_capacity = static_cast<uint32_t>(std::min(I.ctx_limit, 4096));
+    bd.kv_capacity = static_cast<uint32_t>(std::min(I.ctx_limit, 1024));
     if (tc["tie_word_embeddings"].as_bool(false)) throw std::runtime_error("qwen4: tied word embeddings are not supported");
 
     const int n_layers = static_cast<int>(cfg_int(tc, "num_hidden_layers", 40));
@@ -1672,6 +1827,14 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         if (b == nil) throw std::runtime_error("qwen4: buffer allocation failed");
         return b;
     };
+    const size_t max_pages = (static_cast<size_t>(I.ctx_limit) + RadixKvPool::PAGE_TOK - 1u) >> RadixKvPool::PAGE_SHIFT;
+    I.buf_kv_pt = buf(std::max<size_t>(max_pages, 64u) * sizeof(uint32_t), true);
+    std::memset([(id<MTLBuffer>)I.buf_kv_pt contents], 0, [(id<MTLBuffer>)I.buf_kv_pt length]);
+    if (!I.kv.empty()) {
+        const uint32_t s0 = RadixKvPool::SLAB_SCHEDULE[0];
+        if (!I.alloc_kv_slab(0u, s0, /*is_mtp=*/false)) throw std::runtime_error("qwen4: failed to allocate initial KV slab");
+        I.kv_pool.register_slab(0u, s0);
+    }
     const size_t R = dm.max_rows;
     I.e = buf(R * dm.D * 4, true);
     I.h = buf(R * dm.HC * dm.D * 4, false);
@@ -1683,7 +1846,15 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     I.argmax = buf(16, true);
     if (I.mtp.on) {
         Impl::Mtp& T = I.mtp;
+        I.mtp_has_qsa = (T.at.idx.proj.out != 0);
         T.kv = I.br.new_kv_cache();
+        I.buf_mtp_pt = buf(std::max<size_t>(max_pages, 64u) * sizeof(uint32_t), true);
+        std::memset([(id<MTLBuffer>)I.buf_mtp_pt contents], 0, [(id<MTLBuffer>)I.buf_mtp_pt length]);
+        {
+            const uint32_t s0 = RadixKvPool::SLAB_SCHEDULE[0];
+            if (!I.alloc_kv_slab(0u, s0, /*is_mtp=*/true)) throw std::runtime_error("qwen4: failed to allocate initial MTP KV slab");
+            I.mtp_pool.register_slab(0u, s0);
+        }
         for (int j = 0; j < n_gdn; ++j) T.gv.push_back(I.br.new_gdn_verify());
         const size_t D = dm.D, HCD = size_t(dm.HC) * dm.D;
         T.e = buf(2 * R * D * 4, true);
@@ -1798,13 +1969,14 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         };
         add_vec(I.store.mtl_buffers());
         for (const q4m::GdnState& s : I.gdn) I.register_resident({s.conv, s.ssm, s.conv_next});
-        for (const q4m::KvCache& c : I.kv) I.register_resident({c.k, c.v, c.idx.ring, c.idx.bkeys});
-        I.register_resident({I.e, I.h, I.x, I.y, I.inject, I.h_last, I.logits, I.argmax, I.e1, I.h1, I.x1, I.y1, I.inject1});
+        for (const q4m::KvCache& c : I.kv) I.register_resident({c.buf_slab_table, c.idx.ring});
+        I.register_resident({I.buf_kv_pt, I.buf_mtp_pt, I.e, I.h, I.x, I.y, I.inject, I.h_last, I.logits, I.argmax,
+                             I.e1, I.h1, I.x1, I.y1, I.inject1});
         if (I.ane) add_vec(I.ane->all_buffers());
         if (I.mtp.on) {
             add_vec(I.mtp.store.mtl_buffers());
             add_vec(I.mtp.estore.mtl_buffers());
-            I.register_resident({I.mtp.kv.k, I.mtp.kv.v, I.mtp.kv.idx.ring, I.mtp.kv.idx.bkeys,
+            I.register_resident({I.mtp.kv.buf_slab_table, I.mtp.kv.idx.ring,
                                  I.mtp.e, I.mtp.ne, I.mtp.fe, I.mtp.nh, I.mtp.fh, I.mtp.h, I.mtp.hin, I.mtp.hlast, I.mtp.hpend,
                                  I.mtp.logits, I.mtp.argmax, I.mtp.dtok, I.mtp.nacc, I.mtp.vlogits, I.mtp.vargmax,
                                  I.mtp.bs_w, I.mtp.bs_meta, I.mtp.bs_w_small, I.mtp.bs_meta_small,
@@ -1818,7 +1990,9 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     ModelInfo& info = I.info;
     info.arch = "qwen4";
     info.model_dir = model_dir;
-    info.quant_desc = "4-bit affine g64 (mlx), f16 KV";
+    info.quant_desc = std::string("4-bit affine g64 (mlx), ") +
+                      (kv_bits == 16 ? "f16" : ("kv" + std::to_string(kv_bits))) + " KV" +
+                      (bd.bkeys_f16 ? "" : " (bk32)");
     info.vocab_size = vocab;
     info.hidden_size = static_cast<int>(dm.D);
     info.num_layers = n_layers;
@@ -1853,7 +2027,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     }
     info.mapped_weight_bytes = I.store.total_mapped_bytes();
     I.gdn_state_bytes = size_t(n_gdn) * (size_t(bd.conv_kernel - 1) * bd.C() + size_t(bd.Hv) * bd.Dv * bd.Dk) * 4u;
-    info.kv_cache_bytes = (size_t(n_attn) + (I.mtp.on ? 1u : 0u)) * q4m::Branches::kv_bytes(bd, bd.kv_capacity) + I.gdn_state_bytes;
+    I.update_kv_cache_bytes();
     info.load_time_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -1871,6 +2045,14 @@ void Qwen4Model::reset() {
 void Qwen4Model::Impl::reset_state() {
     for (const q4m::GdnState& s : gdn) q4m::Branches::zero(s);
     for (auto& p : ples) p->reset();
+    kv_pool.release_pages(active_kv_pages);
+    synced_kv_pt.clear();
+    if (kv_pool.total_token_capacity() > 8192u) trim_empty_kv_slabs(1u, /*is_mtp=*/false);
+    if (mtp.on) {
+        mtp_pool.release_pages(mtp_kv_pages);
+        synced_mtp_pt.clear();
+        if (mtp_pool.total_token_capacity() > 8192u) trim_empty_kv_slabs(1u, /*is_mtp=*/true);
+    }
     pos = 0;
     suffix.clear_session();
     token_history.clear();
@@ -1881,6 +2063,7 @@ void Qwen4Model::Impl::reset_state() {
     mtp.commit = false;
     mtp.n_seen = mtp.n_high = 0;
     dump.seq = 0;
+    update_kv_cache_bytes();
 }
 
 // A call that throws after it started changing the state leaves it part-way: the GPU work it committed is done (run_chunk
@@ -2027,12 +2210,15 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         dump_act(li, 1, x);
         if (static_cast<int>(li) == throw_at) throw std::runtime_error("qwen4: test failure at layer " + std::to_string(li));
         const bool br_inj = (M <= 3u);
-        if (L.attn)
-            br.encode_attn(enc, L.at, kv[static_cast<size_t>(L.state)], x, y, M, static_cast<uint32_t>(pos), br_inj ? h : nil,
-                           br_inj ? inject : nil);
-        else
+        if (L.attn) {
+            const q4m::KvCache& kc = kv[static_cast<size_t>(L.state)];
+            if (!ctx.supports_residency_set()) use_kv_slab_resources(enc, kc, kv_pool.num_slabs(), true);
+            br.encode_attn(enc, L.at, kc, x, y, M, static_cast<uint32_t>(pos), br_inj ? h : nil,
+                           br_inj ? inject : nil, buf_kv_pt);
+        } else {
             br.encode_gdn(enc, L.gdn, gdn[static_cast<size_t>(L.state)], x, y, M, br_inj ? h : nil, br_inj ? inject : nil,
                           verify ? &mtp.gv[static_cast<size_t>(L.state)] : nullptr);
+        }
         q4m::barrier(enc);
         cut(L.attn ? kProfAttn : kProfGdn);
         dump_act(li, 2, y);
@@ -2125,43 +2311,341 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     if (dumping) dump_files(tokens, M);
 }
 
-// Grows every KV cache (and its indexer state) to hold `tokens` tokens plus a quarter more (at least 4096), up to the
-// context limit; the kept rows are copied on the GPU. Runs between command buffers. forward() asks for the whole call
-// up front, so a fresh prompt allocates once and copies nothing, and decode grows rarely.
-void Qwen4Model::Impl::ensure_capacity(uint32_t tokens) {
-    if (kv.empty() || tokens <= kv.front().cap) return;
-    const uint64_t want = (uint64_t(tokens) + std::max<uint64_t>(4096u, tokens / 4u) + 4095u) & ~uint64_t(4095u);
-    const uint32_t cap = static_cast<uint32_t>(std::min<uint64_t>(want, static_cast<uint64_t>(ctx_limit)));
-    std::vector<id> old_kv, new_kv;
-    auto collect_kv = [](const q4m::KvCache& c, std::vector<id>& out) {
-        for (id b : {c.k, c.v, c.idx.bkeys})
-            if (b != nil) out.push_back(b);
+// ------------------------------------------------------------------------------------------------ paged KV pool & snapshots
+bool Qwen4Model::Impl::alloc_kv_slab(uint32_t slab_idx, uint32_t num_pages, bool is_mtp) {
+    if (slab_idx >= RadixKvPool::MAX_SLABS || num_pages == 0u) return false;
+    const size_t elem_div = (bd.kv_bits == 16u) ? 1ull : ((bd.kv_bits == 8u) ? 2ull : 4ull);
+    const size_t slab_kv_sz = (static_cast<size_t>(num_pages) * RadixKvPool::PAGE_TOK * bd.Hkv * bd.Dh * sizeof(uint16_t)) / elem_div;
+    const size_t slab_sb_sz = (bd.kv_bits < 16u)
+        ? (static_cast<size_t>(num_pages) * RadixKvPool::PAGE_TOK * bd.Hkv * (bd.Dh / 64u) * 2u * sizeof(uint16_t))
+        : 0ull;
+    const bool need_bk = bd.qsa && (!is_mtp || mtp_has_qsa);
+    const size_t slab_bk_sz = need_bk
+        ? (static_cast<size_t>(num_pages) * (RadixKvPool::PAGE_TOK / bd.qsa_dims.compress) * bd.qsa_dims.ID * (bd.bkeys_f16 ? 2ull : 4ull))
+        : 0ull;
+
+    std::vector<q4m::KvCache*> targets;
+    if (is_mtp) {
+        targets.push_back(&mtp.kv);
+    } else {
+        targets.reserve(kv.size());
+        for (q4m::KvCache& c : kv) targets.push_back(&c);
+    }
+
+    size_t cur = 0;
+    try {
+        for (; cur < targets.size(); ++cur) {
+            q4m::KvCache& c = *targets[cur];
+            c.k_slabs[slab_idx] = ctx.alloc_private(slab_kv_sz);
+            c.v_slabs[slab_idx] = ctx.alloc_private(slab_kv_sz);
+            c.slab_table.k_slab[slab_idx] = [(id<MTLBuffer>)c.k_slabs[slab_idx] gpuAddress];
+            c.slab_table.v_slab[slab_idx] = [(id<MTLBuffer>)c.v_slabs[slab_idx] gpuAddress];
+            if (slab_sb_sz > 0) {
+                c.ks_slabs[slab_idx] = ctx.alloc_private(slab_sb_sz);
+                c.vs_slabs[slab_idx] = ctx.alloc_private(slab_sb_sz);
+                c.slab_table.ks_slab[slab_idx] = [(id<MTLBuffer>)c.ks_slabs[slab_idx] gpuAddress];
+                c.slab_table.vs_slab[slab_idx] = [(id<MTLBuffer>)c.vs_slabs[slab_idx] gpuAddress];
+            } else {
+                c.ks_slabs[slab_idx] = nil;
+                c.vs_slabs[slab_idx] = nil;
+                c.slab_table.ks_slab[slab_idx] = 0ull;
+                c.slab_table.vs_slab[slab_idx] = 0ull;
+            }
+            if (slab_bk_sz > 0) {
+                c.bk_slabs[slab_idx] = ctx.alloc_private(slab_bk_sz);
+                c.slab_table.bk_slab[slab_idx] = [(id<MTLBuffer>)c.bk_slabs[slab_idx] gpuAddress];
+            } else {
+                c.bk_slabs[slab_idx] = nil;
+                c.slab_table.bk_slab[slab_idx] = 0ull;
+            }
+            std::memcpy([(id<MTLBuffer>)c.buf_slab_table contents], &c.slab_table, sizeof(q4m::Q4KvSlabTableHost));
+        }
+        if (ctx.supports_residency_set()) {
+            std::vector<id> slab_allocs;
+            slab_allocs.reserve(targets.size() * 5u);
+            for (const q4m::KvCache* cp : targets) {
+                if (cp->k_slabs[slab_idx] != nil) slab_allocs.push_back(cp->k_slabs[slab_idx]);
+                if (cp->v_slabs[slab_idx] != nil) slab_allocs.push_back(cp->v_slabs[slab_idx]);
+                if (cp->ks_slabs[slab_idx] != nil) slab_allocs.push_back(cp->ks_slabs[slab_idx]);
+                if (cp->vs_slabs[slab_idx] != nil) slab_allocs.push_back(cp->vs_slabs[slab_idx]);
+                if (cp->bk_slabs[slab_idx] != nil) slab_allocs.push_back(cp->bk_slabs[slab_idx]);
+            }
+            if (!slab_allocs.empty()) {
+                ctx.add_resident_allocations(slab_allocs, /*commit_now=*/true);
+                resident_slab_bufs.insert(resident_slab_bufs.end(), slab_allocs.begin(), slab_allocs.end());
+            }
+        }
+        return true;
+    } catch (...) {
+        const size_t limit = std::min(cur + 1u, targets.size());
+        for (size_t j = 0; j < limit; ++j) {
+            q4m::KvCache& c = *targets[j];
+            c.k_slabs[slab_idx] = nil;
+            c.v_slabs[slab_idx] = nil;
+            c.ks_slabs[slab_idx] = nil;
+            c.vs_slabs[slab_idx] = nil;
+            c.bk_slabs[slab_idx] = nil;
+            c.slab_table.k_slab[slab_idx] = 0ull;
+            c.slab_table.v_slab[slab_idx] = 0ull;
+            c.slab_table.ks_slab[slab_idx] = 0ull;
+            c.slab_table.vs_slab[slab_idx] = 0ull;
+            c.slab_table.bk_slab[slab_idx] = 0ull;
+            if (c.buf_slab_table != nil)
+                std::memcpy([(id<MTLBuffer>)c.buf_slab_table contents], &c.slab_table, sizeof(q4m::Q4KvSlabTableHost));
+        }
+        return false;
+    }
+}
+
+void Qwen4Model::Impl::trim_empty_kv_slabs(uint32_t min_keep_slabs, bool is_mtp) {
+    RadixKvPool& pool = is_mtp ? mtp_pool : kv_pool;
+    const uint32_t old_slabs = pool.num_slabs();
+    const uint32_t new_slabs = pool.trim_trailing_empty_slabs(min_keep_slabs);
+    if (new_slabs >= old_slabs) return;
+
+    std::vector<q4m::KvCache*> targets;
+    if (is_mtp) targets.push_back(&mtp.kv);
+    else for (q4m::KvCache& c : kv) targets.push_back(&c);
+
+    std::vector<id> dead_allocs;
+    for (q4m::KvCache* cp : targets) {
+        q4m::KvCache& c = *cp;
+        for (uint32_t s = new_slabs; s < old_slabs; ++s) {
+            for (id b : {c.k_slabs[s], c.v_slabs[s], c.ks_slabs[s], c.vs_slabs[s], c.bk_slabs[s]})
+                if (b != nil) dead_allocs.push_back(b);
+            c.k_slabs[s] = c.v_slabs[s] = c.ks_slabs[s] = c.vs_slabs[s] = c.bk_slabs[s] = nil;
+            c.slab_table.k_slab[s] = c.slab_table.v_slab[s] = c.slab_table.ks_slab[s] = c.slab_table.vs_slab[s] = c.slab_table.bk_slab[s] = 0ull;
+        }
+        std::memcpy([(id<MTLBuffer>)c.buf_slab_table contents], &c.slab_table, sizeof(q4m::Q4KvSlabTableHost));
+    }
+    if (ctx.supports_residency_set() && !dead_allocs.empty()) {
+        ctx.remove_resident_allocations(dead_allocs, /*commit_now=*/true);
+        std::unordered_set<const void*> dead_ptrs;
+        dead_ptrs.reserve(dead_allocs.size());
+        for (id b : dead_allocs) dead_ptrs.insert((__bridge const void*)b);
+        resident_slab_bufs.erase(
+            std::remove_if(resident_slab_bufs.begin(), resident_slab_bufs.end(),
+                           [&](id b) { return dead_ptrs.count((__bridge const void*)b) != 0u; }),
+            resident_slab_bufs.end());
+    }
+    update_kv_cache_bytes();
+}
+
+void Qwen4Model::Impl::sync_page_table_gpu(bool is_mtp, size_t dirty_from) {
+    id pt_buf = is_mtp ? buf_mtp_pt : buf_kv_pt;
+    if (pt_buf == nil) return;
+    const RadixKvPool& pool = is_mtp ? mtp_pool : kv_pool;
+    const std::vector<uint32_t>& pages = is_mtp ? mtp_kv_pages : active_kv_pages;
+    std::vector<uint32_t>& synced = is_mtp ? synced_mtp_pt : synced_kv_pt;
+    const size_t n = pages.size();
+    if (n == 0u) {
+        synced.clear();
+        return;
+    }
+    uint32_t* pt = reinterpret_cast<uint32_t*>([(id<MTLBuffer>)pt_buf contents]);
+    if (synced.size() > n) synced.resize(n);
+    const size_t start = std::min(dirty_from, synced.size());
+    const size_t old_sz = synced.size();
+    if (old_sz < n) synced.resize(n, RadixKvPool::INVALID_PAGE);
+    for (size_t p = start; p < n; ++p) {
+        const uint32_t pid = pool.packed_id(pages[p]);
+        if (p >= old_sz || synced[p] != pid) {
+            pt[p] = pid;
+            synced[p] = pid;
+        }
+    }
+}
+
+void Qwen4Model::Impl::use_kv_slab_resources(id enc_id, const q4m::KvCache& c, uint32_t num_slabs, bool write) const {
+    if (ctx.supports_residency_set()) return;
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    const MTLResourceUsage u = write ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
+    __unsafe_unretained id<MTLResource> res[RadixKvPool::MAX_SLABS * 5u];
+    NSUInteger n = 0;
+    for (uint32_t s = 0; s < num_slabs; ++s) {
+        if (c.k_slabs[s] != nil) res[n++] = (id<MTLBuffer>)c.k_slabs[s];
+        if (c.v_slabs[s] != nil) res[n++] = (id<MTLBuffer>)c.v_slabs[s];
+        if (c.ks_slabs[s] != nil) res[n++] = (id<MTLBuffer>)c.ks_slabs[s];
+        if (c.vs_slabs[s] != nil) res[n++] = (id<MTLBuffer>)c.vs_slabs[s];
+        if (c.bk_slabs[s] != nil) res[n++] = (id<MTLBuffer>)c.bk_slabs[s];
+    }
+    if (n > 0) [enc useResources:res count:n usage:u];
+}
+
+bool Qwen4Model::Impl::evict_lru_ram_snapshot_for_kv(bool is_mtp) {
+    const RadixKvPool& pool = is_mtp ? mtp_pool : kv_pool;
+    auto has_exclusive_page = [&](const RamSnapshot& s) -> bool {
+        const auto& slots = is_mtp ? s.mtp_page_slots : s.page_slots;
+        for (uint32_t slot : slots)
+            if (slot < pool.total_pages() && pool.page(slot).refcnt == 1u) return true;
+        return false;
     };
-    if (ctx.supports_residency_set()) {
-        for (const q4m::KvCache& c : kv) collect_kv(c, old_kv);
-        if (mtp.on) collect_kv(mtp.kv, old_kv);
-    }
-    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    for (q4m::KvCache& c : kv) br.grow_kv(c, cap, static_cast<uint32_t>(pos), blit);
-    if (mtp.on) br.grow_kv(mtp.kv, cap, static_cast<uint32_t>(pos), blit);   // the MTP layer's rows before pos
-    [blit endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-    MetalContext::check_command_buffer(cb, "qwen4 KV cache growth");
-    if (ctx.supports_residency_set()) {
-        for (const q4m::KvCache& c : kv) collect_kv(c, new_kv);
-        if (mtp.on) collect_kv(mtp.kv, new_kv);
-        if (!old_kv.empty()) {
-            ctx.remove_resident_allocations(old_kv, /*commit_now=*/false);
-            for (id o : old_kv) res_allocs.erase(std::remove(res_allocs.begin(), res_allocs.end(), o), res_allocs.end());
-        }
-        if (!new_kv.empty()) {
-            ctx.add_resident_allocations(new_kv, /*commit_now=*/true);
-            res_allocs.insert(res_allocs.end(), new_kv.begin(), new_kv.end());
+    size_t victim = ram_snapshots.size();
+    bool victim_reclaimable = false;
+    for (size_t i = 0; i < ram_snapshots.size(); ++i) {
+        const auto& s = ram_snapshots[i];
+        if (!s.valid) continue;
+        const bool excl = has_exclusive_page(s);
+        if (victim == ram_snapshots.size() || (excl != victim_reclaimable && excl) ||
+            (excl == victim_reclaimable &&
+             (s.pin_priority < ram_snapshots[victim].pin_priority ||
+              (s.pin_priority == ram_snapshots[victim].pin_priority && s.last_used_seq < ram_snapshots[victim].last_used_seq)))) {
+            victim = i;
+            victim_reclaimable = excl;
         }
     }
-    info.kv_cache_bytes = (kv.size() + (mtp.on ? 1u : 0u)) * q4m::Branches::kv_bytes(bd, cap) + gdn_state_bytes;
+    if (victim == ram_snapshots.size()) return false;
+    ram_snapshots[victim].save_cb = nil;
+    kv_pool.release_pages(ram_snapshots[victim].page_slots);
+    mtp_pool.release_pages(ram_snapshots[victim].mtp_page_slots);
+    ram_snapshots[victim].valid = false;
+    return true;
+}
+
+void Qwen4Model::Impl::prepare_kv_write(int start_pos, int n_tokens, bool is_mtp) {
+    if (n_tokens <= 0) return;
+    if (!is_mtp && kv.empty()) return;
+    if (is_mtp && !mtp.on) return;
+    if (start_pos < 0 || start_pos + n_tokens > ctx_limit)
+        throw std::runtime_error("qwen4: sequence length exceeds max_seq_len (" + std::to_string(ctx_limit) + ")");
+    RadixKvPool& pool = is_mtp ? mtp_pool : kv_pool;
+    std::vector<uint32_t>& pages = is_mtp ? mtp_kv_pages : active_kv_pages;
+    const int needed = start_pos + n_tokens;
+    const uint32_t first_p = static_cast<uint32_t>(start_pos) >> RadixKvPool::PAGE_SHIFT;
+    const uint32_t last_p = static_cast<uint32_t>(needed - 1) >> RadixKvPool::PAGE_SHIFT;
+    const uint32_t range_pages = (last_p >= first_p) ? (last_p - first_p + 1u) : 0u;
+    const uint32_t cap_limit = static_cast<uint32_t>(ctx_limit);
+    while (pool.total_token_capacity() >= cap_limit && pool.free_pages() < range_pages) {
+        if (!evict_lru_ram_snapshot_for_kv(is_mtp)) break;
+    }
+
+    std::vector<RadixKvPool::CowCopyOp> cow_ops;
+    auto try_ensure = [&](bool allow_over_cap) -> bool {
+        cow_ops.clear();
+        auto slab_cb = [this, is_mtp, allow_over_cap, cap_limit, &pool](uint32_t s_idx, uint32_t n_pages) -> bool {
+            if (!allow_over_cap && pool.total_token_capacity() >= cap_limit &&
+                pool.total_token_capacity() + n_pages * RadixKvPool::PAGE_TOK > cap_limit)
+                return false;
+            return alloc_kv_slab(s_idx, n_pages, is_mtp);
+        };
+        return pool.ensure_writable_range(pages, start_pos, n_tokens, cow_ops, slab_cb);
+    };
+
+    bool ok = try_ensure(/*allow_over_cap=*/false);
+    while (!ok && evict_lru_ram_snapshot_for_kv(is_mtp)) ok = try_ensure(/*allow_over_cap=*/false);
+    if (!ok) ok = try_ensure(/*allow_over_cap=*/true);
+    if (!ok) throw std::runtime_error("qwen4: paged COW Radix KV pool exhausted (needed=" + std::to_string(needed) + ")");
+
+    sync_page_table_gpu(is_mtp, static_cast<size_t>(first_p));
+    update_kv_cache_bytes();
+
+    if (!cow_ops.empty()) {
+        struct CowGuard {
+            Impl* self;
+            RadixKvPool* pool;
+            std::vector<uint32_t>* pages;
+            std::vector<RadixKvPool::CowCopyOp>& ops;
+            bool is_mtp;
+            bool committed = false;
+            ~CowGuard() {
+                if (!committed && !ops.empty()) {
+                    pool->rollback_cow_ops(*pages, ops);
+                    self->sync_page_table_gpu(is_mtp);
+                }
+            }
+        } guard{this, &pool, &pages, cow_ops, is_mtp, false};
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            const bool copy_bk = bd.qsa && (!is_mtp || mtp_has_qsa);
+            for (const auto& op : cow_ops) {
+                if (op.valid_tokens == 0u) continue;
+                if (is_mtp) {
+                    use_kv_slab_resources(enc, mtp.kv, pool.num_slabs(), true);
+                    br.encode_kv_copy_page(enc, mtp.kv, op.src_packed_id, op.dst_packed_id, op.valid_tokens, copy_bk);
+                } else {
+                    for (const q4m::KvCache& c : kv) {
+                        use_kv_slab_resources(enc, c, pool.num_slabs(), true);
+                        br.encode_kv_copy_page(enc, c, op.src_packed_id, op.dst_packed_id, op.valid_tokens, copy_bk);
+                    }
+                }
+            }
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            MetalContext::check_command_buffer(cb, "qwen4 COW page copy");
+        }
+        pool.finish_cow_ops(cow_ops);
+        guard.committed = true;
+    }
+}
+
+void Qwen4Model::Impl::flush_pending_commit() {
+    wait_mtp_step();
+    if (!mtp.commit) return;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        encode_commit(enc);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        MetalContext::check_command_buffer(cb, "qwen4 MTP commit flush");
+    }
+}
+
+void Qwen4Model::Impl::update_kv_cache_bytes() {
+    const uint32_t main_cap = kv_pool.total_token_capacity();
+    const uint32_t mtp_cap = mtp.on ? mtp_pool.total_token_capacity() : 0u;
+    info.kv_cache_bytes = kv.size() * q4m::Branches::kv_bytes(bd, main_cap) +
+                          (mtp.on ? q4m::Branches::kv_bytes(bd, mtp_cap) : 0u) + gdn_state_bytes;
+}
+
+void Qwen4Model::Impl::copy_ring_tails_out(uint32_t n_pos, std::vector<float>& out) const {
+    out.clear();
+    if (!bd.qsa || n_pos == 0u) return;
+    const uint32_t cr = bd.qsa_dims.compress, id_dim = bd.qsa_dims.ID, mask = br.qsa().ring_mask();
+    const uint32_t tail_n = std::min(n_pos, cr);
+    const uint32_t t0 = n_pos - tail_n;
+    const size_t n_layers_qsa = kv.size() + (mtp.on && mtp_has_qsa ? 1u : 0u);
+    out.resize(n_layers_qsa * tail_n * id_dim);
+    float* dst = out.data();
+    auto grab = [&](const q4m::KvCache& c) {
+        const float* ring = static_cast<const float*>([(id<MTLBuffer>)c.idx.ring contents]);
+        for (uint32_t r = 0; r < tail_n; ++r) {
+            const uint32_t row = (t0 + r) & mask;
+            std::memcpy(dst, ring + size_t(row) * id_dim, size_t(id_dim) * sizeof(float));
+            dst += id_dim;
+        }
+    };
+    for (const q4m::KvCache& c : kv) grab(c);
+    if (mtp.on && mtp_has_qsa) grab(mtp.kv);
+}
+
+void Qwen4Model::Impl::copy_ring_tails_in(uint32_t n_pos, const float* src) {
+    if (!bd.qsa || n_pos == 0u || src == nullptr) return;
+    const uint32_t cr = bd.qsa_dims.compress, id_dim = bd.qsa_dims.ID, mask = br.qsa().ring_mask();
+    const uint32_t tail_n = std::min(n_pos, cr);
+    const uint32_t t0 = n_pos - tail_n;
+    auto put = [&](q4m::KvCache& c) {
+        float* ring = static_cast<float*>([(id<MTLBuffer>)c.idx.ring contents]);
+        for (uint32_t r = 0; r < tail_n; ++r) {
+            const uint32_t row = (t0 + r) & mask;
+            std::memcpy(ring + size_t(row) * id_dim, src, size_t(id_dim) * sizeof(float));
+            src += id_dim;
+        }
+    };
+    for (q4m::KvCache& c : kv) put(c);
+    if (mtp.on && mtp_has_qsa) put(mtp.kv);
+}
+
+void Qwen4Model::Impl::rebuild_suffix_from_history() {
+    suffix.clear_session();
+    if (!token_history.empty()) suffix.push_session_tokens(token_history.data(), token_history.size());
+    suffix_cursor = -1;
+    suffix_from_sess = true;
+    suffix_streak = 0;
+    suffix_compact_epoch = suffix.compact_epoch();
 }
 
 // Debug dump buffers for M rows: argmax (sized for two chunks when the ANE is loaded), the kept logits rows and the layer
@@ -2310,7 +2794,9 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
                                    bd.qsa_dims.ID, br.qsa().proj());
             }
             q4m::barrier(enc);
-            br.encode_attn_core(enc, L.at, kv[static_cast<size_t>(L.state)], xs[c], Mc[c], pc[c], false, idx_ready);
+            const q4m::KvCache& kc = kv[static_cast<size_t>(L.state)];
+            if (!ctx.supports_residency_set()) use_kv_slab_resources(enc, kc, kv_pool.num_slabs(), true);
+            br.encode_attn_core(enc, L.at, kc, xs[c], Mc[c], pc[c], false, idx_ready, buf_kv_pt);
         } else {
             from_plane(enc, c, q4m::AneProj::OUT_GDN, 0, C, br.proj_buf(false, 0));
             from_plane(enc, c, q4m::AneProj::OUT_GDN, C, VD, br.proj_buf(false, 1));
@@ -2534,7 +3020,8 @@ void Qwen4Model::Impl::encode_mtp_layer(id<MTLComputeCommandEncoder> enc, uint32
     hc.encode_mix(enc, T.attn_hc, T.h, x, inject, rows);
     q4m::barrier(enc);
     const bool fuse_inj = (rows <= 3u);
-    br.encode_attn(enc, T.at, T.kv, x, y, rows, pos0, fuse_inj ? T.h : nil, fuse_inj ? inject : nil);
+    if (!ctx.supports_residency_set()) use_kv_slab_resources(enc, T.kv, mtp_pool.num_slabs(), true);
+    br.encode_attn(enc, T.at, T.kv, x, y, rows, pos0, fuse_inj ? T.h : nil, fuse_inj ? inject : nil, buf_mtp_pt);
     q4m::barrier(enc);
     if (fuse_inj) hc.encode_mix(enc, T.mlp_hc, T.h, x, inject, rows);
     else          hc.encode_inject_mix(enc, T.mlp_hc, T.h, y, x, inject, rows);
@@ -2808,19 +3295,28 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
     int chunk = static_cast<int>(I.dims.max_rows);
     if (const char* c = std::getenv("MOMETAL_QWEN4_CHUNK"); c != nullptr && std::atoi(c) > 0) chunk = std::min(chunk, std::atoi(c));
     double gpu_ms = 0.0;
+    I.prefill_cancelled = false;
+    const int old_pos = I.pos;
+    const bool mtp_pend_row = I.mtp.on && (I.mtp.pend == 1 || (I.mtp.pend == 2 && tokens[0] != I.mtp.guess));
+    const int mtp_start = mtp_pend_row ? (old_pos - 1) : old_pos;
     OnUnwind on_fail([&]() { I.fail_reset(); });
-    I.ensure_capacity(static_cast<uint32_t>(I.pos + n_tokens));
+    I.prepare_kv_write(old_pos, n_tokens, /*is_mtp=*/false);
+    if (I.mtp.on) I.prepare_kv_write(mtp_start, old_pos + n_tokens - mtp_start, /*is_mtp=*/true);
     I.prof_on = std::getenv("MOMETAL_QWEN4_PROFILE") != nullptr;
     std::fill(std::begin(I.prof_ms), std::end(I.prof_ms), 0.0);
     // With the ANE loaded, prefill runs two chunks at a time (run_pair) while at least ane_min tokens remain; the layer
     // activation dump and the stage profile run on the GPU only.
     const bool use_ane = I.ane != nullptr && I.dump.n_slots == 0 && !I.prof_on && std::getenv("MOMETAL_QWEN4_CHUNK") == nullptr;
-    for (int done = 0; done < n_tokens;) {
+    int done = 0;
+    for (; done < n_tokens;) {
+        if (done > 0 && I.prefill_cancel_fn && I.prefill_cancel_fn()) {
+            I.prefill_cancelled = true;
+            break;
+        }
         const int rem = n_tokens - done;
         if (use_ane && rem >= I.ane_min) {
             const int pair = std::min(rem, 2 * chunk);
             const int MA = (pair + 1) / 2, MB = pair - MA;
-            I.ensure_capacity(static_cast<uint32_t>(I.pos + pair));
             I.run_pair(tokens + done, static_cast<uint32_t>(MA), static_cast<uint32_t>(MB), done + pair == n_tokens, &gpu_ms);
             done += pair;
             I.pos += pair;
@@ -2828,11 +3324,53 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
             continue;
         }
         const int M = std::min(rem, chunk);
-        I.ensure_capacity(static_cast<uint32_t>(I.pos + M));
         I.run_chunk(tokens + done, static_cast<uint32_t>(M), done + M == n_tokens, &gpu_ms);
         done += M;
         I.pos += M;
         I.dump.call_done = static_cast<uint32_t>(done);
+    }
+    if (I.prefill_cancelled) {
+        if (done > 0) {
+            I.push_history(tokens, static_cast<size_t>(done), /*reset_cursor=*/true);
+            I.kv_pool.commit_tokens(I.active_kv_pages, old_pos, tokens, done, 0, 0);
+            I.kv_pool.truncate_seq(I.active_kv_pages, old_pos + done);
+            I.sync_page_table_gpu(false, static_cast<size_t>(old_pos >> RadixKvPool::PAGE_SHIFT));
+            if (I.mtp.on) {
+                const int mtp_done_end = (I.mtp.pend == 2) ? (old_pos + done) : std::max(0, old_pos + done - 1);
+                if (mtp_done_end > mtp_start) {
+                    I.mtp_pool.commit_tokens(I.mtp_kv_pages, mtp_start, I.token_history.data() + mtp_start,
+                                             mtp_done_end - mtp_start, 0, 0);
+                }
+                I.mtp_pool.truncate_seq(I.mtp_kv_pages, mtp_done_end);
+                I.sync_page_table_gpu(true, static_cast<size_t>(std::max(0, mtp_start) >> RadixKvPool::PAGE_SHIFT));
+            }
+        } else {
+            I.kv_pool.truncate_seq(I.active_kv_pages, old_pos);
+            I.sync_page_table_gpu(false);
+            if (I.mtp.on) {
+                const int mtp_valid = (I.mtp.pend == 2) ? old_pos : std::max(0, old_pos - 1);
+                I.mtp_pool.truncate_seq(I.mtp_kv_pages, mtp_valid);
+                I.sync_page_table_gpu(true);
+            }
+        }
+        if (stats != nullptr) {
+            stats->gpu_ms += gpu_ms;
+            stats->tokens_processed += done;
+        }
+        return nullptr;
+    }
+    I.push_history(tokens, static_cast<size_t>(n_tokens), /*reset_cursor=*/(n_tokens > 1));
+    I.kv_pool.commit_tokens(I.active_kv_pages, old_pos, tokens, n_tokens, 0, 0);
+    I.kv_pool.truncate_seq(I.active_kv_pages, old_pos + n_tokens);
+    I.sync_page_table_gpu(false, static_cast<size_t>(old_pos >> RadixKvPool::PAGE_SHIFT));
+    if (I.mtp.on) {
+        const int mtp_end = (I.mtp.pend == 2) ? (old_pos + n_tokens) : std::max(0, old_pos + n_tokens - 1);
+        if (mtp_end > mtp_start) {
+            I.mtp_pool.commit_tokens(I.mtp_kv_pages, mtp_start, I.token_history.data() + mtp_start,
+                                     mtp_end - mtp_start, 0, 0);
+        }
+        I.mtp_pool.truncate_seq(I.mtp_kv_pages, mtp_end);
+        I.sync_page_table_gpu(true, static_cast<size_t>(std::max(0, mtp_start) >> RadixKvPool::PAGE_SHIFT));
     }
     if (I.prof_on) {
         static const char* names[Impl::kProfCount] = {"tile", "ple", "hc mix", "gdn", "attn", "hc inject", "moe", "head"};
@@ -2840,7 +3378,6 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
         for (int k = 0; k < Impl::kProfCount; ++k) std::fprintf(stderr, " %s %.2f", names[k], I.prof_ms[k]);
         std::fprintf(stderr, " | sum %.2f\n", gpu_ms);
     }
-    I.push_history(tokens, static_cast<size_t>(n_tokens), /*reset_cursor=*/(n_tokens > 1));
     if (!I.dump.dir.empty()) ++I.dump.seq;
     if (out_argmax != nullptr) *out_argmax = static_cast<int>(*static_cast<const uint32_t*>([(id<MTLBuffer>)I.argmax contents]));
     if (stats != nullptr) {
@@ -2929,8 +3466,7 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
         return;
     }
     OnUnwind on_fail([&]() { I.fail_reset(); });
-    // The verify call's KV rows and the MTP rows of the draft steps (up to pos + max_k) exist before anything is recorded.
-    I.ensure_capacity(static_cast<uint32_t>(I.pos + max_k + 1));
+    const int old_pos = I.pos;
     double ms = 0.0;
     static const bool trace = std::getenv("MOMETAL_QWEN4_MTP_TRACE") != nullptr;
     const auto w0 = std::chrono::steady_clock::now();
@@ -2941,7 +3477,10 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
         vt.push_back(T.d1);
         conf.push_back(T.c1);
     } else {   // the pending row with the real next token
-        ms += I.run_mtp_step(static_cast<uint32_t>(I.pos - 1), anchor_token, /*from_pend=*/true);
+        I.prepare_kv_write(old_pos - 1, 1, /*is_mtp=*/true);
+        ms += I.run_mtp_step(static_cast<uint32_t>(old_pos - 1), anchor_token, /*from_pend=*/true);
+        I.mtp_pool.commit_tokens(I.mtp_kv_pages, old_pos - 1, &anchor_token, 1, 0, 0);
+        I.sync_page_table_gpu(true, static_cast<size_t>((old_pos - 1) >> RadixKvPool::PAGE_SHIFT));
         vt.push_back(draft());
         conf.push_back(I.draft_conf());
         T.pend = 2;
@@ -3005,7 +3544,9 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
     const bool overlap = !used_pld && (k == 2) && !(T.bs && p_all < T.tau2);
     if (!used_pld && k == 2 && !overlap) k = 1;
     for (int j = 2; j <= k && !overlap && !used_pld; ++j) {
-        ms += I.run_mtp_step(static_cast<uint32_t>(I.pos - 2 + j), vt.back(), /*from_pend=*/false);
+        const int mp = old_pos - 2 + j;
+        I.prepare_kv_write(mp, 1, /*is_mtp=*/true);
+        ms += I.run_mtp_step(static_cast<uint32_t>(mp), vt.back(), /*from_pend=*/false);
         const float c = I.draft_conf();
         if (T.bs && p_all * c < T.tau) break;   // the chain step's MTP KV row is rewritten before it is read
         p_all *= c;
@@ -3015,7 +3556,8 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
     std::function<void()> fill_last;
     uint32_t* dt = static_cast<uint32_t*>([(id<MTLBuffer>)T.dtok contents]);
     if (overlap) {
-        I.run_mtp_step(static_cast<uint32_t>(I.pos), vt.back(), /*from_pend=*/false, /*wait=*/false);
+        I.prepare_kv_write(old_pos, 1, /*is_mtp=*/true);
+        I.run_mtp_step(static_cast<uint32_t>(old_pos), vt.back(), /*from_pend=*/false, /*wait=*/false);
         vt.push_back(vt.back());   // a stand-in for the second draft until its step is done
         fill_last = [&]() {
             ms += I.wait_mtp_step();
@@ -3030,6 +3572,8 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
     k = static_cast<int>(vt.size()) - 1;
     const uint32_t M = static_cast<uint32_t>(k + 1);
     for (int j = 0; j < k; ++j) dt[j] = static_cast<uint32_t>(vt[static_cast<size_t>(j) + 1]);
+    I.prepare_kv_write(old_pos, static_cast<int>(M), /*is_mtp=*/false);
+    I.prepare_kv_write(old_pos, static_cast<int>(M), /*is_mtp=*/true);
     const double draft_gpu = ms;
     const auto w1 = std::chrono::steady_clock::now();
     I.run_chunk(vt.data(), M, true, &ms, /*verify=*/true, fill_last, /*write_vlogits=*/(sampler != nullptr));
@@ -3057,6 +3601,7 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
             T.guess = static_cast<int>(a[n]);
         } else {
             // An accepted EOS draft was not committed (n < n_gpu): restore MTP's pending row to row n.
+            I.prepare_kv_write(old_pos + n, 1, /*is_mtp=*/true);
             ms += I.run_mtp_rows(static_cast<uint32_t>(n), 1u, &out_tokens.back());
             fix_rows = 1u;
             T.pend = 2;
@@ -3084,11 +3629,6 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
             sampler->observe(d);
         }
         if (!stopped) out_tokens.push_back(sampler->sample(lg + size_t(k) * V, V));
-        // out_tokens: n accepted drafts, then the token that follows row n (sampled, or an accepted EOS draft).
-        // The verify's MTP pass ran row j with the GPU argmax a[j] as its next token and drafted from row n_gpu. That
-        // holds when n == n_gpu and row n's token is a[n]. Otherwise the rows from min(n, n_gpu) to n ran with a token
-        // that is not the real one (an accepted draft that is not the argmax, a rejected argmax draft, a sampled row n):
-        // they run again with the real tokens, so the MTP KV rows of the kept positions match the emitted text.
         const int t_next = out_tokens.back();
         if (static_cast<uint32_t>(n) == n_gpu && t_next == static_cast<int>(a[n])) {
             T.guess = t_next;
@@ -3096,6 +3636,7 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
             const uint32_t first = std::min(static_cast<uint32_t>(n), n_gpu), rows = static_cast<uint32_t>(n) + 1u - first;
             std::vector<int> nx(vt.begin() + first + 1, vt.begin() + n + 1);
             nx.push_back(t_next);
+            I.prepare_kv_write(old_pos + static_cast<int>(first), static_cast<int>(rows), /*is_mtp=*/true);
             ms += I.run_mtp_rows(first, rows, nx.data());
             fix_rows = rows;
             T.pend = 2;
@@ -3130,6 +3671,12 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
     T.keep = static_cast<uint32_t>(n + 1);
     T.vM = M;
     I.pos += n + 1;
+    I.kv_pool.commit_tokens(I.active_kv_pages, old_pos, vt.data(), n + 1, 0, 0);
+    I.kv_pool.truncate_seq(I.active_kv_pages, old_pos + n + 1);
+    I.sync_page_table_gpu(false, static_cast<size_t>(old_pos >> RadixKvPool::PAGE_SHIFT));
+    I.mtp_pool.commit_tokens(I.mtp_kv_pages, old_pos, vt.data(), n + 1, 0, 0);
+    I.mtp_pool.truncate_seq(I.mtp_kv_pages, old_pos + n + 1);
+    I.sync_page_table_gpu(true, static_cast<size_t>(old_pos >> RadixKvPool::PAGE_SHIFT));
     if (stats != nullptr) {
         stats->gpu_ms += ms;
         stats->tokens_processed += n + 1;
@@ -3137,6 +3684,725 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
         stats->mtp_accepted += n;
         if (used_pld) stats->pld_hits += 1;
     }
+}
+
+// ------------------------------------------------------------------------------------------------ RAM snapshots, MICACHE3 & keep_warm
+namespace {
+
+struct Q4DiskStateMeta {
+    uint32_t version;
+    uint32_t kv_bits;
+    uint32_t bkeys_f16;
+    uint32_t n_gdn;
+    uint32_t n_attn;
+    uint32_t n_ple;
+    uint32_t ple_hist_len;
+    uint32_t ring_tail_rows;
+    uint32_t mtp_on;
+    uint32_t mtp_pend;
+    int32_t mtp_guess;
+    int32_t mtp_d1;
+    float mtp_c1;
+    uint32_t mtp_pos;
+    uint64_t mtp_n_seen;
+    uint64_t mtp_n_high;
+};
+static_assert(sizeof(Q4DiskStateMeta) == 72, "Q4DiskStateMeta size");
+
+}  // namespace
+
+bool Qwen4Model::has_pending_save() const { return impl_->save_in_flight.load(std::memory_order_acquire); }
+void Qwen4Model::wait_pending_save() { impl_->wait_pending_save(); }
+void Qwen4Model::set_prefill_cancel_check(std::function<bool()> fn) { impl_->prefill_cancel_fn = std::move(fn); }
+bool Qwen4Model::was_prefill_cancelled() const { return impl_->prefill_cancelled; }
+
+bool Qwen4Model::save_ram_snapshot(const std::vector<int>& tokens, const std::vector<uint64_t>& image_hashes, int pin_priority) {
+    Impl& I = *impl_;
+    if (!image_hashes.empty()) return false;
+    I.flush_pending_commit();
+    if (I.pos <= 0 || static_cast<int>(tokens.size()) != I.pos) return false;
+
+    for (auto& s : I.ram_snapshots) {
+        if (!s.valid) continue;
+        if (s.save_cb != nil) {
+            id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)s.save_cb;
+            if (scb.status >= MTLCommandBufferStatusCompleted) {
+                const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
+                s.save_cb = nil;
+                if (!ok) {
+                    I.kv_pool.release_pages(s.page_slots);
+                    I.mtp_pool.release_pages(s.mtp_page_slots);
+                    s.valid = false;
+                    continue;
+                }
+            }
+        }
+        if (s.position == I.pos && s.tokens == tokens) {
+            s.pin_priority = std::max(s.pin_priority, pin_priority);
+            s.last_used_seq = ++I.ram_snap_seq;
+            return true;
+        }
+    }
+
+    const size_t cs_bytes = size_t(I.bd.conv_kernel - 1u) * I.bd.C() * sizeof(float);
+    const size_t ss_bytes = size_t(I.bd.Hv) * I.bd.Dv * I.bd.Dk * sizeof(float);
+    const size_t mtp_h_bytes = I.mtp.on ? (size_t(I.dims.HC) * I.dims.D * sizeof(float)) : 0ull;
+    size_t slot_bytes = I.gdn.size() * (cs_bytes + ss_bytes) + 2ull * mtp_h_bytes;
+    for (const auto& p : I.ples) slot_bytes += p->conv_state_bytes();
+
+    size_t target_idx = I.ram_snapshots.size();
+    for (size_t i = 0; i < I.ram_snapshots.size(); ++i) {
+        if (!I.ram_snapshots[i].valid) {
+            if (target_idx == I.ram_snapshots.size() || I.ram_snapshots[i].last_used_seq < I.ram_snapshots[target_idx].last_used_seq)
+                target_idx = i;
+        }
+    }
+    if (target_idx == I.ram_snapshots.size()) {
+        if (I.ram_snapshots.size() < Impl::MAX_RAM_SNAPSHOTS) {
+            I.ram_snapshots.emplace_back();
+            target_idx = I.ram_snapshots.size() - 1u;
+        } else {
+            target_idx = 0;
+            for (size_t i = 1; i < I.ram_snapshots.size(); ++i) {
+                const auto& cur = I.ram_snapshots[i];
+                const auto& best = I.ram_snapshots[target_idx];
+                if (cur.pin_priority < best.pin_priority ||
+                    (cur.pin_priority == best.pin_priority && cur.last_used_seq < best.last_used_seq))
+                    target_idx = i;
+            }
+        }
+    }
+
+    Impl::RamSnapshot& slot = I.ram_snapshots[target_idx];
+    slot.save_cb = nil;
+    if (slot_bytes > 0) {
+        if (slot.state_buf == nil || [(id<MTLBuffer>)slot.state_buf length] < slot_bytes)
+            slot.state_buf = I.ctx.alloc_private(slot_bytes);
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_command_buffer();
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            size_t off = 0;
+            for (const q4m::GdnState& g : I.gdn) {
+                [blit copyFromBuffer:(id<MTLBuffer>)g.conv sourceOffset:0 toBuffer:(id<MTLBuffer>)slot.state_buf destinationOffset:off size:cs_bytes];
+                off += cs_bytes;
+                [blit copyFromBuffer:(id<MTLBuffer>)g.ssm sourceOffset:0 toBuffer:(id<MTLBuffer>)slot.state_buf destinationOffset:off size:ss_bytes];
+                off += ss_bytes;
+            }
+            for (const auto& p : I.ples) {
+                const size_t pb = p->conv_state_bytes();
+                [blit copyFromBuffer:(id<MTLBuffer>)p->conv_state_buf() sourceOffset:0 toBuffer:(id<MTLBuffer>)slot.state_buf destinationOffset:off size:pb];
+                off += pb;
+            }
+            if (I.mtp.on && mtp_h_bytes > 0) {
+                [blit copyFromBuffer:(id<MTLBuffer>)I.mtp.hlast sourceOffset:0 toBuffer:(id<MTLBuffer>)slot.state_buf destinationOffset:off size:mtp_h_bytes];
+                off += mtp_h_bytes;
+                [blit copyFromBuffer:(id<MTLBuffer>)I.mtp.hpend sourceOffset:0 toBuffer:(id<MTLBuffer>)slot.state_buf destinationOffset:off size:mtp_h_bytes];
+                off += mtp_h_bytes;
+            }
+            [blit endEncoding];
+            slot.save_cb = cb;
+            [cb commit];
+        }
+    }
+
+    I.kv_pool.release_pages(slot.page_slots);
+    slot.page_slots = I.active_kv_pages;
+    I.kv_pool.retain_pages(slot.page_slots);
+    I.mtp_pool.release_pages(slot.mtp_page_slots);
+    if (I.mtp.on) {
+        slot.mtp_page_slots = I.mtp_kv_pages;
+        I.mtp_pool.retain_pages(slot.mtp_page_slots);
+    }
+    I.copy_ring_tails_out(static_cast<uint32_t>(I.pos), slot.qsa_ring_tails);
+    slot.ple_hist.resize(I.ples.size());
+    slot.ple_valid.resize(I.ples.size());
+    for (size_t j = 0; j < I.ples.size(); ++j) {
+        bool v = false;
+        I.ples[j]->get_host_state(slot.ple_hist[j], v);
+        slot.ple_valid[j] = v ? 1u : 0u;
+    }
+    slot.tokens = tokens;
+    slot.position = I.pos;
+    slot.mtp_on = I.mtp.on;
+    slot.mtp_pend = I.mtp.pend;
+    slot.mtp_guess = I.mtp.guess;
+    slot.mtp_d1 = I.mtp.d1;
+    slot.mtp_c1 = I.mtp.c1;
+    slot.mtp_n_seen = I.mtp.n_seen;
+    slot.mtp_n_high = I.mtp.n_high;
+    slot.pin_priority = pin_priority;
+    slot.last_used_seq = ++I.ram_snap_seq;
+    slot.valid = true;
+    return true;
+}
+
+int Qwen4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens, std::vector<int>& out_tokens,
+                                          const std::vector<uint64_t>& target_image_hashes,
+                                          std::vector<uint64_t>* out_image_hashes) {
+    Impl& I = *impl_;
+    if (out_image_hashes) out_image_hashes->clear();
+    if (!target_image_hashes.empty() || target_tokens.size() <= 1u || I.ram_snapshots.empty()) return 0;
+
+    int best_idx = -1;
+    for (size_t i = 0; i < I.ram_snapshots.size(); ++i) {
+        auto& s = I.ram_snapshots[i];
+        if (!s.valid) continue;
+        if (s.save_cb != nil) {
+            id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)s.save_cb;
+            if (scb.status >= MTLCommandBufferStatusCompleted) {
+                const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
+                s.save_cb = nil;
+                if (!ok) {
+                    I.kv_pool.release_pages(s.page_slots);
+                    I.mtp_pool.release_pages(s.mtp_page_slots);
+                    s.valid = false;
+                    continue;
+                }
+            }
+        }
+        if (s.position <= 0 || s.position >= static_cast<int>(target_tokens.size())) continue;
+        if (s.tokens.size() != static_cast<size_t>(s.position)) continue;
+        const size_t need_pages = (static_cast<size_t>(s.position) + RadixKvPool::PAGE_TOK - 1u) >> RadixKvPool::PAGE_SHIFT;
+        if (!I.kv.empty() && s.page_slots.size() < need_pages) continue;
+        if (!std::equal(s.tokens.begin(), s.tokens.end(), target_tokens.begin())) continue;
+        if (best_idx < 0 || s.position > I.ram_snapshots[static_cast<size_t>(best_idx)].position ||
+            (s.position == I.ram_snapshots[static_cast<size_t>(best_idx)].position &&
+             s.last_used_seq > I.ram_snapshots[static_cast<size_t>(best_idx)].last_used_seq))
+            best_idx = static_cast<int>(i);
+    }
+    if (best_idx < 0) return 0;
+
+    Impl::RamSnapshot& best = I.ram_snapshots[static_cast<size_t>(best_idx)];
+    if (best.save_cb != nil) {
+        id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)best.save_cb;
+        [scb waitUntilCompleted];
+        const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
+        best.save_cb = nil;
+        if (!ok) {
+            I.kv_pool.release_pages(best.page_slots);
+            I.mtp_pool.release_pages(best.mtp_page_slots);
+            best.valid = false;
+            return 0;
+        }
+    }
+    I.wait_mtp_step();
+    I.mtp.commit = false;
+
+    const size_t cs_bytes = size_t(I.bd.conv_kernel - 1u) * I.bd.C() * sizeof(float);
+    const size_t ss_bytes = size_t(I.bd.Hv) * I.bd.Dv * I.bd.Dk * sizeof(float);
+    const size_t mtp_h_bytes = I.mtp.on ? (size_t(I.dims.HC) * I.dims.D * sizeof(float)) : 0ull;
+    if (best.state_buf != nil) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_command_buffer();
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            size_t off = 0;
+            for (const q4m::GdnState& g : I.gdn) {
+                [blit copyFromBuffer:(id<MTLBuffer>)best.state_buf sourceOffset:off toBuffer:(id<MTLBuffer>)g.conv destinationOffset:0 size:cs_bytes];
+                off += cs_bytes;
+                [blit copyFromBuffer:(id<MTLBuffer>)best.state_buf sourceOffset:off toBuffer:(id<MTLBuffer>)g.ssm destinationOffset:0 size:ss_bytes];
+                off += ss_bytes;
+            }
+            for (auto& p : I.ples) {
+                const size_t pb = p->conv_state_bytes();
+                [blit copyFromBuffer:(id<MTLBuffer>)best.state_buf sourceOffset:off toBuffer:(id<MTLBuffer>)p->conv_state_buf() destinationOffset:0 size:pb];
+                off += pb;
+            }
+            if (I.mtp.on && best.mtp_on && mtp_h_bytes > 0) {
+                [blit copyFromBuffer:(id<MTLBuffer>)best.state_buf sourceOffset:off toBuffer:(id<MTLBuffer>)I.mtp.hlast destinationOffset:0 size:mtp_h_bytes];
+                off += mtp_h_bytes;
+                [blit copyFromBuffer:(id<MTLBuffer>)best.state_buf sourceOffset:off toBuffer:(id<MTLBuffer>)I.mtp.hpend destinationOffset:0 size:mtp_h_bytes];
+                off += mtp_h_bytes;
+            }
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return 0;
+        }
+    }
+
+    for (size_t j = 0; j < I.ples.size(); ++j)
+        I.ples[j]->set_host_state(best.ple_hist[j], best.ple_valid[j] != 0u);
+    I.copy_ring_tails_in(static_cast<uint32_t>(best.position), best.qsa_ring_tails.empty() ? nullptr : best.qsa_ring_tails.data());
+
+    std::vector<uint32_t> new_main = best.page_slots;
+    I.kv_pool.retain_pages(new_main);
+    I.kv_pool.release_pages(I.active_kv_pages);
+    I.active_kv_pages = std::move(new_main);
+    I.sync_page_table_gpu(false);
+    if (I.mtp.on) {
+        std::vector<uint32_t> new_mtp = best.mtp_page_slots;
+        I.mtp_pool.retain_pages(new_mtp);
+        I.mtp_pool.release_pages(I.mtp_kv_pages);
+        I.mtp_kv_pages = std::move(new_mtp);
+        I.sync_page_table_gpu(true);
+        I.mtp.pend = best.mtp_pend;
+        I.mtp.guess = best.mtp_guess;
+        I.mtp.d1 = best.mtp_d1;
+        I.mtp.c1 = best.mtp_c1;
+        I.mtp.n_seen = best.mtp_n_seen;
+        I.mtp.n_high = best.mtp_n_high;
+    }
+
+    I.pos = best.position;
+    I.token_history = best.tokens;
+    I.rebuild_suffix_from_history();
+    best.last_used_seq = ++I.ram_snap_seq;
+    out_tokens = best.tokens;
+    return best.position;
+}
+
+void Qwen4Model::clear_ram_snapshots() {
+    Impl& I = *impl_;
+    for (auto& s : I.ram_snapshots) {
+        s.save_cb = nil;
+        I.kv_pool.release_pages(s.page_slots);
+        I.mtp_pool.release_pages(s.mtp_page_slots);
+    }
+    I.ram_snapshots.clear();
+    if (I.kv_pool.total_token_capacity() > 8192u) I.trim_empty_kv_slabs(1u, /*is_mtp=*/false);
+    if (I.mtp.on && I.mtp_pool.total_token_capacity() > 8192u) I.trim_empty_kv_slabs(1u, /*is_mtp=*/true);
+}
+
+void Qwen4Model::keep_warm() {
+    Impl& I = *impl_;
+    if (!I.ctx.supports_residency_set()) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_command_buffer();
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            std::vector<__unsafe_unretained id<MTLResource>> res;
+            res.reserve(I.res_allocs.size() + I.resident_slab_bufs.size());
+            for (id b : I.res_allocs) if (b != nil) res.push_back((id<MTLBuffer>)b);
+            for (id b : I.resident_slab_bufs) if (b != nil) res.push_back((id<MTLBuffer>)b);
+            if (!res.empty()) [enc useResources:res.data() count:res.size() usage:MTLResourceUsageRead];
+            I.br.encode_copy_f32(enc, I.e, 0, I.y, 0, 1u);
+            [enc endEncoding];
+            [cb commit];
+        }
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (I.ane && (!I.has_ane_warm || std::chrono::duration<double>(now - I.last_ane_warm).count() >= 10.0)) {
+        I.ane->ping();
+        I.last_ane_warm = now;
+        I.has_ane_warm = true;
+    }
+}
+
+bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<int>& tokens,
+                                    const std::vector<uint64_t>& image_hashes) {
+    Impl& I = *impl_;
+    if (!image_hashes.empty()) return false;
+    I.flush_pending_commit();
+    if (I.pos <= 0 || static_cast<int>(tokens.size()) != I.pos) return false;
+    I.wait_pending_save();
+
+    const uint32_t u_pos = static_cast<uint32_t>(I.pos);
+    const uint32_t mtp_pos = I.mtp.on ? ((I.mtp.pend == 2) ? u_pos : (u_pos > 0 ? u_pos - 1u : 0u)) : 0u;
+    const uint32_t cr = I.bd.qsa_dims.compress, id_dim = I.bd.qsa_dims.ID;
+    const uint32_t ring_tail_rows = I.bd.qsa ? std::min(u_pos, cr) : 0u;
+    std::vector<std::vector<int64_t>> ple_hists(I.ples.size());
+    std::vector<uint8_t> ple_valids(I.ples.size());
+    uint32_t ple_hist_len = 0u;
+    for (size_t j = 0; j < I.ples.size(); ++j) {
+        bool v = false;
+        I.ples[j]->get_host_state(ple_hists[j], v);
+        ple_valids[j] = v ? 1u : 0u;
+        ple_hist_len = static_cast<uint32_t>(ple_hists[j].size());
+    }
+
+    auto align16 = [](size_t v) -> size_t { return (v + 15ull) & ~15ull; };
+    const size_t meta_sz = align16(sizeof(Q4DiskStateMeta));
+    const size_t ple_meta_entry = align16(8ull + size_t(ple_hist_len) * sizeof(int64_t));
+    const size_t ple_meta_sz = I.ples.size() * ple_meta_entry;
+    std::vector<float> ring_tails;
+    I.copy_ring_tails_out(u_pos, ring_tails);
+    const size_t ring_sz = align16(ring_tails.size() * sizeof(float));
+
+    const size_t cs_bytes = size_t(I.bd.conv_kernel - 1u) * I.bd.C() * sizeof(float);
+    const size_t ss_bytes = size_t(I.bd.Hv) * I.bd.Dv * I.bd.Dk * sizeof(float);
+    const size_t elem_div = (I.bd.kv_bits == 16u) ? 1ull : ((I.bd.kv_bits == 8u) ? 2ull : 4ull);
+    const size_t kv_active = (static_cast<size_t>(u_pos) * I.bd.Hkv * I.bd.Dh * sizeof(uint16_t)) / elem_div;
+    const size_t sb_active = (I.bd.kv_bits < 16u)
+        ? (static_cast<size_t>(u_pos) * I.bd.Hkv * (I.bd.Dh / 64u) * 2u * sizeof(uint16_t))
+        : 0ull;
+    const size_t bk_active = I.bd.qsa ? (static_cast<size_t>(u_pos / cr) * id_dim * (I.bd.bkeys_f16 ? 2ull : 4ull)) : 0ull;
+
+    const size_t mtp_h_bytes = I.mtp.on ? (size_t(I.dims.HC) * I.dims.D * sizeof(float)) : 0ull;
+    const size_t mtp_kv_active = I.mtp.on ? ((static_cast<size_t>(mtp_pos) * I.bd.Hkv * I.bd.Dh * sizeof(uint16_t)) / elem_div) : 0ull;
+    const size_t mtp_sb_active = (I.mtp.on && I.bd.kv_bits < 16u)
+        ? (static_cast<size_t>(mtp_pos) * I.bd.Hkv * (I.bd.Dh / 64u) * 2u * sizeof(uint16_t))
+        : 0ull;
+    const size_t mtp_bk_active = (I.mtp.on && I.bd.qsa && I.mtp_has_qsa)
+        ? (static_cast<size_t>(mtp_pos / cr) * id_dim * (I.bd.bkeys_f16 ? 2ull : 4ull))
+        : 0ull;
+
+    size_t total_state = meta_sz + ple_meta_sz + ring_sz + I.gdn.size() * (cs_bytes + ss_bytes);
+    for (const auto& p : I.ples) total_state += align16(p->conv_state_bytes());
+    total_state += I.kv.size() * (2ull * kv_active + 2ull * sb_active + bk_active);
+    if (I.mtp.on) total_state += 2ull * mtp_h_bytes + 2ull * mtp_kv_active + 2ull * mtp_sb_active + mtp_bk_active;
+
+    @autoreleasepool {
+        id<MTLBuffer> stage = I.ctx.alloc_shared_uninit(total_state);
+        uint8_t* sp = static_cast<uint8_t*>([stage contents]);
+        std::memset(sp, 0, meta_sz + ple_meta_sz + ring_sz);
+        Q4DiskStateMeta dm{};
+        dm.version = 1u;
+        dm.kv_bits = I.bd.kv_bits;
+        dm.bkeys_f16 = I.bd.bkeys_f16 ? 1u : 0u;
+        dm.n_gdn = static_cast<uint32_t>(I.gdn.size());
+        dm.n_attn = static_cast<uint32_t>(I.kv.size());
+        dm.n_ple = static_cast<uint32_t>(I.ples.size());
+        dm.ple_hist_len = ple_hist_len;
+        dm.ring_tail_rows = ring_tail_rows;
+        dm.mtp_on = I.mtp.on ? 1u : 0u;
+        dm.mtp_pend = static_cast<uint32_t>(I.mtp.pend);
+        dm.mtp_guess = I.mtp.guess;
+        dm.mtp_d1 = I.mtp.d1;
+        dm.mtp_c1 = I.mtp.c1;
+        dm.mtp_pos = mtp_pos;
+        dm.mtp_n_seen = I.mtp.n_seen;
+        dm.mtp_n_high = I.mtp.n_high;
+        std::memcpy(sp, &dm, sizeof(dm));
+        size_t off = meta_sz;
+        for (size_t j = 0; j < I.ples.size(); ++j) {
+            uint32_t v32 = ple_valids[j];
+            std::memcpy(sp + off, &v32, 4);
+            if (!ple_hists[j].empty()) std::memcpy(sp + off + 8, ple_hists[j].data(), ple_hists[j].size() * sizeof(int64_t));
+            off += ple_meta_entry;
+        }
+        if (!ring_tails.empty()) std::memcpy(sp + off, ring_tails.data(), ring_tails.size() * sizeof(float));
+        off += ring_sz;
+        const size_t gpu_start = off;
+
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_command_buffer();
+        // Step 1: blit GDN states, PLE conv states, and MTP hlast/hpend.
+        {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            size_t boff = gpu_start;
+            for (const q4m::GdnState& g : I.gdn) {
+                [blit copyFromBuffer:(id<MTLBuffer>)g.conv sourceOffset:0 toBuffer:stage destinationOffset:boff size:cs_bytes];
+                boff += cs_bytes;
+                [blit copyFromBuffer:(id<MTLBuffer>)g.ssm sourceOffset:0 toBuffer:stage destinationOffset:boff size:ss_bytes];
+                boff += ss_bytes;
+            }
+            for (const auto& p : I.ples) {
+                const size_t pb = p->conv_state_bytes();
+                [blit copyFromBuffer:(id<MTLBuffer>)p->conv_state_buf() sourceOffset:0 toBuffer:stage destinationOffset:boff size:pb];
+                boff += align16(pb);
+            }
+            boff += I.kv.size() * (2ull * kv_active + 2ull * sb_active + bk_active);
+            if (I.mtp.on) {
+                [blit copyFromBuffer:(id<MTLBuffer>)I.mtp.hlast sourceOffset:0 toBuffer:stage destinationOffset:boff size:mtp_h_bytes];
+                boff += mtp_h_bytes;
+                [blit copyFromBuffer:(id<MTLBuffer>)I.mtp.hpend sourceOffset:0 toBuffer:stage destinationOffset:boff size:mtp_h_bytes];
+                boff += mtp_h_bytes;
+            }
+            [blit endEncoding];
+        }
+        // Step 2: pack paged KV + QSA block keys into the contiguous MICACHE3 layout.
+        {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            size_t koff = gpu_start + I.gdn.size() * (cs_bytes + ss_bytes);
+            for (const auto& p : I.ples) koff += align16(p->conv_state_bytes());
+            for (const q4m::KvCache& c : I.kv) {
+                I.use_kv_slab_resources(enc, c, I.kv_pool.num_slabs(), false);
+                I.br.encode_kv_paged_transfer(enc, c, I.buf_kv_pt, stage, koff, koff + kv_active, koff + 2ull * kv_active,
+                                              koff + 2ull * kv_active + sb_active, koff + 2ull * kv_active + 2ull * sb_active,
+                                              0u, u_pos, /*load=*/false, I.bd.qsa);
+                koff += 2ull * kv_active + 2ull * sb_active + bk_active;
+            }
+            if (I.mtp.on && mtp_pos > 0u) {
+                koff += 2ull * mtp_h_bytes;
+                I.use_kv_slab_resources(enc, I.mtp.kv, I.mtp_pool.num_slabs(), false);
+                I.br.encode_kv_paged_transfer(enc, I.mtp.kv, I.buf_mtp_pt, stage, koff, koff + mtp_kv_active,
+                                              koff + 2ull * mtp_kv_active, koff + 2ull * mtp_kv_active + mtp_sb_active,
+                                              koff + 2ull * mtp_kv_active + 2ull * mtp_sb_active,
+                                              0u, mtp_pos, /*load=*/false, I.bd.qsa && I.mtp_has_qsa);
+            }
+            [enc endEncoding];
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return false;
+
+        PrefixCacheHeader hdr{};
+        std::memcpy(hdr.magic, "MICACHE3", 8);
+        hdr.model_hash = compute_model_hash(I.info);
+        hdr.pos = u_pos;
+        hdr.reserved = MICACHE_FLAG_ALIGNED16 | (I.mtp.on ? (0x80000000u | (mtp_pos & 0x0FFFFFFFu)) : 0u);
+        hdr.state_bytes = total_state;
+        MultimodalCacheMeta meta{0, 0u};
+        MicacheV3Ext v3_ext{};
+        v3_ext.flags = MICACHE_V3_FLAG_HAS_CHECKSUM;
+
+        std::shared_ptr<void> stage_owner((void*)CFBridgingRetain(stage), [](void* p) {
+            if (p) CFRelease(p);
+        });
+        const void* stage_ptr = [stage contents];
+        std::vector<int> toks_copy = tokens;
+        std::string path_copy = path;
+        const uint64_t tmp_seq = I.save_tmp_seq.fetch_add(1ull, std::memory_order_relaxed);
+        const uint64_t pre_pad_off = sizeof(hdr) + static_cast<uint64_t>(toks_copy.size()) * sizeof(int) + sizeof(meta) + sizeof(v3_ext);
+        const size_t pad_bytes = static_cast<size_t>(micache_align16(pre_pad_off) - pre_pad_off);
+
+        try {
+            I.save_in_flight.store(true, std::memory_order_release);
+            I.save_thread = std::thread([&I, stage_owner = std::move(stage_owner), stage_ptr, hdr, meta, v3_ext, pad_bytes, tmp_seq,
+                                         toks_copy = std::move(toks_copy), path_copy = std::move(path_copy), total_state]() mutable {
+                struct SaveFlagGuard {
+                    std::atomic<bool>& flag;
+                    ~SaveFlagGuard() { flag.store(false, std::memory_order_release); }
+                } flag_guard{I.save_in_flight};
+
+                v3_ext.payload_hash = compute_micache_v3_hash(hdr, v3_ext, toks_copy.data(), toks_copy.size() * sizeof(int),
+                                                              meta, nullptr, 0, stage_ptr, total_state);
+                const std::string tmp_path = path_copy + "." + std::to_string(static_cast<long>(::getpid())) + "." +
+                                             std::to_string(tmp_seq) + ".tmp";
+                int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+                if (fd < 0) return;
+                auto write_all = [&](const void* buf, size_t nbytes) -> bool {
+                    const uint8_t* p = static_cast<const uint8_t*>(buf);
+                    size_t done = 0;
+                    while (done < nbytes) {
+                        const size_t chunk = std::min<size_t>(nbytes - done, 16ull * 1024ull * 1024ull);
+                        ssize_t w = ::write(fd, p + done, chunk);
+                        if (w < 0) {
+                            if (errno == EINTR) continue;
+                            return false;
+                        }
+                        if (w == 0) return false;
+                        done += static_cast<size_t>(w);
+                    }
+                    return true;
+                };
+                static constexpr char kZeroPad[16] = {};
+                bool ok = write_all(&hdr, sizeof(hdr)) &&
+                          write_all(toks_copy.data(), toks_copy.size() * sizeof(int)) &&
+                          write_all(&meta, sizeof(meta)) &&
+                          write_all(&v3_ext, sizeof(v3_ext)) &&
+                          (pad_bytes == 0 || write_all(kZeroPad, pad_bytes)) &&
+                          write_all(stage_ptr, total_state);
+                if (ok && ::fsync(fd) != 0) ok = false;
+                if (::close(fd) != 0) ok = false;
+                if (ok) {
+                    std::error_code ec;
+                    std::filesystem::rename(tmp_path, path_copy, ec);
+                    if (ec) {
+                        std::error_code rec;
+                        std::filesystem::remove(tmp_path, rec);
+                    }
+                } else {
+                    std::error_code ec;
+                    std::filesystem::remove(tmp_path, ec);
+                }
+            });
+            return true;
+        } catch (...) {
+            I.save_in_flight.store(false, std::memory_order_release);
+            return false;
+        }
+    }
+}
+
+bool Qwen4Model::load_state_from_file(const std::string& path, std::vector<int>& out_tokens,
+                                      std::vector<uint64_t>& out_image_hashes) {
+    Impl& I = *impl_;
+    out_image_hashes.clear();
+    I.wait_pending_save();
+
+    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(sizeof(PrefixCacheHeader))) {
+        ::close(fd);
+        return false;
+    }
+    const size_t file_size = static_cast<size_t>(st.st_size);
+    const size_t page_sz = static_cast<size_t>(::getpagesize());
+    const size_t map_len = ((file_size + page_sz - 1u) / page_sz) * page_sz;
+    void* mapped = ::mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (mapped == MAP_FAILED) return false;
+    struct MmapGuard {
+        void* ptr;
+        size_t len;
+        ~MmapGuard() { if (ptr && ptr != MAP_FAILED) ::munmap(ptr, len); }
+    } map_guard{mapped, map_len};
+
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(mapped);
+    PrefixCacheHeader hdr{};
+    std::memcpy(&hdr, base, sizeof(hdr));
+    bool is_v2 = false, is_aligned16 = false;
+    if (!parse_micache_header(hdr, is_v2, is_aligned16) || !is_micache_v3(hdr) ||
+        hdr.model_hash != compute_model_hash(I.info) || hdr.pos < 1u || hdr.pos > static_cast<uint32_t>(I.ctx_limit))
+        return false;
+
+    const size_t tok_bytes = static_cast<size_t>(hdr.pos) * sizeof(int);
+    if (tok_bytes > file_size - sizeof(PrefixCacheHeader)) return false;
+    size_t cursor = sizeof(PrefixCacheHeader) + tok_bytes;
+    if (sizeof(MultimodalCacheMeta) > file_size - cursor) return false;
+    MultimodalCacheMeta meta{};
+    std::memcpy(&meta, base + cursor, sizeof(meta));
+    cursor += sizeof(meta);
+    if (meta.num_images != 0u) return false;
+    if (sizeof(MicacheV3Ext) > file_size - cursor) return false;
+    MicacheV3Ext v3_ext{};
+    std::memcpy(&v3_ext, base + cursor, sizeof(v3_ext));
+    cursor += sizeof(v3_ext);
+    const size_t data_off = static_cast<size_t>(micache_align16(cursor));
+    if (data_off > file_size || hdr.state_bytes != file_size - data_off) return false;
+    if ((v3_ext.flags & MICACHE_V3_FLAG_HAS_CHECKSUM) == 0u) return false;
+    const uint64_t ph = compute_micache_v3_hash(hdr, v3_ext, base + sizeof(PrefixCacheHeader), tok_bytes,
+                                                meta, nullptr, 0, base + data_off, static_cast<size_t>(hdr.state_bytes));
+    if (ph != v3_ext.payload_hash) return false;
+
+    auto align16 = [](size_t v) -> size_t { return (v + 15ull) & ~15ull; };
+    const size_t meta_sz = align16(sizeof(Q4DiskStateMeta));
+    if (hdr.state_bytes < meta_sz) return false;
+    Q4DiskStateMeta dm{};
+    std::memcpy(&dm, base + data_off, sizeof(dm));
+    const uint32_t cr = I.bd.qsa_dims.compress, id_dim = I.bd.qsa_dims.ID;
+    const uint32_t want_tail = I.bd.qsa ? std::min(hdr.pos, cr) : 0u;
+    if (dm.version != 1u || dm.kv_bits != I.bd.kv_bits || dm.bkeys_f16 != (I.bd.bkeys_f16 ? 1u : 0u) ||
+        dm.n_gdn != I.gdn.size() || dm.n_attn != I.kv.size() || dm.n_ple != I.ples.size() ||
+        dm.ring_tail_rows != want_tail || (dm.mtp_on != 0u) != I.mtp.on || dm.mtp_pos > hdr.pos)
+        return false;
+
+    const size_t ple_meta_entry = align16(8ull + size_t(dm.ple_hist_len) * sizeof(int64_t));
+    const size_t ple_meta_sz = I.ples.size() * ple_meta_entry;
+    const size_t n_qsa_layers = I.kv.size() + (I.mtp.on && I.mtp_has_qsa ? 1u : 0u);
+    const size_t ring_floats = n_qsa_layers * want_tail * id_dim;
+    const size_t ring_sz = align16(ring_floats * sizeof(float));
+    const size_t cs_bytes = size_t(I.bd.conv_kernel - 1u) * I.bd.C() * sizeof(float);
+    const size_t ss_bytes = size_t(I.bd.Hv) * I.bd.Dv * I.bd.Dk * sizeof(float);
+    const size_t elem_div = (I.bd.kv_bits == 16u) ? 1ull : ((I.bd.kv_bits == 8u) ? 2ull : 4ull);
+    const size_t kv_active = (static_cast<size_t>(hdr.pos) * I.bd.Hkv * I.bd.Dh * sizeof(uint16_t)) / elem_div;
+    const size_t sb_active = (I.bd.kv_bits < 16u)
+        ? (static_cast<size_t>(hdr.pos) * I.bd.Hkv * (I.bd.Dh / 64u) * 2u * sizeof(uint16_t))
+        : 0ull;
+    const size_t bk_active = I.bd.qsa ? (static_cast<size_t>(hdr.pos / cr) * id_dim * (I.bd.bkeys_f16 ? 2ull : 4ull)) : 0ull;
+    const size_t mtp_h_bytes = I.mtp.on ? (size_t(I.dims.HC) * I.dims.D * sizeof(float)) : 0ull;
+    const size_t mtp_kv_active = I.mtp.on ? ((static_cast<size_t>(dm.mtp_pos) * I.bd.Hkv * I.bd.Dh * sizeof(uint16_t)) / elem_div) : 0ull;
+    const size_t mtp_sb_active = (I.mtp.on && I.bd.kv_bits < 16u)
+        ? (static_cast<size_t>(dm.mtp_pos) * I.bd.Hkv * (I.bd.Dh / 64u) * 2u * sizeof(uint16_t))
+        : 0ull;
+    const size_t mtp_bk_active = (I.mtp.on && I.bd.qsa && I.mtp_has_qsa)
+        ? (static_cast<size_t>(dm.mtp_pos / cr) * id_dim * (I.bd.bkeys_f16 ? 2ull : 4ull))
+        : 0ull;
+    size_t expected = meta_sz + ple_meta_sz + ring_sz + I.gdn.size() * (cs_bytes + ss_bytes);
+    for (const auto& p : I.ples) expected += align16(p->conv_state_bytes());
+    expected += I.kv.size() * (2ull * kv_active + 2ull * sb_active + bk_active);
+    if (I.mtp.on) expected += 2ull * mtp_h_bytes + 2ull * mtp_kv_active + 2ull * mtp_sb_active + mtp_bk_active;
+    if (expected != hdr.state_bytes) return false;
+
+    I.wait_mtp_step();
+    I.mtp.commit = false;
+    I.kv_pool.release_pages(I.active_kv_pages);
+    I.prepare_kv_write(0, static_cast<int>(hdr.pos), /*is_mtp=*/false);
+    if (I.mtp.on) {
+        I.mtp_pool.release_pages(I.mtp_kv_pages);
+        if (dm.mtp_pos > 0u) I.prepare_kv_write(0, static_cast<int>(dm.mtp_pos), /*is_mtp=*/true);
+    }
+
+    bool load_err = false;
+    @autoreleasepool {
+        id<MTLBuffer> stage = (data_off % 16u == 0u)
+            ? [(id<MTLDevice>)I.ctx.device() newBufferWithBytesNoCopy:mapped length:map_len
+                                                              options:MTLResourceStorageModeShared deallocator:nil]
+            : nil;
+        size_t base_off = data_off;
+        if (!stage) {
+            stage = I.ctx.alloc_shared_uninit(hdr.state_bytes);
+            std::memcpy([stage contents], base + data_off, hdr.state_bytes);
+            base_off = 0;
+        }
+        const size_t gpu_start = base_off + meta_sz + ple_meta_sz + ring_sz;
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_command_buffer();
+        {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            size_t boff = gpu_start;
+            for (const q4m::GdnState& g : I.gdn) {
+                [blit copyFromBuffer:stage sourceOffset:boff toBuffer:(id<MTLBuffer>)g.conv destinationOffset:0 size:cs_bytes];
+                boff += cs_bytes;
+                [blit copyFromBuffer:stage sourceOffset:boff toBuffer:(id<MTLBuffer>)g.ssm destinationOffset:0 size:ss_bytes];
+                boff += ss_bytes;
+            }
+            for (auto& p : I.ples) {
+                const size_t pb = p->conv_state_bytes();
+                [blit copyFromBuffer:stage sourceOffset:boff toBuffer:(id<MTLBuffer>)p->conv_state_buf() destinationOffset:0 size:pb];
+                boff += align16(pb);
+            }
+            boff += I.kv.size() * (2ull * kv_active + 2ull * sb_active + bk_active);
+            if (I.mtp.on) {
+                [blit copyFromBuffer:stage sourceOffset:boff toBuffer:(id<MTLBuffer>)I.mtp.hlast destinationOffset:0 size:mtp_h_bytes];
+                boff += mtp_h_bytes;
+                [blit copyFromBuffer:stage sourceOffset:boff toBuffer:(id<MTLBuffer>)I.mtp.hpend destinationOffset:0 size:mtp_h_bytes];
+                boff += mtp_h_bytes;
+            }
+            [blit endEncoding];
+        }
+        {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            size_t koff = gpu_start + I.gdn.size() * (cs_bytes + ss_bytes);
+            for (const auto& p : I.ples) koff += align16(p->conv_state_bytes());
+            for (const q4m::KvCache& c : I.kv) {
+                I.use_kv_slab_resources(enc, c, I.kv_pool.num_slabs(), true);
+                I.br.encode_kv_paged_transfer(enc, c, I.buf_kv_pt, stage, koff, koff + kv_active, koff + 2ull * kv_active,
+                                              koff + 2ull * kv_active + sb_active, koff + 2ull * kv_active + 2ull * sb_active,
+                                              0u, hdr.pos, /*load=*/true, I.bd.qsa);
+                koff += 2ull * kv_active + 2ull * sb_active + bk_active;
+            }
+            if (I.mtp.on && dm.mtp_pos > 0u) {
+                koff += 2ull * mtp_h_bytes;
+                I.use_kv_slab_resources(enc, I.mtp.kv, I.mtp_pool.num_slabs(), true);
+                I.br.encode_kv_paged_transfer(enc, I.mtp.kv, I.buf_mtp_pt, stage, koff, koff + mtp_kv_active,
+                                              koff + 2ull * mtp_kv_active, koff + 2ull * mtp_kv_active + mtp_sb_active,
+                                              koff + 2ull * mtp_kv_active + 2ull * mtp_sb_active,
+                                              0u, dm.mtp_pos, /*load=*/true, I.bd.qsa && I.mtp_has_qsa);
+            }
+            [enc endEncoding];
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error || cb.status != MTLCommandBufferStatusCompleted) load_err = true;
+    }
+    if (load_err) {
+        reset();
+        return false;
+    }
+
+    size_t hoff = data_off + meta_sz;
+    for (size_t j = 0; j < I.ples.size(); ++j) {
+        uint32_t v32 = 0;
+        std::memcpy(&v32, base + hoff, 4);
+        std::vector<int64_t> hist(dm.ple_hist_len);
+        if (dm.ple_hist_len > 0) std::memcpy(hist.data(), base + hoff + 8, size_t(dm.ple_hist_len) * sizeof(int64_t));
+        I.ples[j]->set_host_state(hist, v32 != 0u);
+        hoff += ple_meta_entry;
+    }
+    if (ring_floats > 0) {
+        std::vector<float> rtmp(ring_floats);
+        std::memcpy(rtmp.data(), base + hoff, ring_floats * sizeof(float));
+        I.copy_ring_tails_in(hdr.pos, rtmp.data());
+    }
+
+    out_tokens.resize(hdr.pos);
+    std::memcpy(out_tokens.data(), base + sizeof(PrefixCacheHeader), tok_bytes);
+    I.kv_pool.commit_tokens(I.active_kv_pages, 0, out_tokens.data(), static_cast<int>(hdr.pos), 0, 0);
+    I.sync_page_table_gpu(false);
+    if (I.mtp.on) {
+        if (dm.mtp_pos > 0u) I.mtp_pool.commit_tokens(I.mtp_kv_pages, 0, out_tokens.data(), static_cast<int>(dm.mtp_pos), 0, 0);
+        I.sync_page_table_gpu(true);
+        I.mtp.pend = static_cast<int>(dm.mtp_pend);
+        I.mtp.guess = dm.mtp_guess;
+        I.mtp.d1 = dm.mtp_d1;
+        I.mtp.c1 = dm.mtp_c1;
+        I.mtp.n_seen = dm.mtp_n_seen;
+        I.mtp.n_high = dm.mtp_n_high;
+    }
+    I.pos = static_cast<int>(hdr.pos);
+    I.token_history = out_tokens;
+    I.rebuild_suffix_from_history();
+    return true;
 }
 
 }  // namespace mi

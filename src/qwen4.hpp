@@ -33,6 +33,9 @@ struct BranchDims {
     uint32_t max_rows = 512;                               // the largest M of any encode call
     uint32_t kv_capacity = 2048;                           // tokens per KV cache at creation (grow_kv adds more)
     uint32_t hc = 4;                                       // hc_count: streams of h the decode inject epilogues update
+    uint32_t kv_bits = 16;                                 // 16 (FP16), 8 (Q8_G64), or 4 (Q4_G64)
+    bool paged_kv = false;                                 // paged RadixKvPool slabs (Q4KvSlabTable) + phys_pt
+    bool bkeys_f16 = false;                                // store QSA queries and block keys in FP16
     bool qsa = true;                                       // the attention layers have the QSA indexer
     QsaDims qsa_dims;                                      // its shapes (D, heads, rotary and max_rows are copied from here)
     uint32_t C() const { return 2 * Hk * Dk + Hv * Dv; }   // channels of in_proj_qkv and the conv
@@ -68,12 +71,28 @@ struct GdnState {
 struct GdnVerify {
     id qkv = nil, a = nil, b = nil, conv = nil, ssm = nil;
 };
-// KV cache of one attention layer: half [cap, Hkv, Dh] each; K after k_norm and RoPE. idx: the QSA indexer state.
+// GPU pointer table for one paged attention layer (binary-compatible prefix with KvSlabTableRW/RO, plus bk_slab).
+struct Q4KvSlabTableHost {
+    uint64_t k_slab[16] = {};
+    uint64_t v_slab[16] = {};
+    uint64_t ks_slab[16] = {};
+    uint64_t vs_slab[16] = {};
+    uint64_t bk_slab[16] = {};
+};
+// KV cache of one attention layer: flat half [cap, Hkv, Dh] (paged_kv == false) or paged RadixKvPool slabs (paged_kv == true).
 struct KvCache {
     id k = nil;
     id v = nil;
-    uint32_t cap = 0;   // tokens
+    uint32_t cap = 0;   // tokens (flat mode only)
     QsaState idx;
+    // Paged mode (RadixKvPool):
+    id buf_slab_table = nil;
+    Q4KvSlabTableHost slab_table{};
+    id k_slabs[16] = {};
+    id v_slabs[16] = {};
+    id ks_slabs[16] = {};
+    id vs_slabs[16] = {};
+    id bk_slabs[16] = {};
 };
 
 // Kernels and scratch of the recurrent and attention branches, the Q4 linear layers and the LM head, generated from the
@@ -103,6 +122,7 @@ public:
     GdnVerify new_gdn_verify();
     static void zero(const GdnState& s);   // CPU memset; the GPU must not be using the buffers
     Qsa& qsa();
+    const Qsa& qsa() const;
     static constexpr uint32_t kVerifyRows = 32;  // rows of a speculative verify call (GdnVerify sizing)
 
     // y (float32 [M, D]) = GatedDeltaNet(x), x half [M, D]; advances the conv and delta-rule state by M tokens.
@@ -118,7 +138,7 @@ public:
     // selection once a token has more than topk complete blocks); writes their K and V into rows pos..pos+M-1 of the
     // cache and their indexer keys into c.idx. Throws when pos + M > c.cap. h and inject as in encode_gdn.
     void encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, id y, uint32_t M,
-                     uint32_t pos, id h = nil, id inject = nil);
+                     uint32_t pos, id h = nil, id inject = nil, id phys_pt = nil);
     // The parts of encode_gdn and encode_attn between the projections, also for callers that compute the projections
     // elsewhere (the ANE). They read the projections from proj_buf(): GDN 0 = qkv float32 [M, C], 1 = z [M, Hv Dv];
     // attention 0 = q_proj [M, 2 Hq Dh], 1 = k_proj, 2 = v_proj [M, Hkv Dh]. encode_gdn_core also reads x (in_proj_a and
@@ -127,7 +147,13 @@ public:
     // after them. Both leave the output projection's input, half [M, Hv Dv] or [M, Hq Dh], in core_out().
     void encode_gdn_core(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, uint32_t M, bool z_ready);
     void encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, uint32_t M, uint32_t pos,
-                          bool proj_barrier = false, bool idx_ready = false);
+                          bool proj_barrier = false, bool idx_ready = false, id phys_pt = nil);
+    // Paged KV COW page copy and paged <-> flat transfer (for MICACHE3 disk checkpoints).
+    void encode_kv_copy_page(id<MTLComputeCommandEncoder> enc, const KvCache& c, uint32_t src_entry, uint32_t dst_entry,
+                             uint32_t num_tokens, bool copy_bkeys);
+    void encode_kv_paged_transfer(id<MTLComputeCommandEncoder> enc, const KvCache& c, id phys_pt, id flat_buf, size_t k_off,
+                                  size_t v_off, size_t ks_off, size_t vs_off, size_t bk_off, uint32_t start_tok,
+                                  uint32_t num_tokens, bool load, bool has_bkeys);
     id proj_buf(bool attn, int i) const;
     id core_out() const;
     // dst[c * ds + r] = src[r * ss + c] for r < R, c < C (byte offsets src_off, dst_off); src half, dst half or float32.
@@ -160,7 +186,7 @@ private:
     void encode_gdn_verify(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, const GdnState& s, id x, id y, uint32_t M,
                            const GdnVerify& v, id h, id inject);
     // encode_attn_core past the Q/KV/indexer prep of a chunk that selects: the selection and the sparse pass into core_out().
-    void encode_attn_sparse(id<MTLComputeCommandEncoder> enc, const KvCache& c, uint32_t M, uint32_t pos);
+    void encode_attn_sparse(id<MTLComputeCommandEncoder> enc, const KvCache& c, uint32_t M, uint32_t pos, id phys_pt = nil);
 };
 
 }  // namespace q4m
@@ -188,9 +214,9 @@ public:
     // the ANE packs; if they cannot be loaded the model warns and runs on the GPU only.
     // mtp_dir: the MTP head (a directory of .safetensors or one file with the mtp.* tensors, 4-bit g64 as the model),
     // "auto" (see find_mtp) or "" / "off" (none); mtp_depth: draft tokens per round (0: 1).
-    static constexpr int kDefaultMaxContext = 262144;
+    static constexpr int kDefaultMaxContext = 1048576;
     Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = kDefaultMaxContext, const Qwen4AneConfig& ane = {},
-               const std::string& mtp_dir = "", int mtp_depth = 0, bool enable_pld = true);
+               const std::string& mtp_dir = "", int mtp_depth = 0, bool enable_pld = true, int kv_bits = 8);
     ~Qwen4Model() override;
 
     const ModelInfo& info() const override;
@@ -215,6 +241,30 @@ public:
     void set_max_spec_tokens(int max_tokens) override;
     void add_suffix_corpus(const int* tokens, int n_tokens) override;
     bool ane_prefill() const;   // the ANE packs loaded (prefill calls of Qwen4AneConfig::min_tokens or more use them)
+
+    // Prefix caching (MICACHE3 on disk) and in-RAM COW snapshots.
+    bool save_state_to_file(const std::string& path, const std::vector<int>& tokens) override {
+        return save_state_to_file(path, tokens, {});
+    }
+    bool load_state_from_file(const std::string& path, std::vector<int>& out_tokens) override {
+        std::vector<uint64_t> ignored_imgs;
+        return load_state_from_file(path, out_tokens, ignored_imgs);
+    }
+    bool save_state_to_file(const std::string& path, const std::vector<int>& tokens,
+                            const std::vector<uint64_t>& image_hashes) override;
+    bool load_state_from_file(const std::string& path, std::vector<int>& out_tokens,
+                              std::vector<uint64_t>& out_image_hashes) override;
+    bool has_pending_save() const override;
+    void wait_pending_save() override;
+    bool save_ram_snapshot(const std::vector<int>& tokens, const std::vector<uint64_t>& image_hashes = {},
+                           int pin_priority = 0) override;
+    int restore_best_ram_snapshot(const std::vector<int>& target_tokens, std::vector<int>& out_tokens,
+                                  const std::vector<uint64_t>& target_image_hashes = {},
+                                  std::vector<uint64_t>* out_image_hashes = nullptr) override;
+    void clear_ram_snapshots() override;
+    void keep_warm() override;
+    void set_prefill_cancel_check(std::function<bool()> fn) override;
+    bool was_prefill_cancelled() const override;
 
     // Where --mtp auto looks for the MTP head of the model in model_dir, in this order (the first that exists):
     //   model_dir/model-mtp.safetensors

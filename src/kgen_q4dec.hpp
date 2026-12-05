@@ -57,13 +57,24 @@ std::string q4d_gemv4(const std::string& name, uint32_t N0, uint32_t N1, uint32_
 // Buffers: 0..16 as q4d_gemv4, 17 constant uint& M. Grid ((N0 + N1 + N2 + N3) / NSG, 1, 1), threads (32 * NSG, 1, 1).
 std::string q4d_gemv4_m(const std::string& name, uint32_t N0, uint32_t N1, uint32_t N2, uint32_t N3, uint32_t K, uint32_t NSG, uint32_t MR);
 // Dedicated FP32-accumulating GQA FlashDecoding pass for M <= 8 dense full-attention rows (Dh = 256).
-// Buffers: 0 Q f32 [M, Hq, 256], 1 K_cache f16 [cap, Hkv, 256], 2 V_cache f16 [cap, Hkv, 256],
-//          3 Z_gate f32 [M, Hq, 256], 4 Out_or_PartO f16, 5 Part_LSE f32, 6 UnifiedAttnParams.
-// Grid (Hkv, num_splits, M), threads (32 * (Hq / Hkv), 1, 1).
-std::string q4d_attn_dec(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh);
-// Fused attention prep: Q RMSNorm + RoPE + gate split, KV RMSNorm + RoPE + FP16 store, and optional QSA indexer prep.
+// Flat (paged=false, kv_bits=16): 1 K_cache f16, 2 V_cache f16.
+// Paged (paged=true, kv_bits in {16, 8, 4}): 1 KvSlabTableRO, 2 phys_page_table.
+// Buffers: 0 Q f32 [M, Hq, 256], 1 K/slabs, 2 V/phys_pt, 3 Z_gate f32 [M, Hq, 256], 4 Out_or_PartO f16, 5 Part_LSE f32,
+//          6 UnifiedAttnParams. Grid (Hkv, num_splits, M), threads (32 * (Hq / Hkv), 1, 1).
+std::string q4d_attn_dec(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh,
+                         uint32_t kv_bits = 16, bool paged = false);
+// Fused attention prep: Q RMSNorm + RoPE + gate split, KV RMSNorm + RoPE + store/quant (16/8/4-bit, flat or paged),
+// and optional QSA indexer prep (flat or paged bk_slab, FP32 or FP16).
 // Grid (Hq + Hkv + (has_qsa ? IH + 1 : 0), M, 1), threads (32, 1, 1).
-std::string q4d_attn_prep(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh, uint32_t qsa_ih, uint32_t qsa_cr);
+std::string q4d_attn_prep(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh, uint32_t qsa_ih, uint32_t qsa_cr,
+                          uint32_t kv_bits = 16, bool paged = false, bool bkeys_f16 = false);
+// Paged KV COW page copy (K, V, scales/mins when kv_bits < 16, and completed QSA block keys in the partial page).
+// Buffers: 0 Q4KvSlabTableRW, 1 Q4KvCopyPageParams. Grid (Hkv, num_tokens, 1), threads (32, 1, 1).
+std::string q4d_kv_copy_page(const std::string& name, uint32_t Hkv, uint32_t Dh, uint32_t kv_bits, bool bkeys_f16);
+// Paged <-> flat KV + QSA block-keys transfer for MICACHE3 disk checkpoints.
+// Buffers: 0 Q4KvSlabTableRW, 1 phys_pt, 2 flat_k, 3 flat_v, 4 flat_ksb, 5 flat_vsb, 6 flat_bk, 7 Q4KvPagedTransferParams.
+// Grid (Hkv, num_tokens, 1), threads (32, 1, 1).
+std::string q4d_kv_paged_transfer(const std::string& name, uint32_t Hkv, uint32_t Dh, uint32_t kv_bits, bool bkeys_f16);
 constexpr uint32_t Q4D_GDN_SG = 32;   // simdgroups per GDN core threadgroup (4 value rows each)
 std::string q4d_gdn_core(const std::string& name, const GdnRestShape& s, bool gate_sigmoid);
 

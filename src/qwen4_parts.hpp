@@ -171,6 +171,11 @@ public:
     // After mark() and the prepare() of M tokens (encoded or not, the GPU not yet run): the same M tokens with a new
     // last one. Recomputes the history and rewrites that row's n-gram embeddings in the prepared slot.
     void refill_last(const int* tokens, uint32_t M);
+    // Snapshot / checkpoint helpers: live GPU conv state buffer and host n-gram history + validity flag.
+    size_t conv_state_bytes() const;
+    id conv_state_buf() const;
+    void get_host_state(std::vector<int64_t>& hist, bool& valid) const;
+    void set_host_state(const std::vector<int64_t>& hist, bool valid);
 
 private:
     struct Impl;   // defined in the part's .mm; the header stays fixed

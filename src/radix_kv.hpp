@@ -15,9 +15,9 @@ namespace mi {
 //   - Physical page ID encoding (uint32_t):
 //       slab_idx     = packed_id >> 16       (0 .. MAX_SLABS-1, MAX_SLABS = 16)
 //       page_in_slab = packed_id & 0xFFFFu   (0 .. slab_pages[slab_idx]-1)
-//   - Slab schedule, chosen so capacity lands on each power of two from 1k to 256k tokens:
-//       {32, 32, 64, 128, 256, 512, 512, 512, 512, 512, 512, 512, 1024, 1024, 1024, 1024} pages
-//       -> cumulative tokens: 1k, 2k, 4k, 8k, 16k, 32k, 48k, 64k, 80k, 96k, 112k, 128k, ..., 256k.
+//   - Slab schedule, chosen so capacity lands on each power of two from 1k to 1M tokens:
+//       {32, 32, 64, 128, 256, 512, 512, 512, 1024, 1024, 2048, 2048, 4096, 4096, 8192, 8192} pages
+//       -> cumulative tokens: 1k, 2k, 4k, 8k, 16k, 32k, 48k, 64k, 96k, 128k, 192k, 256k, 384k, 512k, 768k, 1M.
 //   - COW invariant: a physical page that is shared (refcnt > 1) or sealed is not written in place.
 //     Appending to a shared or sealed partial tail page allocates a private page and emits a
 //     CowCopyOp{src_packed_id, dst_packed_id, valid_tokens} for the GPU copy kernel.
@@ -31,8 +31,8 @@ public:
 
     static constexpr uint32_t SLAB_SCHEDULE[MAX_SLABS] = {
         32u, 32u, 64u, 128u, 256u, 512u,
-        512u, 512u, 512u, 512u, 512u, 512u,
-        1024u, 1024u, 1024u, 1024u
+        512u, 512u, 1024u, 1024u, 2048u, 2048u,
+        4096u, 4096u, 8192u, 8192u
     };
 
     struct CowCopyOp {

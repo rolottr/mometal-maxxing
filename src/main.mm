@@ -121,19 +121,18 @@ static std::unique_ptr<Model> load_model(
                                              ane_conv4d, ane_share_explicit);
     }
     if (mtype == "qwen4_moe" || mtype == "qwen4_moe_text") {
-        // Qwen4-35B-A3B runs with a 16-bit KV cache; speculative decoding with its MTP head (--mtp DIR: the mtp.* tensors
-        // as a separate 4-bit directory or file; --mtp auto: see Qwen4Model). Report the other options given for other
-        // models and go on without them.
+        // Qwen4-35B-A3B supports paged KV16/KV8/KV4 (default KV8) and speculative decoding with its MTP head (--mtp DIR
+        // or --mtp auto). Report the other options given for other models and go on without them.
         std::vector<std::string> ignored;
         if (dflash_explicit && !dflash_dir.empty() && dflash_dir != "auto" && dflash_dir != "off" && dflash_dir != "none")
             ignored.push_back("--dflash");
-        if (kv_bits_explicit && kv_bits != 16) ignored.push_back("--kv-bits");
         if (sparse_kv_budget > 0) ignored.push_back("--sparse-kv-budget");
         if (!ignored.empty()) {
             std::fprintf(stderr, "[mometal] Warning: Qwen4 does not support these options and ignores them:");
             for (const auto& f : ignored) std::fprintf(stderr, " %s", f.c_str());
-            std::fprintf(stderr, " (16-bit KV cache, no DFlash)\n");
+            std::fprintf(stderr, " (no DFlash, native QSA sparse attention)\n");
         }
+        const int q4_kv_bits = kv_bits_explicit ? kv_bits : 8;
         // ANE prefill: the input projections run as CoreML packs, a separate copy of those weights (FP16 by default, --ane-tag
         // i8 for int8 per output row), built into the cache directory on first use. Qwen4 has no single-copy ANE-share mode:
         // --ane-share and --no-ane-share both select this path. --ane-models off (or none) keeps the GPU-only prefill;
@@ -188,9 +187,9 @@ static std::unique_ptr<Model> load_model(
                 }
             }
         }
-        // Without --max-seq, Qwen4 takes its own default limit (its KV caches grow with the context).
+        // Without --max-seq, Qwen4 takes its own default limit (its paged KV slabs grow lazily with the context).
         return std::make_unique<Qwen4Model>(ctx, dir, g_max_seq_explicit ? max_seq : Qwen4Model::kDefaultMaxContext, acfg, mtp_dir,
-                                            mtp_depth, enable_pld);
+                                            mtp_depth, enable_pld, q4_kv_bits);
     }
     if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
         std::vector<std::string> ignored;

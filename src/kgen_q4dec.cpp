@@ -11,6 +11,12 @@ struct Q4AttnPrepRt {
     uint M, pos, rotary_dim, proj_stride, k_off, ring_mask, do_q, pad;
     float rope_theta, eps;
 };
+struct Q4KvSlabTableRW { device uchar* k_slab[16]; device uchar* v_slab[16]; device half2* ks_slab[16];
+                         device half2* vs_slab[16]; device uchar* bk_slab[16]; };
+struct Q4KvSlabTableRO { const device uchar* k_slab[16]; const device uchar* v_slab[16]; const device half2* ks_slab[16];
+                         const device half2* vs_slab[16]; const device uchar* bk_slab[16]; };
+struct Q4KvCopyPageParams { uint src_entry; uint dst_entry; uint num_tokens; uint copy_bkeys; };
+struct Q4KvPagedTransferParams { uint start_tok; uint num_tokens; uint dir; uint has_bkeys; };
 )K";
 }
 
@@ -541,11 +547,89 @@ std::string q4d_gemv4_m(const std::string& name, uint32_t N0, uint32_t N1, uint3
              name, N0, N1, N2, N3, K, NSG, MR, U, U, U, U);
 }
 
-std::string q4d_attn_dec(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh) {
-    check(Dh == 256 && Hkv > 0 && Hq % Hkv == 0 && (Hq / Hkv) <= 32, "q4d attn_dec: Dh == 256, 1 <= GQA <= 32");
+std::string q4d_attn_dec(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh,
+                         uint32_t kv_bits, bool paged) {
+    check(Dh == 256 && Hkv > 0 && Hq % Hkv == 0 && (Hq / Hkv) <= 32 &&
+          (kv_bits == 16u || kv_bits == 8u || kv_bits == 4u) && (paged || kv_bits == 16u),
+          "q4d attn_dec: Dh == 256, 1 <= GQA <= 32, kv_bits in {16, 8, 4}");
     const uint32_t GQA = Hq / Hkv;
+    const char* kv_args = paged
+        ? "constant Q4KvSlabTableRO& slabs [[buffer(1)]], const device uint* phys_pt [[buffer(2)]],"
+        : "const device half* K_cache [[buffer(1)]], const device half* V_cache [[buffer(2)]],";
+    std::string tile_load;
+    if (!paged) {
+        tile_load = R"K(        for (uint idx = tid; idx < BK * 32u; idx += GQA * 32u) {
+            const uint b = idx >> 5, l = idx & 31u;
+            if (b < n_valid) {
+                const ulong kv_off = ((ulong)(t0 + b) * HKV + kv_h) * D + l * 8u;
+                *(threadgroup uint4*)(&sK[b][l * 8u]) = *(const device uint4*)(K_cache + kv_off);
+                *(threadgroup uint4*)(&sV[b][l * 8u]) = *(const device uint4*)(V_cache + kv_off);
+            }
+        })K";
+    } else if (kv_bits == 16u) {
+        tile_load = R"K(        const uint entry = phys_pt[t0 >> 5];
+        const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, toff = t0 & 31u;
+        const ulong row_base = ((ulong)pg_s * HKV + kv_h) * 32ul + toff;
+        const device uchar* kslab = slabs.k_slab[sidx];
+        const device uchar* vslab = slabs.v_slab[sidx];
+        for (uint idx = tid; idx < BK * 32u; idx += GQA * 32u) {
+            const uint b = idx >> 5, l = idx & 31u;
+            if (b < n_valid) {
+                const ulong row = row_base + b;
+                *(threadgroup uint4*)(&sK[b][l * 8u]) = *(const device uint4*)(kslab + row * 512ul + l * 16u);
+                *(threadgroup uint4*)(&sV[b][l * 8u]) = *(const device uint4*)(vslab + row * 512ul + l * 16u);
+            }
+        })K";
+    } else if (kv_bits == 8u) {
+        tile_load = R"K(        const uint entry = phys_pt[t0 >> 5];
+        const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, toff = t0 & 31u;
+        const ulong row_base = ((ulong)pg_s * HKV + kv_h) * 32ul + toff;
+        const device uchar* kslab = slabs.k_slab[sidx];
+        const device uchar* vslab = slabs.v_slab[sidx];
+        const device half2* ksslab = slabs.ks_slab[sidx];
+        const device half2* vsslab = slabs.vs_slab[sidx];
+        for (uint idx = tid; idx < BK * 32u; idx += GQA * 32u) {
+            const uint b = idx >> 5, l = idx & 31u;
+            if (b < n_valid) {
+                const ulong row = row_base + b;
+                const uint grp = l >> 3;
+                const half2 sbk = ksslab[row * 4ul + grp], sbv = vsslab[row * 4ul + grp];
+                const half4 hsk = half4(sbk.x), hbk = half4(sbk.y), hsv = half4(sbv.x), hbv = half4(sbv.y);
+                const uint2 qk = *(const device uint2*)(kslab + row * 256ul + l * 8u);
+                const uint2 qv = *(const device uint2*)(vslab + row * 256ul + l * 8u);
+                *(threadgroup half4*)(&sK[b][l * 8u])      = fma(half4(as_type<uchar4>(qk.x)), hsk, hbk);
+                *(threadgroup half4*)(&sK[b][l * 8u + 4u]) = fma(half4(as_type<uchar4>(qk.y)), hsk, hbk);
+                *(threadgroup half4*)(&sV[b][l * 8u])      = fma(half4(as_type<uchar4>(qv.x)), hsv, hbv);
+                *(threadgroup half4*)(&sV[b][l * 8u + 4u]) = fma(half4(as_type<uchar4>(qv.y)), hsv, hbv);
+            }
+        })K";
+    } else {
+        tile_load = R"K(        const uint entry = phys_pt[t0 >> 5];
+        const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, toff = t0 & 31u;
+        const ulong row_base = ((ulong)pg_s * HKV + kv_h) * 32ul + toff;
+        const device uchar* kslab = slabs.k_slab[sidx];
+        const device uchar* vslab = slabs.v_slab[sidx];
+        const device half2* ksslab = slabs.ks_slab[sidx];
+        const device half2* vsslab = slabs.vs_slab[sidx];
+        for (uint idx = tid; idx < BK * 32u; idx += GQA * 32u) {
+            const uint b = idx >> 5, l = idx & 31u;
+            if (b < n_valid) {
+                const ulong row = row_base + b;
+                const uint grp = l >> 3, shift = l & 4u, boff = grp * 32u + (l & 3u) * 8u;
+                const half2 sbk = ksslab[row * 4ul + grp], sbv = vsslab[row * 4ul + grp];
+                const half4 hsk = half4(sbk.x), hbk = half4(sbk.y), hsv = half4(sbv.x), hbv = half4(sbv.y);
+                const uint2 qk = *(const device uint2*)(kslab + row * 128ul + boff);
+                const uint2 qv = *(const device uint2*)(vslab + row * 128ul + boff);
+                const uchar4 m = uchar4(0x0Fu);
+                *(threadgroup half4*)(&sK[b][l * 8u])      = fma(half4((as_type<uchar4>(qk.x) >> shift) & m), hsk, hbk);
+                *(threadgroup half4*)(&sK[b][l * 8u + 4u]) = fma(half4((as_type<uchar4>(qk.y) >> shift) & m), hsk, hbk);
+                *(threadgroup half4*)(&sV[b][l * 8u])      = fma(half4((as_type<uchar4>(qv.x) >> shift) & m), hsv, hbv);
+                *(threadgroup half4*)(&sV[b][l * 8u + 4u]) = fma(half4((as_type<uchar4>(qv.y) >> shift) & m), hsv, hbv);
+            }
+        })K";
+    }
     return F(R"K(kernel void $(
-    const device float* Q [[buffer(0)]], const device half* K_cache [[buffer(1)]], const device half* V_cache [[buffer(2)]],
+    const device float* Q [[buffer(0)]], $
     const device float* Z_gate [[buffer(3)]], device half* Out_or_PartO [[buffer(4)]], device float* Part_LSE [[buffer(5)]],
     constant UnifiedAttnParams& p [[buffer(6)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
@@ -568,14 +652,7 @@ std::string q4d_attn_dec(const std::string& name, uint32_t Hq, uint32_t Hkv, uin
     threadgroup half sV[BK][D];
     for (uint t0 = t_start; t0 < t_end; t0 += BK) {
         const uint n_valid = min(BK, t_end - t0);
-        for (uint idx = tid; idx < BK * 32u; idx += GQA * 32u) {
-            const uint b = idx >> 5, l = idx & 31u;
-            if (b < n_valid) {
-                const ulong kv_off = ((ulong)(t0 + b) * HKV + kv_h) * D + l * 8u;
-                *(threadgroup uint4*)(&sK[b][l * 8u]) = *(const device uint4*)(K_cache + kv_off);
-                *(threadgroup uint4*)(&sV[b][l * 8u]) = *(const device uint4*)(V_cache + kv_off);
-            }
-        }
+$
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float sc[BK];
         float tmax = -INFINITY;
@@ -636,11 +713,104 @@ std::string q4d_attn_dec(const std::string& name, uint32_t Hq, uint32_t Hkv, uin
         *(device half2*)(Out_or_PartO + po + 6u) = clamp_h2(o1.zw);
     }
 })K",
-             name, Hq, Hkv, GQA, U, U);
+             name, kv_args, Hq, Hkv, GQA, tile_load, U, U);
 }
 
-std::string q4d_attn_prep(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh, uint32_t qsa_ih, uint32_t qsa_cr) {
-    check(Dh == 256 && Hkv > 0 && Hq % Hkv == 0, "q4d attn_prep: Dh == 256");
+std::string q4d_attn_prep(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh, uint32_t qsa_ih, uint32_t qsa_cr,
+                          uint32_t kv_bits, bool paged, bool bkeys_f16) {
+    check(Dh == 256 && Hkv > 0 && Hq % Hkv == 0 &&
+          (kv_bits == 16u || kv_bits == 8u || kv_bits == 4u) && (paged || kv_bits == 16u),
+          "q4d attn_prep: Dh == 256, kv_bits in {16, 8, 4}");
+    const char* kv_args = paged
+        ? "constant Q4KvSlabTableRW& slabs [[buffer(7)]], const device uint* phys_pt [[buffer(8)]],"
+        : "device half* k_cache [[buffer(7)]], device half* v_cache [[buffer(8)]],";
+    const char* bk_ty = bkeys_f16 ? "half" : "float";
+    const char* bk_cvt = bkeys_f16 ? "clamp_h(v[i])" : "v[i]";
+    std::string kv_store;
+    if (!paged) {
+        kv_store = R"K(        const ulong row = (ulong)tok * HKV + h;
+        device half* kh = k_cache + row * D;
+        device half* vh = v_cache + row * D;
+        for (uint i = 0u; i < 8u; i++) {
+            const uint idx = i * 32u + lane;
+            kh[idx] = clamp_h(kv[i]);
+            vh[idx] = clamp_h(vv[i]);
+        })K";
+    } else {
+        const uint32_t row_bytes = (kv_bits == 16u) ? 512u : ((kv_bits == 8u) ? 256u : 128u);
+        kv_store = F(R"K(        const uint entry = phys_pt[tok >> 5];
+        const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, tok_pg = tok & 31u;
+        const ulong row = ((ulong)pg_s * HKV + h) * 32ul + tok_pg;
+        device uchar* kdst = slabs.k_slab[sidx] + row * $ul;
+        device uchar* vdst = slabs.v_slab[sidx] + row * $ul;
+)K",
+                     row_bytes, row_bytes);
+        if (kv_bits == 16u) {
+            kv_store += R"K(        device half* kh = (device half*)kdst;
+        device half* vh = (device half*)vdst;
+        for (uint i = 0u; i < 8u; i++) {
+            const uint idx = i * 32u + lane;
+            kh[idx] = clamp_h(kv[i]);
+            vh[idx] = clamp_h(vv[i]);
+        })K";
+        } else if (kv_bits == 8u) {
+            auto q8 = [](const char* a, const char* b, const char* sb, const char* d) {
+                return F(R"K(            {
+                const float qa = clamp(($), -65504.0f, 65504.0f), qb = clamp(($), -65504.0f, 65504.0f);
+                const float mn = simd_min(min(qa, qb)), mx = simd_max(max(qa, qb));
+                const half mn_h = clamp_h(mn);
+                const float mn_q = float(mn_h);
+                const float rng = max(0.0f, mx - mn_q);
+                const half fs_h = clamp_h((rng > 1e-12f) ? (rng / 255.0f) : 0.0f);
+                const float fs_q = float(fs_h);
+                const float inv = (fs_q > 0.0f && is_finite(fs_q)) ? (1.0f / fs_q) : 0.0f;
+                if (lane == 0u) $[g] = half2(fs_h, mn_h);
+                $[(2u * g) * 32u + lane]      = uchar(uint(clamp(rint((qa - mn_q) * inv), 0.0f, 255.0f)));
+                $[(2u * g + 1u) * 32u + lane] = uchar(uint(clamp(rint((qb - mn_q) * inv), 0.0f, 255.0f)));
+            })K",
+                         a, b, sb, d, d);
+            };
+            kv_store += F(R"K(        device half2* ksbd = slabs.ks_slab[sidx] + row * 4ul;
+        device half2* vsbd = slabs.vs_slab[sidx] + row * 4ul;
+        for (uint g = 0u; g < 4u; g++) {
+$
+$
+        })K",
+                          q8("kv[2u * g]", "kv[2u * g + 1u]", "ksbd", "kdst"),
+                          q8("vv[2u * g]", "vv[2u * g + 1u]", "vsbd", "vdst"));
+        } else {
+            auto q4 = [](const char* a, const char* b, const char* sb, const char* d) {
+                return F(R"K(            {
+                const float qa = clamp(($), -65504.0f, 65504.0f), qb = clamp(($), -65504.0f, 65504.0f);
+                const float mn = simd_min(min(qa, qb)), mx = simd_max(max(qa, qb));
+                const half mn_h = clamp_h(mn);
+                const float mn_q = float(mn_h);
+                const float rng = max(0.0f, mx - mn_q);
+                const half fs_h = clamp_h((rng > 1e-12f) ? (rng / 15.0f) : 0.0f);
+                const float fs_q = float(fs_h);
+                const float inv = (fs_q > 0.0f && is_finite(fs_q)) ? (1.0f / fs_q) : 0.0f;
+                if (lane == 0u) $[g] = half2(fs_h, mn_h);
+                const uint q0 = uint(clamp(rint((qa - mn_q) * inv), 0.0f, 15.0f));
+                const uint q1 = uint(clamp(rint((qb - mn_q) * inv), 0.0f, 15.0f));
+                $[g * 32u + lane] = uchar(q0 | (q1 << 4u));
+            })K",
+                         a, b, sb, d);
+            };
+            kv_store += F(R"K(        device half2* ksbd = slabs.ks_slab[sidx] + row * 4ul;
+        device half2* vsbd = slabs.vs_slab[sidx] + row * 4ul;
+        for (uint g = 0u; g < 4u; g++) {
+$
+$
+        })K",
+                          q4("kv[2u * g]", "kv[2u * g + 1u]", "ksbd", "kdst"),
+                          q4("vv[2u * g]", "vv[2u * g + 1u]", "vsbd", "vdst"));
+        }
+    }
+    const std::string bk_dst = paged
+        ? F(R"K(    const uint bk_entry = phys_pt[tok >> 5];
+    const uint bk_sidx = (bk_entry >> 16) & 15u, bk_pg = bk_entry & 0xFFFFu, bk_in_pg = (tok & 31u) >> 2;
+    device $* bdst = (device $*)(slabs.bk_slab[bk_sidx]) + ((ulong)bk_pg * 8ul + bk_in_pg) * ID;)K", bk_ty, bk_ty)
+        : F("    device $* bdst = qsa_bkeys + (ulong)(tok / CR) * ID;", bk_ty);
     return F(R"K(inline void q4d_qsa_rope(thread float (&v)[4], uint rotary_dim, float rope_theta, uint pos, uint lane) {
     const uint rot = min(rotary_dim, 128u) & ~1u;
     const uint half_rot = rot >> 1;
@@ -662,9 +832,9 @@ kernel void $(
     const device float* q_proj [[buffer(0)]], const device float* k_proj [[buffer(1)]], const device float* v_proj [[buffer(2)]],
     const device ushort* q_norm [[buffer(3)]], const device ushort* k_norm [[buffer(4)]],
     device float* q_out [[buffer(5)]], device float* gate_out [[buffer(6)]],
-    device half* k_cache [[buffer(7)]], device half* v_cache [[buffer(8)]],
+    $
     const device float* qsa_proj [[buffer(9)]], const device ushort* qsa_q_ln [[buffer(10)]], const device ushort* qsa_k_ln [[buffer(11)]],
-    device float* qsa_q_out [[buffer(12)]], device float* qsa_ring [[buffer(13)]], device float* qsa_bkeys [[buffer(14)]],
+    device $* qsa_q_out [[buffer(12)]], device float* qsa_ring [[buffer(13)]], device $* qsa_bkeys [[buffer(14)]],
     constant Q4AttnPrepRt& p [[buffer(15)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint HQ = $u, HKV = $u, D = 256u, IH = $u, ID = 128u, CR = $u;
@@ -705,14 +875,7 @@ kernel void $(
         const float inv_rms = rsqrt(simd_sum(sq) / float(D) + p.eps);
         for (uint i = 0u; i < 8u; i++) kv[i] = kv[i] * inv_rms * bf16f(k_norm[i * 32u + lane]);
         rope_regs(kv, p.rotary_dim, p.rope_theta, int(tok), lane);
-        const ulong row = (ulong)tok * HKV + h;
-        device half* kh = k_cache + row * D;
-        device half* vh = v_cache + row * D;
-        for (uint i = 0u; i < 8u; i++) {
-            const uint idx = i * 32u + lane;
-            kh[idx] = clamp_h(kv[i]);
-            vh[idx] = clamp_h(vv[i]);
-        }
+$
         return;
     }
     if (IH == 0u || CR == 0u) return;
@@ -726,8 +889,8 @@ kernel void $(
         const float inv_rms = rsqrt(simd_sum(sq) / float(ID) + p.eps);
         for (uint i = 0u; i < 4u; i++) v[i] = v[i] * inv_rms * bf16f(qsa_q_ln[i * 32u + lane]);
         q4d_qsa_rope(v, p.rotary_dim, p.rope_theta, tok, lane);
-        device float* dst = qsa_q_out + ((ulong)t * IH + qh) * ID;
-        for (uint i = 0u; i < 4u; i++) dst[i * 32u + lane] = v[i];
+        device $* dst = qsa_q_out + ((ulong)t * IH + qh) * ID;
+        for (uint i = 0u; i < 4u; i++) dst[i * 32u + lane] = $;
         return;
     }
     const device float* ksrc = qsa_proj + (ulong)t * p.proj_stride + p.k_off;
@@ -749,10 +912,100 @@ kernel void $(
     const float inv_rms = rsqrt(simd_sum(sq) / float(ID) + p.eps);
     for (uint i = 0u; i < 4u; i++) v[i] = v[i] * inv_rms * bf16f(qsa_k_ln[i * 32u + lane]);
     q4d_qsa_rope(v, p.rotary_dim, p.rope_theta, first, lane);
-    device float* bdst = qsa_bkeys + (ulong)(tok / CR) * ID;
-    for (uint i = 0u; i < 4u; i++) bdst[i * 32u + lane] = v[i];
+$
+    for (uint i = 0u; i < 4u; i++) bdst[i * 32u + lane] = $;
 })K",
-             name, Hq, Hkv, qsa_ih, qsa_cr);
+             name, kv_args, bk_ty, bk_ty, Hq, Hkv, qsa_ih, qsa_cr, kv_store, bk_ty, bk_cvt, bk_dst, bk_cvt);
+}
+
+std::string q4d_kv_copy_page(const std::string& name, uint32_t Hkv, uint32_t Dh, uint32_t kv_bits, bool bkeys_f16) {
+    check(Dh == 256 && Hkv > 0 && (kv_bits == 16u || kv_bits == 8u || kv_bits == 4u), "q4d kv_copy_page");
+    const uint32_t row_bytes = (kv_bits == 16u) ? 512u : ((kv_bits == 8u) ? 256u : 128u);
+    const uint32_t bk_bytes = bkeys_f16 ? 256u : 512u;
+    const std::string sb_copy = (kv_bits < 16u)
+        ? R"K(    if (tid < 4u) {
+        slabs.ks_slab[dst_sidx][dst_row * 4ul + tid] = slabs.ks_slab[src_sidx][src_row * 4ul + tid];
+        slabs.vs_slab[dst_sidx][dst_row * 4ul + tid] = slabs.vs_slab[src_sidx][src_row * 4ul + tid];
+    }
+)K"
+        : "";
+    return F(R"K(kernel void $(constant Q4KvSlabTableRW& slabs [[buffer(0)]], constant Q4KvCopyPageParams& p [[buffer(1)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint HKV = $u, RB = $u, NU4 = RB >> 4, BKB = $u, BKU4 = BKB >> 4;
+    const uint hkv = tgid.x, tok = tgid.y;
+    if (hkv >= HKV || tok >= p.num_tokens || tok >= 32u || p.src_entry == p.dst_entry) return;
+    const uint src_sidx = (p.src_entry >> 16) & 15u, src_pg = p.src_entry & 0xFFFFu;
+    const uint dst_sidx = (p.dst_entry >> 16) & 15u, dst_pg = p.dst_entry & 0xFFFFu;
+    const ulong src_row = ((ulong)src_pg * HKV + hkv) * 32ul + tok;
+    const ulong dst_row = ((ulong)dst_pg * HKV + hkv) * 32ul + tok;
+    const device uint4* sk = (const device uint4*)(slabs.k_slab[src_sidx] + src_row * RB);
+    const device uint4* sv = (const device uint4*)(slabs.v_slab[src_sidx] + src_row * RB);
+    device uint4* dk = (device uint4*)(slabs.k_slab[dst_sidx] + dst_row * RB);
+    device uint4* dv = (device uint4*)(slabs.v_slab[dst_sidx] + dst_row * RB);
+    for (uint i = tid; i < NU4; i += 32u) { dk[i] = sk[i]; dv[i] = sv[i]; }
+$    if (hkv == 0u && p.copy_bkeys != 0u && tok < (p.num_tokens >> 2)) {
+        const device uint4* sbk = (const device uint4*)(slabs.bk_slab[src_sidx] + ((ulong)src_pg * 8ul + tok) * BKB);
+        device uint4* dbk = (device uint4*)(slabs.bk_slab[dst_sidx] + ((ulong)dst_pg * 8ul + tok) * BKB);
+        for (uint i = tid; i < BKU4; i += 32u) dbk[i] = sbk[i];
+    }
+})K",
+             name, Hkv, row_bytes, bk_bytes, sb_copy);
+}
+
+std::string q4d_kv_paged_transfer(const std::string& name, uint32_t Hkv, uint32_t Dh, uint32_t kv_bits, bool bkeys_f16) {
+    check(Dh == 256 && Hkv > 0 && (kv_bits == 16u || kv_bits == 8u || kv_bits == 4u), "q4d kv_paged_transfer");
+    const uint32_t row_bytes = (kv_bits == 16u) ? 512u : ((kv_bits == 8u) ? 256u : 128u);
+    const uint32_t bk_bytes = bkeys_f16 ? 256u : 512u;
+    const std::string sb_save = (kv_bits < 16u)
+        ? R"K(        if (tid < 4u) {
+            flat_ksb[f_row * 4ul + tid] = slabs.ks_slab[sidx][p_row * 4ul + tid];
+            flat_vsb[f_row * 4ul + tid] = slabs.vs_slab[sidx][p_row * 4ul + tid];
+        }
+)K"
+        : "";
+    const std::string sb_load = (kv_bits < 16u)
+        ? R"K(        if (tid < 4u) {
+            slabs.ks_slab[sidx][p_row * 4ul + tid] = flat_ksb[f_row * 4ul + tid];
+            slabs.vs_slab[sidx][p_row * 4ul + tid] = flat_vsb[f_row * 4ul + tid];
+        }
+)K"
+        : "";
+    return F(R"K(kernel void $(constant Q4KvSlabTableRW& slabs [[buffer(0)]], const device uint* phys_pt [[buffer(1)]],
+    device uchar* flat_k [[buffer(2)]], device uchar* flat_v [[buffer(3)]],
+    device half2* flat_ksb [[buffer(4)]], device half2* flat_vsb [[buffer(5)]],
+    device uchar* flat_bk [[buffer(6)]], constant Q4KvPagedTransferParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint HKV = $u, RB = $u, NU4 = RB >> 4, BKB = $u, BKU4 = BKB >> 4;
+    const uint hkv = tgid.x, t = tgid.y;
+    if (hkv >= HKV || t >= p.num_tokens) return;
+    const uint log_tok = p.start_tok + t;
+    const uint entry = phys_pt[log_tok >> 5];
+    const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, tok_pg = log_tok & 31u;
+    const ulong p_row = ((ulong)pg_s * HKV + hkv) * 32ul + tok_pg;
+    const ulong f_row = (ulong)t * HKV + hkv;
+    device uint4* pk = (device uint4*)(slabs.k_slab[sidx] + p_row * RB);
+    device uint4* pv = (device uint4*)(slabs.v_slab[sidx] + p_row * RB);
+    device uint4* fk = (device uint4*)(flat_k + f_row * RB);
+    device uint4* fv = (device uint4*)(flat_v + f_row * RB);
+    if (p.dir == 0u) {
+        for (uint i = tid; i < NU4; i += 32u) { fk[i] = pk[i]; fv[i] = pv[i]; }
+$        if (hkv == 0u && p.has_bkeys != 0u && (t & 3u) == 3u) {
+            const uint blk = t >> 2, bk_in_pg = (log_tok & 31u) >> 2;
+            const device uint4* sbk = (const device uint4*)(slabs.bk_slab[sidx] + ((ulong)pg_s * 8ul + bk_in_pg) * BKB);
+            device uint4* dbk = (device uint4*)(flat_bk + (ulong)blk * BKB);
+            for (uint i = tid; i < BKU4; i += 32u) dbk[i] = sbk[i];
+        }
+    } else {
+        for (uint i = tid; i < NU4; i += 32u) { pk[i] = fk[i]; pv[i] = fv[i]; }
+$        if (hkv == 0u && p.has_bkeys != 0u && (t & 3u) == 3u) {
+            const uint blk = t >> 2, bk_in_pg = (log_tok & 31u) >> 2;
+            const device uint4* sbk = (const device uint4*)(flat_bk + (ulong)blk * BKB);
+            device uint4* dbk = (device uint4*)(slabs.bk_slab[sidx] + ((ulong)pg_s * 8ul + bk_in_pg) * BKB);
+            for (uint i = tid; i < BKU4; i += 32u) dbk[i] = sbk[i];
+        }
+    }
+})K",
+             name, Hkv, row_bytes, bk_bytes, sb_save, sb_load);
 }
 
 std::string q4d_gemv_rows_inj(const std::string& name, uint32_t N, uint32_t K, uint32_t MR, uint32_t HC) {

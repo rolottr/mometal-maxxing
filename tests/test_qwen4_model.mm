@@ -559,11 +559,232 @@ void mode_abort(mi::MetalContext& ctx, const Env& E) {
     }
 }
 
+void mode_cache(mi::MetalContext& ctx, const Env& E) {
+    auto m = load(ctx, E, true, true);
+    const int V = m->info().vocab_size;
+
+    auto run_branch = [&](const std::vector<int>& suffix, int mtp_steps, int tf_steps, std::vector<int>& out_ids,
+                          std::vector<float>& out_logits) {
+        out_ids.clear();
+        out_logits.clear();
+        int t = -1;
+        const float* l = fwd(*m, suffix.data(), static_cast<int>(suffix.size()), &t);
+        out_logits.insert(out_logits.end(), l, l + V);
+        out_ids.push_back(t);
+        for (int s = 0; s < mtp_steps; ++s) {
+            for (int x : mtp_round(*m, out_ids.back())) out_ids.push_back(x);
+        }
+        int cur = out_ids.back();
+        for (int s = 0; s < tf_steps; ++s) {
+            l = fwd(*m, &cur, 1, &cur);
+            out_logits.insert(out_logits.end(), l, l + V);
+            out_ids.push_back(cur);
+        }
+    };
+
+    // Case 1: Non-page-aligned snapshot past QSA sparse threshold (pos = 2101, pos % 32 = 21, pos % 4 = 1).
+    const std::vector<int> prefix1(E.n4096.begin(), E.n4096.begin() + 2101);
+    const std::vector<int> branch_a(E.n4096.begin() + 2200, E.n4096.begin() + 2237);
+    const std::vector<int> branch_b(E.n4096.begin() + 2400, E.n4096.begin() + 2441);
+
+    std::vector<int> ref_b_ids;
+    std::vector<float> ref_b_logits;
+    m->reset();
+    m->clear_ram_snapshots();
+    fwd(*m, prefix1.data(), static_cast<int>(prefix1.size()));
+    run_branch(branch_b, 6, 4, ref_b_ids, ref_b_logits);
+
+    // Prefill prefix1, save RAM snapshot and MICACHE3 disk checkpoint, diverge on branch_a, then restore RAM snapshot and run branch_b.
+    const std::string cache_path = E.tmp + "/qwen4_p2101.micache";
+    m->reset();
+    m->clear_ram_snapshots();
+    fwd(*m, prefix1.data(), static_cast<int>(prefix1.size()));
+    check(m->position() == 2101, fmt("cache case 1: prefill pos=%d == 2101", m->position()));
+    check(m->save_ram_snapshot(prefix1), "cache case 1: save_ram_snapshot at pos 2101");
+    check(m->save_state_to_file(cache_path, prefix1), "cache case 1: save_state_to_file at pos 2101");
+    m->wait_pending_save();
+    check(!m->has_pending_save() && fs::exists(cache_path) && fs::file_size(cache_path) > 0,
+          "cache case 1: MICACHE3 file written and flushed");
+
+    // Diverge along branch_a (mutates partial page 65 via COW + allocates new pages + mutates GDN/PLE/MTP/ring).
+    std::vector<int> a_ids;
+    std::vector<float> a_logits;
+    run_branch(branch_a, 6, 2, a_ids, a_logits);
+
+    // Restore RAM snapshot for prefix1 + branch_b and verify bit-exact match vs fresh run.
+    std::vector<int> target_b = prefix1;
+    target_b.insert(target_b.end(), branch_b.begin(), branch_b.end());
+    std::vector<int> restored_toks;
+    const int matched_ram = m->restore_best_ram_snapshot(target_b, restored_toks);
+    check(matched_ram == 2101 && m->position() == 2101 && restored_toks == prefix1,
+          fmt("cache case 1: restore_best_ram_snapshot matched=%d pos=%d", matched_ram, m->position()));
+    std::vector<int> got_b_ram_ids;
+    std::vector<float> got_b_ram_logits;
+    run_branch(branch_b, 6, 4, got_b_ram_ids, got_b_ram_logits);
+    check(got_b_ram_ids == ref_b_ids && got_b_ram_logits == ref_b_logits,
+          "cache case 1: RAM COW restore at pos 2101 (QSA sparse + partial page) matches fresh run bit for bit");
+
+    // Cold MICACHE3 restore after full reset + clear_ram_snapshots.
+    m->reset();
+    m->clear_ram_snapshots();
+    std::vector<int> disk_toks;
+    check(m->load_state_from_file(cache_path, disk_toks) && m->position() == 2101 && disk_toks == prefix1,
+          fmt("cache case 1: load_state_from_file restored pos=%d", m->position()));
+    std::vector<int> got_b_disk_ids;
+    std::vector<float> got_b_disk_logits;
+    run_branch(branch_b, 6, 4, got_b_disk_ids, got_b_disk_logits);
+    check(got_b_disk_ids == ref_b_ids && got_b_disk_logits == ref_b_logits,
+          "cache case 1: MICACHE3 disk restore at pos 2101 matches fresh run bit for bit");
+
+    // Corrupt 1 byte inside MICACHE3 payload and verify checksum rejects it cleanly.
+    {
+        std::fstream f(cache_path, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekg(0, std::ios::end);
+        const std::streamoff sz = f.tellg();
+        const std::streamoff flip_pos = sz / 2;
+        char c = 0;
+        f.seekg(flip_pos);
+        f.read(&c, 1);
+        c ^= 0x5A;
+        f.seekp(flip_pos);
+        f.write(&c, 1);
+        f.flush();
+    }
+    m->reset();
+    disk_toks.clear();
+    check(!m->load_state_from_file(cache_path, disk_toks) && m->position() == 0,
+          "cache case 1: corrupted MICACHE3 file rejected cleanly");
+
+    // Case 2: Page-aligned AND CR-aligned snapshot (pos = 2080, pos % 32 == 0, pos % 4 == 0) with active MTP pend == 2,
+    // forcing MTP pending-row rewrite of row 2079 (sealed page 64 in mtp_pool) across two diverging branches + restoring Branch A!
+    m->reset();
+    m->clear_ram_snapshots();
+    int tok = -1;
+    std::vector<int> hist_2080(E.n4096.begin(), E.n4096.begin() + 2068);
+    fwd(*m, hist_2080.data(), static_cast<int>(hist_2080.size()), &tok);
+    while (m->position() < 2080) {
+        if (2080 - m->position() >= 2) {
+            const std::vector<int> emitted = mtp_round(*m, tok);
+            hist_2080.push_back(tok);
+            for (size_t i = 0; i + 1 < emitted.size(); ++i) hist_2080.push_back(emitted[i]);
+            tok = emitted.back();
+        } else {
+            hist_2080.push_back(tok);
+            fwd(*m, &tok, 1, &tok);
+        }
+    }
+    // Trim if an accepted 2-token MTP round landed at 2081? No: the loop condition `2080 - pos >= 2` guarantees <= 2080.
+    check(m->position() == 2080 && static_cast<int>(hist_2080.size()) == 2080,
+          fmt("cache case 2: reached exact boundary pos=%d hist=%zu", m->position(), hist_2080.size()));
+    check(m->save_ram_snapshot(hist_2080), "cache case 2: save_ram_snapshot at pos 2080 (mod 32 == 0, MTP active)");
+
+    // Choose two branches whose first token differs from `tok` (the MTP guess), forcing MTP pend_row rewrite of row 2079!
+    std::vector<int> fork_a(E.n4096.begin() + 2600, E.n4096.begin() + 2620);
+    std::vector<int> fork_b(E.n4096.begin() + 2800, E.n4096.begin() + 2835);
+    if (fork_a[0] == tok) fork_a[0] = (tok + 7) % V;
+    if (fork_b[0] == tok || fork_b[0] == fork_a[0]) fork_b[0] = (tok + 13) % V;
+
+    // Run Branch A, then save Snapshot A at pos 2100.
+    int ta = -1;
+    fwd(*m, fork_a.data(), static_cast<int>(fork_a.size()), &ta);
+    std::vector<int> hist_a = hist_2080;
+    hist_a.insert(hist_a.end(), fork_a.begin(), fork_a.end());
+    check(m->position() == 2100 && m->save_ram_snapshot(hist_a), "cache case 2: save Snapshot A at pos 2100");
+    std::vector<int> ref_a_cont_ids;
+    std::vector<float> ref_a_cont_logits;
+    run_branch(std::vector<int>{ta, fork_b[1], fork_b[2]}, 4, 4, ref_a_cont_ids, ref_a_cont_logits);
+
+    // Restore 2080 snapshot and run Branch B (rewrites mtp_pool row 2079 AGAIN!).
+    std::vector<int> target_fb = hist_2080;
+    target_fb.insert(target_fb.end(), fork_b.begin(), fork_b.end());
+    restored_toks.clear();
+    const int matched_2080 = m->restore_best_ram_snapshot(target_fb, restored_toks);
+    check(matched_2080 == 2080 && m->position() == 2080,
+          fmt("cache case 2: restored pos 2080 (matched=%d)", matched_2080));
+    std::vector<int> got_fb_ids;
+    std::vector<float> got_fb_logits;
+    run_branch(fork_b, 4, 4, got_fb_ids, got_fb_logits);
+
+    // Now restore Snapshot A (pos 2100) and confirm Branch B did NOT clobber Snapshot A's pages or MTP pool!
+    std::vector<int> target_fa_cont = hist_a;
+    target_fa_cont.push_back(ta);
+    restored_toks.clear();
+    const int matched_a = m->restore_best_ram_snapshot(target_fa_cont, restored_toks);
+    check(matched_a == 2100 && m->position() == 2100,
+          fmt("cache case 2: restored Snapshot A at pos 2100 (matched=%d)", matched_a));
+    std::vector<int> got_a_cont_ids;
+    std::vector<float> got_a_cont_logits;
+    run_branch(std::vector<int>{ta, fork_b[1], fork_b[2]}, 4, 4, got_a_cont_ids, got_a_cont_logits);
+    check(got_a_cont_ids == ref_a_cont_ids && got_a_cont_logits == ref_a_cont_logits,
+          "cache case 2: Snapshot A untouched after page-boundary MTP COW fork");
+
+    // Reference fresh run for Branch B from 0 -> hist_2080 -> fork_b (replaying exact same steps to 2080).
+    m->reset();
+    m->clear_ram_snapshots();
+    fwd(*m, E.n4096.data(), 2068, &tok);
+    while (m->position() < 2080) {
+        if (2080 - m->position() >= 2) {
+            const std::vector<int> emitted = mtp_round(*m, tok);
+            tok = emitted.back();
+        } else {
+            fwd(*m, &tok, 1, &tok);
+        }
+    }
+    std::vector<int> ref_fb_ids;
+    std::vector<float> ref_fb_logits;
+    run_branch(fork_b, 4, 4, ref_fb_ids, ref_fb_logits);
+    check(got_fb_ids == ref_fb_ids && got_fb_logits == ref_fb_logits,
+          "cache case 2: page-boundary MTP COW fork at pos 2080 matches fresh run bit for bit");
+
+    // Case 3: ANE prefill ending at pos = 2048 (pend == 1) MICACHE3 disk save/load + prefill cancellation salvage.
+    const std::vector<int> p2048(E.n4096.begin(), E.n4096.begin() + 2048);
+    const std::string cache2048 = E.tmp + "/qwen4_p2048_ane.micache";
+    m->reset();
+    m->clear_ram_snapshots();
+    const float* l2048_ref = fwd(*m, p2048.data(), 2048);
+    std::vector<float> ref_2048_logits(l2048_ref, l2048_ref + V);
+    check(m->save_state_to_file(cache2048, p2048), "cache case 3: save_state_to_file after 2048 ANE prefill (pend=1)");
+    m->wait_pending_save();
+    std::vector<int> ref_2048_cont_ids;
+    std::vector<float> ref_2048_cont_logits;
+    run_branch(branch_b, 4, 4, ref_2048_cont_ids, ref_2048_cont_logits);
+
+    m->reset();
+    m->clear_ram_snapshots();
+    disk_toks.clear();
+    check(m->load_state_from_file(cache2048, disk_toks) && m->position() == 2048 && disk_toks == p2048,
+          fmt("cache case 3: load_state_from_file (pend=1) pos=%d", m->position()));
+    std::vector<int> got_2048_cont_ids;
+    std::vector<float> got_2048_cont_logits;
+    run_branch(branch_b, 4, 4, got_2048_cont_ids, got_2048_cont_logits);
+    check(got_2048_cont_ids == ref_2048_cont_ids && got_2048_cont_logits == ref_2048_cont_logits,
+          "cache case 3: MICACHE3 restore after ANE prefill (pend=1, pos=2048) matches fresh run bit for bit");
+
+    // Prefill cancellation salvage on 6144 tokens (exceeds one 4096-token ANE pair): cancel after the first 4096-token pair,
+    // then resume the remaining 2048 tokens and compare against an uninterrupted 6144-token prefill.
+    const std::vector<int> p6144(E.n8192.begin(), E.n8192.begin() + 6144);
+    m->reset();
+    const float* l6144_ref = fwd(*m, p6144.data(), 6144);
+    std::vector<float> ref_6144_logits(l6144_ref, l6144_ref + V);
+
+    m->reset();
+    m->set_prefill_cancel_check([]() { return true; });
+    const float* cancelled = fwd(*m, p6144.data(), 6144);
+    m->set_prefill_cancel_check({});
+    const int saved_pos = m->position();
+    check(cancelled == nullptr && m->was_prefill_cancelled() && saved_pos == 4096,
+          fmt("cache case 3: prefill cancel salvaged pos=%d (was_cancelled=%d)", saved_pos, int(m->was_prefill_cancelled())));
+    const float* l6144_resumed = fwd(*m, p6144.data() + saved_pos, 6144 - saved_pos);
+    std::vector<float> got_6144_logits(l6144_resumed, l6144_resumed + V);
+    check(!m->was_prefill_cancelled() && m->position() == 6144 && got_6144_logits == ref_6144_logits,
+          "cache case 3: resuming after prefill cancel matches uninterrupted ANE prefill bit for bit");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: %s turns|pairs|mtphead|abort MODEL_DIR REFDUMP_F32_DIR [QSA_REF_DIR]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s turns|pairs|mtphead|abort|cache MODEL_DIR REFDUMP_F32_DIR [QSA_REF_DIR]\n", argv[0]);
         return 2;
     }
     const std::string mode = argv[1];
@@ -623,6 +844,7 @@ int main(int argc, char** argv) {
         else if (mode == "pairs") mode_pairs(ctx, E);
         else if (mode == "mtphead") mode_mtphead(ctx, E);
         else if (mode == "abort") mode_abort(ctx, E);
+        else if (mode == "cache") mode_cache(ctx, E);
         else throw std::runtime_error("unknown mode " + mode);
     } catch (const std::exception& e) {
         std::printf("FAIL: %s\n", e.what());

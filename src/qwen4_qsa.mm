@@ -156,15 +156,15 @@ void Qsa::init(id<MTLDevice> dev, const QsaDims& d) {
     I.d = d;
     if (d.rotary_dim % 64u != 0u || d.rotary_dim > d.ID) throw std::runtime_error("qwen4 QSA: rotary_dim must be a multiple of 64, at most 128");
     if (d.topk == 0u) throw std::runtime_error("qwen4 QSA: indexer_budget must be at least indexer_compress_ratio");
-    const kgen::QsaShape s{d.IH, d.ID, d.compress, d.Hq, d.Hkv, d.Dh};
+    const kgen::QsaShape s{d.IH, d.ID, d.compress, d.Hq, d.Hkv, d.Dh, d.kv_bits, d.paged, d.bkeys_f16};
     std::string why;
     const kgen::Library L = kgen::qsa_library(s, &why);
     if (L.source.empty()) throw std::runtime_error("qwen4 QSA: " + why);
     @autoreleasepool {
         id<MTLLibrary> lib = qsa_compile(dev, L.source);
-        I.prep = qsa_pipeline(dev, lib, L.kernels[0], 0x7u);
-        I.score2 = qsa_pipeline(dev, lib, L.kernels[1], 0x3u);
-        I.score8 = qsa_pipeline(dev, lib, L.kernels[2], 0x3u);
+        I.prep = qsa_pipeline(dev, lib, L.kernels[0], d.paged ? 0x87u : 0x7u);
+        I.score2 = qsa_pipeline(dev, lib, L.kernels[1], d.paged ? 0x13u : 0x3u);
+        I.score8 = qsa_pipeline(dev, lib, L.kernels[2], d.paged ? 0x13u : 0x3u);
         I.topk = qsa_pipeline(dev, lib, L.kernels[3], 0x1u);
         I.attn = qsa_pipeline(dev, lib, L.kernels[4], 0x3Fu);
         I.topk_part = qsa_pipeline(dev, lib, L.kernels[5], 0x1u);
@@ -176,7 +176,7 @@ void Qsa::init(id<MTLDevice> dev, const QsaDims& d) {
     I.sel_stride = (d.topk + 1u + 7u) & ~7u;
     const size_t R = d.max_rows;
     I.proj = I.buffer(R * (d.IH + 1u) * d.ID * 4u);
-    I.q = I.buffer((R + 8u) * d.IH * d.ID * 4u);
+    I.q = I.buffer((R + 8u) * d.IH * d.ID * (d.bkeys_f16 ? 2u : 4u));
     I.sel = I.buffer(R * I.sel_stride * 4u);
     I.cnt = I.buffer(R * 4u);
     I.cand_s = I.buffer(size_t(8) * kMaxParts * d.topk * 4u);
@@ -184,24 +184,29 @@ void Qsa::init(id<MTLDevice> dev, const QsaDims& d) {
 }
 
 size_t Qsa::state_bytes(const QsaDims& d, uint32_t tokens) {
-    return size_t(ring_rows(d)) * d.ID * 4u + (size_t(tokens / d.compress) + 64u) * d.ID * 4u;
+    const size_t elem = d.bkeys_f16 ? 2u : 4u;
+    return size_t(ring_rows(d)) * d.ID * 4u + (size_t(tokens / d.compress) + 64u) * d.ID * elem;
 }
 
 QsaState Qsa::new_state(uint32_t tokens) {
     Impl& I = *impl_;
     QsaState s;
     s.ring = I.buffer(size_t(ring_rows(I.d)) * I.d.ID * 4u);
-    s.blocks = tokens / I.d.compress + 64u;   // the score tiles read up to 32 blocks past the last one
-    s.bkeys = I.buffer(size_t(s.blocks) * I.d.ID * 4u);
+    if (!I.d.paged) {
+        s.blocks = tokens / I.d.compress + 64u;   // the score tiles read up to 32 blocks past the last one
+        s.bkeys = I.buffer(size_t(s.blocks) * I.d.ID * (I.d.bkeys_f16 ? 2u : 4u));
+    }
     return s;
 }
 
 void Qsa::grow(QsaState& s, uint32_t tokens, uint32_t valid_tokens, id blit) {
     Impl& I = *impl_;
+    if (I.d.paged) return;
     const uint32_t blocks = tokens / I.d.compress + 64u;
     if (blocks <= s.blocks) return;
-    id<MTLBuffer> nb = I.buffer(size_t(blocks) * I.d.ID * 4u, false);
-    const size_t keep = std::min<size_t>(valid_tokens / I.d.compress, s.blocks) * I.d.ID * 4u;
+    const size_t elem = I.d.bkeys_f16 ? 2u : 4u;
+    id<MTLBuffer> nb = I.buffer(size_t(blocks) * I.d.ID * elem, false);
+    const size_t keep = std::min<size_t>(valid_tokens / I.d.compress, s.blocks) * I.d.ID * elem;
     if (keep > 0)
         [(id<MTLBlitCommandEncoder>)blit copyFromBuffer:(id<MTLBuffer>)s.bkeys sourceOffset:0 toBuffer:nb destinationOffset:0 size:keep];
     s.bkeys = nb;
@@ -213,10 +218,11 @@ bool Qsa::sparse(uint32_t pos, uint32_t M) const {
 }
 
 void Qsa::encode_prep(id<MTLComputeCommandEncoder> enc, const QsaWeights& w, const QsaState& s, uint32_t M, uint32_t pos,
-                      bool with_q) {
+                      bool with_q, id phys_pt) {
     const Impl& I = *impl_;
     if (M == 0 || M > I.d.max_rows) throw std::runtime_error("qwen4 QSA: row count outside 1..max_rows");
-    if ((uint64_t(pos) + M) / I.d.compress > s.blocks) throw std::runtime_error("qwen4 QSA: the block-key buffer is too small");
+    if (!I.d.paged && (uint64_t(pos) + M) / I.d.compress > s.blocks)
+        throw std::runtime_error("qwen4 QSA: the block-key buffer is too small");
     QsaParams p = I.params(M, pos);
     if (!with_q) {
         p.do_q = 0u;
@@ -226,10 +232,11 @@ void Qsa::encode_prep(id<MTLComputeCommandEncoder> enc, const QsaWeights& w, con
     [enc setComputePipelineState:I.prep];
     bind_buffers(enc, {I.proj, w.q_ln, w.k_ln, I.q, s.ring, s.bkeys});
     [enc setBytes:&p length:sizeof(p) atIndex:6];
+    if (I.d.paged) [enc setBuffer:(id<MTLBuffer>)phys_pt offset:0 atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(I.d.IH + 1u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
-void Qsa::encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uint32_t M, uint32_t pos, int steps) {
+void Qsa::encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uint32_t M, uint32_t pos, int steps, id phys_pt) {
     Impl& I = *impl_;
     const uint32_t nb = (pos + M) / I.d.compress;          // complete blocks of the last row
     const uint32_t stride = (nb + 31u) & ~31u;
@@ -264,6 +271,7 @@ void Qsa::encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uin
             [enc setComputePipelineState:(small ? I.score2 : I.score8)];
             bind_buffers(enc, {I.q, s.bkeys, I.scores});
             [enc setBytes:&p length:sizeof(p) atIndex:3];
+            if (I.d.paged) [enc setBuffer:(id<MTLBuffer>)phys_pt offset:0 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div((pos + row0 + mp) / I.d.compress, 32u), ceil_div(mp, TQ), 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }

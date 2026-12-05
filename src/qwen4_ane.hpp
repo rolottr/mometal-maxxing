@@ -64,6 +64,8 @@ public:
     // values handed out, so the packs queued for command buffers that were never committed run now instead of during a
     // later call, waits until no pack is running (up to 30 s), releases the GPU waits and clears the error.
     void abandon();
+    // Lightweight synchronous ping of layer 0 on slot 0 sub 0 to keep the ANE awake between turns.
+    void ping();
 
 private:
     struct Impl;

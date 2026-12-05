@@ -35,7 +35,7 @@ const char* kv4_store_nibbles = R"K(        const uchar4 b0 = as_type<uchar4>(u.
 )K";
 
 // One 16-token tile row kr of a 128-thread loader: thread (kr, sub32) fills sKV[kr][sub32 * 32 .. + 31] from row `row`
-// of a 16-bit or 4-bit cache (data at dat, scales at sbp).
+// of a 16-bit, 8-bit or 4-bit cache (data at dat, scales at sbp).
 std::string tile_row_load(uint32_t bits, const char* dat, const char* sbp) {
     if (bits == 16)
         return F(R"K(        const device uint4* hp = (const device uint4*)($ + row * 512ul + sub32 * 64u);
@@ -43,6 +43,22 @@ std::string tile_row_load(uint32_t bits, const char* dat, const char* sbp) {
         dst_u4[0] = hp[0]; dst_u4[1] = hp[1]; dst_u4[2] = hp[2]; dst_u4[3] = hp[3];
 )K",
                  dat);
+    if (bits == 8)
+        return F(R"K(        const half2 sb = $[row * 4ul + (sub32 >> 1)];
+        const half4 hs = half4(sb.x), hb = half4(sb.y);
+        const device uint4* qp = (const device uint4*)($ + row * 256ul + sub32 * 32u);
+        threadgroup half4* dst = (threadgroup half4*)(sKV + kr * STR + sub32 * 32u);
+        const uint4 u0 = qp[0], u1 = qp[1];
+        dst[0] = fma(half4(as_type<uchar4>(u0.x)), hs, hb);
+        dst[1] = fma(half4(as_type<uchar4>(u0.y)), hs, hb);
+        dst[2] = fma(half4(as_type<uchar4>(u0.z)), hs, hb);
+        dst[3] = fma(half4(as_type<uchar4>(u0.w)), hs, hb);
+        dst[4] = fma(half4(as_type<uchar4>(u1.x)), hs, hb);
+        dst[5] = fma(half4(as_type<uchar4>(u1.y)), hs, hb);
+        dst[6] = fma(half4(as_type<uchar4>(u1.z)), hs, hb);
+        dst[7] = fma(half4(as_type<uchar4>(u1.w)), hs, hb);
+)K",
+                 sbp, dat);
     return F(R"K(        const half2 sb = $[row * 4ul + grp64];
         const half4 hs = half4(sb.x), hb = half4(sb.y);
         const uint4 u = ((const device uint4*)($ + row * 128ul + grp64 * 32u))[half16];
@@ -60,7 +76,7 @@ const char* tile_row_zero = R"K(        threadgroup uint4* dst_u4 = (threadgroup
 }  // namespace
 
 std::string attn_kv_helpers(uint32_t bits) {
-    check(bits == 16 || bits == 4, "attn_kv_helpers (bits 16 or 4)");
+    check(bits == 16 || bits == 8 || bits == 4, "attn_kv_helpers (bits 16, 8, or 4)");
     const std::string common = R"K(#ifndef KGEN_ATTN_KV_COMMON
 #define KGEN_ATTN_KV_COMMON
 struct KvSlabTableRW { device uchar* k_slab[16]; device uchar* v_slab[16]; device half2* ks_slab[16]; device half2* vs_slab[16]; };
@@ -122,6 +138,10 @@ inline void kv16_unpack16(const device uchar* slab, const device half2* slab_sb,
     #pragma clang loop unroll(full)
     for (uint i = 0u; i < 8u; ++i) out[i] = hp[i];
 })K");
+    } else if (bits == 8) {
+        o.push_back(R"K(inline void kv8_unpack16(const device uchar* slab, const device half2* slab_sb, ulong row, uint g, uint b, thread half2 (&out)[8]) {
+    ar_unpack_kv8(slab, slab_sb, row, g, b, out);
+})K");
     } else {
         o.push_back(R"K(// 16 values of one 4-bit KV row into registers: g = 64-element group, b = 16-element block within it (low nibbles hold
 // elements 0..31 of the group, high nibbles 32..63).
@@ -142,7 +162,12 @@ inline void kv4_unpack16(const device uchar* slab, const device half2* slab_sb, 
 })K");
     }
     // 32 values of row kr of a 32-token page into sKV[kr][ch * 32 ..] (rows >= tile_k zeroed); 256 threads, hierarchical prefill.
-    {
+    if (bits == 8) {
+        o.push_back(R"K(__attribute__((always_inline)) inline void kv8_hier_ld(threadgroup half (&sKV)[32][264], const device uchar* slab_kv,
+    const device half2* slab_sb, uint pg_in_slab, uint tile_k, uint kr, uint ch, uint Hkv, uint hkv) {
+    ar_hier_ld_kv8(sKV, slab_kv, slab_sb, pg_in_slab, tile_k, kr, ch, Hkv, hkv);
+})K");
+    } else {
         std::string body;
         if (bits == 16) {
             body = R"K(        const device uint4* hp = (const device uint4*)(slab_kv + row * 512ul + ch * 64u);
@@ -173,8 +198,8 @@ $    } else {
                       k, body));
     }
     // 128-thread 16-token tile loaders: paged with rows past tile_valid_k zeroed, paged full tile, flat with zeroing.
-    const std::string idx = (bits == 16) ? "    const uint kr = tid >> 3, sub32 = tid & 7u;\n"
-                                         : "    const uint kr = tid >> 3, sub32 = tid & 7u, grp64 = sub32 >> 1, half16 = tid & 1u;\n";
+    const std::string idx = (bits == 4) ? "    const uint kr = tid >> 3, sub32 = tid & 7u, grp64 = sub32 >> 1, half16 = tid & 1u;\n"
+                                        : "    const uint kr = tid >> 3, sub32 = tid & 7u;\n";
     o.push_back(F(R"K(// A 16-token tile of a paged slab (rows >= tile_valid_k zeroed) into sKV rows of STR halves; 128 threads, 32 values each.
 template <uint STR>
 inline void $_ld_tile(const device uchar* slab_data, const device half2* slab_sb, threadgroup half* sKV, uint pg_in_slab,
@@ -208,16 +233,16 @@ $    }
 
 // ------------------------------------------------------------------------------------------------ KV prep
 std::string kv_prep_kv(const std::string& name, uint32_t bits, uint32_t Hkv, uint32_t D, bool paged, uint32_t pos_mode) {
-    check(D == 256 && Hkv > 0 && (bits == 16 || bits == 4) && pos_mode <= 3, "kv_prep_kv (head_dim 256, bits 16 or 4, pos_mode 0..3)");
+    check(D == 256 && Hkv > 0 && (bits == 16 || bits == 8 || bits == 4) && pos_mode <= 3, "kv_prep_kv (head_dim 256, bits 16/8/4, pos_mode 0..3)");
     std::string dst_args = paged ? std::string("constant KvSlabTableRW& slabs [[buffer(8)]], const device uint* phys_page_table [[buffer(9)]]")
                                  : std::string("device uchar* k_cache [[buffer(4)]], device uchar* v_cache [[buffer(5)]]") +
-                                       (bits == 4 ? ", device half2* k_sb [[buffer(6)]], device half2* v_sb [[buffer(7)]]" : "");
+                                       (bits < 16 ? ", device half2* k_sb [[buffer(6)]], device half2* v_sb [[buffer(7)]]" : "");
     static const char* pos_arg[4] = {"", ", const device int* pos3d [[buffer(10)]]", ", constant TreeParams& tp [[buffer(11)]]",
                                      ", constant WideTreeRoPEParams& rp [[buffer(12)]]"};
     static const char* row_cap[4] = {"", "", " || t >= 16u", " || t >= 192u"};
     static const char* pos_what[4] = {"sequential", "M-RoPE", "tree", "wide-tree"};
     dst_args += pos_arg[pos_mode];
-    const uint32_t row_bytes = bits == 16 ? 512 : 128;
+    const uint32_t row_bytes = bits == 16 ? 512 : (bits == 8 ? 256 : 128);
     std::string dst;
     if (paged) {
         dst = F(R"K(    const uint log_tok = p.pos + t;
@@ -228,14 +253,14 @@ std::string kv_prep_kv(const std::string& name, uint32_t bits, uint32_t Hkv, uin
     device uchar* vdst = slabs.v_slab[sidx] + row * $ul;
 )K",
                 row_bytes, row_bytes);
-        if (bits == 4) dst += "    device half2* ksbd = slabs.ks_slab[sidx] + row * 4ul;\n    device half2* vsbd = slabs.vs_slab[sidx] + row * 4ul;\n";
+        if (bits < 16) dst += "    device half2* ksbd = slabs.ks_slab[sidx] + row * 4ul;\n    device half2* vsbd = slabs.vs_slab[sidx] + row * 4ul;\n";
     } else {
         dst = F(R"K(    const ulong row = (ulong)(p.pos + t) * HKV + h;
     device uchar* kdst = k_cache + row * $ul;
     device uchar* vdst = v_cache + row * $ul;
 )K",
                 row_bytes, row_bytes);
-        if (bits == 4) dst += "    device half2* ksbd = k_sb + row * 4ul;\n    device half2* vsbd = v_sb + row * 4ul;\n";
+        if (bits < 16) dst += "    device half2* ksbd = k_sb + row * 4ul;\n    device half2* vsbd = v_sb + row * 4ul;\n";
     }
     std::string store;
     if (bits == 16) {
@@ -247,6 +272,30 @@ std::string kv_prep_kv(const std::string& name, uint32_t bits, uint32_t Hkv, uin
         vh[idx] = clamp_h(vv[i]);
     }
 )K";
+    } else if (bits == 8) {
+        auto quant8 = [](const char* a, const char* b, const char* sb, const char* d) {
+            return F(R"K(        {
+            const float qa = clamp(($), -65504.0f, 65504.0f), qb = clamp(($), -65504.0f, 65504.0f);
+            const float mn = simd_min(min(qa, qb)), mx = simd_max(max(qa, qb));
+            const half mn_h = clamp_h(mn);
+            const float mn_q = float(mn_h);
+            const float rng = max(0.0f, mx - mn_q);
+            const half fs_h = clamp_h((rng > 1e-12f) ? (rng / QMAX) : 0.0f);
+            const float fs_q = float(fs_h);
+            const float inv = (fs_q > 0.0f && is_finite(fs_q)) ? (1.0f / fs_q) : 0.0f;
+            if (lane == 0u) $[g] = half2(fs_h, mn_h);
+            $[(2u * g) * 32u + lane]      = uchar(uint(clamp(rint((qa - mn_q) * inv), 0.0f, QMAX)));
+            $[(2u * g + 1u) * 32u + lane] = uchar(uint(clamp(rint((qb - mn_q) * inv), 0.0f, QMAX)));
+        })K",
+                     a, b, sb, d, d);
+        };
+        store = F(R"K(    constexpr float QMAX = 255.0f;
+    for (uint g = 0u; g < 4u; g++) {
+$
+$
+    }
+)K",
+                  quant8("kv[2u * g]", "kv[2u * g + 1u]", "ksbd", "kdst"), quant8("vv[2u * g]", "vv[2u * g + 1u]", "vsbd", "vdst"));
     } else {
         // One 64-element group of K or V: lane holds elements a and b (a in the low nibble); scale and minimum as half2.
         auto quant = [](const char* a, const char* b, const char* sb, const char* d) {
@@ -465,7 +514,7 @@ std::string epilogue_store(const char* acc, const char* col) {
 
 // 8 or 24 query rows (8 when the whole batch fits), 4 simdgroups as D quarters, FP32 partial scores (mometal_unified_attn_p1).
 std::string attn_p1_kv(const std::string& name, uint32_t bits, uint32_t Hq, uint32_t Hkv, uint32_t D, bool paged) {
-    check(D == 256 && Hkv > 0 && Hq % Hkv == 0 && (bits == 16 || bits == 4), "attn_p1_kv");
+    check(D == 256 && Hkv > 0 && Hq % Hkv == 0 && (bits == 16 || bits == 8 || bits == 4), "attn_p1_kv");
     const LoopKv kv{F("kv$", bits), paged};
     std::string args = kernel_args;   // the body takes the kernel's arguments plus the arena
     replace_once(args, "    uint sg [[simdgroup_index_in_threadgroup]]) {\n", "    uint sg [[simdgroup_index_in_threadgroup]]");
@@ -710,7 +759,7 @@ $
 
 // 24 query rows, 6 simdgroups as 3 Q groups x 2 D halves (mometal_unified_attn_p1_2d).
 std::string attn_2d_kv(const std::string& name, uint32_t bits, uint32_t Hq, uint32_t Hkv, uint32_t D, bool paged) {
-    check(D == 256 && Hkv > 0 && Hq % Hkv == 0 && (bits == 16 || bits == 4), "attn_2d_kv");
+    check(D == 256 && Hkv > 0 && Hq % Hkv == 0 && (bits == 16 || bits == 8 || bits == 4), "attn_2d_kv");
     const LoopKv kv{F("kv$", bits), paged};
     std::vector<std::string> o;
     o.push_back(F(R"K(// Attention pass 1 over the $-bit $ KV cache for 24 Q rows (token x query head) of one KV head and one KV split:
@@ -921,7 +970,7 @@ $
 
 // 8 query rows, 4 simdgroups (one per D quarter), the softmax in simdgroup 0 (mometal_unified_attn_p1_m1_reg), flat cache.
 std::string attn_m1_kv(const std::string& name, uint32_t bits, uint32_t Hq, uint32_t Hkv, uint32_t D) {
-    check(D == 256 && Hkv > 0 && Hq % Hkv == 0 && (bits == 16 || bits == 4), "attn_m1_kv");
+    check(D == 256 && Hkv > 0 && Hq % Hkv == 0 && (bits == 16 || bits == 8 || bits == 4), "attn_m1_kv");
     const LoopKv kv{F("kv$", bits), false};
     std::vector<std::string> o;
     o.push_back(F(R"K(// Attention pass 1 over the $-bit flat KV cache for 8 Q rows (token x query head) of one KV head and one KV split:
@@ -1107,7 +1156,7 @@ $
 // 48 query rows, 12 simdgroups as 3 Q groups x 4 D quarters, FP16 P @ V flushed into FP32 every 512 tokens
 // (mometal_unified_attn_p1_2d_bq48 without its paged interior fast path), flat cache.
 std::string attn_bq48_flat_kv(const std::string& name, uint32_t bits, uint32_t Hq, uint32_t Hkv, uint32_t D) {
-    check(D == 256 && Hkv > 0 && Hq % Hkv == 0 && (bits == 16 || bits == 4), "attn_bq48_flat_kv");
+    check(D == 256 && Hkv > 0 && Hq % Hkv == 0 && (bits == 16 || bits == 8 || bits == 4), "attn_bq48_flat_kv");
     const LoopKv kv{F("kv$", bits), false};
     const std::string flush = R"K(        if (sg_d == 0u && fn == 0u && qg_active) {
             #pragma clang loop unroll(full)
@@ -1409,7 +1458,7 @@ std::string attn_kv_name(int role, uint32_t bits, uint32_t Hq, uint32_t Hkv, uin
 
 bool attn_kv_supported(uint32_t bits, uint32_t Hq, uint32_t Hkv, uint32_t D, uint32_t rotary_dim, std::string* why_not) {
     const char* bad = nullptr;
-    if (bits != 16 && bits != 4) bad = "KV bits must be 16 or 4 (8 is kgen_attn / kgen_attn_rest)";
+    if (bits != 16 && bits != 8 && bits != 4) bad = "KV bits must be 16, 8, or 4";
     else if (D != 256) bad = "head_dim must be 256";
     else if (Hq == 0 || Hkv == 0 || Hq % Hkv != 0) bad = "query heads must be a nonzero multiple of KV heads";
     else if (rotary_dim % 64 != 0 || rotary_dim > D) bad = "rotary_dim must be a multiple of 64 and at most head_dim";

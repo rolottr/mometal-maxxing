@@ -26,6 +26,9 @@ struct QsaDims {
     uint32_t rotary_dim = 64;                            // head_dim * partial_rotary_factor (the indexer uses the same)
     float rope_theta = 1e7f, eps = 1e-6f;
     uint32_t max_rows = 512;                             // the largest M of any encode call
+    uint32_t kv_bits = 16;                               // 16 (FP16), 8 (Q8_G64), or 4 (Q4_G64)
+    bool paged = false;                                  // paged RadixKvPool slabs (Q4KvSlabTable) + phys_pt
+    bool bkeys_f16 = false;                              // store QSA queries and block keys in FP16
     // Calls of at most 8 rows split the top-k in two stages (slices of the row, then their candidates) from this many
     // complete blocks on; topk2_slice is the slice length in blocks (0: about sqrt(blocks x topk), at least 2 topk).
     uint32_t topk2_min_blocks = 16384, topk2_slice = 0;
@@ -70,12 +73,14 @@ public:
     id proj() const;
 
     // q RMSNorm and RoPE (with_q: the projection is the full one), the raw keys into the ring, the keys of the blocks
-    // this chunk completes. One dispatch, no barrier.
+    // this chunk completes. One dispatch, no barrier. In paged mode, s.bkeys holds the Q4KvSlabTable buffer and phys_pt
+    // is the physical page table.
     void encode_prep(id<MTLComputeCommandEncoder> enc, const QsaWeights& w, const QsaState& s, uint32_t M, uint32_t pos,
-                     bool with_q);
+                     bool with_q, id phys_pt = nil);
     // Scores and top-k blocks of every row (needs encode_prep with with_q before it, then a barrier). Ends with the last
     // top-k dispatch; puts barriers between its own dispatches. steps (timing): 1 scores only, 2 top-k only, 3 both.
-    void encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uint32_t M, uint32_t pos, int steps = 3);
+    void encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uint32_t M, uint32_t pos, int steps = 3,
+                       id phys_pt = nil);
     // Attention of each row over its selection (needs encode_select, then a barrier): q and gate float32 [M, Hq, Dh]
     // (the attention's Q prep), K and V the flat half caches [token, Hkv, Dh]. splits == 1: gated half output into
     // out [M, Hq Dh]; else split partials into out [M, Hq, splits, Dh] and part_lse for attn_combine.

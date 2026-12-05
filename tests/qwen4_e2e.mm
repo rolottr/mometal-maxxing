@@ -58,22 +58,25 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 int main(int argc, char** argv) {
     mi::Qwen4AneConfig ane;
     std::string mtp;
-    while (argc > 2 && (std::string(argv[1]) == "--ane" || std::string(argv[1]) == "--ane-min" || std::string(argv[1]) == "--mtp")) {
+    int kv_bits = 8;
+    while (argc > 2 && (std::string(argv[1]) == "--ane" || std::string(argv[1]) == "--ane-min" ||
+                        std::string(argv[1]) == "--mtp" || std::string(argv[1]) == "--kv-bits")) {
         if (std::string(argv[1]) == "--ane") ane.dir = argv[2];
         else if (std::string(argv[1]) == "--mtp") mtp = argv[2];
+        else if (std::string(argv[1]) == "--kv-bits") kv_bits = std::atoi(argv[2]);
         else ane.min_tokens = std::atoi(argv[2]);
         argv += 2;
         argc -= 2;
     }
     if (argc < 5) {
-        std::fprintf(stderr, "usage: %s [--ane PACK_DIR [--ane-min N]] [--mtp MTP_DIR] MODEL_DIR OUT_DIR REF_DIR PROMPT...\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [--ane PACK_DIR [--ane-min N]] [--mtp MTP_DIR] [--kv-bits 16|8|4] MODEL_DIR OUT_DIR REF_DIR PROMPT...\n", argv[0]);
         return 2;
     }
     try {
         @autoreleasepool {
             const std::string model_dir = argv[1], out_dir = argv[2], ref_dir = argv[3];
             mi::MetalContext ctx;
-            mi::Qwen4Model model(ctx, model_dir, mi::Qwen4Model::kDefaultMaxContext, ane, mtp);
+            mi::Qwen4Model model(ctx, model_dir, mi::Qwen4Model::kDefaultMaxContext, ane, mtp, 0, true, kv_bits);
             if (!mtp.empty() && !model.has_mtp()) throw std::runtime_error("the MTP head did not load from " + mtp);
             const int V = model.info().vocab_size;
             std::fprintf(stderr, "[qwen4_e2e] model loaded in %.0f ms\n", model.info().load_time_ms);
