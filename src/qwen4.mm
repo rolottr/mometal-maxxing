@@ -235,7 +235,7 @@ struct Branches::Impl {
     id gdn_prework = nil, gdn_conv = nil, gdn_rec = nil, gdn_norm = nil, gdn_wy_factor = nil, gdn_wy_rec = nil;
     id q_prep = nil, combine = nil, kv_prep = nil, attn_2d = nil;
     // Decode: fused GDN core (M <= kDecodeRows), output projections with HC inject, and fused multi-segment input GEMVs.
-    id gdn_core = nil, gdn_in = nil, attn_in3 = nil, attn_in_dense = nil, attn_in_sparse = nil, attn_dec = nil, attn_prep = nil;
+    id gdn_core = nil, gdn_in = nil, attn_in3 = nil, attn_in_dense = nil, attn_in_sparse = nil, attn_dec = nil, attn_dec_m2 = nil, attn_prep = nil;
     id gdn_in_m2 = nil, attn_in3_m2 = nil, attn_in_dense_m2 = nil, attn_in_sparse_m2 = nil;   // M = 2 fused input GEMV
     id kv_copy_page = nil, kv_paged_transfer = nil;   // paged KV COW copy and MICACHE3 transfer
     uint32_t g1_r = kG1R, g1_nsg = kG1NSG;
@@ -387,6 +387,7 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     std::vector<std::string> l5 = {kgen::prelude(), kgen::gemv_helpers(), kgen::attn_structs(), kgen::q4d_helpers(),
                                    kgen::q4d_gdn_core("q4d_gdn_core", gs, d.gate_sigmoid),
                                    kgen::q4d_attn_dec("q4d_attn_dec", d.Hq, d.Hkv, d.Dh, d.kv_bits, d.paged_kv),
+                                   kgen::q4d_attn_dec_m2("q4d_attn_dec_m2", d.Hq, d.Hkv, d.Dh, d.kv_bits, d.paged_kv),
                                    kgen::q4d_attn_prep("q4d_attn_prep", d.Hq, d.Hkv, d.Dh, d.qsa ? d.qsa_dims.IH : 0u,
                                                        d.qsa ? d.qsa_dims.compress : 0u, d.kv_bits, d.paged_kv, d.bkeys_f16)};
     if (d.paged_kv) {
@@ -497,6 +498,7 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
 
         I.gdn_core = make_pipeline(dev, lib5, "q4d_gdn_core", 0x6F7u);   // qkv(0), conv_w(1), conv_in(2), a(4), b(5), A_log(6), dt_bias(7), z(9), norm(10)
         I.attn_dec = make_pipeline(dev, lib5, "q4d_attn_dec", 0xFu);     // Q(0), K/slabs(1), V/pt(2), Z_gate(3)
+        I.attn_dec_m2 = make_pipeline(dev, lib5, "q4d_attn_dec_m2", 0xFu);
         I.attn_prep = make_pipeline(dev, lib5, "q4d_attn_prep", 0xE1Fu); // q/k/v_proj(0..2), q/k_norm(3..4), qsa_proj/ln(9..11)
         if (d.paged_kv) {
             I.kv_copy_page = make_pipeline(dev, lib5, "q4d_kv_copy_page", 0x1u);
@@ -807,9 +809,9 @@ void Branches::encode_gdn_commit(id<MTLComputeCommandEncoder> enc, const GdnWeig
         std::swap(s.ssm, v.ssm);
         return;
     }
-    // The core again over the kept rows from the state before the call (state in place, conv taps to conv_next), its
-    // output discarded (z is whatever the scratch holds).
-    const struct { float eps_qk, eps_norm; uint32_t Dk, Dv, M; } cp{1e-6f / float(d.Dk), d.eps, d.Dk, d.Dv, keep};
+    // The core again over the kept rows from the state before the call (state in place, conv taps to conv_next);
+    // eps_norm = -1 skips the discarded output norm/write so all layers can replay concurrently without touching replay_out.
+    const struct { float eps_qk, eps_norm; uint32_t Dk, Dv, M; } cp{1e-6f / float(d.Dk), -1.0f, d.Dk, d.Dv, keep};
     [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_core];
     bind_buffers(enc, {v.qkv, w.conv_w, s.conv, s.conv_next, v.a, v.b, w.A_log, w.dt_bias, s.ssm, I.z, w.norm, I.replay_out});
     [enc setBytes:&cp length:sizeof(cp) atIndex:12];
@@ -925,7 +927,7 @@ void Branches::encode_out(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, 
     [enc setComputePipelineState:(id<MTLComputePipelineState>)found->pso_m[bi]];
     bind_buffers(enc, {w.w, w.s, w.b, x, y, h, inject});
     [enc setBytes:&qp length:sizeof(qp) atIndex:7];
-    [enc dispatchThreadgroups:MTLSizeMake(w.out / (M == 2u ? 8u : 4u), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(w.out / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, id y, uint32_t M,
@@ -989,12 +991,14 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
         if (sparse) {
             encode_attn_sparse(enc, c, M, pos, phys_pt);
         } else {
+            const bool m2_batched = (M == 2u && I.attn_dec_m2 != nil);
             uint32_t splits = 1u;
             if (kv_len > 64u) {
                 const uint32_t target_tgs = 2u * I.gpu_cores;
                 const uint32_t max_by_len = std::max(1u, ceil_div(kv_len, 16u));
                 const uint32_t max_by_ws = std::max(1u, kMaxSplitSlots / std::max(1u, M * d.Hq));
-                splits = std::min({ceil_div(target_tgs, std::max(1u, M * d.Hkv)), max_by_len, max_by_ws, 64u});
+                const uint32_t grid_m = m2_batched ? 1u : M;
+                splits = std::min({ceil_div(target_tgs, std::max(1u, grid_m * d.Hkv)), max_by_len, max_by_ws, 64u});
                 const uint32_t chunk = ((kv_len + splits - 1u) / splits + 7u) & ~7u;
                 splits = std::max(1u, ceil_div(kv_len, chunk));
             }
@@ -1009,10 +1013,10 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
             up.num_kv_heads = d.Hkv;
             up.head_dim = d.Dh;
             up.flags = UATTN_FLAG_HAS_GATE | UATTN_FLAG_OUT_F16;
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.attn_dec];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)(m2_batched ? I.attn_dec_m2 : I.attn_dec)];
             bind_buffers(enc, {I.yg, kv0, kv1, I.z, splits == 1u ? I.gn : I.split_o, splits == 1u ? I.dummy : I.split_lse});
             [enc setBytes:&up length:sizeof(up) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(d.Hkv, splits, M) threadsPerThreadgroup:MTLSizeMake(32u * (d.Hq / d.Hkv), 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(d.Hkv, splits, m2_batched ? 1u : M) threadsPerThreadgroup:MTLSizeMake(32u * (d.Hq / d.Hkv), 1, 1)];
             if (splits > 1u) {
                 barrier(enc);
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)I.combine];
@@ -1107,13 +1111,15 @@ void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeig
     // Causal attention over kv_len keys, out * sigmoid(gate) as half [M, Hq Dh].
     const uint32_t BQ = 24u;
     if (M <= kDecodeRows) {
-        // Dedicated FP32-accumulating GQA FlashDecoding pass (all M rows in one dispatch).
+        // Dedicated FP32-accumulating GQA FlashDecoding pass (M == 2 batched over a single KV pass).
+        const bool m2_batched = (M == 2u && I.attn_dec_m2 != nil);
         uint32_t splits = 1u;
         if (kv_len > 64u) {
             const uint32_t target_tgs = 2u * I.gpu_cores;
             const uint32_t max_by_len = std::max(1u, ceil_div(kv_len, 16u));
             const uint32_t max_by_ws = std::max(1u, kMaxSplitSlots / std::max(1u, M * d.Hq));
-            splits = std::min({ceil_div(target_tgs, std::max(1u, M * d.Hkv)), max_by_len, max_by_ws, 64u});
+            const uint32_t grid_m = m2_batched ? 1u : M;
+            splits = std::min({ceil_div(target_tgs, std::max(1u, grid_m * d.Hkv)), max_by_len, max_by_ws, 64u});
             const uint32_t chunk = ((kv_len + splits - 1u) / splits + 7u) & ~7u;
             splits = std::max(1u, ceil_div(kv_len, chunk));
         }
@@ -1128,10 +1134,10 @@ void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeig
         up.num_kv_heads = d.Hkv;
         up.head_dim = d.Dh;
         up.flags = UATTN_FLAG_HAS_GATE | UATTN_FLAG_OUT_F16;
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)I.attn_dec];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)(m2_batched ? I.attn_dec_m2 : I.attn_dec)];
         bind_buffers(enc, {aq, kv0, kv1, gate, splits == 1u ? ao : I.split_o, splits == 1u ? I.dummy : I.split_lse});
         [enc setBytes:&up length:sizeof(up) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(d.Hkv, splits, M) threadsPerThreadgroup:MTLSizeMake(32u * (d.Hq / d.Hkv), 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(d.Hkv, splits, m2_batched ? 1u : M) threadsPerThreadgroup:MTLSizeMake(32u * (d.Hq / d.Hkv), 1, 1)];
         if (splits > 1u) {
             barrier(enc);
             [enc setComputePipelineState:(id<MTLComputePipelineState>)I.combine];
@@ -2176,6 +2182,12 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     });
     const int throw_at = test_throw_layer();
     cb = new_cb();
+    if (mtp.commit && mtp.keep < mtp.vM && serial_dec) {
+        // All 30 GDN replay dispatches and PLE keeps are independent: run them concurrently across all GPU cores.
+        enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        encode_commit(enc);
+        end_enc();
+    }
     enc = [cb computeCommandEncoderWithDispatchType:enc_type];
     // Copies activation `kind` of layer li (M rows, as 32-bit words) into the dump buffer, then a barrier.
     auto dump_act = [&](size_t li, int kind, id src) {
@@ -2185,10 +2197,13 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
                            static_cast<uint32_t>(dump.row_bytes(kind, dims) * M / 4u));
         q4m::barrier(enc);
     };
-    if (mtp.commit) {   // the last verify call's kept rows
+    if (mtp.commit) {   // pointer-swap commit (keep == vM) or non-serial path
+        const bool replay = (mtp.keep < mtp.vM);
         encode_commit(enc);
-        q4m::barrier(enc);
-        cut(kProfCommit);
+        if (replay) {
+            q4m::barrier(enc);
+            cut(kProfCommit);
+        }
     }
     hc.encode_tile(enc, e, h, M);
     q4m::barrier(enc);
@@ -2296,8 +2311,15 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         br.encode_head_argmax(enc, lm_head, x, 0, logits, argmax);
     }
     if (mtp.on) {
-        if (profiling) cut(kProfHead);
-        else q4m::barrier(enc);
+        if (profiling) {
+            cut(kProfHead);
+        } else if (serial_dec) {
+            // Overlap independent MTP stages (copy+embed, rms_e+rms_h, fc_e+fc_h) in a concurrent encoder.
+            end_enc();
+            enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        } else {
+            q4m::barrier(enc);
+        }
         encode_mtp_sync(enc, tokens, M, static_cast<uint32_t>(pos), last, verify, h);
     }
     end_enc();

@@ -65,6 +65,9 @@ std::string q4d_gemv4_m(const std::string& name, uint32_t N0, uint32_t N1, uint3
 //          6 UnifiedAttnParams. Grid (Hkv, num_splits, M), threads (32 * (Hq / Hkv), 1, 1).
 std::string q4d_attn_dec(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh,
                          uint32_t kv_bits = 16, bool paged = false);
+// Exact M == 2 single-KV-pass GQA FlashDecoding (grid (Hkv, num_splits, 1)): reads and dequantizes KV once for both queries.
+std::string q4d_attn_dec_m2(const std::string& name, uint32_t Hq, uint32_t Hkv, uint32_t Dh,
+                            uint32_t kv_bits = 16, bool paged = false);
 // Fused attention prep: Q RMSNorm + RoPE + gate split, KV RMSNorm + RoPE + store/quant (16/8/4-bit, flat or paged),
 // and optional QSA indexer prep (flat or paged bk_slab, FP32 or FP16).
 // Grid (Hq + Hkv + (has_qsa ? IH + 1 : 0), M, 1), threads (32, 1, 1).
