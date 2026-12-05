@@ -64,6 +64,11 @@ static void print_usage() {
         "  --mtp-depth N          Number of speculative draft tokens per round (default: auto [5 Qwen3.8, 1 Qwen4, 3 Inkling])\n"
         "  --dflash [DIR]         DFlash 2 speculative drafter: auto|off|<dir> (default: auto; falls back to MTP)\n"
         "  --no-dflash            Disable DFlash 2 speculative drafter (use built-in MTP)\n"
+        "  --loop [DIR]           Qwen4 recurrent-depth loop adapter: auto|off|<dir> (default: off)\n"
+        "  --no-loop              Disable Qwen4 recurrent-depth loop adapter\n"
+        "  --loop-depth N         Qwen4 loop passes T (default: adapter default, e.g. 3; 1 disables looping)\n"
+        "  --loop-cd-omega F      Qwen4 LoopCD-Hidden extrapolation weight (default: adapter default, e.g. 0.15)\n"
+        "  --loop-cd-ref MODE     Qwen4 LoopCD reference pass: first|prev (default: adapter default)\n"
         "  --no-pld               Disable suffix-cache & Wide-DAG prompt-lookup speculative drafting\n"
         "  --suffix-dir DIR       Index source/text directory into suffix cache for speculative drafting (repeatable)\n"
         "  --ane-models DIR       ANE MLP directory: auto|off|<dir> (default: auto; falls back to GPU-only)\n"
@@ -110,7 +115,8 @@ static std::unique_ptr<Model> load_model(
     const std::string& ane_models_dir, const std::string& ane_tag, int kv_bits, bool kv_bits_explicit,
     int ane_share_layers, bool ane_share_explicit, int sparse_kv_budget = 0,
     const std::string& dflash_dir = "", bool dflash_explicit = false, int ane_rows = 256,
-    bool ane_conv4d = true, bool ane_rows_explicit = false
+    bool ane_conv4d = true, bool ane_rows_explicit = false,
+    const q4m::LoopOptions& loop_opt = {}
 ) {
     Json cfg = parse_json(read_file_to_string(dir + "/config.json"));
     std::string mtype = cfg["model_type"].as_string();
@@ -137,7 +143,8 @@ static std::unique_ptr<Model> load_model(
         // --ane-models <dir> uses the packs in <dir> as they are. With --ane-models auto (the default) it is on when the
         // weights, the packs and a 4 GB reserve fit in 85% of the RAM.
         Qwen4AneConfig acfg;
-        const bool models_off = (ane_models_dir == "off" || ane_models_dir == "none");
+        const bool loop_wanted = !loop_opt.dir.empty() && loop_opt.dir != "off" && loop_opt.dir != "none" && loop_opt.depth != 1;
+        const bool models_off = (ane_models_dir == "off" || ane_models_dir == "none" || loop_wanted);
         if (ane_share_explicit && ane_share_layers > 0)
             std::fprintf(stderr, "[mometal] Note: Qwen4 has no single-copy --ane-share; it uses the separate-copy CoreML path "
                                  "(its own copy of the input projections, works with SIP on)%s\n",
@@ -187,7 +194,7 @@ static std::unique_ptr<Model> load_model(
         }
         // Without --max-seq, Qwen4 takes its own default limit (its paged KV slabs grow lazily with the context).
         return std::make_unique<Qwen4Model>(ctx, dir, g_max_seq_explicit ? max_seq : Qwen4Model::kDefaultMaxContext, acfg, mtp_dir,
-                                            mtp_depth, enable_pld, q4_kv_bits, dflash_dir);
+                                            mtp_depth, enable_pld, q4_kv_bits, dflash_dir, loop_opt);
     }
     if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
         std::vector<std::string> ignored;
@@ -266,6 +273,7 @@ struct Cli {
     std::string dflash_dir = "auto";
     bool mtp_explicit = false;
     bool dflash_explicit = false;
+    q4m::LoopOptions loop_opt;
     std::string ane_models_dir = "auto";
     std::string ane_tag = "auto";
     std::string ane_out_dir;
@@ -387,6 +395,17 @@ bool Cli::parse_args(int argc, char** argv) {
                 dflash_explicit = true;
             }
             else if (a == "--no-dflash") { dflash_dir = "off"; dflash_explicit = true; }
+            else if (a == "--loop") {
+                if (i + 1 < argc && argv[i + 1][0] != '\0' && argv[i + 1][0] != '-') {
+                    loop_opt.dir = argv[++i];
+                } else {
+                    loop_opt.dir = "auto";
+                }
+            }
+            else if (a == "--no-loop") { loop_opt.dir = "off"; }
+            else if (a == "--loop-depth") { loop_opt.depth = parse_strict_int(next(), a); }
+            else if (a == "--loop-cd-omega") { loop_opt.cd_omega = parse_strict_float(next(), a); }
+            else if (a == "--loop-cd-ref") { loop_opt.cd_ref = next(); }
             else if (a == "--no-pld") enable_pld = false;
             else if (a == "--ane-models") ane_models_dir = next();
             else if (a == "--ane-tag") ane_tag = next();
@@ -700,7 +719,8 @@ int Cli::run_command() {
         ctx_ptr = std::make_unique<MetalContext>();
         model = load_model(*ctx_ptr, model_dir, max_seq, exact_nvfp4_act, mtp_dir, mtp_depth, enable_pld,
                            ane_models_dir, ane_tag, kv_bits, kv_bits_explicit, ane_share_layers, ane_share_explicit,
-                           sparse_kv_budget, dflash_dir, dflash_explicit, ane_rows, ane_conv4d, ane_rows_explicit);
+                           sparse_kv_budget, dflash_dir, dflash_explicit, ane_rows, ane_conv4d, ane_rows_explicit,
+                           loop_opt);
     }
     malloc_zone_pressure_relief(nullptr, 0);
     MetalContext& ctx = *ctx_ptr;

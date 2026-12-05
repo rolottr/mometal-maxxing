@@ -38,6 +38,7 @@ add_library(mometal_core STATIC
     src/kgen_attn_kv.cpp
     src/kgen_norm.cpp
     src/kgen_hc.cpp
+    src/kgen_loop.cpp
     src/kgen_moe.cpp
     src/kgen_ple.cpp
     src/kgen_q4dec.cpp
@@ -48,6 +49,7 @@ add_library(mometal_core STATIC
     src/qwen38.mm
     src/qwen4.mm
     src/qwen4_hc.mm
+    src/qwen4_loop.mm
     src/qwen4_moe.mm
     src/qwen4_ple.mm
     src/qwen4_qsa.mm
@@ -283,6 +285,12 @@ if(BUILD_TESTING)
     target_compile_options(test_qwen4_qsa PRIVATE -Werror)
     add_test(NAME test_qwen4_qsa COMMAND test_qwen4_qsa --synthetic)
     add_test(NAME test_qwen4_qsa_layer COMMAND sh "${CMAKE_SOURCE_DIR}/tests/qwen4_qsa_test.sh" $<TARGET_FILE:test_qwen4_qsa>)
+
+    add_executable(test_qwen4_loop tests/test_qwen4_loop.mm)
+    target_link_libraries(test_qwen4_loop PRIVATE mometal_core)
+    mometal_target_defaults(test_qwen4_loop)
+    target_compile_options(test_qwen4_loop PRIVATE -Werror)
+    add_test(NAME test_qwen4_loop COMMAND test_qwen4_loop)
 
     # Qwen4 end-to-end harness (not a test): prefill logits, teacher-forced and greedy decode, and perplexity on the full
     # model, written to files for comparison with mlx-lm. See the header of tests/qwen4_e2e.mm.

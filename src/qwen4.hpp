@@ -10,6 +10,7 @@
 
 #include "metal_ctx.hpp"
 #include "model.hpp"
+#include "qwen4_loop.hpp"
 #include "qwen4_parts.hpp"
 #include "qwen4_qsa.hpp"
 #include "safetensors.hpp"
@@ -225,7 +226,7 @@ public:
     static constexpr int kDefaultMaxContext = 1048576;
     Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = kDefaultMaxContext, const Qwen4AneConfig& ane = {},
                const std::string& mtp_dir = "", int mtp_depth = 0, bool enable_pld = true, int kv_bits = 8,
-               const std::string& dflash_dir = "");
+               const std::string& dflash_dir = "", const q4m::LoopOptions& loop_opt = {});
     ~Qwen4Model() override;
 
     const ModelInfo& info() const override;
@@ -284,6 +285,8 @@ public:
     static std::string find_mtp(const std::string& model_dir);
     static std::string mtp_cache_dir(const std::string& model_dir);   // the ~/.cache/mometal/mtp/<name> above
     static std::string find_dflash(const std::string& model_dir);
+    static std::string find_loop(const std::string& model_dir, int desired_depth = 0);
+    int loop_passes() const;
 
 private:
     // One speculative round; sampler null: greedy acceptance.

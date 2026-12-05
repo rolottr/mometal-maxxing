@@ -1397,6 +1397,22 @@ struct Qwen4Model::Impl {
         q4m::AttnWeights at;
     };
     std::vector<Layer> layers;
+    struct ExecStep {
+        size_t layer_idx = 0;
+        int state = -1;
+        int pass = 0;
+        bool save_anchor = false;
+        bool workspace_entry = false;
+        bool cross_mixer = false;
+        bool save_s0 = false;
+        bool save_sprev = false;
+        bool apply_loop_cd = false;
+        bool is_final_pass = true;
+    };
+    std::vector<ExecStep> exec_steps;
+    q4m::LoopAdapter loop;
+    id h_anchor = nil, h_sprev = nil, h_s0 = nil;
+    bool loop_on() const { return loop.active(); }
     q4m::HcWeights final_hc;
     q4m::Q4W lm_head;
     SafetensorsStore store;
@@ -1921,7 +1937,8 @@ void normalize_qwen4_vlm_weights(id<MTLDevice> dev, SafetensorsStore& store, int
 }  // namespace
 
 Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len, const Qwen4AneConfig& ane_cfg,
-                       const std::string& mtp_dir, int mtp_depth, bool enable_pld, int kv_bits, const std::string& dflash_dir)
+                       const std::string& mtp_dir, int mtp_depth, bool enable_pld, int kv_bits, const std::string& dflash_dir,
+                       const q4m::LoopOptions& loop_opt)
     : impl_(std::make_unique<Impl>(ctx)) {
     Impl& I = *impl_;
     if (kv_bits != 16 && kv_bits != 8 && kv_bits != 4)
@@ -2007,14 +2024,17 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     if (tc["eos_token_id"].is_array() && !tc["eos_token_id"].as_array().empty()) text_eos = static_cast<int32_t>(tc["eos_token_id"][0].as_int(text_eos));
     else if (tc["eos_token_id"].is_number()) text_eos = static_cast<int32_t>(tc["eos_token_id"].as_int(text_eos));
 
+    I.loop.init(dev, loop_opt, dm, n_layers, model_dir);
+
     // Start ANE pack loading concurrently with weight mmap, Metal kgen compilation, PLE and MTP setup.
+    // Looped mode executes on the GPU path directly (skipping ANE pack load overhead).
     std::string ane_fmt_bg, ane_err_bg;
     std::unique_ptr<q4m::AneProj> ane_bg;
     std::thread ane_thread;
     OnUnwind join_ane([&]() {
         if (ane_thread.joinable()) ane_thread.join();
     });
-    if (!ane_cfg.dir.empty()) {
+    if (!ane_cfg.dir.empty() && !I.loop.active()) {
         const uint32_t out_in = (bd.Hv * bd.Dv == bd.Hq * bd.Dh) ? (bd.Hv * bd.Dv) : 0u;
         const uint32_t ch_bg[q4m::AneProj::PLANES] = {
             dm.D, bd.C() + bd.Hv * bd.Dv, 2u * bd.Hq * bd.Dh + 2u * bd.Hkv * bd.Dh, dm.D, out_in};
@@ -2074,6 +2094,54 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             L.gdn = q4m::load_gdn(I.store, p + ".linear_attn");
             L.state = n_gdn++;
             for (const q4m::Q4W* w : {&L.gdn.qkv, &L.gdn.z, &L.gdn.out}) linears.push_back(w);
+        }
+    }
+    I.exec_steps.clear();
+    if (!I.loop.active()) {
+        I.exec_steps.reserve(static_cast<size_t>(n_layers));
+        for (int i = 0; i < n_layers; ++i) {
+            Impl::ExecStep st;
+            st.layer_idx = static_cast<size_t>(i);
+            st.state = I.layers[static_cast<size_t>(i)].state;
+            st.is_final_pass = true;
+            I.exec_steps.push_back(st);
+        }
+    } else {
+        const q4m::LoopConfig& lc = I.loop.config();
+        const int cs = lc.core_start, ce = lc.core_end, T = lc.num_passes;
+        const bool want_cd = (lc.loop_cd_omega != 0.0f);
+        const bool cd_ref_first = (lc.loop_cd_ref == "first");
+        I.exec_steps.reserve(static_cast<size_t>(cs + (ce - cs) * T + (n_layers - ce)));
+        for (int i = 0; i < cs; ++i) {
+            Impl::ExecStep st;
+            st.layer_idx = static_cast<size_t>(i);
+            st.state = I.layers[static_cast<size_t>(i)].state;
+            st.is_final_pass = true;
+            I.exec_steps.push_back(st);
+        }
+        for (int p = 0; p < T; ++p) {
+            for (int i = cs; i < ce; ++i) {
+                const Impl::Layer& L = I.layers[static_cast<size_t>(i)];
+                Impl::ExecStep st;
+                st.layer_idx = static_cast<size_t>(i);
+                st.pass = p;
+                st.state = (p == 0) ? L.state : (L.attn ? n_attn++ : n_gdn++);
+                st.save_anchor = (p == 0 && i == cs);
+                st.workspace_entry = (p >= 1 && i == cs);
+                st.cross_mixer = (p >= 1 && I.loop.has_mixer(i));
+                st.save_s0 = (want_cd && T >= 3 && cd_ref_first && p == 0 && i == ce - 1);
+                st.save_sprev = (p + 1 < T && i == ce - 1);
+                st.apply_loop_cd = (want_cd && p + 1 == T && i == ce - 1);
+                st.is_final_pass = (p + 1 == T);
+                I.exec_steps.push_back(st);
+            }
+        }
+        for (int i = ce; i < n_layers; ++i) {
+            Impl::ExecStep st;
+            st.layer_idx = static_cast<size_t>(i);
+            st.state = I.layers[static_cast<size_t>(i)].state;
+            st.is_final_pass = true;
+            I.exec_steps.push_back(st);
         }
     }
 
@@ -2149,6 +2217,13 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     I.y = buf(R * dm.D * 4, false);
     I.inject = buf(R * dm.HC * 4, false);
     I.h_last = buf(size_t(dm.HC) * dm.D * 4, false);
+    if (I.loop.active()) {
+        const q4m::LoopConfig& lc = I.loop.config();
+        I.h_anchor = buf(R * dm.HC * dm.D * 4, false);
+        I.h_sprev = buf(R * dm.HC * dm.D * 4, false);
+        if (lc.loop_cd_omega != 0.0f && lc.num_passes >= 3 && lc.loop_cd_ref == "first")
+            I.h_s0 = buf(R * dm.HC * dm.D * 4, false);
+    }
     I.logits = buf(size_t(vocab) * 4, true);
     I.argmax = buf(16, true);
     if (I.mtp.on) {
@@ -2251,7 +2326,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     if (I.df.on) I.init_dflash_runtime(dev, n_gdn, vocab);
 
     // ---- ANE prefill (launched concurrently above)
-    if (!ane_cfg.dir.empty()) {
+    if (!ane_cfg.dir.empty() && !I.loop.active()) {
         if (ane_thread.joinable()) ane_thread.join();
         if (ane_bg) {
             I.ane = std::move(ane_bg);
@@ -2287,7 +2362,9 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         for (const q4m::GdnState& s : I.gdn) I.register_resident({s.conv, s.ssm, s.conv_next});
         for (const q4m::KvCache& c : I.kv) I.register_resident({c.buf_slab_table, c.idx.ring});
         I.register_resident({I.buf_kv_pt, I.buf_mtp_pt, I.e, I.h, I.x, I.y, I.inject, I.h_last, I.logits, I.argmax,
+                             I.h_anchor, I.h_sprev, I.h_s0,
                              I.e1, I.h1, I.x1, I.y1, I.inject1, I.e2, I.h2, I.x2, I.y2, I.inject2});
+        if (I.loop.active()) add_vec(I.loop.resident_buffers());
         if (I.ane) add_vec(I.ane->all_buffers());
         if (I.mtp.on) {
             add_vec(I.mtp.store.mtl_buffers());
@@ -2319,9 +2396,19 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     info.quant_desc = std::string("4-bit affine g64 (mlx), ") +
                       (kv_bits == 16 ? "f16" : ("kv" + std::to_string(kv_bits))) + " KV" +
                       (bd.bkeys_f16 ? "" : " (bk32)");
+    if (I.loop.active()) {
+        const q4m::LoopConfig& lc = I.loop.config();
+        info.quant_desc += ", loop T=" + std::to_string(lc.num_passes);
+        if (lc.loop_cd_omega != 0.0f) {
+            char cdb[32];
+            std::snprintf(cdb, sizeof(cdb), " cd=%.2f(%s)", lc.loop_cd_omega, lc.loop_cd_ref.c_str());
+            info.quant_desc += cdb;
+        }
+    }
     info.vocab_size = vocab;
     info.hidden_size = static_cast<int>(dm.D);
     info.num_layers = n_layers;
+    info.num_visits = I.loop.active() ? static_cast<int>(I.exec_steps.size()) : 0;
     info.max_seq_len = I.ctx_limit;
     auto add_eos = [&](int id) {
         if (id >= 0 && std::find(info.eos_token_ids.begin(), info.eos_token_ids.end(), id) == info.eos_token_ids.end())
@@ -2590,10 +2677,26 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     hc.encode_tile(enc, e, h, M);
     q4m::barrier(enc);
     cut(kProfTile);
-    size_t li = 0;
     bool inject_pending = false;   // the last MoE output (y) is not yet in h
-    for (const Layer& L : layers) {
-        if (psplit && !profiling && (li == 1u || (li > 1u && li % 2u == 0u))) flush();
+    auto flush_inject = [&]() {
+        if (!inject_pending) return;
+        hc.encode_inject(enc, h, y, inject, M);
+        q4m::barrier(enc);
+        inject_pending = false;
+    };
+    const uint32_t h_elems = M * HC * D;
+    for (size_t si = 0; si < exec_steps.size(); ++si) {
+        const ExecStep& st = exec_steps[si];
+        const size_t li = st.layer_idx;
+        const Layer& L = layers[li];
+        if (psplit && !profiling && (si == 1u || (si > 1u && si % 2u == 0u))) flush();
+        if (st.save_anchor || st.workspace_entry || st.cross_mixer) flush_inject();
+        if (st.save_anchor) {
+            br.encode_copy_f32(enc, h, 0, h_anchor, 0, h_elems);
+            q4m::barrier(enc);
+        }
+        if (st.workspace_entry) loop.encode_workspace_entry(enc, st.pass, h_anchor, h_sprev, h, M);
+        if (st.cross_mixer) loop.encode_mixer(enc, st.pass, static_cast<int>(li), h, h_sprev, M);
         if (L.ple >= 0 && !ple_ready) {
             for (auto& p : ples) p->prepare(tokens, M);
             ple_ready = true;
@@ -2603,11 +2706,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
                 flush();
                 ples[static_cast<size_t>(L.ple)]->prepare(tokens, M);
             }
-            if (inject_pending) {
-                hc.encode_inject(enc, h, y, inject, M);
-                q4m::barrier(enc);
-                inject_pending = false;
-            }
+            flush_inject();
             if (ple_flush) ples[static_cast<size_t>(L.ple)]->encode_keep(enc);
             ples[static_cast<size_t>(L.ple)]->encode(enc, h, M);
             q4m::barrier(enc);
@@ -2618,26 +2717,27 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         inject_pending = false;
         q4m::barrier(enc);
         cut(kProfMix);
-        dump_act(li, 1, x);
-        if (df.on && df_cap_n > 0u && li > 0u) {
+        if (st.is_final_pass) dump_act(li, 1, x);
+        if (df.on && df_cap_n > 0u && st.is_final_pass && li > 0u &&
+            !(st.pass > 0 && static_cast<int>(li) == loop.config().core_start)) {
             const int df_slot = df.engine->target_capture_slot(static_cast<int>(li) - 1);
             if (df_slot >= 0) encode_df_capture(enc, x, df_cap_src0, 0u, df_cap_n, static_cast<uint32_t>(df_slot));
         }
         if (static_cast<int>(li) == throw_at) throw std::runtime_error("qwen4: test failure at layer " + std::to_string(li));
         const bool br_inj = (M <= 3u);
         if (L.attn) {
-            const q4m::KvCache& kc = kv[static_cast<size_t>(L.state)];
+            const q4m::KvCache& kc = kv[static_cast<size_t>(st.state)];
             if (!ctx.supports_residency_set()) use_kv_slab_resources(enc, kc, kv_pool.num_slabs(), true);
             br.encode_attn(enc, L.at, kc, x, y, M, static_cast<uint32_t>(pos), br_inj ? h : nil,
                            br_inj ? inject : nil, buf_kv_pt);
         } else {
-            q4m::GdnVerify* gv_ptr = (verify || gdn_flush_keep > 0u) ? &mtp.gv[static_cast<size_t>(L.state)] : nullptr;
-            br.encode_gdn(enc, L.gdn, gdn[static_cast<size_t>(L.state)], x, y, M, br_inj ? h : nil, br_inj ? inject : nil,
+            q4m::GdnVerify* gv_ptr = (verify || gdn_flush_keep > 0u) ? &mtp.gv[static_cast<size_t>(st.state)] : nullptr;
+            br.encode_gdn(enc, L.gdn, gdn[static_cast<size_t>(st.state)], x, y, M, br_inj ? h : nil, br_inj ? inject : nil,
                           verify ? gv_ptr : nullptr, gdn_flush_keep, gdn_flush_keep ? gv_ptr : nullptr);
         }
         q4m::barrier(enc);
         cut(L.attn ? kProfAttn : kProfGdn);
-        dump_act(li, 2, y);
+        if (st.is_final_pass) dump_act(li, 2, y);
         if (!br_inj) {   // M >= 4: fuse the branch inject into mlp_hc mix's norm pass
             hc.encode_inject_mix(enc, L.mlp_hc, h, y, x, inject, M);
         } else {
@@ -2645,17 +2745,18 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         }
         q4m::barrier(enc);
         cut(kProfMix);
-        dump_act(li, 3, x);
+        if (st.is_final_pass) dump_act(li, 3, x);
+        const bool need_h_now = st.save_s0 || st.save_sprev || st.apply_loop_cd;
         if (small && moe.encode_inject(enc, L.moe, x, y, h, inject, M)) {   // the MoE adds its output into h
             q4m::barrier(enc);
             cut(kProfMoe);
-            dump_act(li, 4, y);
+            if (st.is_final_pass) dump_act(li, 4, y);
         } else {
             moe.encode(enc, L.moe, x, y, M);
             q4m::barrier(enc);
             cut(kProfMoe);
-            dump_act(li, 4, y);
-            if (psplit && (!dumping || dump.slot[li] < 0)) {   // prefill: left to the next layer's mix (or after the loop)
+            if (st.is_final_pass) dump_act(li, 4, y);
+            if (psplit && !need_h_now && (!dumping || dump.slot[li] < 0)) {   // prefill: left to the next layer's mix
                 inject_pending = true;
             } else {
                 hc.encode_inject(enc, h, y, inject, M);
@@ -2663,14 +2764,24 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
                 cut(kProfInject);
             }
         }
-        dump_act(li, 0, h);
-        ++li;
-        if (dsplit && ((verify && before_commit && li == 2) || li == 20)) flush();
+        if (st.save_s0) {
+            br.encode_copy_f32(enc, h, 0, h_s0, 0, h_elems);
+            q4m::barrier(enc);
+        }
+        if (st.save_sprev) {
+            br.encode_copy_f32(enc, h, 0, h_sprev, 0, h_elems);
+            q4m::barrier(enc);
+        }
+        if (st.apply_loop_cd) {
+            const q4m::LoopConfig& lc = loop.config();
+            id ref_buf = (lc.num_passes == 2 || lc.loop_cd_ref == "prev") ? h_sprev : h_s0;
+            loop.encode_loop_cd(enc, h, ref_buf, h, M);
+        }
+        if (st.is_final_pass) dump_act(li, 0, h);
+        const size_t next_si = si + 1u;
+        if (dsplit && ((verify && before_commit && next_si == 2u) || (next_si < exec_steps.size() && next_si % 20u == 0u))) flush();
     }
-    if (inject_pending) {
-        hc.encode_inject(enc, h, y, inject, M);
-        q4m::barrier(enc);
-    }
+    flush_inject();
     if (dumping) {   // logits and argmax of every row, each through the same path as the last row below
         const uint32_t r0 = dump.first_kept(M);
         for (uint32_t r = 0; r < M; ++r) {
@@ -4279,8 +4390,10 @@ void Qwen4Model::Impl::load_mtp(const std::string& model_dir, const std::string&
 void Qwen4Model::Impl::encode_commit(id<MTLComputeCommandEncoder> enc) {
     Mtp& T = mtp;
     if (!T.commit) return;
-    for (const Layer& L : layers)
-        if (!L.attn) br.encode_gdn_commit(enc, L.gdn, gdn[static_cast<size_t>(L.state)], T.gv[static_cast<size_t>(L.state)], T.keep, T.vM);
+    for (const ExecStep& st : exec_steps) {
+        const Layer& L = layers[st.layer_idx];
+        if (!L.attn) br.encode_gdn_commit(enc, L.gdn, gdn[static_cast<size_t>(st.state)], T.gv[static_cast<size_t>(st.state)], T.keep, T.vM);
+    }
     for (auto& p : ples) p->encode_keep(enc);
     T.commit = false;
 }
@@ -4600,7 +4713,8 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
     std::fill(std::begin(I.prof_ms), std::end(I.prof_ms), 0.0);
     // With the ANE loaded, prefill runs two chunks at a time (run_pair) while at least ane_min tokens remain; the layer
     // activation dump and the stage profile run on the GPU only.
-    const bool use_ane = I.ane != nullptr && I.dump.n_slots == 0 && !I.prof_on && std::getenv("MOMETAL_QWEN4_CHUNK") == nullptr;
+    const bool use_ane = I.ane != nullptr && !I.loop.active() && I.dump.n_slots == 0 && !I.prof_on &&
+                         std::getenv("MOMETAL_QWEN4_CHUNK") == nullptr;
     int done = 0;
     for (; done < n_tokens;) {
         if (done > 0 && I.prefill_cancel_fn && I.prefill_cancel_fn()) {
@@ -4792,6 +4906,12 @@ std::string Qwen4Model::find_dflash(const std::string& model_dir) {
     }
     return "";
 }
+
+std::string Qwen4Model::find_loop(const std::string& model_dir, int desired_depth) {
+    return q4m::LoopAdapter::find_loop(model_dir, desired_depth);
+}
+
+int Qwen4Model::loop_passes() const { return impl_->loop.active() ? impl_->loop.config().num_passes : 1; }
 
 bool Qwen4Model::has_mtp() const { return impl_->mtp.on || impl_->df.on; }
 int Qwen4Model::mtp_depth() const {
