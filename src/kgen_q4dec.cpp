@@ -1658,4 +1658,180 @@ std::string q4d_gdn_core(const std::string& name, const GdnRestShape& s, bool ga
              name, s.Hk, s.Dk, s.Hv, s.Dv, s.C(), gate_sigmoid ? "sigmoid" : "silu");
 }
 
+std::string q4d_gdn_core_512(const std::string& name, const GdnRestShape& s, bool gate_sigmoid) {
+    check(s.Hk > 0 && s.Hv % s.Hk == 0 && s.Dk == 128 && s.Dv == 128 && s.KC == 4 &&
+              Q4D_GDN_SG_FALLBACK * 32 >= 3 * 128 + 32 && Q4D_GDN_SG_FALLBACK * 8 == s.Dv,
+          "q4d gdn core 512: Dk = Dv = 128, Hv % Hk == 0, conv width 4, 16 simdgroups x 2 passes");
+    return F(R"K(kernel void $(const device float* qkv_in [[buffer(0)]], const device ushort* conv_w [[buffer(1)]],
+    const device float* conv_state_in [[buffer(2)]], device float* conv_state_out [[buffer(3)]],
+    const device float* a_in [[buffer(4)]], const device float* b_in [[buffer(5)]],
+    const device ushort* A_log [[buffer(6)]], const device ushort* dt_bias [[buffer(7)]],
+    const device float* state [[buffer(8)]], const device float* z_in [[buffer(9)]], const device ushort* weight [[buffer(10)]],
+    device half* out [[buffer(11)]], constant Q4GdnCoreRt& p [[buffer(12)]], device float* state_out [[buffer(13)]],
+    const device float* qkv_prev [[buffer(14)]], const device float* tape_prev [[buffer(15)]], device float* tape_out [[buffer(16)]],
+    uint hv [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint HK = $u, DK = $u, HV = $u, DV = $u, C = $u, KEY = HK * DK, GQ = HV / HK, NV = DV / 32u, MAX_M = 8u;
+    constexpr uint TAPE_ROW = KEY + HV * DV + 2u * HV;
+    if (p.M > MAX_M) return;
+    const bool write_tape = (p.flags & 1u) != 0u;
+    const bool write_final = (p.flags & 2u) != 0u;
+    threadgroup float s_q[MAX_M][DK], s_k[MAX_M][DK], s_v[MAX_M][DV], s_y[MAX_M][DV];
+    threadgroup float s_sq[8];
+    threadgroup float s_gb[MAX_M][2];
+    const uint hk = hv / GQ;
+    const uint part = tid >> 7, i = tid & 127u;
+    const uint c = (part == 0u) ? hk * DK + i : ((part == 1u) ? KEY + hk * DK + i : 2u * KEY + hv * DV + i);
+    // Phase 1: conv1d + Q/K norm + g/beta for all M <= 8 tokens (frees conv registers before loading state rows).
+    {
+        float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f, t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
+        if (p.flush_keep > 0u) {
+            if (tid < 3u * 128u) {
+                const int fk = int(p.flush_keep);
+                const int i0 = fk - 3, i1 = fk - 2, i2 = fk - 1;
+                t0 = (i0 < 0) ? conv_state_in[(uint)(i0 + 3) * C + c] : qkv_prev[(ulong)i0 * C + c];
+                t1 = (i1 < 0) ? conv_state_in[(uint)(i1 + 3) * C + c] : qkv_prev[(ulong)i1 * C + c];
+                t2 = (i2 < 0) ? conv_state_in[(uint)(i2 + 3) * C + c] : qkv_prev[(ulong)i2 * C + c];
+                if (!write_final && (part == 2u || hv % GQ == 0u)) {
+                    conv_state_out[c] = t0;
+                    conv_state_out[C + c] = t1;
+                    conv_state_out[2u * C + c] = t2;
+                }
+                if (p.M > 0u) {
+                    w0 = bf16f(conv_w[c * 4u + 0u]); w1 = bf16f(conv_w[c * 4u + 1u]);
+                    w2 = bf16f(conv_w[c * 4u + 2u]); w3 = bf16f(conv_w[c * 4u + 3u]);
+                }
+            }
+        } else {
+            if (p.M == 0u) return;
+            if (tid < 3u * 128u) {
+                w0 = bf16f(conv_w[c * 4u + 0u]); w1 = bf16f(conv_w[c * 4u + 1u]);
+                w2 = bf16f(conv_w[c * 4u + 2u]); w3 = bf16f(conv_w[c * 4u + 3u]);
+                t0 = conv_state_in[c]; t1 = conv_state_in[C + c]; t2 = conv_state_in[2u * C + c];
+            }
+        }
+        if (p.M > 0u) {
+            float neg_ea = 0.0f, dtb = 0.0f;
+            if (tid == 3u * 128u) {
+                neg_ea = -exp(bf16f(A_log[hv]));
+                dtb = bf16f(dt_bias[hv]);
+            }
+            for (uint t = 0u; t < p.M; ++t) {
+                float sv = 0.0f;
+                if (tid < 3u * 128u) {
+                    const float x = qkv_in[(ulong)t * C + c];
+                    sv = silu(fma(t0, w0, fma(t1, w1, fma(t2, w2, x * w3))));
+                    t0 = t1; t1 = t2; t2 = x;
+                    if (part < 2u) {
+                        const float sq = simd_sum(sv * sv);
+                        if (lane == 0u) s_sq[sg] = sq;
+                    } else {
+                        s_v[t][i] = sv;
+                        if (write_tape) tape_out[(ulong)t * TAPE_ROW + KEY + hv * DV + i] = sv;
+                    }
+                } else if (tid == 3u * 128u) {
+                    const float gv = exp(neg_ea * softplus(a_in[t * HV + hv] + dtb));
+                    const float bv = sigmoid(b_in[t * HV + hv]);
+                    s_gb[t][0] = gv;
+                    s_gb[t][1] = bv;
+                    if (write_tape) {
+                        tape_out[(ulong)t * TAPE_ROW + KEY + HV * DV + hv] = gv;
+                        tape_out[(ulong)t * TAPE_ROW + KEY + HV * DV + HV + hv] = bv;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid < 2u * 128u) {
+                    const uint b = part * 4u;
+                    const float inv_scale = rsqrt(float(p.Dk));
+                    const float qk_scale = (part == 1u) ? inv_scale : (inv_scale * inv_scale);
+                    const float tot = (s_sq[b] + s_sq[b + 1u]) + (s_sq[b + 2u] + s_sq[b + 3u]);
+                    const float mul = rsqrt(tot / float(p.Dk) + p.eps_qk) * qk_scale;
+                    const float qkv_n = sv * mul;
+                    if (part == 0u) {
+                        s_q[t][i] = qkv_n;
+                    } else {
+                        s_k[t][i] = qkv_n;
+                        if (write_tape && (hv % GQ == 0u)) tape_out[(ulong)t * TAPE_ROW + hk * DK + i] = qkv_n;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (write_final && tid < 3u * 128u && (part == 2u || hv % GQ == 0u)) {
+                conv_state_out[c] = t0;
+                conv_state_out[C + c] = t1;
+                conv_state_out[2u * C + c] = t2;
+            }
+        }
+    }
+    // Phase 2: delta-rule state replay + update in two 64-row passes (16 simdgroups x 4 rows per pass).
+    const uint base_k = lane * 4u;
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        const uint dv0 = (pass * 16u + sg) * 4u;
+        const ulong st_base = ((ulong)hv * DV + dv0) * DK + base_k;
+        float4 s0 = *((const device float4*)(state + st_base));
+        float4 s1 = *((const device float4*)(state + st_base + DK));
+        float4 s2 = *((const device float4*)(state + st_base + 2u * DK));
+        float4 s3 = *((const device float4*)(state + st_base + 3u * DK));
+        if (p.flush_keep > 0u) {
+            for (uint fr = 0u; fr < p.flush_keep; ++fr) {
+                const ulong tb = (ulong)fr * TAPE_ROW;
+                const float4 kv = *((const device float4*)(tape_prev + tb + hk * DK + base_k));
+                const float4 vv = *((const device float4*)(tape_prev + tb + KEY + hv * DV + dv0));
+                const float g = tape_prev[tb + KEY + HV * DV + hv];
+                const float beta = tape_prev[tb + KEY + HV * DV + HV + hv];
+                s0 *= g; s1 *= g; s2 *= g; s3 *= g;
+                const float d0 = simd_sum(dot(s0, kv)), d1 = simd_sum(dot(s1, kv)), d2 = simd_sum(dot(s2, kv)), d3 = simd_sum(dot(s3, kv));
+                const float del0 = (vv.x - d0) * beta, del1 = (vv.y - d1) * beta, del2 = (vv.z - d2) * beta, del3 = (vv.w - d3) * beta;
+                s0 = fma(kv, float4(del0), s0); s1 = fma(kv, float4(del1), s1); s2 = fma(kv, float4(del2), s2); s3 = fma(kv, float4(del3), s3);
+            }
+            if (!write_final) {
+                *((device float4*)(state_out + st_base))           = s0;
+                *((device float4*)(state_out + st_base + DK))      = s1;
+                *((device float4*)(state_out + st_base + 2u * DK)) = s2;
+                *((device float4*)(state_out + st_base + 3u * DK)) = s3;
+            }
+        }
+        for (uint t = 0u; t < p.M; ++t) {
+            const float g = s_gb[t][0], beta = s_gb[t][1];
+            const float4 kv = float4(s_k[t][base_k], s_k[t][base_k + 1u], s_k[t][base_k + 2u], s_k[t][base_k + 3u]);
+            const float4 qv = float4(s_q[t][base_k], s_q[t][base_k + 1u], s_q[t][base_k + 2u], s_q[t][base_k + 3u]);
+            const float4 vv = float4(s_v[t][dv0], s_v[t][dv0 + 1u], s_v[t][dv0 + 2u], s_v[t][dv0 + 3u]);
+            s0 *= g; s1 *= g; s2 *= g; s3 *= g;
+            const float d0 = simd_sum(dot(s0, kv)), d1 = simd_sum(dot(s1, kv)), d2 = simd_sum(dot(s2, kv)), d3 = simd_sum(dot(s3, kv));
+            const float del0 = (vv.x - d0) * beta, del1 = (vv.y - d1) * beta, del2 = (vv.z - d2) * beta, del3 = (vv.w - d3) * beta;
+            s0 = fma(kv, float4(del0), s0); s1 = fma(kv, float4(del1), s1); s2 = fma(kv, float4(del2), s2); s3 = fma(kv, float4(del3), s3);
+            if (p.eps_norm >= 0.0f) {
+                const float o0 = simd_sum(dot(s0, qv)), o1 = simd_sum(dot(s1, qv)), o2 = simd_sum(dot(s2, qv)), o3 = simd_sum(dot(s3, qv));
+                if (lane == 0u) { s_y[t][dv0] = o0; s_y[t][dv0 + 1u] = o1; s_y[t][dv0 + 2u] = o2; s_y[t][dv0 + 3u] = o3; }
+            }
+        }
+        if (write_final && p.M > 0u) {
+            *((device float4*)(state_out + st_base))           = s0;
+            *((device float4*)(state_out + st_base + DK))      = s1;
+            *((device float4*)(state_out + st_base + 2u * DK)) = s2;
+            *((device float4*)(state_out + st_base + 3u * DK)) = s3;
+        }
+    }
+    // Phase 3: RMSNorm(y) * norm.weight * gate(z) as half (one simdgroup per token t < M).
+    if (p.M > 0u && p.eps_norm >= 0.0f) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < p.M) {
+            const uint t = sg;
+            const ulong off = (ulong)t * HV * DV + (ulong)hv * DV;
+            float yv[NV];
+            float sq = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < NV; ++j) { yv[j] = s_y[t][j * 32u + lane]; sq = fma(yv[j], yv[j], sq); }
+            const float inv_rms = rsqrt(simd_sum(sq) / float(p.Dv) + p.eps_norm);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < NV; ++j) {
+                const uint idx = j * 32u + lane;
+                out[off + idx] = clamp_h(yv[j] * inv_rms * bf16f(weight[idx]) * $(z_in[off + idx]));
+            }
+        }
+    }
+})K",
+             name, s.Hk, s.Dk, s.Hv, s.Dv, s.C(), gate_sigmoid ? "sigmoid" : "silu");
+}
+
 }  // namespace kgen

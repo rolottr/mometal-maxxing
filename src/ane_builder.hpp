@@ -93,6 +93,10 @@ std::vector<AneLinearPack> qwen4_ane_linear_packs(const std::string& model_dir);
 // Bytes of the weights in qwen4_ane_linear_packs(model_dir) at `format` (0 when they cannot be read).
 uint64_t qwen4_ane_linear_pack_bytes(const std::string& model_dir, const std::string& format);
 
+// Bytes of the tensors Qwen4Model wires into GPU memory (excluding CPU-mmap PLE n-gram tables, embed_tokens,
+// vision_tower, and mtp). Reads only safetensors headers (0 when unreadable).
+uint64_t qwen4_wired_weight_bytes(const std::string& model_dir);
+
 // ~/.cache/mometal/ane/<basename>-lin-<format>-r<rows>
 std::string default_ane_linear_dir(const std::string& model_dir, const std::string& format, int rows);
 

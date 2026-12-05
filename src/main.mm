@@ -159,16 +159,18 @@ static std::unique_ptr<Model> load_model(
             const bool auto_dir = (ane_models_dir == "auto");
             bool want = !auto_dir || ane_share_explicit;
             if (!want) {
-                uint64_t weights = 0, ram = 0;
+                uint64_t weights = qwen4_wired_weight_bytes(dir), ram = 0;
                 size_t len = sizeof(ram);
                 if (sysctlbyname("hw.memsize", &ram, &len, nullptr, 0) != 0) ram = 0;
-                std::error_code ec;
-                for (const auto& f : std::filesystem::directory_iterator(dir, ec))
-                    if (f.path().extension() == ".safetensors") weights += f.file_size(ec);
+                if (weights == 0) {
+                    std::error_code ec;
+                    for (const auto& f : std::filesystem::directory_iterator(dir, ec))
+                        if (f.path().extension() == ".safetensors") weights += f.file_size(ec);
+                }
                 const uint64_t packs = qwen4_ane_linear_pack_bytes(dir, lo.format);
                 want = ram > 0 && weights + packs + (4ull << 30) <= ram / 100 * 85;
                 if (!want)
-                    std::fprintf(stderr, "[mometal] Qwen4 prefill on the GPU only: the weights (%.1f GB) and the ANE packs (%.1f GB) "
+                    std::fprintf(stderr, "[mometal] Qwen4 prefill on the GPU only: wired weights (%.1f GB) and ANE packs (%.1f GB) "
                                          "leave too little of %.0f GB RAM (pass --no-ane-share to use the ANE anyway)\n",
                                  weights / 1e9, packs / 1e9, ram / 1e9);
             }

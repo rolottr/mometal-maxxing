@@ -80,8 +80,10 @@ std::string q4d_kv_copy_page(const std::string& name, uint32_t Hkv, uint32_t Dh,
 // Buffers: 0 Q4KvSlabTableRW, 1 phys_pt, 2 flat_k, 3 flat_v, 4 flat_ksb, 5 flat_vsb, 6 flat_bk, 7 Q4KvPagedTransferParams.
 // Grid (Hkv, num_tokens, 1), threads (32, 1, 1).
 std::string q4d_kv_paged_transfer(const std::string& name, uint32_t Hkv, uint32_t Dh, uint32_t kv_bits, bool bkeys_f16);
-constexpr uint32_t Q4D_GDN_SG = 32;   // simdgroups per GDN core threadgroup (4 value rows each)
+constexpr uint32_t Q4D_GDN_SG = 32;            // simdgroups per GDN core threadgroup (4 value rows each, 1024 threads)
+constexpr uint32_t Q4D_GDN_SG_FALLBACK = 16;   // 512-thread fallback (2 passes of 4 value rows/sg) for GPUs capping <1024
 std::string q4d_gdn_core(const std::string& name, const GdnRestShape& s, bool gate_sigmoid);
+std::string q4d_gdn_core_512(const std::string& name, const GdnRestShape& s, bool gate_sigmoid);
 
 // Q4GdnCoreRt and the helpers. Needs prelude() and gemv_helpers() before it.
 std::string q4d_helpers();

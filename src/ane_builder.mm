@@ -3368,6 +3368,63 @@ uint64_t qwen4_ane_linear_pack_bytes(const std::string& model_dir, const std::st
     }
 }
 
+uint64_t qwen4_wired_weight_bytes(const std::string& model_dir) {
+    try {
+        const Json cfg = parse_json(read_file_to_string(model_dir + "/config.json"));
+        const std::string mt = cfg["model_type"].is_string() ? cfg["model_type"].as_string() : "";
+        if (mt != "qwen4_moe" && mt != "qwen4_moe_text") return 0;
+        const Json& tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
+        std::vector<std::string> skip = {
+            "model.vision_tower.", "model.visual.", "vision_tower.", "visual.",
+            "language_model.model.vision_tower.", "language_model.model.visual.",
+            "mtp.", "model.mtp.", "language_model.mtp.", "language_model.model.mtp.",
+            "model.embed_tokens.", "language_model.model.embed_tokens.",
+        };
+        if (tc.contains("ple_layer_ids") && tc["ple_layer_ids"].is_array()) {
+            for (const Json& v : tc["ple_layer_ids"].as_array()) {
+                const int l = static_cast<int>(v.as_int(0)) - 1;
+                if (l >= 0) {
+                    skip.push_back("model.layers." + std::to_string(l) + ".ple.ple_embedding.");
+                    skip.push_back("language_model.model.layers." + std::to_string(l) + ".ple.ple_embedding.");
+                }
+            }
+        }
+        auto is_skipped = [&](const std::string& k) -> bool {
+            for (const std::string& p : skip)
+                if (k.size() >= p.size() && k.compare(0, p.size(), p) == 0) return true;
+            return false;
+        };
+        uint64_t total = 0;
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(model_dir, ec)) {
+            if (ec) break;
+            if (entry.path().extension() != ".safetensors") continue;
+            if (!fs::is_regular_file(entry.path(), ec) || ec) continue;
+            std::ifstream sf(entry.path(), std::ios::binary);
+            if (!sf) continue;
+            uint64_t hlen = 0;
+            sf.read(reinterpret_cast<char*>(&hlen), 8);
+            if (!sf || hlen == 0 || hlen > (64ull << 20)) continue;
+            std::string hdr_s(static_cast<size_t>(hlen), '\0');
+            sf.read(hdr_s.data(), static_cast<std::streamsize>(hlen));
+            if (!sf) continue;
+            const Json hdr = parse_json(hdr_s);
+            if (!hdr.is_object()) continue;
+            for (const auto& [k, info] : hdr.as_object()) {
+                if (k == "__metadata__" || is_skipped(k)) continue;
+                if (!info.is_object() || !info.contains("data_offsets")) continue;
+                const Json& offs = info["data_offsets"];
+                if (!offs.is_array() || offs.as_array().size() != 2) continue;
+                const int64_t a = offs[0].as_int(-1), b = offs[1].as_int(-1);
+                if (a >= 0 && b > a) total += static_cast<uint64_t>(b - a);
+            }
+        }
+        return total;
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
+
 std::string default_ane_linear_dir(const std::string& model_dir, const std::string& format, int rows) {
     // The MLP cache path with a "lin-<format>" tag: <root>/<basename>-lin-<format>-r<rows>
     std::string d = default_ane_cache_dir(model_dir, "lin-" + format, rows, /*conv4d=*/false);

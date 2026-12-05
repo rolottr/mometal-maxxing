@@ -52,6 +52,7 @@
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_set>
@@ -261,6 +262,7 @@ struct Branches::Impl {
     id q_prep = nil, combine = nil, kv_prep = nil, attn_2d = nil;
     // Decode: fused GDN core (M <= kDecodeRows), output projections with HC inject, and fused multi-segment input GEMVs.
     id gdn_core = nil, gdn_in = nil, attn_in3 = nil, attn_in_dense = nil, attn_in_sparse = nil, attn_dec = nil, attn_dec_m2 = nil, attn_prep = nil;
+    uint32_t gdn_core_tg = 32u * kgen::Q4D_GDN_SG;
     id gdn_in_m2 = nil, attn_in3_m2 = nil, attn_in_dense_m2 = nil, attn_in_sparse_m2 = nil;   // M = 2 fused input GEMV
     id kv_copy_page = nil, kv_paged_transfer = nil;   // paged KV COW copy and MICACHE3 transfer
     uint32_t g1_r = kG1R, g1_nsg = kG1NSG;
@@ -416,6 +418,7 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     auto inj_m_name = [](uint32_t k, uint32_t mr) { return "q4d_out_inj_m" + std::to_string(mr) + "_k" + std::to_string(k); };
     std::vector<std::string> l5 = {kgen::prelude(), kgen::gemv_helpers(), kgen::attn_structs(), kgen::q4d_helpers(),
                                    kgen::q4d_gdn_core("q4d_gdn_core", gs, d.gate_sigmoid),
+                                   kgen::q4d_gdn_core_512("q4d_gdn_core_512", gs, d.gate_sigmoid),
                                    kgen::q4d_attn_dec("q4d_attn_dec", d.Hq, d.Hkv, d.Dh, d.kv_bits, d.paged_kv),
                                    kgen::q4d_attn_dec_m2("q4d_attn_dec_m2", d.Hq, d.Hkv, d.Dh, d.kv_bits, d.paged_kv),
                                    kgen::q4d_attn_prep("q4d_attn_prep", d.Hq, d.Hkv, d.Dh, d.qsa ? d.qsa_dims.IH : 0u,
@@ -528,6 +531,12 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         I.combine = make_pipeline(dev, lib4, "q4_attn_combine", 0x7u);
 
         I.gdn_core = make_pipeline(dev, lib5, "q4d_gdn_core", 0xC6F7u);  // qkv(0), conv_w(1), conv_in(2), a(4), b(5), A_log(6), dt_bias(7), z(9), norm(10), qkv_prev(14), tape_prev(15)
+        I.gdn_core_tg = 32u * kgen::Q4D_GDN_SG;
+        const bool force_gdn_512 = (std::getenv("MOMETAL_QWEN4_GDN_512") != nullptr);
+        if (force_gdn_512 || [(id<MTLComputePipelineState>)I.gdn_core maxTotalThreadsPerThreadgroup] < I.gdn_core_tg) {
+            I.gdn_core = make_pipeline(dev, lib5, "q4d_gdn_core_512", 0xC6F7u);
+            I.gdn_core_tg = 32u * kgen::Q4D_GDN_SG_FALLBACK;
+        }
         I.attn_dec = make_pipeline(dev, lib5, "q4d_attn_dec", 0xFu);     // Q(0), K/slabs(1), V/pt(2), Z_gate(3)
         I.attn_dec_m2 = make_pipeline(dev, lib5, "q4d_attn_dec_m2", 0xFu);
         I.attn_prep = make_pipeline(dev, lib5, "q4d_attn_prep", 0xE1Fu); // q/k/v_proj(0..2), q/k_norm(3..4), qsa_proj/ln(9..11)
@@ -558,8 +567,8 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
             I.out_inj.push_back(std::move(set));
         }
         for (Impl::LinSet& ls : I.lins) ls.g1 = make_pipeline(dev, lib5, g_name(ls.n, ls.k), 0xFu);
-        if ([(id<MTLComputePipelineState>)I.gdn_core maxTotalThreadsPerThreadgroup] < 32u * kgen::Q4D_GDN_SG)
-            throw std::runtime_error("qwen4: the GDN decode core needs " + std::to_string(32u * kgen::Q4D_GDN_SG) + " threads per threadgroup");
+        if ([(id<MTLComputePipelineState>)I.gdn_core maxTotalThreadsPerThreadgroup] < I.gdn_core_tg)
+            throw std::runtime_error("qwen4: the GDN decode core needs " + std::to_string(I.gdn_core_tg) + " threads per threadgroup");
         if ([(id<MTLComputePipelineState>)I.attn_dec maxTotalThreadsPerThreadgroup] < 32u * (d.Hq / d.Hkv))
             throw std::runtime_error("qwen4: the attention decode kernel needs more threads per threadgroup");
     }
@@ -773,7 +782,7 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
         [enc setBytes:&cp length:sizeof(cp) atIndex:12];
         bind_buffers(enc, {s.ssm, has_flush ? flush_v->qkv[flush_v->cur] : I.dummy,
                            has_flush ? flush_v->tape[flush_v->cur] : I.dummy, I.dummy}, 13);
-        [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(32u * kgen::Q4D_GDN_SG, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(I.gdn_core_tg, 1, 1)];
         std::swap(s.conv, s.conv_next);
         barrier(enc);
         encode_out(enc, w.out, I.gn, y, M, h, inject);
@@ -843,7 +852,7 @@ void Branches::encode_gdn_verify(id<MTLComputeCommandEncoder> enc, const GdnWeig
     [enc setBytes:&cp length:sizeof(cp) atIndex:12];
     bind_buffers(enc, {s.ssm, flush_keep > 0u ? v.qkv[prev_bank] : I.dummy,
                        flush_keep > 0u ? v.tape[prev_bank] : I.dummy, v.tape[next_bank]}, 13);
-    [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(32u * kgen::Q4D_GDN_SG, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(I.gdn_core_tg, 1, 1)];
     if (flush_keep > 0u) std::swap(s.conv, s.conv_next);
     v.cur = next_bank;
     barrier(enc);
@@ -861,7 +870,7 @@ void Branches::encode_gdn_commit(id<MTLComputeCommandEncoder> enc, const GdnWeig
     bind_buffers(enc, {I.dummy, w.conv_w, s.conv, s.conv_next, I.dummy, I.dummy, w.A_log, w.dt_bias, s.ssm, I.dummy, w.norm, I.dummy});
     [enc setBytes:&cp length:sizeof(cp) atIndex:12];
     bind_buffers(enc, {s.ssm, v.qkv[v.cur], v.tape[v.cur], I.dummy}, 13);
-    [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(32u * kgen::Q4D_GDN_SG, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(I.gdn_core_tg, 1, 1)];
     std::swap(s.conv, s.conv_next);
 }
 
@@ -890,7 +899,7 @@ void Branches::encode_gdn_core(id<MTLComputeCommandEncoder> enc, const GdnWeight
         [enc setBytes:&cp length:sizeof(cp) atIndex:12];
         bind_buffers(enc, {s.ssm, has_flush ? flush_v->qkv[flush_v->cur] : I.dummy,
                            has_flush ? flush_v->tape[flush_v->cur] : I.dummy, I.dummy}, 13);
-        [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(32u * kgen::Q4D_GDN_SG, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(I.gdn_core_tg, 1, 1)];
         std::swap(s.conv, s.conv_next);
         barrier(enc);
         return;
@@ -1959,7 +1968,15 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     dm.I = static_cast<uint32_t>(cfg_int(tc, "moe_intermediate_size", 512));
     dm.SI = static_cast<uint32_t>(cfg_int(tc, "shared_expert_intermediate_size", 512));
     dm.eps = static_cast<float>(tc["rms_norm_eps"].as_double(1e-6));
-    dm.max_rows = 2048;   // prefill chunk: 2048 rows give the MoE about 64 rows per routed expert
+    const uint64_t ws_bytes = ctx.recommended_max_working_set_size();
+    uint64_t phys_ram = 0;
+    {
+        size_t rlen = sizeof(phys_ram);
+        if (sysctlbyname("hw.memsize", &phys_ram, &rlen, nullptr, 0) != 0) phys_ram = 0;
+    }
+    // Prefill chunk: 2048 rows give the MoE ~64 rows per routed expert; scale down to 512 on tight-RAM Macs
+    // (e.g. 24 GiB where macOS's default GPU working set is ~16-18 GiB) to save ~330 MiB of runtime scratch.
+    dm.max_rows = (ws_bytes > 0 && ws_bytes < (22ull << 30)) ? 512u : 2048u;
     q4m::BranchDims& bd = I.bd;
     bd.D = dm.D;
     bd.Hk = static_cast<uint32_t>(cfg_int(tc, "linear_num_key_heads", 16));
@@ -2353,40 +2370,78 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         }
     }
     reset();
-    if (ctx.supports_residency_set()) {
-        auto add_vec = [&](const std::vector<id>& v) {
+    {
+        auto sum_buf_bytes = [](const std::vector<id>& v) -> uint64_t {
+            uint64_t s = 0;
             for (id b : v)
-                if (b != nil) I.res_allocs.push_back(b);
+                if (b != nil) s += static_cast<uint64_t>([(id<MTLBuffer>)b length]);
+            return s;
         };
-        add_vec(I.store.mtl_buffers());
-        for (const q4m::GdnState& s : I.gdn) I.register_resident({s.conv, s.ssm, s.conv_next});
-        for (const q4m::KvCache& c : I.kv) I.register_resident({c.buf_slab_table, c.idx.ring});
-        I.register_resident({I.buf_kv_pt, I.buf_mtp_pt, I.e, I.h, I.x, I.y, I.inject, I.h_last, I.logits, I.argmax,
-                             I.h_anchor, I.h_sprev, I.h_s0,
-                             I.e1, I.h1, I.x1, I.y1, I.inject1, I.e2, I.h2, I.x2, I.y2, I.inject2});
-        if (I.loop.active()) add_vec(I.loop.resident_buffers());
-        if (I.ane) add_vec(I.ane->all_buffers());
-        if (I.mtp.on) {
-            add_vec(I.mtp.store.mtl_buffers());
-            add_vec(I.mtp.estore.mtl_buffers());
-            I.register_resident({I.mtp.kv.buf_slab_table, I.mtp.kv.idx.ring,
-                                 I.mtp.e, I.mtp.ne, I.mtp.fe, I.mtp.nh, I.mtp.fh, I.mtp.h, I.mtp.hin, I.mtp.hlast, I.mtp.hpend,
-                                 I.mtp.logits, I.mtp.argmax, I.mtp.dtok, I.mtp.nacc, I.mtp.vlogits, I.mtp.vargmax,
-                                 I.mtp.bs_w, I.mtp.bs_meta, I.mtp.bs_w_small, I.mtp.bs_meta_small,
-                                 I.mtp.bs_xbp, I.mtp.bs_xpc, I.mtp.bs_top2, I.mtp.bs_cands, I.mtp.bs_cnt, I.mtp.bs_ex, I.mtp.bs_y, I.mtp.bs_parts});
-            for (const q4m::GdnVerify& gv : I.mtp.gv) I.register_resident({gv.qkv[0], gv.qkv[1], gv.tape[0], gv.tape[1]});
+        const uint64_t weight_bytes = sum_buf_bytes(I.store.mtl_buffers());
+        uint64_t est_gpu_bytes = weight_bytes + sum_buf_bytes(I.resident_slab_bufs) + (256ull << 20);
+        if (I.df.on && I.df.engine) est_gpu_bytes += I.df.engine->gpu_weight_bytes() + I.df.engine->gpu_codebook_bytes();
+        if (I.mtp.on) est_gpu_bytes += sum_buf_bytes(I.mtp.store.mtl_buffers()) + sum_buf_bytes(I.mtp.estore.mtl_buffers());
+        const bool over_ws = (ws_bytes > 0 && est_gpu_bytes > ws_bytes);
+        if (phys_ram > 0 && weight_bytes >= phys_ram) {
+            std::fprintf(stderr, "[qwen4] Warning: wired model weights (%.1f GiB) meet or exceed system RAM (%.0f GiB); "
+                                 "Qwen4-35B-A3B requires at least 24 GiB RAM\n",
+                         double(weight_bytes) / double(1ull << 30), double(phys_ram) / double(1ull << 30));
+        } else if (over_ws) {
+            const uint64_t suggest_mb = ((est_gpu_bytes + (1536ull << 20)) >> 20);
+            std::fprintf(stderr, "[qwen4] Warning: GPU working set (~%.1f GiB) exceeds macOS's default Metal wired limit "
+                                 "(%.1f GiB of %.0f GiB RAM).\n"
+                                 "[qwen4] If Metal fails with OutOfMemory, raise the wired limit: "
+                                 "sudo sysctl iogpu.wired_limit_mb=%llu%s\n",
+                         double(est_gpu_bytes) / double(1ull << 30),
+                         double(ws_bytes) / double(1ull << 30),
+                         double(phys_ram) / double(1ull << 30),
+                         static_cast<unsigned long long>(suggest_mb),
+                         I.df.on ? " (and/or pass --no-dflash)" : "");
         }
-        if (I.df.on) {
-            for (id b : I.df.k_cache) I.register_resident({b});
-            for (id b : I.df.v_cache) I.register_resident({b});
-            I.register_resident({I.df.buf_capture, I.df.buf_h, I.df.buf_x, I.df.buf_x2, I.df.buf_dyn, I.df.buf_o,
-                                 I.df.buf_q, I.df.buf_k, I.df.buf_v, I.df.buf_q_h, I.df.buf_kn, I.df.buf_vn, I.df.buf_attn_out,
-                                 I.df.buf_split_o, I.df.buf_split_lse, I.df.buf_mlp_mid, I.df.buf_sk_part,
-                                 I.df.buf_topk_part, I.df.buf_topk_out, I.df.buf_sel_h, I.df.buf_draft_ids, I.df.buf_draft_dists,
-                                 I.df.buf_dummy, I.df.buf_row_map, I.mtp.vlogits, I.mtp.vargmax});
-            for (const q4m::GdnVerify& gv : I.mtp.gv) I.register_resident({gv.qkv[0], gv.qkv[1], gv.tape[0], gv.tape[1]});
+        if (ctx.supports_residency_set()) {
+            auto push_vec = [&](const std::vector<id>& v) {
+                for (id b : v)
+                    if (b != nil) I.res_allocs.push_back(b);
+            };
+            auto push_list = [&](std::initializer_list<id> v) {
+                for (id b : v)
+                    if (b != nil) I.res_allocs.push_back(b);
+            };
+            // On Macs whose default Metal working set is below the model size (e.g. 24 GiB without raising
+            // iogpu.wired_limit_mb), avoid pinning all weight shards permanently in the queue residency set;
+            // weights are bound directly on encoders while paged KV slabs and scratch stay resident.
+            if (!over_ws) push_vec(I.store.mtl_buffers());
+            for (const q4m::GdnState& s : I.gdn) push_list({s.conv, s.ssm, s.conv_next});
+            for (const q4m::KvCache& c : I.kv) push_list({c.buf_slab_table, c.idx.ring});
+            push_list({I.buf_kv_pt, I.buf_mtp_pt, I.e, I.h, I.x, I.y, I.inject, I.h_last, I.logits, I.argmax,
+                       I.h_anchor, I.h_sprev, I.h_s0,
+                       I.e1, I.h1, I.x1, I.y1, I.inject1, I.e2, I.h2, I.x2, I.y2, I.inject2});
+            if (I.loop.active()) push_vec(I.loop.resident_buffers());
+            if (I.ane) push_vec(I.ane->all_buffers());
+            if (I.mtp.on) {
+                if (!over_ws) {
+                    push_vec(I.mtp.store.mtl_buffers());
+                    push_vec(I.mtp.estore.mtl_buffers());
+                }
+                push_list({I.mtp.kv.buf_slab_table, I.mtp.kv.idx.ring,
+                           I.mtp.e, I.mtp.ne, I.mtp.fe, I.mtp.nh, I.mtp.fh, I.mtp.h, I.mtp.hin, I.mtp.hlast, I.mtp.hpend,
+                           I.mtp.logits, I.mtp.argmax, I.mtp.dtok, I.mtp.nacc, I.mtp.vlogits, I.mtp.vargmax,
+                           I.mtp.bs_w, I.mtp.bs_meta, I.mtp.bs_w_small, I.mtp.bs_meta_small,
+                           I.mtp.bs_xbp, I.mtp.bs_xpc, I.mtp.bs_top2, I.mtp.bs_cands, I.mtp.bs_cnt, I.mtp.bs_ex, I.mtp.bs_y, I.mtp.bs_parts});
+                for (const q4m::GdnVerify& gv : I.mtp.gv) push_list({gv.qkv[0], gv.qkv[1], gv.tape[0], gv.tape[1]});
+            }
+            if (I.df.on) {
+                for (id b : I.df.k_cache) push_list({b});
+                for (id b : I.df.v_cache) push_list({b});
+                push_list({I.df.buf_capture, I.df.buf_h, I.df.buf_x, I.df.buf_x2, I.df.buf_dyn, I.df.buf_o,
+                           I.df.buf_q, I.df.buf_k, I.df.buf_v, I.df.buf_q_h, I.df.buf_kn, I.df.buf_vn, I.df.buf_attn_out,
+                           I.df.buf_split_o, I.df.buf_split_lse, I.df.buf_mlp_mid, I.df.buf_sk_part,
+                           I.df.buf_topk_part, I.df.buf_topk_out, I.df.buf_sel_h, I.df.buf_draft_ids, I.df.buf_draft_dists,
+                           I.df.buf_dummy, I.df.buf_row_map, I.mtp.vlogits, I.mtp.vargmax});
+                for (const q4m::GdnVerify& gv : I.mtp.gv) push_list({gv.qkv[0], gv.qkv[1], gv.tape[0], gv.tape[1]});
+            }
+            if (!I.res_allocs.empty()) ctx.add_resident_allocations(I.res_allocs, /*commit_now=*/true);
         }
-        ctx.add_resident_allocations(I.res_allocs, /*commit_now=*/true);
     }
 
     // ---- info
