@@ -48,7 +48,7 @@ static void print_usage() {
         "                    (Qwen4: --format auto|f16|i8, the input-projection packs; auto = f16)\n\n"
         "Options:\n"
         "  --max-tokens N         Max tokens to generate (default: 256)\n"
-        "  --max-seq N            KV cache capacity for full-attention layers (default: 8192; Qwen4: 262144, allocated as the context grows)\n"
+        "  --max-seq N            KV cache capacity for full-attention layers (default: 8192; Qwen4: 1048576, allocated as the context grows)\n"
         "  --kv-bits N            Full-attention KV cache precision: 16|8|4 (default: 8)\n"
         "  --sparse-kv-budget N   Optional Quest query-aware block-sparse decode budget (0 = exact dense, e.g. 8192 or 12288)\n"
         "  --temp T               Sampling temperature, 0 = greedy (default: 0.0)\n"
