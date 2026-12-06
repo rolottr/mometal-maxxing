@@ -14,10 +14,12 @@
 // cold row, the next one advises all its rows before reading. MOMETAL_PLE_NO_READAHEAD turns this off.
 #include "qwen4_parts.hpp"
 
+#include "embedded_metallib.hpp"
 #include "json.hpp"
 #include "kgen_ple.hpp"
 #include "metal_bind.hpp"
 #include "metal_ctx.hpp"
+#include "mometal_fc.h"
 
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -583,6 +585,29 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
     @autoreleasepool {
         id<MTLLibrary> mlib = compile_library(dev, lib.source);
         for (int r = 0; r < kgen::PL_COUNT; ++r) I.pso[r] = make_pipeline(dev, mlib, lib.kernels[r]);
+        if (mi::kernel_backend_is_tfc()) {
+            const uint32_t nv = d.D / (4u * kgen::PLE_GATE_TG);
+            id<MTLLibrary> tfc_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_ops_m30.metallib");
+            if (tfc_lib != nil && (nv == 2u || nv == 4u)) {
+                auto make_tfc = [&](NSString* fn_name, uint32_t conv_w) -> id<MTLComputePipelineState> {
+                    MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
+                    uint32_t fd = d.D, fhc = d.HC, fcw = conv_w;
+                    [fcv setConstantValue:&fd  type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_D];
+                    [fcv setConstantValue:&fhc type:MTLDataTypeUInt atIndex:mi::fc::FC_HC_BRANCHES];
+                    if (conv_w > 0u) [fcv setConstantValue:&fcw type:MTLDataTypeUInt atIndex:mi::fc::FC_CONV_WIDTH];
+                    NSError* err = nil;
+                    id<MTLFunction> fn = [tfc_lib newFunctionWithName:fn_name constantValues:fcv error:&err];
+                    if (!fn) return nil;
+                    return [dev newComputePipelineStateWithFunction:fn error:&err];
+                };
+                id<MTLComputePipelineState> pg = make_tfc(nv == 2u ? @"tfc_ple_gate_nv2" : @"tfc_ple_gate_nv4", 0u);
+                id<MTLComputePipelineState> pc = make_tfc(@"tfc_ple_conv", c.conv_kernel);
+                if (pg != nil && pc != nil) {
+                    I.pso[kgen::PL_GATE] = pg;
+                    I.pso[kgen::PL_CONV] = pc;
+                }
+            }
+        }
         if ([I.pso[kgen::PL_KEY8] maxTotalThreadsPerThreadgroup] < 256u) I.pso[kgen::PL_KEY8] = nil;
         if ([I.pso[kgen::PL_VAL8] maxTotalThreadsPerThreadgroup] < 256u) I.pso[kgen::PL_VAL8] = nil;
     }
@@ -698,7 +723,7 @@ void Ple::encode(id<MTLComputeCommandEncoder> enc, id h, uint32_t M) {
     if (!I.prepared || I.prepared_M != M) throw std::logic_error("Ple::encode: call prepare for the same M tokens first");
     if (I.keep_n != 0) throw std::logic_error("Ple::encode: encode_keep the pending keep first");
     id<MTLBuffer> x = I.emb[I.slot];
-    const PleRtHost rt{M, I.d.eps, I.state_valid ? 1u : 0u, 0u};
+    const PleRtHost rt{M, I.d.eps, I.state_valid ? 1u : 0u, I.c.ngram_size};
 
     auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
     barrier();   // h may have been written just before
