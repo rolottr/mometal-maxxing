@@ -345,34 +345,13 @@ kernel void q4_vcompact_scan(
 }
 
 id<MTLLibrary> compile_library(id<MTLDevice> dev, const std::string& src, const char* what) {
-    MTLCompileOptions* opts = [MTLCompileOptions new];
-    if (std::getenv("MOMETAL_STRICT_MATH") != nullptr) {
-        opts.mathMode = MTLMathModeSafe;
-    } else {
-        opts.mathMode = MTLMathModeRelaxed;
-        opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
-    }
-    opts.languageVersion = MTLLanguageVersion3_0;
-    NSError* err = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opts error:&err];
-    if (lib == nil)
-        throw std::runtime_error(std::string("qwen4 kgen ") + what + " compile: " +
-                                 (err ? [[err localizedDescription] UTF8String] : "unknown error"));
-    return lib;
+    return (id<MTLLibrary>)mi::MetalContext::compile_source_cached(
+        dev, std::string("qwen4_") + (what ? what : "kgen"), src);
 }
 
 id make_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name, uint32_t imm_mask = 0u, bool tg_mult32 = true) {
-    id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
-    if (fn == nil) throw std::runtime_error("qwen4 kgen: no kernel " + name);
-    MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
-    desc.computeFunction = fn;
-    desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = tg_mult32 ? YES : NO;
-    for (uint32_t m = imm_mask, idx = 0; m != 0u; m >>= 1, ++idx)
-        if (m & 1u) desc.buffers[idx].mutability = MTLMutabilityImmutable;
-    NSError* err = nil;
-    id pso = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
-    if (pso == nil) throw std::runtime_error("qwen4 kgen: pipeline " + name);
-    return pso;
+    return mi::MetalContext::pipeline_cached(
+        dev, "qwen4_kgen", lib, name, mi::PipelineHints::immutable_buffers(imm_mask, tg_mult32));
 }
 
 // The KV split count of an attention pass: a roofline model of the pass and the combine (qwen38.mm choose_split_kv).
@@ -1676,12 +1655,12 @@ void Branches::encode_attn_sparse(id<MTLComputeCommandEncoder> enc, const KvCach
 }
 
 void Branches::encode_head_argmax(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, size_t x_off, id logits,
-                                  id argmax_out, size_t logits_off, size_t argmax_off) {
+                                  id argmax_out, size_t logits_off, size_t argmax_off, bool skip_logits) {
     const Impl& I = *impl_;
     if (I.head_max == nil || head.out != I.head_n || head.in != I.head_k)
         throw std::runtime_error("qwen4: the LM head kernels were not generated for this weight");
     const uint32_t n_tg = ceil_div(head.out, 8u);
-    const QmmParams qp{1u, head.out, head.in, 0u};   // add_residual 0: the logits are written
+    const QmmParams qp{1u, head.out, head.in, skip_logits ? 1u : 0u};   // add_residual=1 skips writing [V] shared logits
     [enc setComputePipelineState:(id<MTLComputePipelineState>)I.head_max];
     bind_buffers(enc, {head.w, head.s, head.b, {x, x_off}, {logits, logits_off}, I.parts});
     [enc setBytes:&qp length:sizeof(qp) atIndex:6];
@@ -1850,6 +1829,7 @@ struct Qwen4Model::Impl {
     bool has_ane_warm = false;
     std::function<bool()> prefill_cancel_fn;
     bool prefill_cancelled = false;
+    bool skip_logits_next = false;
 
     // Suffix cache (prompt-lookup & repo-indexed speculative drafting).
     SuffixCache suffix;
@@ -3485,7 +3465,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
             hc.encode_final(enc, final_hc, h, x, M);
             q4m::barrier(enc);
             encode_df_capture(enc, x, df_cap_src0, 0u, df_cap_n, static_cast<uint32_t>(df_last_slot));
-            if (last) br.encode_head_argmax(enc, lm_head, x, size_t(M - 1u) * D * 2u, logits, argmax);
+            if (last) br.encode_head_argmax(enc, lm_head, x, size_t(M - 1u) * D * 2u, logits, argmax, 0, 0, skip_logits_next);
         } else if (last) {   // the final mixer on the last row, then the LM head (no final norm)
             id hl = h;
             if (M > 1u) {
@@ -3495,7 +3475,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
             }
             hc.encode_final(enc, final_hc, hl, x, 1u);
             q4m::barrier(enc);
-            br.encode_head_argmax(enc, lm_head, x, 0, logits, argmax);
+            br.encode_head_argmax(enc, lm_head, x, 0, logits, argmax, 0, 0, skip_logits_next);
         }
     }
     if (mtp.on) {
@@ -5698,7 +5678,7 @@ void Qwen4Model::Impl::encode_draft_head(id<MTLComputeCommandEncoder> enc) {
     hc.encode_final(enc, T.final_hc, T.hlast, x, 1u);
     q4m::barrier(enc);
     if (!T.bs) {
-        br.encode_head_argmax(enc, lm_head, x, 0, T.logits, T.argmax);
+        br.encode_head_argmax(enc, lm_head, x, 0, T.logits, T.argmax, 0, 0, /*skip_logits=*/true);
         return;
     }
     const uint32_t B = 1u, KW = dims.D / 32u;
@@ -6064,6 +6044,11 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
 }
 
 int Qwen4Model::forward_greedy(int token, StepStats* stats) {
+    struct SkipGuard {
+        bool& flag;
+        explicit SkipGuard(bool& f) : flag(f) { flag = true; }
+        ~SkipGuard() { flag = false; }
+    } guard(impl_->skip_logits_next);
     int am = -1;
     forward(&token, 1, &am, stats);
     return am;

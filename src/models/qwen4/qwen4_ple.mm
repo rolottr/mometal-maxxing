@@ -17,6 +17,7 @@
 #include "json.hpp"
 #include "kgen_ple.hpp"
 #include "metal_bind.hpp"
+#include "metal_ctx.hpp"
 
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -48,29 +49,12 @@ namespace {
 struct QmmParamsHost { uint32_t M, N, K, add_residual; };   // prelude()'s QmmParams
 struct PleRtHost { uint32_t M; float eps; uint32_t state_valid; uint32_t pad; };
 
-// The engine's options for generated source (qwen38.mm kgen_compile): relaxed math unless MOMETAL_STRICT_MATH is set.
 id<MTLLibrary> compile_library(id<MTLDevice> dev, const std::string& src) {
-    MTLCompileOptions* opts = [MTLCompileOptions new];
-    if (std::getenv("MOMETAL_STRICT_MATH") != nullptr) {
-        opts.mathMode = MTLMathModeSafe;
-    } else {
-        opts.mathMode = MTLMathModeRelaxed;
-        opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
-    }
-    opts.languageVersion = MTLLanguageVersion3_0;
-    NSError* err = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opts error:&err];
-    if (lib == nil) throw std::runtime_error(std::string("Ple: kernel compile failed: ") + [[err localizedDescription] UTF8String]);
-    return lib;
+    return (id<MTLLibrary>)mi::MetalContext::compile_source_cached(dev, "qwen4_ple", src);
 }
 
 id<MTLComputePipelineState> make_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name) {
-    id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
-    if (fn == nil) throw std::runtime_error("Ple: no kernel " + name);
-    NSError* err = nil;
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (pso == nil) throw std::runtime_error("Ple: pipeline " + name + ": " + [[err localizedDescription] UTF8String]);
-    return pso;
+    return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_cached(dev, "qwen4_ple", lib, name);
 }
 
 // A small float tensor (BF16, F16 or F32) read through its host pointer as n floats.

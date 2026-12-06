@@ -13,10 +13,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <mach-o/dyld.h>
 #include <shared_mutex>
 #include <stdexcept>
+#include <sys/file.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -214,6 +216,10 @@ std::string resolve_pso_cache_dir() {
     if (sv && sv[0] != '\0' && std::string(sv) != "0") {
         return "";
     }
+    const char* no_bin = std::getenv("MOMETAL_NO_BINARCHIVE");
+    if (no_bin && no_bin[0] != '\0' && std::string(no_bin) != "0") {
+        return "";
+    }
     const char* env_dir = std::getenv("MOMETAL_PSO_CACHE_DIR");
     if (env_dir) {
         std::string v(env_dir);
@@ -261,6 +267,121 @@ std::string format_hints_key(const PipelineHints& h) {
 }
 
 std::atomic<uint64_t> g_tmp_archive_seq{0};
+
+// Advisory flock() guard around per-domain archive serialize+rename+prune so concurrent mometal processes never corrupt
+// or race on ~/.cache/mometal/*.metallib files.
+class ArchiveFileLock {
+public:
+    explicit ArchiveFileLock(const std::string& lock_path) {
+        fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
+        if (fd_ >= 0) {
+            (void)::flock(fd_, LOCK_EX);
+        }
+    }
+    ~ArchiveFileLock() {
+        if (fd_ >= 0) {
+            (void)::flock(fd_, LOCK_UN);
+            ::close(fd_);
+        }
+    }
+    ArchiveFileLock(const ArchiveFileLock&) = delete;
+    ArchiveFileLock& operator=(const ArchiveFileLock&) = delete;
+private:
+    int fd_ = -1;
+};
+
+struct GlobalArchiveEntry {
+    std::string cache_dir;
+    std::string prune_prefix;
+    std::string final_filename;
+    std::string final_path;
+    id<MTLLibrary> lib = nil;
+    id<MTLBinaryArchive> archive = nil;
+    std::shared_mutex mtx;
+    std::atomic<bool> has_entries{false};
+    bool dirty = false;
+};
+
+struct GlobalShaderCache {
+    std::mutex mtx;
+    // Keyed by (device_registry_id, domain_tag, lang_salt, math_salt, sha16)
+    std::unordered_map<std::string, std::shared_ptr<GlobalArchiveEntry>> by_key;
+    // Maps lib pointer -> archive entry so pipeline_cached(dev, tag, lib, name, hints) finds the exact archive in O(1)
+    std::unordered_map<const void*, std::shared_ptr<GlobalArchiveEntry>> by_lib;
+    std::unordered_map<std::string, id<MTLComputePipelineState>> psos;
+
+    static GlobalShaderCache& instance() {
+        static GlobalShaderCache* g = new GlobalShaderCache();
+        return *g;
+    }
+
+    void flush_all() {
+        std::vector<std::shared_ptr<GlobalArchiveEntry>> snap;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            snap.reserve(by_key.size());
+            for (const auto& kv : by_key) {
+                if (kv.second) snap.push_back(kv.second);
+            }
+        }
+        for (const auto& st : snap) {
+            std::unique_lock<std::shared_mutex> alk(st->mtx);
+            if (!st->dirty || !st->archive || st->final_path.empty() || st->cache_dir.empty()) continue;
+            std::error_code ec;
+            fs::create_directories(st->cache_dir, ec);
+            if (ec) {
+                st->dirty = false;
+                continue;
+            }
+            ArchiveFileLock flk(st->cache_dir + "/." + st->prune_prefix + "lock");
+            const uint64_t seq = g_tmp_archive_seq.fetch_add(1, std::memory_order_relaxed);
+            const std::string tmp_path = st->final_path + ".tmp." + std::to_string(getpid()) + "." + std::to_string(seq);
+            bool serialized = false;
+            @autoreleasepool {
+                NSString* ns_tmp = [[NSString alloc] initWithBytes:tmp_path.data()
+                                                            length:tmp_path.size()
+                                                          encoding:NSUTF8StringEncoding];
+                if (ns_tmp) {
+                    NSURL* url = [NSURL fileURLWithPath:ns_tmp];
+                    NSError* serr = nil;
+                    serialized = ([st->archive serializeToURL:url error:&serr] == YES);
+                }
+            }
+            if (serialized) {
+                if (::rename(tmp_path.c_str(), st->final_path.c_str()) != 0) {
+                    ::unlink(tmp_path.c_str());
+                } else {
+                    std::error_code ec_it;
+                    const size_t want_len = st->prune_prefix.size() + 16u + 9u;
+                    for (const auto& entry : fs::directory_iterator(st->cache_dir, ec_it)) {
+                        if (ec_it) break;
+                        std::string fn = entry.path().filename().string();
+                        if (fn != st->final_filename &&
+                            fn.size() == want_len &&
+                            fn.rfind(st->prune_prefix, 0) == 0 &&
+                            fn.compare(fn.size() - 9u, 9u, ".metallib") == 0) {
+                            bool hex_ok = true;
+                            for (size_t i = st->prune_prefix.size(); i < st->prune_prefix.size() + 16u; ++i) {
+                                const char c = fn[i];
+                                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+                                    hex_ok = false;
+                                    break;
+                                }
+                            }
+                            if (hex_ok) {
+                                std::error_code ec_rm;
+                                fs::remove(entry.path(), ec_rm);
+                            }
+                        }
+                    }
+                }
+            } else {
+                ::unlink(tmp_path.c_str());
+            }
+            st->dirty = false;
+        }
+    }
+};
 
 } // namespace
 
@@ -408,6 +529,7 @@ void MetalContext::flush_pso_cache() {
             st->dirty = false; // The cache directory is not writable: skip the save.
             continue;
         }
+        ArchiveFileLock flk(st->cache_dir + "/." + st->prune_prefix + "lock");
         const uint64_t seq = g_tmp_archive_seq.fetch_add(1, std::memory_order_relaxed);
         const std::string tmp_path = st->final_path + ".tmp." + std::to_string(getpid()) + "." + std::to_string(seq);
 
@@ -456,6 +578,201 @@ void MetalContext::flush_pso_cache() {
         }
         st->dirty = false;
     }
+    flush_global_pso_cache();
+}
+
+void MetalContext::flush_global_pso_cache() {
+    GlobalShaderCache::instance().flush_all();
+}
+
+id MetalContext::compile_source_cached(id dev_id, const std::string& domain_tag, const std::string& source,
+                                       bool allow_metal31_on_apple9) {
+    id<MTLDevice> dev = (id<MTLDevice>)dev_id;
+    if (dev == nil) throw std::invalid_argument("compile_source_cached: null MTLDevice");
+
+    const bool strict_math = (std::getenv("MOMETAL_STRICT_MATH") != nullptr);
+    const char* math_salt = strict_math ? "safe" : "relaxed_fp32fast";
+    bool use_m31 = false;
+    if (allow_metal31_on_apple9) {
+        if (@available(macOS 14.0, *)) {
+            if ([dev supportsFamily:MTLGPUFamilyApple9]) use_m31 = true;
+        }
+    }
+    const char* lang_salt = use_m31 ? "m31" : "m30";
+    const std::string sha16 = sha256_hex16(source.data(), source.size(),
+                                           std::string("v2:kgen:") + lang_salt + ":" + math_salt + ":");
+    const std::string gpu_slug = sanitize_slug(ns_to_std([dev name]));
+    static const std::string os_build = query_os_build();
+    const std::string map_key = std::to_string(static_cast<uint64_t>([dev registryID])) + "|" +
+                                domain_tag + "|" + lang_salt + "|" + math_salt + "|" + sha16;
+
+    auto& gcache = GlobalShaderCache::instance();
+    {
+        std::lock_guard<std::mutex> lk(gcache.mtx);
+        auto it = gcache.by_key.find(map_key);
+        if (it != gcache.by_key.end() && it->second && it->second->lib != nil) {
+            return it->second->lib;
+        }
+    }
+
+    id<MTLLibrary> lib = nil;
+    @autoreleasepool {
+        NSString* ns_src = [[NSString alloc] initWithBytes:source.data()
+                                                    length:source.size()
+                                                  encoding:NSUTF8StringEncoding];
+        if (!ns_src) {
+            throw std::runtime_error("Metal shader source is not valid UTF-8 (" + domain_tag + ")");
+        }
+        MTLCompileOptions* opts = [MTLCompileOptions new];
+        if (strict_math) {
+            opts.mathMode = MTLMathModeSafe;
+        } else if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeRelaxed;
+            opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+        }
+        opts.languageVersion = use_m31 ? MTLLanguageVersion3_1 : MTLLanguageVersion3_0;
+        NSError* err = nil;
+        lib = [dev newLibraryWithSource:ns_src options:opts error:&err];
+        if (lib == nil) {
+            std::string msg = err ? ns_to_std([err localizedDescription]) : "unknown error";
+            throw std::runtime_error("Metal shader compile failed (" + domain_tag + "): " + msg);
+        }
+    }
+
+    auto st = std::make_shared<GlobalArchiveEntry>();
+    st->lib = lib;
+    const std::string cache_dir = resolve_pso_cache_dir();
+    if (!cache_dir.empty()) {
+        st->cache_dir = cache_dir;
+        st->prune_prefix = "pso_archive_" + gpu_slug + "_" + os_build + "_" + sanitize_slug(domain_tag) + "_" + lang_salt + "_";
+        st->final_filename = st->prune_prefix + sha16 + ".metallib";
+        st->final_path = cache_dir + "/" + st->final_filename;
+        @autoreleasepool {
+            id<MTLBinaryArchive> arch = nil;
+            std::error_code ec_f;
+            if (fs::is_regular_file(st->final_path, ec_f) && !ec_f) {
+                NSString* ns_p = [[NSString alloc] initWithBytes:st->final_path.data()
+                                                          length:st->final_path.size()
+                                                        encoding:NSUTF8StringEncoding];
+                if (ns_p) {
+                    MTLBinaryArchiveDescriptor* bdesc = [MTLBinaryArchiveDescriptor new];
+                    bdesc.url = [NSURL fileURLWithPath:ns_p];
+                    NSError* aerr = nil;
+                    arch = [dev newBinaryArchiveWithDescriptor:bdesc error:&aerr];
+                    if (arch) st->has_entries.store(true, std::memory_order_release);
+                }
+            }
+            if (!arch) {
+                MTLBinaryArchiveDescriptor* bdesc = [MTLBinaryArchiveDescriptor new];
+                bdesc.url = nil;
+                NSError* aerr = nil;
+                arch = [dev newBinaryArchiveWithDescriptor:bdesc error:&aerr];
+            }
+            st->archive = arch;
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(gcache.mtx);
+    auto [it, inserted] = gcache.by_key.emplace(map_key, st);
+    if (!inserted && it->second && it->second->lib != nil) {
+        return it->second->lib;
+    }
+    gcache.by_lib[(__bridge const void*)lib] = it->second;
+    return it->second->lib;
+}
+
+id MetalContext::pipeline_cached(id dev_id, const std::string& domain_tag, id lib_id, const std::string& func_name,
+                                 PipelineHints hints) {
+    id<MTLDevice> dev = (id<MTLDevice>)dev_id;
+    id<MTLLibrary> lib = (id<MTLLibrary>)lib_id;
+    if (dev == nil || lib == nil) throw std::invalid_argument("pipeline_cached: null device or library");
+
+    auto& gcache = GlobalShaderCache::instance();
+    const std::string pso_key = std::to_string(reinterpret_cast<uintptr_t>((__bridge const void*)lib)) + "::" +
+                                func_name + format_hints_key(hints);
+    std::shared_ptr<GlobalArchiveEntry> arch_state;
+    {
+        std::lock_guard<std::mutex> lk(gcache.mtx);
+        auto pit = gcache.psos.find(pso_key);
+        if (pit != gcache.psos.end() && pit->second != nil) return pit->second;
+        auto ait = gcache.by_lib.find((__bridge const void*)lib);
+        if (ait != gcache.by_lib.end()) arch_state = ait->second;
+    }
+
+    id<MTLComputePipelineState> pso = nil;
+    @autoreleasepool {
+        NSString* ns_name = [[NSString alloc] initWithBytes:func_name.data()
+                                                     length:func_name.size()
+                                                   encoding:NSUTF8StringEncoding];
+        if (!ns_name) throw std::runtime_error("Invalid UTF-8 Metal function name: " + func_name);
+        id<MTLFunction> fn = [lib newFunctionWithName:ns_name];
+        if (fn == nil) throw std::runtime_error("Metal kernel not found (" + domain_tag + "): " + func_name);
+
+        MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = fn;
+        if (hints.tg_size_multiple_of_exec_width) desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+        if (hints.max_total_threads_per_tg > 0u) desc.maxTotalThreadsPerThreadgroup = static_cast<NSUInteger>(hints.max_total_threads_per_tg);
+        if (hints.immutable_buffer_mask != 0u) {
+            for (uint32_t bi = 0; bi < 31u; ++bi) {
+                if (hints.immutable_buffer_mask & (1u << bi)) desc.buffers[bi].mutability = MTLMutabilityImmutable;
+            }
+        }
+
+        if (arch_state && arch_state->archive != nil) {
+            id<MTLBinaryArchive> arch = arch_state->archive;
+            if (arch_state->has_entries.load(std::memory_order_acquire)) {
+                std::shared_lock<std::shared_mutex> slk(arch_state->mtx);
+                desc.binaryArchives = @[arch];
+                NSError* miss_err = nil;
+                pso = [dev newComputePipelineStateWithDescriptor:desc
+                                                         options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                      reflection:nil
+                                                           error:&miss_err];
+            }
+            if (pso == nil) {
+                {
+                    std::unique_lock<std::shared_mutex> alk(arch_state->mtx);
+                    desc.binaryArchives = nil;
+                    NSError* aerr = nil;
+                    if ([arch addComputePipelineFunctionsWithDescriptor:desc error:&aerr]) {
+                        arch_state->dirty = true;
+                        arch_state->has_entries.store(true, std::memory_order_release);
+                    }
+                }
+                {
+                    std::shared_lock<std::shared_mutex> slk(arch_state->mtx);
+                    desc.binaryArchives = @[arch];
+                    NSError* err = nil;
+                    pso = [dev newComputePipelineStateWithDescriptor:desc
+                                                             options:MTLPipelineOptionNone
+                                                          reflection:nil
+                                                               error:&err];
+                    if (pso == nil) {
+                        std::string msg = err ? ns_to_std([err localizedDescription]) : "unknown error";
+                        throw std::runtime_error("Pipeline creation failed (" + domain_tag + "::" + func_name + "): " + msg);
+                    }
+                }
+            }
+        } else {
+            NSError* err = nil;
+            pso = [dev newComputePipelineStateWithDescriptor:desc
+                                                     options:MTLPipelineOptionNone
+                                                  reflection:nil
+                                                       error:&err];
+            if (pso == nil) {
+                std::string msg = err ? ns_to_std([err localizedDescription]) : "unknown error";
+                throw std::runtime_error("Pipeline creation failed (" + domain_tag + "::" + func_name + "): " + msg);
+            }
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(gcache.mtx);
+    return gcache.psos.emplace(pso_key, pso).first->second;
 }
 
 id MetalContext::new_command_buffer(bool retained_references) const {

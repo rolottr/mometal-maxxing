@@ -101,10 +101,18 @@ public:
                               const std::vector<std::pair<uint32_t, bool>>& bool_consts = {},
                               PipelineHints hints = {});
 
-    // Writes archives that gained pipelines to disk (temporary file, then rename). Also called by ~MetalContext.
+    // Writes archives that gained pipelines to disk (flock()-safe temporary file, then rename). Also called by ~MetalContext.
     void flush_pso_cache();
     size_t pso_archive_hits() const { return pso_archive_hits_.load(std::memory_order_relaxed); }
     size_t pso_archive_misses() const { return pso_archive_misses_.load(std::memory_order_relaxed); }
+
+    // Process-wide cached runtime-source compiler & pipeline factory backed by flock()-safe MTLBinaryArchive.
+    // Used by generated shader modules and standalone device tests that hold only an id<MTLDevice>.
+    static id compile_source_cached(id dev, const std::string& domain_tag, const std::string& source,
+                                    bool allow_metal31_on_apple9 = false);
+    static id pipeline_cached(id dev, const std::string& domain_tag, id lib, const std::string& func_name,
+                              PipelineHints hints = {});
+    static void flush_global_pso_cache();
 
     // Queue-level MTLResidencySet (macOS 15+). When it is unavailable, add and remove do nothing.
     // Weight buffers, KV slabs and scratch heaps added to it stay resident without per-encoder useResource: calls.

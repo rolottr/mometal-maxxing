@@ -3164,30 +3164,9 @@ void Qwen38Model::init_kgen_mlp() {
     const auto t1 = std::chrono::steady_clock::now();
     @autoreleasepool {
         id<MTLDevice> dev = (id<MTLDevice>)ctx_.device();
-        MTLCompileOptions* opts = [MTLCompileOptions new];
-        if (std::getenv("MOMETAL_STRICT_MATH") != nullptr) {
-            if (@available(macOS 15.0, *)) {
-                opts.mathMode = MTLMathModeSafe;
-            }
-        } else if (@available(macOS 15.0, *)) {
-            opts.mathMode = MTLMathModeRelaxed;
-            opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
-        } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            opts.fastMathEnabled = YES;
-#pragma clang diagnostic pop
-        }
-        opts.languageVersion = MTLLanguageVersion3_0;
-        NSError* err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:gen.source.c_str()] options:opts error:&err];
-        if (lib == nil) throw std::runtime_error(std::string("kgen compile: ") + [[err localizedDescription] UTF8String]);
+        id<MTLLibrary> lib = (id<MTLLibrary>)MetalContext::compile_source_cached(dev, "qwen38_kgen_main", gen.source);
         auto make = [&](const std::string& name) -> id {
-            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
-            if (fn == nil) throw std::runtime_error("kgen: no kernel " + name);
-            id pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-            if (pso == nil) throw std::runtime_error("kgen pipeline " + name);
-            return pso;
+            return MetalContext::pipeline_cached(dev, "qwen38_kgen_main", lib, name);
         };
         gen_sw_count_ = 0;
         for (const auto& [N, K] : shapes) {
@@ -3398,36 +3377,14 @@ void Qwen38Model::prof_finish_round(double cb_ms) {
     }
 }
 
-// Compiles generated Metal source with the engine's math options (MOMETAL_STRICT_MATH: safe math).
+// Compiles generated Metal source through the process-wide flock()-safe MTLBinaryArchive cache.
 static id<MTLLibrary> kgen_compile(id<MTLDevice> dev, const std::string& src, const char* what) {
-    MTLCompileOptions* opts = [MTLCompileOptions new];
-    if (std::getenv("MOMETAL_STRICT_MATH") != nullptr) {
-        if (@available(macOS 15.0, *)) {
-            opts.mathMode = MTLMathModeSafe;
-        }
-    } else if (@available(macOS 15.0, *)) {
-        opts.mathMode = MTLMathModeRelaxed;
-        opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
-    } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        opts.fastMathEnabled = YES;
-#pragma clang diagnostic pop
-    }
-    opts.languageVersion = MTLLanguageVersion3_0;
-    NSError* err = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opts error:&err];
-    if (lib == nil) throw std::runtime_error(std::string("kgen ") + what + " compile: " + [[err localizedDescription] UTF8String]);
-    return lib;
+    return (id<MTLLibrary>)MetalContext::compile_source_cached(
+        dev, std::string("qwen38_kgen_") + (what ? what : "gen"), src);
 }
 
 static id kgen_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name) {
-    id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
-    if (fn == nil) throw std::runtime_error("kgen: no kernel " + name);
-    NSError* err = nil;
-    id pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (pso == nil) throw std::runtime_error("kgen pipeline " + name);
-    return pso;
+    return MetalContext::pipeline_cached(dev, "qwen38_kgen", lib, name);
 }
 
 void Qwen38Model::init_gen_gdn() {

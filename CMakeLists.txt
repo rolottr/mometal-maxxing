@@ -311,7 +311,7 @@ if(BUILD_TESTING)
     endforeach()
     target_compile_definitions(test_qwen4_layers PRIVATE QWEN4_TEST_LINK_PARTS)
     # The MoE test compiles src/models/qwen4/qwen4_moe.mm into itself to read the block's intermediate buffers.
-    add_executable(test_qwen4_moe tests/test_qwen4_moe.mm src/kgen/kgen_moe.cpp src/kgen/kgen_q4dec.cpp src/kgen/kgen.cpp src/core/safetensors.mm)
+    add_executable(test_qwen4_moe tests/test_qwen4_moe.mm src/kgen/kgen_moe.cpp src/kgen/kgen_q4dec.cpp src/kgen/kgen.cpp src/core/safetensors.mm src/core/metal_ctx.mm)
     target_include_directories(test_qwen4_moe PRIVATE ${MOMETAL_INCLUDE_DIRS})
     target_link_libraries(test_qwen4_moe PRIVATE "-framework Metal" "-framework Foundation")
     mometal_target_defaults(test_qwen4_moe)

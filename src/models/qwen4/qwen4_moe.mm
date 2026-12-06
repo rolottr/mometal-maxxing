@@ -19,6 +19,7 @@
 #include "kgen_moe.hpp"
 #include "kgen_q4dec.hpp"
 #include "metal_bind.hpp"
+#include "metal_ctx.hpp"
 #include "qwen4_parts.hpp"
 
 #include <algorithm>
@@ -117,31 +118,13 @@ struct Core {
         d = dims;
         shape = kgen::MoeShape{d.D, d.E, d.K, d.I, d.SI, d.max_rows};
         const kgen::Library lib = kgen::moe_library(shape);
-        MTLCompileOptions* opts = [MTLCompileOptions new];
-        if (std::getenv("MOMETAL_STRICT_MATH") != nullptr) {
-            opts.mathMode = MTLMathModeSafe;
-        } else {
-            opts.mathMode = MTLMathModeRelaxed;
-            opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
-        }
-        opts.languageVersion = MTLLanguageVersion3_0;
-        NSError* err = nil;
-        id<MTLLibrary> ml = [dev newLibraryWithSource:[NSString stringWithUTF8String:lib.source.c_str()] options:opts error:&err];
-        if (ml == nil) throw std::runtime_error(std::string("qwen4 moe: kernel compile: ") + [[err localizedDescription] UTF8String]);
-        auto mk_pso = [&](id<MTLLibrary> lib_m, const std::string& n, uint32_t imm_mask = 0u) {
-            id<MTLFunction> fn = [lib_m newFunctionWithName:[NSString stringWithUTF8String:n.c_str()]];
-            expect(fn != nil, "no kernel " + n);
-            MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
-            desc.computeFunction = fn;
-            desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
-            for (uint32_t m = imm_mask, idx = 0; m != 0u; m >>= 1, ++idx)
-                if (m & 1u) desc.buffers[idx].mutability = MTLMutabilityImmutable;
-            id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
-            expect(p != nil, "pipeline " + n);
-            return p;
+        id<MTLLibrary> ml = (id<MTLLibrary>)mi::MetalContext::compile_source_cached(dev, "qwen4_moe", lib.source);
+        auto mk_pso = [&](id<MTLLibrary> lib_m, const std::string& domain, const std::string& n, uint32_t imm_mask = 0u) {
+            return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_cached(
+                dev, domain, lib_m, n, mi::PipelineHints::immutable_buffers(imm_mask, /*tg_mult32=*/true));
         };
         for (int r = 0; r < kgen::MOE_COUNT; ++r) {
-            pso[r] = mk_pso(ml, lib.kernels[r]);
+            pso[r] = mk_pso(ml, "qwen4_moe", lib.kernels[r]);
             const NSUInteger need = (r == kgen::MOE_SORT || r == kgen::MOE_SORT8 || r == kgen::MOE_SORT64) ? kgen::MOE_SORT_TG
                                                                                                            : (r == kgen::MOE_REDUCE ? kgen::MOE_RED_TG : 128);
             expect(pso[r].maxTotalThreadsPerThreadgroup >= need, "pipeline " + lib.kernels[r] + " allows fewer than " + std::to_string(need) + " threads");
@@ -157,10 +140,9 @@ struct Core {
                 src += "\n" + kgen::q4d_moe_router_m("q4d_router_m" + std::to_string(kRouterMMr[bi]), shape, kRouterMMr[bi]) + "\n";
             const bool has_router_nb = (shape.D % 512u == 0u && shape.E % 8u == 0u && shape.SI % 8u == 0u);
             if (has_router_nb) src += "\n" + kgen::q4d_moe_router_nb("q4d_router_nb", shape) + "\n";
-            id<MTLLibrary> fl = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opts error:&err];
-            if (fl == nil) throw std::runtime_error(std::string("qwen4 moe: fused kernel compile: ") + [[err localizedDescription] UTF8String]);
+            id<MTLLibrary> fl = (id<MTLLibrary>)mi::MetalContext::compile_source_cached(dev, "qwen4_moe_dec", src);
             auto mk = [&](const std::string& n, uint32_t imm, NSUInteger need_t) {
-                id<MTLComputePipelineState> p = mk_pso(fl, n, imm);
+                id<MTLComputePipelineState> p = mk_pso(fl, "qwen4_moe_dec", n, imm);
                 expect(p.maxTotalThreadsPerThreadgroup >= need_t, "pipeline " + n);
                 return p;
             };
@@ -170,7 +152,7 @@ struct Core {
             for (uint32_t bi = 0; bi < kRouterMBuckets; ++bi)
                 f_router_m[bi] = mk("q4d_router_m" + std::to_string(kRouterMMr[bi]), 0x3F39u, 128);
             if (has_router_nb) {
-                id<MTLComputePipelineState> p = mk_pso(fl, "q4d_router_nb", 0x3F39u);
+                id<MTLComputePipelineState> p = mk_pso(fl, "qwen4_moe_dec", "q4d_router_nb", 0x3F39u);
                 if (p.maxTotalThreadsPerThreadgroup >= 256u) f_router_nb = p;
             }
         }

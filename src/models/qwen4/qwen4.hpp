@@ -174,7 +174,7 @@ public:
     // logits (float32 [V] at logits_off) of the one row x (half [D] at x_off), then their argmax into argmax_out (uint32
     // at argmax_off).
     void encode_head_argmax(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, size_t x_off, id logits, id argmax_out,
-                            size_t logits_off = 0, size_t argmax_off = 0);
+                            size_t logits_off = 0, size_t argmax_off = 0, bool skip_logits = false);
     // The same for M <= kVerifyRows rows of x (half [M, D]): logits float32 [M, V] (skipped when !write_logits),
     // argmax uint32 [M] (gemv_rows specialized for MR in {2, 3, 4, 8}, reading weights once for all M rows).
     void encode_head_argmax_rows(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, id logits, id argmax_out, uint32_t M,

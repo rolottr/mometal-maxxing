@@ -14,6 +14,7 @@
 
 #include "kgen_qsa.hpp"
 #include "metal_bind.hpp"
+#include "metal_ctx.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -49,33 +50,12 @@ inline void barrier(id<MTLComputeCommandEncoder> enc) {
 }
 
 id<MTLLibrary> qsa_compile(id<MTLDevice> dev, const std::string& src) {
-    MTLCompileOptions* opts = [MTLCompileOptions new];
-    if (std::getenv("MOMETAL_STRICT_MATH") != nullptr) {
-        opts.mathMode = MTLMathModeSafe;
-    } else {
-        opts.mathMode = MTLMathModeRelaxed;
-        opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
-    }
-    opts.languageVersion = MTLLanguageVersion3_0;
-    NSError* err = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opts error:&err];
-    if (lib == nil)
-        throw std::runtime_error(std::string("kgen QSA compile: ") + (err ? [[err localizedDescription] UTF8String] : "unknown error"));
-    return lib;
+    return (id<MTLLibrary>)mi::MetalContext::compile_source_cached(dev, "qwen4_qsa", src);
 }
 
 id<MTLComputePipelineState> qsa_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name, uint32_t imm_mask = 0u) {
-    id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
-    if (fn == nil) throw std::runtime_error("kgen QSA: no kernel " + name);
-    MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
-    desc.computeFunction = fn;
-    desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
-    for (uint32_t m = imm_mask, idx = 0; m != 0u; m >>= 1, ++idx)
-        if (m & 1u) desc.buffers[idx].mutability = MTLMutabilityImmutable;
-    NSError* err = nil;
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
-    if (pso == nil) throw std::runtime_error("kgen QSA: pipeline " + name);
-    return pso;
+    return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_cached(
+        dev, "qwen4_qsa", lib, name, mi::PipelineHints::immutable_buffers(imm_mask, /*tg_mult32=*/true));
 }
 
 // Rows lo..lo+n of a Q4 weight as a weight of its own.
