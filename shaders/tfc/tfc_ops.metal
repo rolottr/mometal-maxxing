@@ -405,7 +405,9 @@ kernel void tfc_gemv_q4_mr_impl(
     }
 }
 
-template [[host_name("tfc_gemv_q4_m1")]] kernel void tfc_gemv_q4_mr_impl<1u>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device ArgmaxOut*, constant QmmParams&, uint3, uint, uint);
-template [[host_name("tfc_gemv_q4_m2")]] kernel void tfc_gemv_q4_mr_impl<2u>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device ArgmaxOut*, constant QmmParams&, uint3, uint, uint);
-template [[host_name("tfc_gemv_q4_m3")]] kernel void tfc_gemv_q4_mr_impl<3u>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device ArgmaxOut*, constant QmmParams&, uint3, uint, uint);
-template [[host_name("tfc_gemv_q4_m4")]] kernel void tfc_gemv_q4_mr_impl<4u>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device ArgmaxOut*, constant QmmParams&, uint3, uint, uint);
+template [[host_name("tfc_gemv_q4_m1")]]  kernel void tfc_gemv_q4_mr_impl<1u> (const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device ArgmaxOut*, constant QmmParams&, uint3, uint, uint);
+template [[host_name("tfc_gemv_q4_m2")]]  kernel void tfc_gemv_q4_mr_impl<2u> (const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device ArgmaxOut*, constant QmmParams&, uint3, uint, uint);
+template [[host_name("tfc_gemv_q4_m3")]]  kernel void tfc_gemv_q4_mr_impl<3u> (const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device ArgmaxOut*, constant QmmParams&, uint3, uint, uint);
+template [[host_name("tfc_gemv_q4_m4")]]  kernel void tfc_gemv_q4_mr_impl<4u> (const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device ArgmaxOut*, constant QmmParams&, uint3, uint, uint);
+template [[host_name("tfc_gemv_q4_m8")]]  kernel void tfc_gemv_q4_mr_impl<8u> (const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device ArgmaxOut*, constant QmmParams&, uint3, uint, uint);
+template [[host_name("tfc_gemv_q4_m16")]] kernel void tfc_gemv_q4_mr_impl<16u>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device ArgmaxOut*, constant QmmParams&, uint3, uint, uint);

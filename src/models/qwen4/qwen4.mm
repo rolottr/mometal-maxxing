@@ -28,8 +28,8 @@
 #include "kgen_head.hpp"
 #include "kgen_norm.hpp"
 #include "kgen_q4dec.hpp"
-#include "kgen_rows.hpp"
 #include "metal_bind.hpp"
+#include "mometal_fc.h"
 #include "prefix_cache.hpp"
 #include "spec_engine.hpp"
 #include "state_bank.hpp"
@@ -355,6 +355,42 @@ id make_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name,
         dev, "qwen4_kgen", lib, name, mi::PipelineHints::immutable_buffers(imm_mask, tg_mult32));
 }
 
+id make_tfc_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name,
+                     const std::vector<std::pair<uint32_t, uint32_t>>& u32_consts,
+                     const std::vector<std::pair<uint32_t, bool>>& bool_consts = {},
+                     uint32_t imm_mask = 0u, bool tg_mult32 = true) {
+    @autoreleasepool {
+        MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
+        for (const auto& [idx, val] : u32_consts) {
+            uint32_t v = val;
+            [fcv setConstantValue:&v type:MTLDataTypeUInt atIndex:idx];
+        }
+        for (const auto& [idx, val] : bool_consts) {
+            bool b = val;
+            [fcv setConstantValue:&b type:MTLDataTypeBool atIndex:idx];
+        }
+        NSError* err = nil;
+        NSString* ns = [NSString stringWithUTF8String:name.c_str()];
+        id<MTLFunction> fn = [lib newFunctionWithName:ns constantValues:fcv error:&err];
+        if (!fn) {
+            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
+            throw std::runtime_error("qwen4: failed to specialize TFC kernel " + name + ": " + msg);
+        }
+        MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+        desc.computeFunction = fn;
+        desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = tg_mult32 ? YES : NO;
+        for (uint32_t b = 0; b < 31u; ++b) {
+            if ((imm_mask >> b) & 1u) desc.buffers[b].mutability = MTLMutabilityImmutable;
+        }
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc options:0 reflection:nil error:&err];
+        if (!pso) {
+            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
+            throw std::runtime_error("qwen4: failed to build TFC pipeline " + name + ": " + msg);
+        }
+        return pso;
+    }
+}
+
 // The KV split count of an attention pass: a roofline model of the pass and the combine (qwen38.mm choose_split_kv).
 uint32_t choose_splits(uint32_t kv_len, uint32_t Q_batch, uint32_t Hq, uint32_t Hkv, uint32_t D, uint32_t gpu_cores, double bw_gbs,
                        uint32_t max_split_slots, uint32_t BQ, uint32_t kv_bits = 16u) {
@@ -558,8 +594,8 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     const std::string ab16_name = "q4_ab16_n" + std::to_string(d.Hv) + "_k" + std::to_string(d.D);
     L1.source += "\n\n" + kgen::ab_proj8(ab8_name, d.Hv, d.D) + "\n\n" + kgen::ab_proj16(ab16_name, d.Hv, d.D) + "\n\n" +
                  kgen::argmax2("q4_argmax2") + "\n\n" + copy_f32_kernel("q4_copy_f32") + "\n";
-    // LM head: gemv1 with the argmax epilogue for one row; head_mma_max for 4..8 rows; gemv_rows for 2, 3, and fallback.
-    std::string head_name, head_mma_name, head_rows_names[5];
+    // LM head: gemv1 with the argmax epilogue for one row; head_mma_max for 4..8 rows; offline TFC gemv_q4_m{2..16} otherwise.
+    std::string head_name, head_mma_name;
     if (head != nullptr) {
         if (head->in != d.D || head->out % 8u != 0u) throw std::runtime_error("qwen4: lm_head must be [V, hidden] with V % 8 == 0");
         I.head_n = head->out;
@@ -569,11 +605,6 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         if (head->out % 32u == 0u && head->in % 64u == 0u) {
             head_mma_name = "q4_head_mma8_n" + std::to_string(head->out) + "_k" + std::to_string(head->in);
             L1.source += "\n" + kgen::head_mma_max(head_mma_name, head->out, head->in, aligned16(*head)) + "\n";
-        }
-        for (uint32_t bi = 0; bi < 5u; ++bi) {
-            const uint32_t mr = Impl::kHeadRowsMr[bi];
-            head_rows_names[bi] = "q4_head_rows" + std::to_string(mr) + "_n" + std::to_string(head->out) + "_k" + std::to_string(head->in);
-            L1.source += "\n" + kgen::gemv_rows(head_rows_names[bi], head->out, head->in, mr, "argmax") + "\n";
         }
     }
 
@@ -762,7 +793,16 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         if (head != nullptr) {
             I.head_max = make_pipeline(dev, lib1, head_name, 0x7u);
             if (!head_mma_name.empty()) I.head_mma8 = make_pipeline(dev, lib1, head_mma_name, 0x7u);
-            for (uint32_t bi = 0; bi < 5u; ++bi) I.head_rows_m[bi] = make_pipeline(dev, lib1, head_rows_names[bi], 0x7u);
+            if (tfc_lib == nil) throw std::runtime_error("qwen4: embedded tfc_ops_m30.metallib unavailable for LM head rows");
+            const bool head_a16 = aligned16(*head);
+            for (uint32_t bi = 0; bi < 5u; ++bi) {
+                const uint32_t mr = Impl::kHeadRowsMr[bi];
+                I.head_rows_m[bi] = make_tfc_pipeline(
+                    dev, tfc_lib, "tfc_gemv_q4_m" + std::to_string(mr),
+                    {{mi::fc::FC_DIM_N, head->out}, {mi::fc::FC_DIM_K, head->in}, {mi::fc::FC_EPILOGUE, 1u}},
+                    {{mi::fc::FC_ALIGNED16, head_a16}, {mi::fc::FC_ADD_RESIDUAL, false}, {mi::fc::FC_SKIP_LOGITS, false}},
+                    0x7u, true);
+            }
         }
 
         I.gdn_prework = make_pipeline(dev, lib2, n_pre, 0x2u);
@@ -2776,9 +2816,6 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         T.vlogits = buf(size_t(q4m::Branches::kVerifyRows) * vocab * 4, false);
         T.vargmax = buf(size_t(q4m::Branches::kVerifyRows) * 4, true);
         I.init_verify_compact(dev);
-        // RMSNorms of the input fusion (rows of D and of HC D, half out) and the fusion add, from the kgen templates.
-        const std::string n_e = "q4_mtp_rms_d" + std::to_string(D), n_h = "q4_mtp_rms_d" + std::to_string(HCD),
-                          n_f = "q4_mtp_fuse";
         // BitScreen draft head over the first bs_vocab rows (all whole 2048-row blocks) and the first bs_small rows, the
         // EOS ids past them as extra candidates (see Mtp::bs_small).
         const char* head_env = std::getenv("MOMETAL_QWEN4_MTP_HEAD");
@@ -2789,24 +2826,33 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             T.bs_small = std::max<uint32_t>(static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) / 2048u * 2048u, 4096u);
         if (T.bs_small >= T.bs_vocab) T.bs_small = 0;
         const uint32_t KW = dm.D / 32u;
-        std::vector<std::string> parts{kgen::prelude(), kgen::norm_helpers(), kgen::rmsnorm_rows(n_e, uint32_t(D), 256, "f16"),
-                                       kgen::rmsnorm_rows(n_h, uint32_t(HCD), 256, "f16"), kgen::mtp_fuse(n_f, uint32_t(D), dm.HC),
-                                       kgen::gemv_helpers(), kgen::embed_q4_rows("q4_mtp_embed", dm.D, T.emb.out),
-                                       kgen::mtp_pick("q4_mtp_pick", uint32_t(HCD))};
-        if (T.bs)
-            for (std::string k : {kgen::head_helpers(), kgen::bs_build("q4_bs_build", dm.D),
-                                  kgen::bs_quant_x("q4_bs_quant_x", dm.D), kgen::bs_score("q4_bs_score1", dm.D, 1),
-                                  kgen::bs_select("q4_bs_select"), kgen::bs_rescore("q4_bs_rescore", dm.D),
-                                  kgen::argmax2("q4_bs_argmax2")})
-                parts.push_back(std::move(k));
         @autoreleasepool {
-            id<MTLLibrary> lib = q4m::compile_library(dev, q4m::join_src(parts), "MTP input fusion and draft head");
-            T.rms_e = q4m::make_pipeline(dev, lib, n_e);
-            T.rms_h = q4m::make_pipeline(dev, lib, n_h);
-            T.fuse = q4m::make_pipeline(dev, lib, n_f);
-            T.p_embed = q4m::make_pipeline(dev, lib, "q4_mtp_embed");
-            T.p_pick = q4m::make_pipeline(dev, lib, "q4_mtp_pick");
+            id<MTLLibrary> tfc_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_ops_m30.metallib");
+            if (tfc_lib == nil) throw std::runtime_error("qwen4: embedded tfc_ops_m30.metallib unavailable for MTP helpers");
+            T.rms_e = q4m::make_tfc_pipeline(
+                dev, tfc_lib, "tfc_rmsnorm_rows",
+                {{mi::fc::FC_DIM_D, static_cast<uint32_t>(D)}},
+                {{mi::fc::FC_OUT_F16, true}, {mi::fc::FC_NORM_PLUS_ONE, false}});
+            T.rms_h = q4m::make_tfc_pipeline(
+                dev, tfc_lib, "tfc_rmsnorm_rows",
+                {{mi::fc::FC_DIM_D, static_cast<uint32_t>(HCD)}},
+                {{mi::fc::FC_OUT_F16, true}, {mi::fc::FC_NORM_PLUS_ONE, false}});
+            T.fuse = q4m::make_tfc_pipeline(
+                dev, tfc_lib, "tfc_mtp_fuse",
+                {{mi::fc::FC_DIM_D, static_cast<uint32_t>(D)}, {mi::fc::FC_HC_BRANCHES, dm.HC}});
+            T.p_embed = q4m::make_tfc_pipeline(
+                dev, tfc_lib, "tfc_embed_q4_rows",
+                {{mi::fc::FC_DIM_D, dm.D}, {mi::fc::FC_DIM_VOCAB, T.emb.out}});
+            T.p_pick = q4m::make_tfc_pipeline(
+                dev, tfc_lib, "tfc_mtp_pick",
+                {{mi::fc::FC_DIM_D, static_cast<uint32_t>(D)}, {mi::fc::FC_HC_BRANCHES, dm.HC}});
             if (T.bs) {
+                std::vector<std::string> parts{
+                    kgen::prelude(), kgen::head_helpers(), kgen::bs_build("q4_bs_build", dm.D),
+                    kgen::bs_quant_x("q4_bs_quant_x", dm.D), kgen::bs_score("q4_bs_score1", dm.D, 1),
+                    kgen::bs_select("q4_bs_select"), kgen::bs_rescore("q4_bs_rescore", dm.D),
+                    kgen::argmax2("q4_bs_argmax2")};
+                id<MTLLibrary> lib = q4m::compile_library(dev, q4m::join_src(parts), "MTP BitScreen draft head");
                 T.p_quant = q4m::make_pipeline(dev, lib, "q4_bs_quant_x");
                 T.p_score = q4m::make_pipeline(dev, lib, "q4_bs_score1");
                 T.p_select = q4m::make_pipeline(dev, lib, "q4_bs_select");

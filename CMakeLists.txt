@@ -71,7 +71,6 @@ add_library(mometal_host STATIC
     src/kgen/kgen_ple.cpp
     src/kgen/kgen_q4dec.cpp
     src/kgen/kgen_qsa.cpp
-    src/kgen/kgen_rows.cpp
     src/kgen/kgen_head.cpp
 )
 
