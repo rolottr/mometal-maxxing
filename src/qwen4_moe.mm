@@ -170,7 +170,10 @@ struct Core {
             f_dn = mk(nd, 0x3FFu, 32 * dn_nsg);
             for (uint32_t bi = 0; bi < kRouterMBuckets; ++bi)
                 f_router_m[bi] = mk("q4d_router_m" + std::to_string(kRouterMMr[bi]), 0x3F3Bu, 128);
-            if (has_router_nb) f_router_nb = mk("q4d_router_nb", 0x3F39u, 256);
+            if (has_router_nb) {
+                id<MTLComputePipelineState> p = mk_pso(fl, "q4d_router_nb", 0x3F39u);
+                if (p.maxTotalThreadsPerThreadgroup >= 256u) f_router_nb = p;
+            }
         }
         const size_t R = d.max_rows, K = d.K, slots_n = R * (K + 1);
         max_items = std::max(kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BM), kgen::moe_max_items(shape, d.max_rows, kgen::MOE_BMV));

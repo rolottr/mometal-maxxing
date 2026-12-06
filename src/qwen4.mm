@@ -480,11 +480,11 @@ struct Branches::Impl {
     struct OutInjSet {
         uint32_t k = 0;
         __strong id pso1 = nil;
-        __strong id pso_m[2] = {};   // MR in {2, 3}
+        __strong id pso_m[3] = {};   // MR in {2, 3, 8} (128-thread fallback)
         __strong id pso_m8 = nil;    // M = 3..8 register-MMA with fused HC inject
         uint32_t m8_bn = 16u;
     };
-    static constexpr uint32_t kOutInjMr[2] = {2, 3};
+    static constexpr uint32_t kOutInjMr[3] = {2, 3, 8};
     static constexpr uint32_t kHeadRowsMr[5] = {2, 3, 4, 8, 16};
     static uint32_t head_bucket(uint32_t M) { return (M <= 2u) ? 0u : (M <= 3u ? 1u : (M <= 4u ? 2u : (M <= 8u ? 3u : 4u))); }
     uint32_t out_inj_n = 0;
@@ -629,7 +629,7 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     if (d.Hq * d.Dh != d.Hv * d.Dv) inj_k.push_back(d.Hq * d.Dh);
     auto inj_name = [](uint32_t k) { return "q4d_out_inj_k" + std::to_string(k); };
     auto inj_m_name = [](uint32_t k, uint32_t mr) { return "q4d_out_inj_m" + std::to_string(mr) + "_k" + std::to_string(k); };
-    auto inj_m8_name = [](uint32_t k) { return "q4d_out_inj_m8_k" + std::to_string(k); };
+    auto inj_m8_name = [](uint32_t k) { return "q4d_out_inj_mma8_k" + std::to_string(k); };
     std::vector<std::string> l5 = {kgen::prelude(), kgen::gemv_helpers(), kgen::attn_structs(), kgen::q4d_helpers(),
                                    kgen::q4d_gdn_core("q4d_gdn_core", gs, d.gate_sigmoid),
                                    kgen::q4d_gdn_core_512("q4d_gdn_core_512", gs, d.gate_sigmoid),
@@ -795,16 +795,25 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
             I.kv_copy_page = make_pipeline(dev, lib5, "q4d_kv_copy_page", 0x1u);
             I.kv_paged_transfer = make_pipeline(dev, lib5, "q4d_kv_paged_transfer", 0x3u);
         }
+        auto check_tg256 = [](__strong id& p) {
+            if (p != nil && [(id<MTLComputePipelineState>)p maxTotalThreadsPerThreadgroup] < 256u) p = nil;
+        };
         if (has_gdn_in) {
             I.gdn_in = make_pipeline(dev, lib5, "q4d_gdn_in", 0x1FFFu);
             I.gdn_in_m2 = make_pipeline(dev, lib5, "q4d_gdn_in_m2", 0x1FFFu);
         }
-        if (gdn_m8_tn > 0u) I.gdn_in_m8 = make_pipeline(dev, lib5, "q4d_gdn_in_m8", 0xFFFu);
+        if (gdn_m8_tn > 0u) {
+            I.gdn_in_m8 = make_pipeline(dev, lib5, "q4d_gdn_in_m8", 0xFFFu);
+            check_tg256(I.gdn_in_m8);
+        }
         if (has_attn_in3) {
             I.attn_in3 = make_pipeline(dev, lib5, "q4d_attn_in3", 0x1FFFu);
             I.attn_in3_m2 = make_pipeline(dev, lib5, "q4d_attn_in3_m2", 0x1FFFu);
         }
-        if (attn3_m8_tn > 0u) I.attn_in3_m8 = make_pipeline(dev, lib5, "q4d_attn_in3_m8", 0x1FFu);
+        if (attn3_m8_tn > 0u) {
+            I.attn_in3_m8 = make_pipeline(dev, lib5, "q4d_attn_in3_m8", 0x1FFu);
+            check_tg256(I.attn_in3_m8);
+        }
         if (has_attn_in_qsa) {
             I.attn_in_dense = make_pipeline(dev, lib5, "q4d_attn_in_dense", 0x1FFFu);
             I.attn_in_sparse = make_pipeline(dev, lib5, "q4d_attn_in_sparse", 0x1FFFu);
@@ -814,15 +823,18 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         if (attn_qsa_m8_tn > 0u) {
             I.attn_in_dense_m8 = make_pipeline(dev, lib5, "q4d_attn_in_dense_m8", 0xFFFu);
             I.attn_in_sparse_m8 = make_pipeline(dev, lib5, "q4d_attn_in_sparse_m8", 0xFFFu);
+            check_tg256(I.attn_in_dense_m8);
+            check_tg256(I.attn_in_sparse_m8);
         }
         for (uint32_t k : inj_k) {
             Impl::OutInjSet set;
             set.k = k;
             set.pso1 = make_pipeline(dev, lib5, inj_name(k), 0x4Fu);
-            for (uint32_t bi = 0; bi < 2u; ++bi)
+            for (uint32_t bi = 0; bi < 3u; ++bi)
                 set.pso_m[bi] = make_pipeline(dev, lib5, inj_m_name(k, Impl::kOutInjMr[bi]), 0x4Fu);
             if (I.out_inj_n % 16u == 0u && k % 64u == 0u) {
                 set.pso_m8 = make_pipeline(dev, lib5, inj_m8_name(k), 0x7u);
+                check_tg256(set.pso_m8);
                 set.m8_bn = 16u;
             }
             I.out_inj.push_back(std::move(set));
@@ -1245,7 +1257,7 @@ void Branches::encode_out(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, 
     const Impl::OutInjSet* found = nullptr;
     for (const Impl::OutInjSet& s : I.out_inj)
         if (s.k == w.in) found = &s;
-    if (found == nullptr || w.out != I.out_inj_n || M == 0 || M > kDecodeRows || (M > 3u && found->pso_m8 == nil))
+    if (found == nullptr || w.out != I.out_inj_n || M == 0 || M > kDecodeRows)
         throw std::runtime_error("qwen4: no fused output projection for this shape or row count");
     if (M == 1u) {
         [enc setComputePipelineState:(id<MTLComputePipelineState>)found->pso1];
@@ -1261,7 +1273,7 @@ void Branches::encode_out(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, 
         [enc dispatchThreadgroups:MTLSizeMake(w.out / found->m8_bn, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         return;
     }
-    const uint32_t bi = (M == 2u) ? 0u : 1u;
+    const uint32_t bi = (M == 2u) ? 0u : (M == 3u ? 1u : 2u);
     const QmmParams qp{M, w.out, w.in, 0u};
     [enc setComputePipelineState:(id<MTLComputePipelineState>)found->pso_m[bi]];
     bind_buffers(enc, {w.w, w.s, w.b, x, y, h, inject});
@@ -5054,7 +5066,8 @@ void Qwen4Model::Impl::init_verify_compact(id<MTLDevice> dev) {
     @autoreleasepool {
         id<MTLLibrary> lib = q4m::compile_library(dev, q4m::vcompact_kernels(), "verify compact");
         mtp.p_vc_clear = q4m::make_pipeline(dev, lib, "q4_vcompact_clear", 0u);
-        mtp.p_vc_scan = q4m::make_pipeline(dev, lib, "q4_vcompact_scan", 0x3u);
+        mtp.p_vc_scan = q4m::make_pipeline(dev, lib, "q4_vcompact_scan", 0u);
+        if ([(id<MTLComputePipelineState>)mtp.p_vc_scan maxTotalThreadsPerThreadgroup] < 256u) mtp.p_vc_scan = nil;
     }
 }
 

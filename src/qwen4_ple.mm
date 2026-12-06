@@ -580,6 +580,8 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
     @autoreleasepool {
         id<MTLLibrary> mlib = compile_library(dev, lib.source);
         for (int r = 0; r < kgen::PL_COUNT; ++r) I.pso[r] = make_pipeline(dev, mlib, lib.kernels[r]);
+        if ([I.pso[kgen::PL_KEY8] maxTotalThreadsPerThreadgroup] < 256u) I.pso[kgen::PL_KEY8] = nil;
+        if ([I.pso[kgen::PL_VAL8] maxTotalThreadsPerThreadgroup] < 256u) I.pso[kgen::PL_VAL8] = nil;
     }
 
     const MTLResourceOptions priv = MTLResourceStorageModePrivate;
@@ -702,7 +704,7 @@ void Ple::encode(id<MTLComputeCommandEncoder> enc, id h, uint32_t M) {
             [enc setComputePipelineState:I.pso[role1 + static_cast<int>(M) - 1]];
             bind_buffers(enc, {w.w, w.s, w.b, x, y});
             [enc dispatchThreadgroups:MTLSizeMake(N / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (M <= 8) {
+        } else if (M <= 8 && I.pso[role8] != nil) {
             const QmmParamsHost qp{M, N, w.in, 0u};
             [enc setComputePipelineState:I.pso[role8]];
             bind_buffers(enc, {w.w, w.s, w.b, x, y});

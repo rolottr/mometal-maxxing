@@ -495,7 +495,8 @@ bool LoopAdapter::init(id dev_id, const LoopOptions& opt, const Dims& dims, int 
     if (gen.source.empty()) throw std::runtime_error("qwen4 loop kgen unsupported: " + why);
     @autoreleasepool {
         id<MTLLibrary> lib = loop_compile(dev, gen.source);
-        const uint32_t imm[kgen::LOOP_COUNT] = {0xFu, 0x3u, 0x3u, 0x3u, 0x1u, 0x3u, 0x7Fu, 0x7u, 0x3u};
+        // Only read-only adapter weights are immutable; scratch/activation buffers are written within the same encoder.
+        const uint32_t imm[kgen::LOOP_COUNT] = {0xCu, 0x2u, 0x2u, 0x2u, 0x0u, 0x0u, 0x38u, 0x6u, 0x0u};
         for (int r = 0; r < kgen::LOOP_COUNT; ++r)
             I.pso[r] = loop_pipeline(dev, lib, kgen::loop_name(r, ls), imm[r]);
     }
