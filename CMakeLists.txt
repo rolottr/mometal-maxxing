@@ -266,6 +266,23 @@ if(BUILD_TESTING)
         add_test(NAME ${_test} COMMAND ${_test})
     endforeach()
 
+    # Phase 0 v2 pure-C++20 invariants: ABI/FC registry, analytical L1<1e-12 OT checks, Mach VM telemetry.
+    add_executable(test_v2_invariants tests/test_v2_invariants.cpp src/core/sampler.cpp)
+    target_include_directories(test_v2_invariants PRIVATE ${MOMETAL_INCLUDE_DIRS})
+    mometal_target_defaults(test_v2_invariants)
+    target_compile_options(test_v2_invariants PRIVATE -Werror)
+    add_test(NAME test_v2_invariants COMMAND test_v2_invariants)
+
+    # Phase 0 v2 GPU & hardware gates: archive stress, AGX occupancy, SIP fallback, zero-swap guard.
+    add_executable(test_v2_gpu_gates tests/test_v2_gpu_gates.mm)
+    target_link_libraries(test_v2_gpu_gates PRIVATE mometal_core)
+    mometal_target_defaults(test_v2_gpu_gates)
+    target_compile_options(test_v2_gpu_gates PRIVATE -Werror)
+    if(TARGET mometal_shaders)
+        add_dependencies(test_v2_gpu_gates mometal_shaders)
+    endif()
+    add_test(NAME test_v2_gpu_gates COMMAND test_v2_gpu_gates "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
+
     # Kernel generator: library assembly and shape checks (no GPU). With --dump it writes the generated sources.
     add_executable(test_kgen tests/test_kgen.cpp src/kgen/kgen.cpp)
     target_include_directories(test_kgen PRIVATE ${MOMETAL_INCLUDE_DIRS})

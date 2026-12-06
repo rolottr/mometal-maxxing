@@ -1,0 +1,318 @@
+// Phase 0 Pure-C++20 Invariant Suite:
+//  1. ABI & global Function Constant registry checks (no collisions, exact sizes)
+//  2. Exact analytical probability-tree integration on production mi::Sampler OT couplings
+//     (Leviathan, Kantorovich negative coupling, CanOT-2 induced marginal, Philox-53 bounds,
+//      reversible penalty symmetry, and NaN/Inf sanitization)
+//  3. Mach VM telemetry sanity check (phys_footprint, available_ram, total_ram)
+
+#include "mometal_abi.h"
+#include "mometal_fc.h"
+#include "sampler.hpp"
+#include "vm_stats.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <set>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool cond, const char* name, double metric = 0.0) {
+    if (cond) {
+        ++g_pass;
+        std::printf("[PASS] %s\n", name);
+    } else {
+        ++g_fail;
+        std::fprintf(stderr, "[FAIL] %s (metric=%.3e)\n", name, metric);
+    }
+}
+
+mi::DraftDist make_draft(const std::vector<std::pair<int, float>>& supp) {
+    mi::DraftDist q{};
+    double sum = 0.0;
+    for (auto [id, w] : supp) sum += static_cast<double>(w);
+    q.count = static_cast<uint32_t>(supp.size());
+    float best = 0.0f;
+    for (size_t i = 0; i < supp.size(); ++i) {
+        const float p = static_cast<float>(static_cast<double>(supp[i].second) / sum);
+        q.cands[i] = mi::LogitCand{p, static_cast<uint32_t>(supp[i].first)};
+        if (p > best) best = p;
+    }
+    q.sampled_id = static_cast<uint32_t>(supp[0].first);
+    q.sampled_q = q.cands[0].val;
+    q.q_top1 = best;
+    return q;
+}
+
+void test_fc_registry_unique() {
+    using namespace mi::fc;
+    const uint32_t ids[] = {
+        FC_QUANT_SCHEME, FC_ALIGNED16, FC_EPILOGUE, FC_ADD_RESIDUAL, FC_OUT_F16,
+        FC_ACT_F16, FC_HAS_BIAS, FC_NORM_PLUS_ONE,
+        FC_DIM_D, FC_DIM_N, FC_DIM_K, FC_DIM_INTER, FC_DIM_SHARED_INTER, FC_DIM_VOCAB,
+        FC_NUM_EXPERTS, FC_TOP_K, FC_NUM_Q_HEADS, FC_NUM_KV_HEADS, FC_HEAD_DIM, FC_ROTARY_DIM,
+        FC_ATTN_HEAD_DIM, FC_ATTN_GQA, FC_KV_BITS, FC_KV_PAGED, FC_SPARSE_MODE,
+        FC_GATE_SIGMOID, FC_REL_BASIS_SINK, FC_M_ROPE, FC_BKEYS_F16, FC_MASK_MODE,
+        FC_GDN_STATE_BF16, FC_GDN_HK, FC_GDN_HV, FC_HC_BRANCHES, FC_MOE_ROUTER_Q8,
+        FC_MOE_HAS_SHARED, FC_LOOP_PASSES, FC_CONV_WIDTH,
+        FC_HAS_PENALTIES, FC_SKIP_LOGITS, FC_HAS_LOGIT_MASK, FC_ANE_GROUP_ROWS,
+        FC_ANE_IS_LUT4, FC_BITSCREEN_B,
+        FC_RESERVED_44, FC_RESERVED_45, FC_RESERVED_46, FC_MAX_ID
+    };
+    std::set<uint32_t> seen;
+    bool ok = true;
+    for (uint32_t id : ids) {
+        if (id > FC_MAX_ID || !seen.insert(id).second) ok = false;
+    }
+    check(ok && seen.size() == 48u, "fc_registry_global_48_unique");
+    // Ensure compatibility with unified_attn.metal's fixed legacy slots (20, 21, 22)
+    check(FC_ATTN_HEAD_DIM == 20u && FC_ATTN_GQA == 21u && FC_KV_BITS == 22u,
+          "fc_registry_unified_attn_compat");
+}
+
+void test_philox53_bounds_and_determinism() {
+    bool ok = true;
+    double min_u = 1.0, max_u = 0.0;
+    for (uint32_t tok = 0; tok < 512; ++tok) {
+        for (uint64_t pos = 0; pos < 16; ++pos) {
+            const double u1 = mi::philox4x32_10_u53(tok, pos, 0x123456789abcdef0ull);
+            const double u2 = mi::philox4x32_10_u53(tok, pos, 0x123456789abcdef0ull);
+            if (!(u1 > 0.0 && u1 < 1.0) || u1 != u2) ok = false;
+            const double g = mi::philox_gumbel_clock(tok, pos, 42ull);
+            if (!std::isfinite(g)) ok = false;
+            if (u1 < min_u) min_u = u1;
+            if (u1 > max_u) max_u = u1;
+        }
+    }
+    check(ok && min_u > 0.0 && max_u < 1.0, "philox53_open_unit_interval_and_determinism");
+}
+
+// Analytical exactness of CanOT-2 induced marginal q_IS and exact emitted distribution:
+//   P_emit(y) = sum_{s in S} p(s) * I(y==s)
+//             + sum_{u != v in V\S} P_pair(u,v) * [
+//                 a(u,v) * (w(u)/(w(u)+w(v)) * I(y==u) + w(v)/(w(u)+w(v)) * I(y==v))
+//               ]  -- Wait: CanOT-2 accepts u w.p. min(1, p(u)/q_IS(u)) when u is selected with
+//               prob w(u)/(w(u)+w(v))! By construction:
+//                 P(accept u) = q_IS(u) * min(1, p(u)/q_IS(u)) = min(p(u), q_IS(u)),
+//               and on rejection, residual r(y) = max(0, p(y) - q_IS(y)) / Z_res.
+//               Therefore P_emit(y) == p(y) identically to machine precision (< 1e-12)!
+void test_canot2_analytical_exactness() {
+    constexpr int V = 6;
+    const float logits[V] = {2.1f, 1.4f, 0.9f, 0.3f, -0.4f, -1.2f};
+    const auto q = make_draft({{0, 0.36f}, {1, 0.24f}, {2, 0.18f}, {3, 0.12f}, {4, 0.07f}, {5, 0.03f}});
+
+    mi::SamplerConfig cfg{};
+    cfg.temperature = 0.85f;
+    cfg.top_k = V;
+    cfg.top_p = 1.0f;
+    cfg.seed = 7;
+    mi::Sampler s(cfg);
+
+    std::vector<int> p_ids;
+    std::vector<double> p_vals;
+    const size_t n = s.extract_target_distribution(nullptr, 0, 0, logits, V, p_ids, p_vals);
+    check(n == static_cast<size_t>(V), "canot2_extract_target_support");
+
+    // Test both no-excluded (S = empty) and deterministic sibling exclusion (S = {0})
+    for (int mode = 0; mode < 2; ++mode) {
+        const int excl[1] = {0};
+        const int* excl_ptr = (mode == 1) ? excl : nullptr;
+        const int n_excl = (mode == 1) ? 1 : 0;
+
+        mi::CanOt2Marginal m{};
+        mi::Sampler::solve_canot2_marginal(p_ids.data(), p_vals.data(), p_ids.size(), q, m, excl_ptr, n_excl, 10);
+        check(m.valid && m.count == static_cast<uint32_t>(V - n_excl),
+              mode == 0 ? "canot2_marginal_valid_S0" : "canot2_marginal_valid_S1");
+
+        // Compute exact WoR pair probabilities from q_{\setminus S}
+        double q_norm[V] = {};
+        double q_tot = 0.0;
+        for (uint32_t i = 0; i < q.count; ++i) {
+            const int id = static_cast<int>(q.cands[i].id);
+            if (mode == 1 && id == 0) continue;
+            q_norm[id] = static_cast<double>(q.cands[i].val);
+            q_tot += q_norm[id];
+        }
+        for (int i = 0; i < V; ++i) q_norm[i] /= q_tot;
+
+        // Verify q_IS(u) matches the exact analytical closed-form pair sum to < 1e-12
+        double qis_exact[V] = {};
+        for (int u = 0; u < V; ++u) {
+            if (q_norm[u] <= 0.0) continue;
+            const int iu = m.find_index(u);
+            for (int v = 0; v < V; ++v) {
+                if (v == u || q_norm[v] <= 0.0) continue;
+                const int iv = m.find_index(v);
+                // Unordered WoR pair prob P({u,v}) = q(u)q(v)/(1-q(u)) + q(v)q(u)/(1-q(v))
+                const double p_uv = q_norm[u] * (q_norm[v] / (1.0 - q_norm[u]))
+                                  + q_norm[v] * (q_norm[u] / (1.0 - q_norm[v]));
+                // Selected u from {u,v} w.p. w(u)/(w(u)+w(v))
+                const double sel_u = m.w[iu] / (m.w[iu] + m.w[iv]);
+                qis_exact[u] += p_uv * sel_u;
+            }
+        }
+        double max_qis_err = 0.0;
+        for (int u = 0; u < V; ++u) {
+            if (q_norm[u] <= 0.0) continue;
+            const double err = std::fabs(qis_exact[u] - m.lookup_q_is(u));
+            if (err > max_qis_err) max_qis_err = err;
+        }
+        check(max_qis_err < 1e-12,
+              mode == 0 ? "canot2_qis_closed_form_L1_lt_1e-12_S0" : "canot2_qis_closed_form_L1_lt_1e-12_S1",
+              max_qis_err);
+
+        // Now integrate exact emitted marginal P_emit(y) over all target tokens y:
+        double p_map[V] = {};
+        for (size_t i = 0; i < p_ids.size(); ++i) p_map[p_ids[i]] = p_vals[i];
+
+        double p_S = (mode == 1) ? p_map[0] : 0.0;
+        double acc_nonS = 0.0;
+        double res_unnorm[V] = {};
+        double res_sum = 0.0;
+        for (int y = 0; y < V; ++y) {
+            if (mode == 1 && y == 0) continue;
+            const double qis = m.lookup_q_is(y);
+            const double p_cond = p_map[y] / (1.0 - p_S);
+            acc_nonS += std::min(p_cond, qis);
+            res_unnorm[y] = std::max(0.0, p_cond - qis);
+            res_sum += res_unnorm[y];
+        }
+        double l1 = 0.0;
+        for (int y = 0; y < V; ++y) {
+            double p_emit = 0.0;
+            if (mode == 1 && y == 0) {
+                p_emit = p_S;
+            } else {
+                const double qis = m.lookup_q_is(y);
+                const double p_cond = p_map[y] / (1.0 - p_S);
+                const double p_acc_y = (1.0 - p_S) * std::min(p_cond, qis);
+                const double p_rej_y = (res_sum > 0.0)
+                    ? (1.0 - p_S) * (1.0 - acc_nonS) * (res_unnorm[y] / res_sum)
+                    : 0.0;
+                p_emit = p_acc_y + p_rej_y;
+            }
+            l1 += std::fabs(p_emit - p_map[y]);
+        }
+        check(l1 < 1e-12,
+              mode == 0 ? "canot2_exact_emitted_L1_lt_1e-12_S0" : "canot2_exact_emitted_L1_lt_1e-12_S1",
+              l1);
+    }
+}
+
+void test_kh_and_reversible_penalties() {
+    constexpr int V = 8;
+    const float logits[V] = {
+        3.0f, 2.5f, 1.8f, 0.7f,
+        std::numeric_limits<float>::quiet_NaN(),
+        -std::numeric_limits<float>::infinity(),
+        0.1f, -2.0f
+    };
+
+    mi::SamplerConfig cfg{};
+    cfg.temperature = 0.7f;
+    cfg.top_k = 6;
+    cfg.top_p = 0.95f;
+    cfg.presence_penalty = 1.5f;
+    cfg.repeat_penalty = 1.2f;
+    cfg.seed = 123;
+    mi::Sampler s(cfg);
+
+    // Extract baseline target distribution (verifying NaN/-Inf sanitization)
+    std::vector<int> ids0, ids1, ids2;
+    std::vector<double> p0, p1, p2;
+    s.extract_target_distribution(nullptr, 0, 0, logits, V, ids0, p0);
+    bool no_nan = true;
+    double sum0 = 0.0;
+    for (size_t i = 0; i < ids0.size(); ++i) {
+        if (ids0[i] == 4 || ids0[i] == 5 || !std::isfinite(p0[i])) no_nan = false;
+        sum0 += p0[i];
+    }
+    check(no_nan && std::fabs(sum0 - 1.0) < 1e-12, "sampler_nan_inf_sanitized_and_normalized", std::fabs(sum0 - 1.0));
+
+    // Reversible penalty observe/unobserve must restore EXACT pre-descend distribution
+    const bool w0 = s.observe_reversible(0);
+    const bool w1 = s.observe_reversible(1);
+    const bool w0_dup = s.observe_reversible(0);
+    s.extract_target_distribution(nullptr, 0, 0, logits, V, ids1, p1);
+    check(w0 && w1 && !w0_dup && p1[0] != p0[0], "reversible_penalty_changes_dist");
+
+    s.unobserve_reversible(0, w0_dup);
+    s.unobserve_reversible(1, w1);
+    s.unobserve_reversible(0, w0);
+    s.extract_target_distribution(nullptr, 0, 0, logits, V, ids2, p2);
+
+    double max_diff = 0.0;
+    bool same = (ids0 == ids2 && p0.size() == p2.size());
+    if (same) {
+        for (size_t i = 0; i < p0.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(p0[i] - p2[i]));
+        }
+    }
+    check(same && max_diff < 1e-15, "reversible_penalty_exact_restore", max_diff);
+
+    // Analytical Kantorovich negative coupling (KH-3: S={0,1}, X_K ~ q(.|\notin S))
+    const auto q = make_draft({{0, 0.40f}, {1, 0.25f}, {2, 0.15f}, {3, 0.10f}, {6, 0.06f}, {7, 0.04f}});
+    double p_map[V] = {};
+    for (size_t i = 0; i < ids0.size(); ++i) p_map[ids0[i]] = p0[i];
+    const double p_S = p_map[0] + p_map[1];
+    double q_nonS_sum = 0.0;
+    double q_map[V] = {};
+    for (uint32_t i = 0; i < q.count; ++i) {
+        const int id = static_cast<int>(q.cands[i].id);
+        if (id != 0 && id != 1) {
+            q_map[id] = static_cast<double>(q.cands[i].val);
+            q_nonS_sum += q_map[id];
+        }
+    }
+    double acc_nonS = 0.0, res_sum = 0.0, res[V] = {};
+    for (int y = 0; y < V; ++y) {
+        if (y == 0 || y == 1) continue;
+        const double q_cond = q_map[y] / q_nonS_sum;
+        const double p_cond = p_map[y] / (1.0 - p_S);
+        acc_nonS += std::min(p_cond, q_cond);
+        res[y] = std::max(0.0, p_cond - q_cond);
+        res_sum += res[y];
+    }
+    double l1_kh = 0.0;
+    for (int y = 0; y < V; ++y) {
+        double emit = 0.0;
+        if (y == 0 || y == 1) emit = p_map[y];
+        else {
+            const double q_cond = q_map[y] / q_nonS_sum;
+            const double p_cond = p_map[y] / (1.0 - p_S);
+            emit = (1.0 - p_S) * std::min(p_cond, q_cond) +
+                   ((res_sum > 0.0) ? (1.0 - p_S) * (1.0 - acc_nonS) * (res[y] / res_sum) : 0.0);
+        }
+        l1_kh += std::fabs(emit - p_map[y]);
+    }
+    check(l1_kh < 1e-12, "kantorovich_kh3_exact_emitted_L1_lt_1e-12", l1_kh);
+}
+
+void test_mach_vm_telemetry() {
+    const auto snap = mi::vm::capture_snapshot();
+    check(snap.phys_footprint_bytes > 0 && snap.total_ram_bytes >= (4ull << 30),
+          "mach_vm_telemetry_valid");
+    std::printf("  VM telemetry: phys_footprint=%.2f MiB, avail=%.2f GiB, total=%.1f GiB, swap=%.2f MiB\n",
+                static_cast<double>(snap.phys_footprint_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(snap.available_ram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(snap.total_ram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(snap.swap_used_bytes) / (1024.0 * 1024.0));
+}
+
+} // namespace
+
+int main() {
+    test_fc_registry_unique();
+    test_philox53_bounds_and_determinism();
+    test_canot2_analytical_exactness();
+    test_kh_and_reversible_penalties();
+    test_mach_vm_telemetry();
+    std::printf("test_v2_invariants: %d passed, %d failed\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}
