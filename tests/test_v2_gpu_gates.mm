@@ -9,6 +9,7 @@
 
 #include "ane_share.hpp"
 #include "compute_pass.hpp"
+#include "embedded_metallib.hpp"
 #include "metal_arena.hpp"
 #include "metal_ctx.hpp"
 #include "mometal_abi.h"
@@ -300,6 +301,112 @@ void test_v2_penalty_compaction_and_z_fixed(const std::string& shader_dir) {
     check(rel_err < 1e-4, "v2_compact_z_fixed_q32_matches_fp64");
 }
 
+void test_embedded_metallibs_and_tfc_ops() {
+    mi::MetalContext ctx;
+    id<MTLDevice> dev = (id<MTLDevice>)ctx.device();
+
+    const size_t total_emb = mi::total_embedded_metallib_bytes();
+    check(total_emb > 0u && total_emb < (5ull << 20u), "embedded_metallibs_present_and_under_5mb");
+    check(mi::find_embedded_metallib("tfc_ops_m30.metallib") != nullptr, "embedded_tfc_ops_m30_present");
+    check(mi::find_embedded_metallib("common_m30.metallib") != nullptr, "embedded_common_m30_present");
+
+    id<MTLLibrary> tfc_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_ops_m30.metallib");
+    check(tfc_lib != nil, "embedded_tfc_ops_newLibraryWithData_ok");
+    if (!tfc_lib) return;
+
+    // 1. Verify tfc_ane_transpose_f32_f32 exact transpose on GPU
+    NSError* err = nil;
+    id<MTLFunction> fn_tr = [tfc_lib newFunctionWithName:@"tfc_ane_transpose_f32_f32"];
+    id<MTLComputePipelineState> pso_tr = fn_tr ? [dev newComputePipelineStateWithFunction:fn_tr error:&err] : nil;
+    check(pso_tr != nil && pso_tr.maxTotalThreadsPerThreadgroup >= 256u, "tfc_ane_transpose_occupancy_256");
+    if (pso_tr) {
+        constexpr uint32_t R = 37u, C = 53u;
+        std::vector<float> src(R * C);
+        for (uint32_t r = 0; r < R; ++r)
+            for (uint32_t c = 0; c < C; ++c) src[r * C + c] = static_cast<float>(r * 100u + c);
+        id<MTLBuffer> b_src = (id<MTLBuffer>)ctx.alloc_shared_copy(src.data(), src.size() * sizeof(float));
+        id<MTLBuffer> b_dst = (id<MTLBuffer>)ctx.alloc_shared(src.size() * sizeof(float));
+        struct { uint32_t R, C, ss, ds; } rt{R, C, C, R};
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso_tr];
+        [enc setBuffer:b_src offset:0 atIndex:0];
+        [enc setBuffer:b_dst offset:0 atIndex:1];
+        [enc setBytes:&rt length:sizeof(rt) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((C + 31u) / 32u, (R + 31u) / 32u, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        const float* dst = static_cast<const float*>([b_dst contents]);
+        bool tr_ok = true;
+        for (uint32_t r = 0; r < R && tr_ok; ++r)
+            for (uint32_t c = 0; c < C; ++c)
+                if (dst[c * R + r] != src[r * C + c]) { tr_ok = false; break; }
+        check(tr_ok, "tfc_ane_transpose_exact_parity");
+    }
+
+    // 2. Verify tfc_rmsnorm_rows (FC_DIM_D=256, FC_OUT_F16=false, FC_NORM_PLUS_ONE=true) against FP64 CPU reference
+    MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
+    uint32_t fc_d = 256u;
+    bool fc_f16 = false, fc_plus1 = true;
+    [fcv setConstantValue:&fc_d type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_D];
+    [fcv setConstantValue:&fc_f16 type:MTLDataTypeBool atIndex:mi::fc::FC_OUT_F16];
+    [fcv setConstantValue:&fc_plus1 type:MTLDataTypeBool atIndex:mi::fc::FC_NORM_PLUS_ONE];
+    id<MTLFunction> fn_norm = [tfc_lib newFunctionWithName:@"tfc_rmsnorm_rows" constantValues:fcv error:&err];
+    id<MTLComputePipelineState> pso_norm = fn_norm ? [dev newComputePipelineStateWithFunction:fn_norm error:&err] : nil;
+    check(pso_norm != nil && pso_norm.maxTotalThreadsPerThreadgroup >= 256u, "tfc_rmsnorm_occupancy_256");
+    if (pso_norm) {
+        std::vector<float> x(fc_d);
+        std::vector<uint16_t> nw(fc_d, 0x0000u); // BF16 0.0 -> (1 + 0) = 1.0
+        double ssq = 0.0;
+        for (uint32_t i = 0; i < fc_d; ++i) {
+            x[i] = static_cast<float>(int(i) - 128) * 0.01f;
+            ssq += static_cast<double>(x[i]) * static_cast<double>(x[i]);
+        }
+        const float eps = 1e-6f;
+        const double inv_rms = 1.0 / std::sqrt(ssq / static_cast<double>(fc_d) + static_cast<double>(eps));
+        id<MTLBuffer> bx = (id<MTLBuffer>)ctx.alloc_shared_copy(x.data(), x.size() * sizeof(float));
+        id<MTLBuffer> bw = (id<MTLBuffer>)ctx.alloc_shared_copy(nw.data(), nw.size() * sizeof(uint16_t));
+        id<MTLBuffer> by = (id<MTLBuffer>)ctx.alloc_shared(x.size() * sizeof(float));
+        struct { uint32_t M, D; float eps; } nrt{1u, fc_d, eps};
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso_norm];
+        [enc setBuffer:bx offset:0 atIndex:0];
+        [enc setBuffer:bw offset:0 atIndex:1];
+        [enc setBuffer:by offset:0 atIndex:2];
+        [enc setBytes:&nrt length:sizeof(nrt) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        const float* y = static_cast<const float*>([by contents]);
+        double max_err = 0.0;
+        for (uint32_t i = 0; i < fc_d; ++i) {
+            max_err = std::max(max_err, std::fabs(static_cast<double>(y[i]) - static_cast<double>(x[i]) * inv_rms));
+        }
+        check(max_err < 1e-5, "tfc_rmsnorm_fp64_parity");
+    }
+
+    // 3. Verify AGX occupancy on Two-Tier TFC Q4 GEMV M=1..4 & PLE gate/conv
+    MTLFunctionConstantValues* fcv_g = [[MTLFunctionConstantValues alloc] init];
+    uint32_t gn = 2048u, gk = 2048u, gepi = 0u;
+    bool gal = true, gres = false, gskip = false;
+    [fcv_g setConstantValue:&gn type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_N];
+    [fcv_g setConstantValue:&gk type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_K];
+    [fcv_g setConstantValue:&gepi type:MTLDataTypeUInt atIndex:mi::fc::FC_EPILOGUE];
+    [fcv_g setConstantValue:&gal type:MTLDataTypeBool atIndex:mi::fc::FC_ALIGNED16];
+    [fcv_g setConstantValue:&gres type:MTLDataTypeBool atIndex:mi::fc::FC_ADD_RESIDUAL];
+    [fcv_g setConstantValue:&gskip type:MTLDataTypeBool atIndex:mi::fc::FC_SKIP_LOGITS];
+    id<MTLFunction> fn_g1 = [tfc_lib newFunctionWithName:@"tfc_gemv_q4_m1" constantValues:fcv_g error:&err];
+    id<MTLComputePipelineState> pso_g1 = fn_g1 ? [dev newComputePipelineStateWithFunction:fn_g1 error:&err] : nil;
+    id<MTLFunction> fn_g4 = [tfc_lib newFunctionWithName:@"tfc_gemv_q4_m4" constantValues:fcv_g error:&err];
+    id<MTLComputePipelineState> pso_g4 = fn_g4 ? [dev newComputePipelineStateWithFunction:fn_g4 error:&err] : nil;
+    check(pso_g1 != nil && pso_g1.maxTotalThreadsPerThreadgroup >= 128u, "tfc_gemv_q4_m1_occupancy_128");
+    check(pso_g4 != nil && pso_g4.maxTotalThreadsPerThreadgroup >= 128u, "tfc_gemv_q4_m4_occupancy_128");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -310,6 +417,7 @@ int main(int argc, char** argv) {
         test_shader_occupancy_and_archives(shader_dir);
         test_placement_arena_and_compute_pass();
         test_v2_penalty_compaction_and_z_fixed(shader_dir);
+        test_embedded_metallibs_and_tfc_ops();
         test_ane_share_sip_fallback();
         test_zero_swap_transient_alloc();
     }

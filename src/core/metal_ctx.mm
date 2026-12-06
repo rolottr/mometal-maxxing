@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include "metal_ctx.hpp"
+#include "embedded_metallib.hpp"
 #include "metal_include.hpp"
 #include "safetensors.hpp"
 
@@ -585,6 +586,23 @@ void MetalContext::flush_global_pso_cache() {
     GlobalShaderCache::instance().flush_all();
 }
 
+id MetalContext::load_embedded_library(id dev_id, const std::string& filename) {
+    id<MTLDevice> dev = (id<MTLDevice>)dev_id;
+    if (!dev) return nil;
+    if (const EmbeddedMetallib* emb = find_embedded_metallib(filename)) {
+        @autoreleasepool {
+            dispatch_data_t ddata = dispatch_data_create(
+                emb->data, emb->size, DISPATCH_TARGET_QUEUE_DEFAULT, ^{});
+            if (ddata) {
+                NSError* err = nil;
+                id<MTLLibrary> lib = [dev newLibraryWithData:ddata error:&err];
+                if (lib) return lib;
+            }
+        }
+    }
+    return nil;
+}
+
 id MetalContext::compile_source_cached(id dev_id, const std::string& domain_tag, const std::string& source,
                                        bool allow_metal31_on_apple9) {
     id<MTLDevice> dev = (id<MTLDevice>)dev_id;
@@ -855,6 +873,12 @@ std::vector<ShaderTreePair> build_shader_tree_pairs(const std::string& path, con
         trees.push_back(ShaderTreePair{s, l});
     };
 
+    if (const char* ov = std::getenv("MOMETAL_SHADER_OVERRIDE_DIR")) {
+        if (ov[0] != '\0' && !base_name.empty()) {
+            push_pair(std::string(ov) + "/" + base_name, std::string(ov) + "/" + lib_name);
+        }
+    }
+
     if (!is_default_shader_path) {
         // A shader path outside MOMETAL_SHADER_DIR: try its own directory first.
         std::string custom_dir = fs::path(path).parent_path().string();
@@ -1016,13 +1040,33 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
         if (lib) break;
     }
 
+    if (!lib && std::getenv("MOMETAL_STRICT_MATH") == nullptr) {
+        // Standalone / relocated fallback: zero-copy load from embedded __DATA,__const .metallib blob.
+        if (const EmbeddedMetallib* emb = find_embedded_metallib(lib_name)) {
+            @autoreleasepool {
+                dispatch_data_t ddata = dispatch_data_create(
+                    emb->data, emb->size, DISPATCH_TARGET_QUEUE_DEFAULT, ^{});
+                if (ddata) {
+                    NSError* lerr = nil;
+                    lib = [dev newLibraryWithData:ddata error:&lerr];
+                    if (lib) {
+                        shader_sha16 = sha256_hex16(emb->data, emb->size,
+                                                    use_m31 ? "v1:emb:m31:" : "v1:emb:m30:");
+                    } else if (lerr) {
+                        last_lib_err = "embedded:" + lib_name + ": " + ns_to_std([lerr localizedDescription]);
+                    }
+                }
+            }
+        }
+    }
+
     if (!lib) {
         if (!last_lib_err.empty()) {
             throw std::runtime_error("Failed to load Metal shader '" + tag + "' (" + last_lib_err + ")");
         }
         throw std::runtime_error(found_any_tree
             ? ("Failed to load Metal shader '" + tag + "' from '" + path + "'")
-            : ("Metal shader not found (tried '" + path + "' and executable-relative paths)"));
+            : ("Metal shader not found (tried '" + path + "', executable-relative paths, and embedded metallibs)"));
     }
 
     // Open or create the on-disk MTLBinaryArchive keyed by (GPU, macOS build, tag, language version, shader SHA-256).

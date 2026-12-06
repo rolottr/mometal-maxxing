@@ -77,9 +77,13 @@ public:
     bool supports_metal4() const { return supports_metal4_; }
     bool is_apple10_m5() const { return gpu_tier_ == GpuTier::APPLE10; }
 
-    // Loads the precompiled .metallib if present and not older than its sources, else compiles the .metal source.
-    // Opens or creates an on-disk MTLBinaryArchive keyed by (GPU, macOS build, tag, shader SHA-256).
+    // Loads the precompiled .metallib (or embedded .incbin .metallib) if present and not older than its sources,
+    // else compiles the .metal source. Honors MOMETAL_SHADER_OVERRIDE_DIR for live shader development.
     void load_shader_file(const std::string& tag, const std::string& path);
+
+    // Loads an embedded offline-compiled .metallib directly by tag (e.g. "tfc_ops" -> "tfc_ops_m30.metallib"),
+    // honoring MOMETAL_SHADER_OVERRIDE_DIR when set.
+    static id load_embedded_library(id dev, const std::string& filename);
 
     // Compiles in-memory Metal 3.0 source under `tag` and opens/creates an on-disk MTLBinaryArchive keyed by
     // (GPU, macOS build, tag, math mode, source SHA-256). Safe to call from worker threads.

@@ -21,7 +21,6 @@
 #include "json.hpp"
 #include "kgen.hpp"
 #include "kgen_attn.hpp"
-#include "kgen_ane.hpp"
 #include "kgen_attn_kv.hpp"
 #include "kgen_dflash.hpp"
 #include "kgen_dflash_rest.hpp"
@@ -558,9 +557,7 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     const std::string ab8_name = "q4_ab8_n" + std::to_string(d.Hv) + "_k" + std::to_string(d.D);
     const std::string ab16_name = "q4_ab16_n" + std::to_string(d.Hv) + "_k" + std::to_string(d.D);
     L1.source += "\n\n" + kgen::ab_proj8(ab8_name, d.Hv, d.D) + "\n\n" + kgen::ab_proj16(ab16_name, d.Hv, d.D) + "\n\n" +
-                 kgen::argmax2("q4_argmax2") + "\n\n" + copy_f32_kernel("q4_copy_f32") + "\n\n" +
-                 kgen::ane_transpose("q4_ane_tr_h2h", "half", "half") + "\n\n" + kgen::ane_transpose("q4_ane_tr_h2f", "half", "float") +
-                 "\n";
+                 kgen::argmax2("q4_argmax2") + "\n\n" + copy_f32_kernel("q4_copy_f32") + "\n";
     // LM head: gemv1 with the argmax epilogue for one row; head_mma_max for 4..8 rows; gemv_rows for 2, 3, and fallback.
     std::string head_name, head_mma_name, head_rows_names[5];
     if (head != nullptr) {
@@ -741,8 +738,27 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         I.ab16 = make_pipeline(dev, lib1, ab16_name, 0x3Fu);
         I.argmax2 = make_pipeline(dev, lib1, "q4_argmax2", 0x0u);
         I.copy = make_pipeline(dev, lib1, "q4_copy_f32", 0x0u, /*tg_mult32=*/false);
-        I.tr_h2h = make_pipeline(dev, lib1, "q4_ane_tr_h2h", 0x0u);
-        I.tr_h2f = make_pipeline(dev, lib1, "q4_ane_tr_h2f", 0x0u);
+        id<MTLLibrary> tfc_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_ops_m30.metallib");
+        if (tfc_lib != nil) {
+            I.tr_h2h = make_pipeline(dev, tfc_lib, "tfc_ane_transpose_f16_f16", 0x0u);
+            I.tr_h2f = make_pipeline(dev, tfc_lib, "tfc_ane_transpose_f16_f32", 0x0u);
+        } else {
+            // Fallback if built without offline Metal toolchain
+            id<MTLLibrary> tr_lib = (id<MTLLibrary>)mi::MetalContext::compile_source_cached(
+                dev, "tfc_ane_tr",
+                "#include <metal_stdlib>\nusing namespace metal;\n"
+                "struct TfcAneTransposeRt{uint R;uint C;uint ss;uint ds;};\n"
+                "template<typename S,typename D> kernel void tr(const device S* s[[buffer(0)]],device D* d[[buffer(1)]],"
+                "constant TfcAneTransposeRt& p[[buffer(2)]],uint2 tg[[threadgroup_position_in_grid]],uint2 t[[thread_position_in_threadgroup]]){"
+                "threadgroup float tile[32][33];uint c0=tg.x*32u,r0=tg.y*32u;"
+                "for(uint i=t.y;i<32u;i+=8u){uint r=r0+i,c=c0+t.x;if(r<p.R&&c<p.C)tile[i][t.x]=float(s[ulong(r)*p.ss+c]);}"
+                "threadgroup_barrier(mem_flags::mem_threadgroup);"
+                "for(uint i=t.y;i<32u;i+=8u){uint c=c0+i,r=r0+t.x;if(r<p.R&&c<p.C)d[ulong(c)*p.ds+r]=D(tile[t.x][i]);}}\n"
+                "template [[host_name(\"tfc_ane_transpose_f16_f16\")]] kernel void tr<half,half>(const device half*,device half*,constant TfcAneTransposeRt&,uint2,uint2);\n"
+                "template [[host_name(\"tfc_ane_transpose_f16_f32\")]] kernel void tr<half,float>(const device half*,device float*,constant TfcAneTransposeRt&,uint2,uint2);\n");
+            I.tr_h2h = make_pipeline(dev, tr_lib, "tfc_ane_transpose_f16_f16", 0x0u);
+            I.tr_h2f = make_pipeline(dev, tr_lib, "tfc_ane_transpose_f16_f32", 0x0u);
+        }
         if (head != nullptr) {
             I.head_max = make_pipeline(dev, lib1, head_name, 0x7u);
             if (!head_mma_name.empty()) I.head_mma8 = make_pipeline(dev, lib1, head_mma_name, 0x7u);
@@ -1620,7 +1636,7 @@ id Branches::core_out() const { return impl_->gn; }
 void Branches::encode_transpose(id<MTLComputeCommandEncoder> enc, bool to_float, id src, size_t src_off, uint32_t ss, id dst,
                                 size_t dst_off, uint32_t ds, uint32_t R, uint32_t C) {
     if (R == 0 || C == 0) return;
-    const kgen::AneTransposeRt rt{R, C, ss, ds};
+    struct { uint32_t R, C, ss, ds; } const rt{R, C, ss, ds};
     [enc setComputePipelineState:(id<MTLComputePipelineState>)(to_float ? impl_->tr_h2f : impl_->tr_h2h)];
     bind_buffers(enc, {{src, src_off}, {dst, dst_off}});
     [enc setBytes:&rt length:sizeof(rt) atIndex:2];
