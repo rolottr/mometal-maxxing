@@ -7194,6 +7194,248 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
     total_state += I.kv.size() * (2ull * kv_active + 2ull * sb_active + bk_active);
     if (I.mtp.on) total_state += 2ull * mtp_h_bytes + 2ull * mtp_kv_active + 2ull * mtp_sb_active + mtp_bk_active;
 
+    const auto mem_budgets = MemoryGovernor::compute_budgets(I.ctx.recommended_max_working_set_size());
+    size_t staging_cap = mem_budgets.micache_staging_bytes;
+    if (const char* ov = std::getenv("MOMETAL_MICACHE_STREAM_THRESHOLD_BYTES")) {
+        const unsigned long long v = std::strtoull(ov, nullptr, 10);
+        if (v >= 65536ull) staging_cap = static_cast<size_t>(v);
+    }
+
+    if (total_state > staging_cap) {
+        // Bounded <=64 MiB (16 MiB <=24 GiB) F_NOCACHE streaming MICACHE3 save — 100% wire-compatible,
+        // cuts 1M Qwen4 checkpoint staging RAM from 12.7 GiB to <=64 MiB.
+        PrefixCacheHeader hdr{};
+        std::memcpy(hdr.magic, "MICACHE3", 8);
+        hdr.model_hash = compute_model_hash(I.info);
+        hdr.pos = u_pos;
+        hdr.reserved = MICACHE_FLAG_ALIGNED16 | (I.mtp.on ? (0x80000000u | (mtp_pos & 0x0FFFFFFFu)) : 0u);
+        hdr.state_bytes = total_state;
+        MultimodalCacheMeta meta{0, 0u};
+        MicacheV3Ext v3_ext{};
+        v3_ext.flags = MICACHE_V3_FLAG_HAS_CHECKSUM;
+
+        const size_t tok_bytes = tokens.size() * sizeof(int);
+        const uint64_t v3_ext_off = sizeof(hdr) + tok_bytes + sizeof(meta);
+        const uint64_t pre_pad_off = v3_ext_off + sizeof(v3_ext);
+        const uint64_t state_base_off = micache_align16(pre_pad_off);
+        const size_t pad_bytes = static_cast<size_t>(state_base_off - pre_pad_off);
+
+        const uint64_t tmp_seq = I.save_tmp_seq.fetch_add(1ull, std::memory_order_relaxed);
+        const std::string tmp_path = path + "." + std::to_string(static_cast<long>(::getpid())) + "." +
+                                     std::to_string(tmp_seq) + ".tmp";
+        int fd = ::open(tmp_path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) return false;
+        set_fd_nocache(fd);
+
+        auto pwrite_all = [&](const void* buf, size_t nbytes, uint64_t file_off) -> bool {
+            const uint8_t* p = static_cast<const uint8_t*>(buf);
+            size_t done = 0;
+            while (done < nbytes) {
+                const size_t chunk = std::min<size_t>(nbytes - done, 16ull << 20);
+                ssize_t w = ::pwrite(fd, p + done, chunk, static_cast<off_t>(file_off + done));
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (w == 0) return false;
+                done += static_cast<size_t>(w);
+            }
+            return true;
+        };
+        auto cleanup_fail = [&]() -> bool {
+            ::close(fd);
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        };
+
+        std::vector<uint8_t> host_prefix(meta_sz + ple_meta_sz + ring_sz, 0u);
+        Q4DiskStateMeta dm{};
+        dm.version = 1u;
+        dm.kv_bits = I.bd.kv_bits;
+        dm.bkeys_f16 = I.bd.bkeys_f16 ? 1u : 0u;
+        dm.n_gdn = static_cast<uint32_t>(I.gdn.size());
+        dm.n_attn = static_cast<uint32_t>(I.kv.size());
+        dm.n_ple = static_cast<uint32_t>(I.ples.size());
+        dm.ple_hist_len = ple_hist_len;
+        dm.ring_tail_rows = ring_tail_rows;
+        dm.mtp_on = I.mtp.on ? 1u : 0u;
+        dm.mtp_pend = static_cast<uint32_t>(I.mtp.pend);
+        dm.mtp_guess = I.mtp.guess;
+        dm.mtp_d1 = I.mtp.d1;
+        dm.mtp_c1 = I.mtp.c1;
+        dm.mtp_pos = mtp_pos;
+        dm.mtp_n_seen = I.mtp.n_seen;
+        dm.mtp_n_high = I.mtp.n_high;
+        std::memcpy(host_prefix.data(), &dm, sizeof(dm));
+        size_t hoff = meta_sz;
+        for (size_t j = 0; j < I.ples.size(); ++j) {
+            uint32_t v32 = ple_valids[j];
+            std::memcpy(host_prefix.data() + hoff, &v32, 4);
+            if (!ple_hists[j].empty()) {
+                std::memcpy(host_prefix.data() + hoff + 8, ple_hists[j].data(), ple_hists[j].size() * sizeof(int64_t));
+            }
+            hoff += ple_meta_entry;
+        }
+        if (!ring_tails.empty()) {
+            std::memcpy(host_prefix.data() + hoff, ring_tails.data(), ring_tails.size() * sizeof(float));
+        }
+
+        static constexpr char kZeroPad[16] = {};
+        bool ok = pwrite_all(&hdr, sizeof(hdr), 0) &&
+                  pwrite_all(tokens.data(), tok_bytes, sizeof(hdr)) &&
+                  pwrite_all(&meta, sizeof(meta), sizeof(hdr) + tok_bytes) &&
+                  pwrite_all(&v3_ext, sizeof(v3_ext), v3_ext_off) &&
+                  (pad_bytes == 0 || pwrite_all(kZeroPad, pad_bytes, pre_pad_off)) &&
+                  pwrite_all(host_prefix.data(), host_prefix.size(), state_base_off);
+        if (!ok) return cleanup_fail();
+
+        const size_t per_tok_kv = (static_cast<size_t>(I.bd.Hkv) * I.bd.Dh * sizeof(uint16_t)) / elem_div;
+        const size_t per_tok_sb = (I.bd.kv_bits < 16u)
+            ? (static_cast<size_t>(I.bd.Hkv) * (I.bd.Dh / 64u) * 2u * sizeof(uint16_t))
+            : 0ull;
+        const size_t bk_row_bytes = I.bd.qsa ? (static_cast<size_t>(id_dim) * (I.bd.bkeys_f16 ? 2ull : 4ull)) : 0ull;
+        const size_t per_tok_all = 2u * per_tok_kv + 2u * per_tok_sb + (bk_row_bytes / std::max<uint32_t>(cr, 1u) + 1u);
+        size_t max_ple_conv = 0;
+        for (const auto& p : I.ples) max_ple_conv = std::max(max_ple_conv, align16(p->conv_state_bytes()));
+        const size_t stage_sz = std::min<size_t>(
+            std::max<size_t>({staging_cap, cs_bytes + ss_bytes, max_ple_conv, mtp_h_bytes, per_tok_all * 32u + 64u}),
+            total_state);
+
+        @autoreleasepool {
+            id<MTLBuffer> stage = I.ctx.alloc_shared_uninit(stage_sz);
+            const uint8_t* sp = static_cast<const uint8_t*>([stage contents]);
+
+            auto blit_buf_stream = [&](id src_buf, size_t nbytes, size_t pad_to, uint64_t dst_file_off) -> bool {
+                size_t done = 0;
+                while (done < nbytes) {
+                    const size_t chunk = std::min<size_t>(nbytes - done, stage_sz);
+                    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_command_buffer();
+                    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                    [blit copyFromBuffer:(id<MTLBuffer>)src_buf sourceOffset:done toBuffer:stage destinationOffset:0 size:chunk];
+                    [blit endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return false;
+                    if (!pwrite_all(sp, chunk, dst_file_off + done)) return false;
+                    done += chunk;
+                }
+                if (pad_to > nbytes) {
+                    const size_t zp = pad_to - nbytes;
+                    if (!pwrite_all(kZeroPad, zp, dst_file_off + nbytes)) return false;
+                }
+                return true;
+            };
+
+            auto stream_kv_cache = [&](const q4m::KvCache& c, const RadixKvPool& pool, id pt_buf,
+                                       uint32_t n_toks, size_t layer_kv_act, size_t layer_sb_act,
+                                       bool has_bkeys, uint64_t layer_base_off) -> bool {
+                const uint64_t k_base = layer_base_off;
+                const uint64_t v_base = k_base + layer_kv_act;
+                const uint64_t ks_base = v_base + layer_kv_act;
+                const uint64_t vs_base = ks_base + layer_sb_act;
+                const uint64_t bk_base = vs_base + layer_sb_act;
+                const uint32_t max_slice = std::max<uint32_t>(
+                    32u, static_cast<uint32_t>((stage_sz / std::max<size_t>(per_tok_all, 1u)) & ~31ull));
+                uint32_t t0 = 0;
+                while (t0 < n_toks) {
+                    const uint32_t nt = std::min<uint32_t>(max_slice, n_toks - t0);
+                    const size_t k_sl = static_cast<size_t>(nt) * per_tok_kv;
+                    const size_t sb_sl = static_cast<size_t>(nt) * per_tok_sb;
+                    const size_t bk_sl = has_bkeys ? (static_cast<size_t>(nt / cr) * bk_row_bytes) : 0ull;
+                    const size_t sk_off = 0;
+                    const size_t sv_off = k_sl;
+                    const size_t sks_off = 2u * k_sl;
+                    const size_t svs_off = 2u * k_sl + sb_sl;
+                    const size_t sbk_off = 2u * k_sl + 2u * sb_sl;
+
+                    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_command_buffer();
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    I.use_kv_slab_resources(enc, c, pool.num_slabs(), false);
+                    I.br.encode_kv_paged_transfer(enc, c, pt_buf, stage, sk_off, sv_off, sks_off, svs_off, sbk_off,
+                                                  t0, nt, /*load=*/false, has_bkeys);
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return false;
+
+                    if (!pwrite_all(sp + sk_off, k_sl, k_base + static_cast<size_t>(t0) * per_tok_kv) ||
+                        !pwrite_all(sp + sv_off, k_sl, v_base + static_cast<size_t>(t0) * per_tok_kv) ||
+                        (sb_sl > 0 && !pwrite_all(sp + sks_off, sb_sl, ks_base + static_cast<size_t>(t0) * per_tok_sb)) ||
+                        (sb_sl > 0 && !pwrite_all(sp + svs_off, sb_sl, vs_base + static_cast<size_t>(t0) * per_tok_sb)) ||
+                        (bk_sl > 0 && !pwrite_all(sp + sbk_off, bk_sl, bk_base + static_cast<size_t>(t0 / cr) * bk_row_bytes))) {
+                        return false;
+                    }
+                    t0 += nt;
+                }
+                return true;
+            };
+
+            size_t off = host_prefix.size();
+            for (const q4m::GdnState& g : I.gdn) {
+                if (!blit_buf_stream(g.conv, cs_bytes, cs_bytes, state_base_off + off)) { ok = false; break; }
+                off += cs_bytes;
+                if (!blit_buf_stream(g.ssm, ss_bytes, ss_bytes, state_base_off + off)) { ok = false; break; }
+                off += ss_bytes;
+            }
+            for (const auto& p : I.ples) {
+                if (!ok) break;
+                const size_t pb = p->conv_state_bytes();
+                const size_t pb_al = align16(pb);
+                ok = blit_buf_stream(p->conv_state_buf(), pb, pb_al, state_base_off + off);
+                off += pb_al;
+            }
+            for (const q4m::KvCache& c : I.kv) {
+                if (!ok) break;
+                ok = stream_kv_cache(c, I.kv_pool, I.buf_kv_pt, u_pos, kv_active, sb_active, I.bd.qsa, state_base_off + off);
+                off += 2ull * kv_active + 2ull * sb_active + bk_active;
+            }
+            if (ok && I.mtp.on) {
+                ok = blit_buf_stream(I.mtp.hlast, mtp_h_bytes, mtp_h_bytes, state_base_off + off);
+                off += mtp_h_bytes;
+                if (ok) ok = blit_buf_stream(I.mtp.hpend, mtp_h_bytes, mtp_h_bytes, state_base_off + off);
+                off += mtp_h_bytes;
+                if (ok && mtp_pos > 0u) {
+                    ok = stream_kv_cache(I.mtp.kv, I.mtp_pool, I.buf_mtp_pt, mtp_pos, mtp_kv_active, mtp_sb_active,
+                                         I.bd.qsa && I.mtp_has_qsa, state_base_off + off);
+                }
+            }
+        }
+        if (!ok) return cleanup_fail();
+
+        const uint64_t seed = compute_micache_v3_header_seed(hdr, v3_ext, tokens.data(), tok_bytes, meta, nullptr, 0);
+        MicacheFastHasher hasher(seed);
+        std::vector<uint8_t> rbuf(std::min<size_t>(4ull << 20, total_state));
+        size_t hashed = 0;
+        while (hashed < total_state) {
+            const size_t want = std::min<size_t>(rbuf.size(), total_state - hashed);
+            ssize_t nr = ::pread(fd, rbuf.data(), want, static_cast<off_t>(state_base_off + hashed));
+            if (nr < 0) {
+                if (errno == EINTR) continue;
+                return cleanup_fail();
+            }
+            if (nr == 0) return cleanup_fail();
+            hasher.update(rbuf.data(), static_cast<size_t>(nr));
+            hashed += static_cast<size_t>(nr);
+        }
+        v3_ext.payload_hash = hasher.finalize();
+        if (!pwrite_all(&v3_ext, sizeof(v3_ext), v3_ext_off)) return cleanup_fail();
+        if (::fsync(fd) != 0) return cleanup_fail();
+        if (::close(fd) != 0) {
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp_path, path, ec);
+        if (ec) {
+            std::error_code rec;
+            std::filesystem::remove(tmp_path, rec);
+            return false;
+        }
+        return true;
+    }
+
     @autoreleasepool {
         id<MTLBuffer> stage = I.ctx.alloc_shared_uninit(total_state);
         uint8_t* sp = static_cast<uint8_t*>([stage contents]);
@@ -7313,6 +7555,7 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
                                              std::to_string(tmp_seq) + ".tmp";
                 int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
                 if (fd < 0) return;
+                set_fd_nocache(fd);
                 auto write_all = [&](const void* buf, size_t nbytes) -> bool {
                     const uint8_t* p = static_cast<const uint8_t*>(buf);
                     size_t done = 0;
@@ -7379,7 +7622,12 @@ bool Qwen4Model::load_state_from_file(const std::string& path, std::vector<int>&
     struct MmapGuard {
         void* ptr;
         size_t len;
-        ~MmapGuard() { if (ptr && ptr != MAP_FAILED) ::munmap(ptr, len); }
+        ~MmapGuard() {
+            if (ptr && ptr != MAP_FAILED) {
+                (void)::madvise(ptr, len, MADV_DONTNEED);
+                ::munmap(ptr, len);
+            }
+        }
     } map_guard{mapped, map_len};
 
     const uint8_t* base = reinterpret_cast<const uint8_t*>(mapped);

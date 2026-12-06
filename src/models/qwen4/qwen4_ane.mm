@@ -90,6 +90,7 @@ struct AneProj::Impl {
     MTLSharedEventListener* listener = nil;
     dispatch_queue_t queue = nil;
     std::mutex err_mtx;
+    std::mutex ev_mtx;
     std::string err;
     std::atomic<int> in_flight{0};
 
@@ -98,7 +99,8 @@ struct AneProj::Impl {
         std::lock_guard<std::mutex> lk(err_mtx);
         if (err.empty()) err = e;
     }
-    static void raise(id<MTLSharedEvent> ev, uint64_t v) {
+    void raise(id<MTLSharedEvent> ev, uint64_t v) {
+        std::lock_guard<std::mutex> lk(ev_mtx);
         if (ev.signaledValue < v) ev.signaledValue = v;
     }
     // The planes' IOSurface references: each CVPixelBufferCreate holds one (released here), each no-copy MTLBuffer one
@@ -349,12 +351,12 @@ std::string AneProj::take_error() {
 }
 
 void AneProj::release_waits() {
-    for (int s = 0; s < kSlots; ++s) Impl::raise(impl_->ane_ev[s], ane_val_[s]);
+    for (int s = 0; s < kSlots; ++s) impl_->raise(impl_->ane_ev[s], ane_val_[s]);
 }
 
 void AneProj::abandon() {
     Impl& I = *impl_;
-    for (int s = 0; s < kSlots; ++s) Impl::raise(I.gpu_ev[s], gpu_val_[s]);
+    for (int s = 0; s < kSlots; ++s) I.raise(I.gpu_ev[s], gpu_val_[s]);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (I.in_flight.load() > 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     if (I.in_flight.load() > 0) std::fprintf(stderr, "[qwen4] ANE: %d pack runs still in flight after a failed prefill\n", I.in_flight.load());
@@ -382,18 +384,30 @@ void AneProj::submit(int layer, int slot, int n_subs, uint64_t wait, uint64_t si
     I->in_flight.fetch_add(1);
     [I->gpu_ev[slot] notifyListener:I->listener atValue:wait block:^(id<MTLSharedEvent>, uint64_t) {
         auto left = std::make_shared<std::atomic<int>>(n_subs);
+        auto finish_one = [I, left, done_ev, signal]() {
+            if (left->fetch_sub(1) == 1) {
+                I->raise(done_ev, signal);
+                I->in_flight.fetch_sub(1);
+            }
+        };
         for (int b = 0; b < n_subs; ++b) {
             const Impl::Call& c = pk->calls[slot][b];
             CVPixelBufferRef want = I->plane(pk->out_plane, slot, b).pb;
-            [pk->model predictionFromFeatures:c.prov options:c.opts completionHandler:^(id<MLFeatureProvider> r, NSError* e) {
-                if (r == nil) I->fail(pk->label + " pack: " + ns_err(e));
-                else if ([r featureValueForName:@"y"].multiArrayValue.pixelBuffer != want)
-                    I->fail(pk->label + " pack: CoreML did not write into the output backing");
-                if (left->fetch_sub(1) == 1) {
-                    Impl::raise(done_ev, signal);
-                    I->in_flight.fetch_sub(1);
-                }
-            }];
+            @try {
+                [pk->model predictionFromFeatures:c.prov options:c.opts completionHandler:^(id<MLFeatureProvider> r, NSError* e) {
+                    @try {
+                        if (r == nil) I->fail(pk->label + " pack: " + ns_err(e));
+                        else if ([r featureValueForName:@"y"].multiArrayValue.pixelBuffer != want)
+                            I->fail(pk->label + " pack: CoreML did not write into the output backing");
+                    } @catch (NSException* ex) {
+                        I->fail(pk->label + " pack exception: " + (ex.reason ? std::string([ex.reason UTF8String]) : "NSException"));
+                    }
+                    finish_one();
+                }];
+            } @catch (NSException* ex) {
+                I->fail(pk->label + " pack submit exception: " + (ex.reason ? std::string([ex.reason UTF8String]) : "NSException"));
+                finish_one();
+            }
         }
     }];
 }

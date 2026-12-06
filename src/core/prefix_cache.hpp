@@ -1,5 +1,6 @@
 #pragma once
 
+#include "memory_governor.hpp"
 #include "model.hpp"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -76,6 +78,82 @@ inline uint64_t micache_fast_hash64(const void* data, size_t len, uint64_t seed 
     return h ^ (h >> 31);
 }
 
+// Streaming equivalent of micache_fast_hash64(data, len, seed) producing the exact bit-identical 64-bit hash
+// across arbitrary chunk sizes, enabling <=64 MiB F_NOCACHE streaming MICACHE3 saves with zero format change.
+class MicacheFastHasher {
+public:
+    explicit MicacheFastHasher(uint64_t seed = 0x243F6A8885A308D3ull) noexcept
+        : h0_(seed ^ 0x9E3779B97F4A7C15ull),
+          h1_(seed ^ 0xBF58476D1CE4E5B9ull),
+          h2_(seed ^ 0x94D049BB133111EBull),
+          h3_(seed ^ 0xD1B54A32D192ED03ull) {}
+
+    void update(const void* data, size_t len) noexcept {
+        if (len == 0 || data == nullptr) return;
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        total_len_ += len;
+
+        if (tail_len_ > 0) {
+            const size_t need = 32u - tail_len_;
+            const size_t take = (len < need) ? len : need;
+            std::memcpy(tail_ + tail_len_, p, take);
+            tail_len_ += take;
+            p += take;
+            len -= take;
+            if (tail_len_ == 32u) {
+                fold32(tail_);
+                tail_len_ = 0;
+            }
+        }
+        while (len >= 32u) {
+            fold32(p);
+            p += 32u;
+            len -= 32u;
+        }
+        if (len > 0) {
+            std::memcpy(tail_, p, len);
+            tail_len_ = len;
+        }
+    }
+
+    uint64_t finalize() const noexcept {
+        uint64_t h = (h0_ ^ (h0_ >> 33)) ^ ((h1_ ^ (h1_ >> 31)) * 0x9E3779B97F4A7C15ull) ^
+                     ((h2_ ^ (h2_ >> 29)) * 0xBF58476D1CE4E5B9ull) ^ ((h3_ ^ (h3_ >> 27)) * 0x94D049BB133111EBull);
+        size_t i = 0;
+        for (; i + 8u <= tail_len_; i += 8u) {
+            uint64_t w;
+            std::memcpy(&w, tail_ + i, 8);
+            h = (h ^ w) * 0x9E3779B185EBCA87ull;
+        }
+        for (; i < tail_len_; ++i) {
+            h ^= tail_[i];
+            h *= 1099511628211ull;
+        }
+        h ^= static_cast<uint64_t>(total_len_);
+        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+        h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+        return h ^ (h >> 31);
+    }
+
+private:
+    inline void fold32(const uint8_t* p) noexcept {
+        uint64_t w0, w1, w2, w3;
+        std::memcpy(&w0, p, 8);
+        std::memcpy(&w1, p + 8, 8);
+        std::memcpy(&w2, p + 16, 8);
+        std::memcpy(&w3, p + 24, 8);
+        h0_ = (h0_ ^ w0) * 0x9E3779B185EBCA87ull;
+        h1_ = (h1_ ^ w1) * 0xC2B2AE3D27D4EB4Full;
+        h2_ = (h2_ ^ w2) * 0x165667B19E3779F9ull;
+        h3_ = (h3_ ^ w3) * 0x85EBCA77C2B2AE63ull;
+    }
+
+    uint64_t h0_, h1_, h2_, h3_;
+    uint8_t tail_[32] = {};
+    size_t tail_len_ = 0;
+    size_t total_len_ = 0;
+};
+
 inline bool parse_micache_header(const PrefixCacheHeader& hdr, bool& is_v2_meta, bool& is_aligned16) {
     if (std::memcmp(hdr.magic, "MICACHE1", 8) == 0) {
         is_v2_meta = false;
@@ -113,13 +191,13 @@ inline uint64_t fnv1a_64(const void* data, size_t len, uint64_t h = 146959810393
     return h;
 }
 
-inline uint64_t compute_micache_v3_hash(
+// Prefix seed of compute_micache_v3_hash() covering everything before the state payload.
+inline uint64_t compute_micache_v3_header_seed(
     const PrefixCacheHeader& hdr,
     const MicacheV3Ext& v3_ext,
     const void* tokens_ptr, size_t tok_bytes,
     const MultimodalCacheMeta& meta,
-    const void* imgs_ptr, size_t img_bytes,
-    const void* state_ptr, size_t state_bytes) {
+    const void* imgs_ptr, size_t img_bytes) noexcept {
     MicacheV3Ext ext_zero = v3_ext;
     ext_zero.payload_hash = 0ull;
     uint64_t ph = micache_fast_hash64(&hdr, sizeof(hdr), 0x243F6A8885A308D3ull);
@@ -129,17 +207,76 @@ inline uint64_t compute_micache_v3_hash(
     if (img_bytes > 0 && imgs_ptr != nullptr) {
         ph = micache_fast_hash64(imgs_ptr, img_bytes, ph);
     }
+    return ph;
+}
+
+inline uint64_t compute_micache_v3_hash(
+    const PrefixCacheHeader& hdr,
+    const MicacheV3Ext& v3_ext,
+    const void* tokens_ptr, size_t tok_bytes,
+    const MultimodalCacheMeta& meta,
+    const void* imgs_ptr, size_t img_bytes,
+    const void* state_ptr, size_t state_bytes) {
+    uint64_t ph = compute_micache_v3_header_seed(hdr, v3_ext, tokens_ptr, tok_bytes, meta, imgs_ptr, img_bytes);
     ph = micache_fast_hash64(state_ptr, state_bytes, ph);
     return ph;
 }
 
 inline uint64_t compute_safetensors_dir_fingerprint(const std::string& model_dir, uint64_t* out_total_bytes = nullptr) {
-    uint64_t total_bytes = 0ull;
-    uint64_t fp = 14695981039346656037ull;
     if (model_dir.empty()) {
         if (out_total_bytes) *out_total_bytes = 0ull;
         return 0ull;
     }
+    // Cache per (model_dir, dir_mtime, per-shard stat signature) so repeated try_restore calls
+    // avoid reopening shards while still invalidating immediately on any in-place byte edit.
+    struct ShardStat {
+        std::string name;
+        ino_t ino = 0;
+        off_t size = 0;
+        time_t mtime_sec = 0;
+        long   mtime_nsec = 0;
+        time_t ctime_sec = 0;
+        long   ctime_nsec = 0;
+    };
+    struct FpCacheEntry {
+        std::filesystem::file_time_type dir_mtime{};
+        std::vector<ShardStat> shards;
+        uint64_t fp = 0;
+        uint64_t total_bytes = 0;
+        bool valid = false;
+    };
+    static std::mutex s_fp_mtx;
+    static std::unordered_map<std::string, FpCacheEntry> s_fp_cache;
+    std::error_code ec_mt;
+    const auto cur_mtime = std::filesystem::last_write_time(model_dir, ec_mt);
+    if (!ec_mt) {
+        std::lock_guard<std::mutex> lk(s_fp_mtx);
+        auto it = s_fp_cache.find(model_dir);
+        if (it != s_fp_cache.end() && it->second.valid && it->second.dir_mtime == cur_mtime) {
+            bool all_match = true;
+            for (const auto& s : it->second.shards) {
+                const std::filesystem::path full_p = std::filesystem::path(model_dir) / s.name;
+                struct stat st{};
+                if (::stat(full_p.c_str(), &st) != 0 ||
+                    st.st_ino != s.ino ||
+                    st.st_size != s.size ||
+                    st.st_mtimespec.tv_sec != s.mtime_sec ||
+                    st.st_mtimespec.tv_nsec != s.mtime_nsec ||
+                    st.st_ctimespec.tv_sec != s.ctime_sec ||
+                    st.st_ctimespec.tv_nsec != s.ctime_nsec) {
+                    all_match = false;
+                    break;
+                }
+            }
+            if (all_match) {
+                if (out_total_bytes) *out_total_bytes = it->second.total_bytes;
+                return it->second.fp;
+            }
+        }
+    }
+
+    uint64_t total_bytes = 0ull;
+    uint64_t fp = 14695981039346656037ull;
     std::error_code ec;
     std::vector<std::string> st_names;
     for (const auto& entry : std::filesystem::directory_iterator(model_dir, ec)) {
@@ -150,6 +287,8 @@ inline uint64_t compute_safetensors_dir_fingerprint(const std::string& model_dir
         }
     }
     std::sort(st_names.begin(), st_names.end());
+    std::vector<ShardStat> shard_stats;
+    shard_stats.reserve(st_names.size());
     uint8_t sample_buf[4096];
     for (const auto& fn : st_names) {
         const std::filesystem::path full_p = std::filesystem::path(model_dir) / fn;
@@ -157,6 +296,11 @@ inline uint64_t compute_safetensors_dir_fingerprint(const std::string& model_dir
         if (fd < 0) continue;
         struct stat st{};
         if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+            shard_stats.push_back(ShardStat{
+                fn, st.st_ino, st.st_size,
+                st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec,
+                st.st_ctimespec.tv_sec, st.st_ctimespec.tv_nsec
+            });
             const uint64_t sz = static_cast<uint64_t>(st.st_size);
             total_bytes += sz;
             fp = fnv1a_64(fn.data(), fn.size(), fp);
@@ -182,7 +326,12 @@ inline uint64_t compute_safetensors_dir_fingerprint(const std::string& model_dir
         ::close(fd);
     }
     if (out_total_bytes) *out_total_bytes = total_bytes;
-    return st_names.empty() ? 0ull : fp;
+    const uint64_t res = st_names.empty() ? 0ull : fp;
+    if (!ec_mt) {
+        std::lock_guard<std::mutex> lk(s_fp_mtx);
+        s_fp_cache[model_dir] = FpCacheEntry{cur_mtime, std::move(shard_stats), res, total_bytes, true};
+    }
+    return res;
 }
 
 inline uint64_t compute_model_hash(const ModelInfo& info) {

@@ -5,8 +5,10 @@
 //      reversible penalty symmetry, and NaN/Inf sanitization)
 //  3. Mach VM telemetry sanity check (phys_footprint, available_ram, total_ram)
 
+#include "memory_governor.hpp"
 #include "mometal_abi.h"
 #include "mometal_fc.h"
+#include "prefix_cache.hpp"
 #include "sampler.hpp"
 #include "vm_stats.hpp"
 
@@ -305,6 +307,57 @@ void test_mach_vm_telemetry() {
                 static_cast<double>(snap.swap_used_bytes) / (1024.0 * 1024.0));
 }
 
+void test_streaming_micache_hasher_and_governor() {
+    // 1. Verify MicacheFastHasher is 100% bit-exact with micache_fast_hash64 across arbitrary chunk boundaries
+    std::vector<uint8_t> payload(131072 + 19);
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<uint8_t>((i * 131u + 17u) ^ (i >> 7u));
+    }
+    const uint64_t seed = 0x517cc1b727220a95ull;
+    const uint64_t ref = mi::micache_fast_hash64(payload.data(), payload.size(), seed);
+    const size_t chunk_sizes[] = {1u, 7u, 15u, 31u, 32u, 33u, 1000u, 4096u, 65537u};
+    bool all_exact = true;
+    for (size_t cs : chunk_sizes) {
+        mi::MicacheFastHasher h(seed);
+        for (size_t off = 0; off < payload.size(); off += cs) {
+            h.update(payload.data() + off, std::min(cs, payload.size() - off));
+        }
+        if (h.finalize() != ref) all_exact = false;
+    }
+    check(all_exact, "micache_fast_hasher_bit_exact_all_chunk_sizes");
+
+    // 2. Verify MemoryGovernor RAM-tier budget scaling via MOMETAL_SIMULATE_RAM_GB
+    setenv("MOMETAL_SIMULATE_RAM_GB", "16", 1);
+    const auto b16 = mi::MemoryGovernor::compute_budgets(10ull << 30);
+    setenv("MOMETAL_SIMULATE_RAM_GB", "24", 1);
+    const auto b24 = mi::MemoryGovernor::compute_budgets(16ull << 30);
+    setenv("MOMETAL_SIMULATE_RAM_GB", "48", 1);
+    const auto b48 = mi::MemoryGovernor::compute_budgets(36ull << 30);
+    setenv("MOMETAL_SIMULATE_RAM_GB", "96", 1);
+    const auto b96 = mi::MemoryGovernor::compute_budgets(72ull << 30);
+    unsetenv("MOMETAL_SIMULATE_RAM_GB");
+
+    check(b16.micache_staging_bytes == (16ull << 20) && b16.snapshot_dirty_cap_bytes == 0u,
+          "memory_governor_16gb_tier");
+    check(b24.micache_staging_bytes == (16ull << 20) && b24.snapshot_dirty_cap_bytes == (256ull << 20),
+          "memory_governor_24gb_tier");
+    check(b48.micache_staging_bytes == (64ull << 20) && b48.snapshot_dirty_cap_bytes == (512ull << 20),
+          "memory_governor_48gb_tier");
+    check(b96.micache_staging_bytes == (64ull << 20) && b96.snapshot_dirty_cap_bytes == (960ull << 20),
+          "memory_governor_96gb_tier");
+
+    // Verify shedder registration & trigger
+    auto& gov = mi::MemoryGovernor::instance();
+    bool shed_called = false;
+    const uint64_t tok = gov.register_shedder([&](mi::MemoryPressureLevel) -> size_t {
+        shed_called = true;
+        return 4096u;
+    });
+    const size_t reclaimed = gov.trigger_shed(mi::MemoryPressureLevel::WARN);
+    gov.unregister_shedder(tok);
+    check(shed_called && reclaimed >= 4096u, "memory_governor_shedder_callback");
+}
+
 } // namespace
 
 int main() {
@@ -313,6 +366,7 @@ int main() {
     test_canot2_analytical_exactness();
     test_kh_and_reversible_penalties();
     test_mach_vm_telemetry();
+    test_streaming_micache_hasher_and_governor();
     std::printf("test_v2_invariants: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

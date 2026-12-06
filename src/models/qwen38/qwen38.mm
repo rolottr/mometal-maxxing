@@ -11807,6 +11807,225 @@ bool Qwen38Model::save_state_to_file(const std::string& path, const std::vector<
     if (mtp_loaded_) total_state += 2 * mtp_kv_active + 2 * mtp_sb_active + mtp_hid_bytes;
     if (dflash_loaded_) total_state += static_cast<size_t>(dflash_->config().num_layers) * 2 * df_ring_sz;
 
+    const auto mem_budgets = MemoryGovernor::compute_budgets(ctx_.recommended_max_working_set_size());
+    size_t staging_cap = mem_budgets.micache_staging_bytes;
+    if (const char* ov = std::getenv("MOMETAL_MICACHE_STREAM_THRESHOLD_BYTES")) {
+        const unsigned long long v = std::strtoull(ov, nullptr, 10);
+        if (v >= 65536ull) staging_cap = static_cast<size_t>(v);
+    }
+
+    if (total_state > staging_cap) {
+        // Bounded <=64 MiB (16 MiB <=24 GiB) F_NOCACHE streaming MICACHE3 save — 100% wire-compatible,
+        // eliminates the 4.4 GiB @ 128k monolithic shared staging RAM spike.
+        PrefixCacheHeader hdr{};
+        std::memcpy(hdr.magic, "MICACHE3", 8);
+        hdr.model_hash = compute_model_hash(info_);
+        hdr.pos = static_cast<uint32_t>(pos_);
+        hdr.reserved = MICACHE_FLAG_ALIGNED16 | (mtp_loaded_
+            ? (0x80000000u | (mtp_kv_bits_ < 16 ? 0x40000000u : 0u) | (mtp_kv_bits_ == 4 ? 0x20000000u : 0u) | (static_cast<uint32_t>(mtp_pos_) & 0x0FFFFFFFu))
+            : (dflash_loaded_ ? (0x40000000u | (static_cast<uint32_t>(df_kv_len_) & 0x0FFFFFFFu)) : 0u));
+        hdr.state_bytes = total_state;
+        MultimodalCacheMeta meta{static_cast<int32_t>(rope_delta_), static_cast<uint32_t>(image_hashes.size())};
+        MicacheV3Ext v3_ext{};
+        v3_ext.df_ring_valid_from = dflash_loaded_ ? static_cast<uint32_t>(std::max(0, df_ring_valid_from_)) : 0u;
+        v3_ext.flags = MICACHE_V3_FLAG_HAS_CHECKSUM;
+
+        const size_t tok_bytes = tokens.size() * sizeof(int);
+        const size_t img_bytes = image_hashes.size() * sizeof(uint64_t);
+        const uint64_t v3_ext_off = sizeof(hdr) + tok_bytes + sizeof(meta) + img_bytes;
+        const uint64_t pre_pad_off = v3_ext_off + sizeof(v3_ext);
+        const uint64_t state_base_off = micache_align16(pre_pad_off);
+        const size_t pad_bytes = static_cast<size_t>(state_base_off - pre_pad_off);
+
+        const uint64_t tmp_seq = save_tmp_seq_.fetch_add(1ull, std::memory_order_relaxed);
+        const std::string tmp_path = path + "." + std::to_string(static_cast<long>(::getpid())) +
+                                     "." + std::to_string(tmp_seq) + ".tmp";
+        int fd = ::open(tmp_path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) return false;
+        set_fd_nocache(fd);
+
+        auto pwrite_all = [&](const void* buf, size_t nbytes, uint64_t file_off) -> bool {
+            const uint8_t* p = static_cast<const uint8_t*>(buf);
+            size_t done = 0;
+            while (done < nbytes) {
+                const size_t chunk = std::min<size_t>(nbytes - done, 16ull << 20);
+                ssize_t w = ::pwrite(fd, p + done, chunk, static_cast<off_t>(file_off + done));
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (w == 0) return false;
+                done += static_cast<size_t>(w);
+            }
+            return true;
+        };
+
+        auto cleanup_fail = [&]() -> bool {
+            ::close(fd);
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        };
+
+        static constexpr char kZeroPad[16] = {};
+        bool ok = pwrite_all(&hdr, sizeof(hdr), 0) &&
+                  pwrite_all(tokens.data(), tok_bytes, sizeof(hdr)) &&
+                  pwrite_all(&meta, sizeof(meta), sizeof(hdr) + tok_bytes) &&
+                  (img_bytes == 0 || pwrite_all(image_hashes.data(), img_bytes, sizeof(hdr) + tok_bytes + sizeof(meta))) &&
+                  pwrite_all(&v3_ext, sizeof(v3_ext), v3_ext_off) &&
+                  (pad_bytes == 0 || pwrite_all(kZeroPad, pad_bytes, pre_pad_off));
+        if (!ok) return cleanup_fail();
+
+        const size_t per_tok_kv = (static_cast<size_t>(num_kv_heads_) * head_dim_ * sizeof(uint16_t)) / elem_div;
+        const size_t per_tok_sb = (kv_bits_ < 16)
+            ? (static_cast<size_t>(num_kv_heads_) * (head_dim_ / 64) * 2 * sizeof(uint16_t))
+            : 0u;
+        const size_t per_tok_all = 2u * per_tok_kv + 2u * per_tok_sb;
+        const size_t min_stage = std::max<size_t>({
+            staging_cap,
+            cs_bytes + ss_bytes,
+            mtp_hid_bytes,
+            df_ring_sz,
+            per_tok_all * 32u + 64u,
+        });
+        const size_t stage_sz = std::min<size_t>(min_stage, total_state);
+
+        @autoreleasepool {
+            id<MTLBuffer> stage = ctx_.alloc_shared_uninit(stage_sz);
+            const uint8_t* sp = static_cast<const uint8_t*>([stage contents]);
+
+            auto blit_buf_stream = [&](id src_buf, size_t nbytes, uint64_t dst_file_off) -> bool {
+                size_t done = 0;
+                while (done < nbytes) {
+                    const size_t chunk = std::min<size_t>(nbytes - done, stage_sz);
+                    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
+                    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                    [blit copyFromBuffer:(id<MTLBuffer>)src_buf sourceOffset:done toBuffer:stage destinationOffset:0 size:chunk];
+                    [blit endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return false;
+                    if (!pwrite_all(sp, chunk, dst_file_off + done)) return false;
+                    done += chunk;
+                }
+                return true;
+            };
+
+            size_t off = 0;
+            for (int i = 0; i < num_layers_ && ok; ++i) {
+                if (layers_[i].is_linear) {
+                    ok = blit_buf_stream(states_[i].conv_state, cs_bytes, state_base_off + off);
+                    off += cs_bytes;
+                    if (ok) ok = blit_buf_stream(states_[i].ssm_state, ss_bytes, state_base_off + off);
+                    off += ss_bytes;
+                } else {
+                    const size_t k_base = state_base_off + off;
+                    const size_t v_base = k_base + kv_active;
+                    const size_t ks_base = v_base + kv_active;
+                    const size_t vs_base = ks_base + sb_active;
+                    const uint32_t max_slice = std::max<uint32_t>(
+                        32u, static_cast<uint32_t>((stage_sz / std::max<size_t>(per_tok_all, 1u)) & ~31ull));
+                    uint32_t t0 = 0;
+                    while (t0 < static_cast<uint32_t>(pos_) && ok) {
+                        const uint32_t nt = std::min<uint32_t>(max_slice, static_cast<uint32_t>(pos_) - t0);
+                        const size_t k_sl = static_cast<size_t>(nt) * per_tok_kv;
+                        const size_t sb_sl = static_cast<size_t>(nt) * per_tok_sb;
+                        const size_t sk_off = 0;
+                        const size_t sv_off = k_sl;
+                        const size_t sks_off = 2u * k_sl;
+                        const size_t svs_off = 2u * k_sl + sb_sl;
+
+                        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                        KvPagedTransferParams tp{
+                            t0, nt, static_cast<uint32_t>(num_kv_heads_),
+                            static_cast<uint32_t>(head_dim_), static_cast<uint32_t>(kv_bits_), 0u, 0u, 0u
+                        };
+                        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_kv_paged_transfer_];
+                        use_kv_slab_resources(enc, i, /*write=*/false);
+                        bind_buffers(enc, {states_[i].buf_slab_table, buf_kv_page_table_, {stage, sk_off}, {stage, sv_off}});
+                        [enc setBuffer:(sb_sl > 0 ? stage : (id<MTLBuffer>)buf_dummy_) offset:(sb_sl > 0 ? sks_off : 0u) atIndex:4];
+                        [enc setBuffer:(sb_sl > 0 ? stage : (id<MTLBuffer>)buf_dummy_) offset:(sb_sl > 0 ? svs_off : 0u) atIndex:5];
+                        [enc setBytes:&tp length:sizeof(tp) atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<uint32_t>(num_kv_heads_), nt, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        [enc endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        if (cb.error || cb.status != MTLCommandBufferStatusCompleted) { ok = false; break; }
+
+                        ok = pwrite_all(sp + sk_off, k_sl, k_base + static_cast<size_t>(t0) * per_tok_kv) &&
+                             pwrite_all(sp + sv_off, k_sl, v_base + static_cast<size_t>(t0) * per_tok_kv) &&
+                             (sb_sl == 0 || pwrite_all(sp + sks_off, sb_sl, ks_base + static_cast<size_t>(t0) * per_tok_sb)) &&
+                             (sb_sl == 0 || pwrite_all(sp + svs_off, sb_sl, vs_base + static_cast<size_t>(t0) * per_tok_sb));
+                        t0 += nt;
+                    }
+                    off += 2 * kv_active + 2 * sb_active;
+                }
+            }
+            if (ok && mtp_loaded_) {
+                if (mtp_kv_active > 0) {
+                    ok = blit_buf_stream(mtp_k_cache_, mtp_kv_active, state_base_off + off);
+                    off += mtp_kv_active;
+                    if (ok) ok = blit_buf_stream(mtp_v_cache_, mtp_kv_active, state_base_off + off);
+                    off += mtp_kv_active;
+                    if (ok && mtp_sb_active > 0) {
+                        ok = blit_buf_stream(mtp_k_sb_, mtp_sb_active, state_base_off + off);
+                        off += mtp_sb_active;
+                        if (ok) ok = blit_buf_stream(mtp_v_sb_, mtp_sb_active, state_base_off + off);
+                        off += mtp_sb_active;
+                    }
+                }
+                if (ok) ok = blit_buf_stream(buf_mtp_last_hid_, mtp_hid_bytes, state_base_off + off);
+                off += mtp_hid_bytes;
+            }
+            if (ok && dflash_loaded_) {
+                for (int l = 0; l < dflash_->config().num_layers && ok; ++l) {
+                    ok = blit_buf_stream(df_k_cache_[l], df_ring_sz, state_base_off + off);
+                    off += df_ring_sz;
+                    if (ok) ok = blit_buf_stream(df_v_cache_[l], df_ring_sz, state_base_off + off);
+                    off += df_ring_sz;
+                }
+            }
+        }
+        if (!ok) return cleanup_fail();
+
+        // Compute bit-exact MICACHE3 payload_hash via bounded 4 MiB F_NOCACHE pread pass & patch v3_ext.
+        const uint64_t seed = compute_micache_v3_header_seed(
+            hdr, v3_ext, tokens.data(), tok_bytes, meta,
+            image_hashes.empty() ? nullptr : image_hashes.data(), img_bytes);
+        MicacheFastHasher hasher(seed);
+        std::vector<uint8_t> rbuf(std::min<size_t>(4ull << 20, total_state));
+        size_t hashed = 0;
+        while (hashed < total_state) {
+            const size_t want = std::min<size_t>(rbuf.size(), total_state - hashed);
+            ssize_t nr = ::pread(fd, rbuf.data(), want, static_cast<off_t>(state_base_off + hashed));
+            if (nr < 0) {
+                if (errno == EINTR) continue;
+                return cleanup_fail();
+            }
+            if (nr == 0) return cleanup_fail();
+            hasher.update(rbuf.data(), static_cast<size_t>(nr));
+            hashed += static_cast<size_t>(nr);
+        }
+        v3_ext.payload_hash = hasher.finalize();
+        if (!pwrite_all(&v3_ext, sizeof(v3_ext), v3_ext_off)) return cleanup_fail();
+        if (::fsync(fd) != 0) return cleanup_fail();
+        if (::close(fd) != 0) {
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp_path, path, ec);
+        if (ec) {
+            std::error_code rec;
+            std::filesystem::remove(tmp_path, rec);
+            return false;
+        }
+        return true;
+    }
+
     @autoreleasepool {
         id<MTLBuffer> stage = ctx_.alloc_shared_uninit(total_state);
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
@@ -11937,6 +12156,7 @@ bool Qwen38Model::save_state_to_file(const std::string& path, const std::vector<
                                  tmp_path.c_str(), errno);
                     return;
                 }
+                set_fd_nocache(fd);
                 auto write_all = [&](const void* buf, size_t nbytes) -> bool {
                     const uint8_t* p = static_cast<const uint8_t*>(buf);
                     size_t done = 0;
@@ -12631,7 +12851,10 @@ bool Qwen38Model::load_state_from_file(const std::string& path, std::vector<int>
         void* ptr = nullptr;
         size_t len = 0;
         ~MmapGuard() {
-            if (ptr && ptr != MAP_FAILED) ::munmap(ptr, len);
+            if (ptr && ptr != MAP_FAILED) {
+                (void)::madvise(ptr, len, MADV_DONTNEED);
+                ::munmap(ptr, len);
+            }
         }
     } map_guard{mapped, map_len};
 
