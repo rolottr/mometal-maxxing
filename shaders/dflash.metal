@@ -5,98 +5,9 @@ using namespace metal;
 
 // ============================================================================
 // DFlash 2 Metal 3.0 kernels (drafter checkpoints such as incoai/Qwen3.8-27B-DFlash2)
-//   - RMSNorm with the weight applied directly (no +1.0), FP16 norm weights
-//   - GroupedDynamicCausalConv (group_size=16, kernel_size=2, prepare and finish)
-//   - Context KV ring commit (k_norm and full-dimension RoPE -> [Hkv, window, D])
-//   - Draft QKV prep (q_norm / k_norm and full-dimension RoPE, Q padded to 8 rows)
-//   - lm_head and two-pass top-K over its logits (K <= 32, mi::LogitCand layout)
-//   - Target hidden capture (FP32 -> FP16 [cap_M, num_targets * D])
-//   - CandidateSelector hidden projection ([M, D] x [R, D]^T -> FP16 [M, R]) and selection
-//   Attention runs in unified_attn.metal (mometal_unified_attn_p1).
+//   - lm_head Q4 GEMM + indexed top-K over its logits (K <= 32, mi::LogitCand layout)
+//   - CandidateSelector on GPU (greedy and sampled, mi::DraftDist layout)
 // ============================================================================
-
-struct DFlashNormParams {
-    uint  M;
-    uint  D;
-    float eps;
-};
-
-struct DFlashConvParams {
-    uint M;          // block_size (8)
-    uint D;          // hidden_size (5120)
-    uint group_size; // conv_group_size (16)
-    uint stage;      // 0 = prepare, 1 = finish
-};
-
-struct DFlashConvNormParams {
-    uint  M;              // block_size (8)
-    uint  D;              // hidden_size (5120)
-    uint  group_size;     // conv_group_size (16)
-    uint  stage;          // 1 = finish
-    uint  norm_row_start; // 0 for layer internal norms (all M rows), 1 for final norm (P = M-1 rows)
-    float eps;            // rms_eps (1e-6f)
-};
-
-struct DFlashSkNormParams {
-    uint  M;
-    uint  D;
-    uint  sk;
-    float eps;
-};
-
-struct DFlashSkConvNormParams {
-    uint  M;              // block_size (8)
-    uint  D;              // hidden_size (5120)
-    uint  group_size;     // conv_group_size (16)
-    uint  stage;          // 1 = finish
-    uint  norm_row_start; // 0 for layer internal norms, 1 for final norm (P = M-1 rows)
-    uint  sk;             // Split-K factor (2 or 8)
-    float eps;            // rms_eps (1e-6f)
-};
-
-struct DFlashKvWriteParams {
-    uint  M;           // rows to commit in this dispatch
-    uint  Hkv;         // num_kv_heads (8)
-    uint  D;           // head_dim (128)
-    uint  pos_start;   // sequence position of row 0
-    uint  window;      // sliding_window (2048)
-    float rope_theta;  // rope_theta (10000000.0f)
-    float eps;         // rms_eps (1e-6f)
-    int   rope_offset; // M-RoPE offset (rope_delta_): added to the RoPE position, not to the ring slot
-};
-
-struct DFlashQkvPrepParams {
-    uint  M;           // block_size (<= 8)
-    uint  Hq;          // num_heads (32)
-    uint  Hkv;         // num_kv_heads (8)
-    uint  D;           // head_dim (128)
-    uint  pos_start;   // sequence position of anchor (row 0)
-    float rope_theta;  // rope_theta (10000000.0f)
-    float eps;         // rms_eps (1e-6f)
-    int   rope_offset; // M-RoPE offset (rope_delta_), added to the RoPE position
-};
-
-struct DFlashTopKParams {
-    uint M;          // proposal rows (7)
-    uint V;          // V_eff (not read by dflash_lmhead_topk16_p2)
-    uint K;          // selector_top_k (16, max 32)
-    uint num_chunks; // partial lists per row: ceil_div(V_eff, 2048) or num_tgs, depending on pass 1
-};
-
-struct DFlashCaptureParams {
-    uint M;           // rows to copy
-    uint D;           // hidden_size (5120)
-    uint num_targets; // number of target layers (5)
-    uint slot_idx;    // capture slot, 0..num_targets-1
-    uint src_row_off; // first row in src
-    uint dst_row_off; // first row in dst (buf_df_capture_)
-};
-
-struct DFlashHiddenProjParams {
-    uint M; // proposal rows (7)
-    uint R; // selector_rank (256)
-    uint D; // hidden_size (5120)
-};
 
 // Must match mi::LogitCand in shaders/mometal_abi.h.
 struct DFlashLogitCand {
@@ -104,7 +15,7 @@ struct DFlashLogitCand {
     uint  id;
 };
 
-// Must match mi::DraftDist in src/sampler.hpp (2080 bytes).
+// Must match mi::DraftDist in src/core/sampler.hpp (2080 bytes).
 struct DFlashDraftDist {
     uint            count;
     uint            sampled_id;
@@ -131,75 +42,6 @@ struct DFlashTopKIndexedParams {
     uint num_chunks;  // ceil_div(V, 2048)
     uint use_row_map; // 0 = local index is token ID, 1 = remap via row_map[idx]
     uint vocab_size;  // full vocab size; a token ID >= it is dropped
-};
-
-struct DFlashLmHeadTopKParams {
-    uint M;           // proposal rows P (1..8, typically 7)
-    uint N;           // V_eff (number of vocab rows to score, e.g. 32768..248320)
-    uint K_in;        // hidden_size (5120, multiple of 64)
-    uint top_k;       // selector_top_k (16 or 32, max 32)
-    uint num_tgs;     // threadgroups dispatched (grid.x)
-    uint use_row_map; // 0 = contiguous [0..N-1], 1 = row_map[0..N-1]
-    uint vocab_size;  // full vocab size; a row_map entry >= it is not scored
-    uint _pad;
-};
-
-struct DFlashKernelProjConvParams {
-    uint M;          // block_size (1..8)
-    uint D;          // hidden_size (5120, multiple of 64)
-    uint group_size; // conv_group_size (16)
-    uint G;          // D / group_size (320)
-    uint aligned_q4; // bit 0: W is 8-byte aligned and S, B are 2-byte aligned
-    uint _pad;
-};
-
-struct DFlashQkvFusedParams {
-    uint M;            // 1..8
-    uint K_in;         // hidden_size (5120, multiple of 64)
-    uint N_q;          // 0 if KV-only, else Hq*D (4096)
-    uint N_k;          // Hkv*D (1024)
-    uint N_v;          // Hkv*D (1024)
-    uint tiles_q;      // ceil_div(N_q, 32)
-    uint tiles_k;      // ceil_div(N_k, 32)
-    uint tiles_v;      // ceil_div(N_v, 32)
-    uint aligned_mask; // bit 0: Q aligned, bit 1: K aligned, bit 2: V aligned
-    uint _pad;
-};
-
-struct DFlashOProjConvParams {
-    uint M;          // block_size (1..8)
-    uint D;          // hidden_size (5120)
-    uint K_in;       // o_proj in_dim = Hq * head_dim (4096, multiple of 64)
-    uint group_size; // conv_group_size (16)
-    uint stage;      // 1 (finish)
-    uint num_tiles;  // ceil_div(D, 32) (160)
-    uint aligned_q4; // bit 0: W is 8-byte aligned and S, B are 2-byte aligned
-    uint _pad;
-};
-
-struct DFlashSkConvAddParams {
-    uint M;          // block_size (1..8)
-    uint D;          // hidden_size (5120)
-    uint group_size; // conv_group_size (16)
-    uint stage;      // 1 (finish)
-    uint sk;         // Split-K factor (>= 1)
-    uint num_tiles;  // ceil_div(D, 32) (160)
-};
-
-struct DFlashSkSqParams {
-    uint M;          // rows (>= 1)
-    uint D;          // hidden_size (5120)
-    uint sk;         // Split-K factor (>= 1)
-    uint num_tiles;  // ceil_div(D, 32) (160)
-};
-
-struct DFlashRmsNormApplyParams {
-    uint  M;              // total rows in H / part_sq
-    uint  D;              // hidden_size (5120)
-    uint  num_tiles;      // ceil_div(D, 32) (160)
-    uint  norm_row_start; // 0 for layer internal norms, 1 for final norm (P = M-1 rows)
-    float eps;            // rms_eps (1e-6f)
-    uint  _pad;
 };
 
 struct DFlashSelectorParams {

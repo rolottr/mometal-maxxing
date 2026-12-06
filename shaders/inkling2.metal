@@ -916,8 +916,9 @@ kernel void inkling_quant_act_unified(
         ae += simd_shuffle_xor(ae, 2); be += simd_shuffle_xor(be, 2);
         ae += simd_shuffle_xor(ae, 4); be += simd_shuffle_xor(be, 4);
         ae += simd_shuffle_xor(ae, 8); be += simd_shuffle_xor(be, 8);
+        const bool use_b = (simd_shuffle(be, first) < simd_shuffle(ae, first));
         if (i < p.width) {
-            qr[i] = (simd_shuffle(be, first) < simd_shuffle(ae, first)) ? b : a;
+            qr[i] = use_b ? b : a;
         }
     }
 }
@@ -1941,7 +1942,7 @@ kernel void inkling_qmm_bf16_f32(
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const device float* xr = X + (ulong)m0 * p.K;
     for (uint k = lane * 4u; k < p.K; k += 128u) {
-        if (k + 4u <= p.K) {
+        if ((p.K & 3u) == 0u && k + 4u <= p.K) {
             float4 x4 = *((const device float4*)(xr + k));
             for (uint rr = 0; rr < tn; rr++) {
                 ulong wb = (ulong)(o0 + rr) * p.K + k;

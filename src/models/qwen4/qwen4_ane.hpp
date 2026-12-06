@@ -70,7 +70,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
     int rows_ = 256, subs_ = 2;
     bool has_sh_ = false, has_out_ = false;
     double load_ms_ = 0.0;

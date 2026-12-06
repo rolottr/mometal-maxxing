@@ -245,6 +245,8 @@ void Qsa::encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uin
     uint32_t rows = static_cast<uint32_t>(std::min<size_t>(M, kScoreBytes / (size_t(stride) * 4u)));
     if (rows < M) rows &= ~7u;
     if (rows == 0) throw std::runtime_error("qwen4 QSA: score buffer too small for one row group");
+    if (steps != 3 && rows < M)
+        throw std::invalid_argument("qwen4 QSA: split score/topk steps require all M rows to fit in score buffer");
     const bool small = M <= 8u;
     const uint32_t TQ = small ? 2u : 8u;
     // Few rows over many blocks: one threadgroup per row would run the whole top-k on one core; split each row into

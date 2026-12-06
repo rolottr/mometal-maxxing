@@ -118,37 +118,43 @@ public:
             std::stringstream ss;
             ss << f.rdbuf();
             const mi::Json idx = mi::JsonParser(ss.str()).parse();
-            std::map<std::string, std::pair<const uint8_t*, mi::Json>> files;   // path -> (data start, header)
+            struct MappedFile { const uint8_t* data = nullptr; size_t data_bytes = 0; mi::Json hdr; };
+            std::map<std::string, MappedFile> files;   // path -> (data start, data size, header)
             const char* sfx[3] = {".weight", ".scales", ".biases"};
             for (uint32_t h = 0; h < heads; ++h) {
                 std::array<Part, 3> parts{};
                 for (int k = 0; k < 3; ++k) {
                     const std::string key = table_prefix + std::to_string(h) + sfx[k];
                     const std::string& fname = idx["weight_map"][key].as_string();
-                    if (fname.empty() || fname.find('/') != std::string::npos) { close(); return false; }
+                    if (fname.empty() || fname.find('/') != std::string::npos || fname.find("..") != std::string::npos) { close(); return false; }
                     const std::string path = model_dir + "/" + fname;
                     auto it = files.find(path);
                     if (it == files.end()) {
                         const int fd = ::open(path.c_str(), O_RDONLY);
                         if (fd < 0) { close(); return false; }
                         struct stat st{};
-                        if (fstat(fd, &st) != 0 || st.st_size < 8) { ::close(fd); close(); return false; }
-                        void* p = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED, fd, 0);
+                        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 8) { ::close(fd); close(); return false; }
+                        const size_t fsz = static_cast<size_t>(st.st_size);
+                        void* p = mmap(nullptr, fsz, PROT_READ, MAP_SHARED, fd, 0);
                         ::close(fd);
                         if (p == MAP_FAILED) { close(); return false; }
-                        madvise(p, static_cast<size_t>(st.st_size), MADV_RANDOM);
-                        maps_.emplace_back(p, static_cast<size_t>(st.st_size));
+                        struct UnmapGuard { void* ptr; size_t sz; ~UnmapGuard() { if (ptr) munmap(ptr, sz); } } ug{p, fsz};
+                        madvise(p, fsz, MADV_RANDOM);
+                        maps_.emplace_back(p, fsz);
+                        ug.ptr = nullptr;
                         uint64_t hlen = 0;
                         std::memcpy(&hlen, p, 8);
-                        if (hlen > static_cast<uint64_t>(st.st_size) - 8) { close(); return false; }
+                        if (hlen > static_cast<uint64_t>(fsz) - 8) { close(); return false; }
                         const uint8_t* data = static_cast<const uint8_t*>(p) + 8 + hlen;
-                        it = files.emplace(path, std::make_pair(data, mi::JsonParser(std::string_view(static_cast<const char*>(p) + 8, hlen)).parse())).first;
+                        const size_t data_bytes = fsz - 8u - static_cast<size_t>(hlen);
+                        it = files.emplace(path, MappedFile{data, data_bytes,
+                                                            mi::JsonParser(std::string_view(static_cast<const char*>(p) + 8, hlen)).parse()}).first;
                     }
-                    const mi::Json& t = it->second.second[key];
+                    const mi::Json& t = it->second.hdr[key];
                     const int64_t a = t["data_offsets"][0].as_int(-1), b = t["data_offsets"][1].as_int(-1);
                     const size_t rb = (k == 0) ? row_dim / 2 : (row_dim / 64) * 2;   // Q4 words; BF16 scales / biases per group
-                    if (a < 0 || b < a) { close(); return false; }
-                    parts[k] = Part{it->second.first + a, rb, static_cast<size_t>(b - a)};
+                    if (a < 0 || b < a || static_cast<uint64_t>(b) > it->second.data_bytes) { close(); return false; }
+                    parts[k] = Part{it->second.data + a, rb, static_cast<size_t>(b - a)};
                 }
                 heads_.push_back(parts);
             }
@@ -227,8 +233,9 @@ public:
             const auto& wm = idx["weight_map"].as_object();
             if (wm.find(shard_prefix + "0.weight") == wm.end()) return false;
 
-            std::map<std::string, std::pair<const uint8_t*, mi::Json>> files;
-            auto load_file = [&](const std::string& rel) -> std::pair<const uint8_t*, mi::Json>* {
+            struct MappedFile { const uint8_t* data = nullptr; size_t data_bytes = 0; mi::Json hdr; };
+            std::map<std::string, MappedFile> files;
+            auto load_file = [&](const std::string& rel) -> MappedFile* {
                 if (rel.empty() || rel.find('/') != std::string::npos || rel.find("..") != std::string::npos) return nullptr;
                 const std::string path = model_dir + "/" + rel;
                 auto it = files.find(path);
@@ -236,23 +243,27 @@ public:
                 const int fd = ::open(path.c_str(), O_RDONLY);
                 if (fd < 0) return nullptr;
                 struct stat st{};
-                if (fstat(fd, &st) != 0 || st.st_size < 16) { ::close(fd); return nullptr; }
+                if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 16) { ::close(fd); return nullptr; }
 #ifdef F_RDAHEAD
                 (void)fcntl(fd, F_RDAHEAD, 0);
 #endif
-                void* p = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED, fd, 0);
-                if (p == MAP_FAILED) p = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+                const size_t fsz = static_cast<size_t>(st.st_size);
+                void* p = mmap(nullptr, fsz, PROT_READ, MAP_SHARED, fd, 0);
+                if (p == MAP_FAILED) p = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
                 ::close(fd);
                 if (p == MAP_FAILED) return nullptr;
-                madvise(p, static_cast<size_t>(st.st_size), MADV_RANDOM);
-                maps_.emplace_back(p, static_cast<size_t>(st.st_size));
+                struct UnmapGuard { void* ptr; size_t sz; ~UnmapGuard() { if (ptr) munmap(ptr, sz); } } ug{p, fsz};
+                madvise(p, fsz, MADV_RANDOM);
+                maps_.emplace_back(p, fsz);
+                ug.ptr = nullptr;
                 uint64_t hlen = 0;
                 std::memcpy(&hlen, p, 8);
-                if (hlen == 0 || hlen > static_cast<uint64_t>(st.st_size) - 8) return nullptr;
+                if (hlen == 0 || hlen > static_cast<uint64_t>(fsz) - 8) return nullptr;
                 const uint8_t* data = static_cast<const uint8_t*>(p) + 8 + hlen;
+                const size_t data_bytes = fsz - 8u - static_cast<size_t>(hlen);
                 mi::Json hdr = mi::JsonParser(std::string_view(static_cast<const char*>(p) + 8, static_cast<size_t>(hlen))).parse();
                 if (!hdr.is_object()) return nullptr;
-                return &files.emplace(path, std::make_pair(data, std::move(hdr))).first->second;
+                return &files.emplace(path, MappedFile{data, data_bytes, std::move(hdr)}).first->second;
             };
 
             auto parse_tensor = [&](const std::string& key, const uint8_t*& ptr, size_t& nbytes, mi::DType& dt,
@@ -260,19 +271,20 @@ public:
                 auto it = wm.find(key);
                 if (it == wm.end() || !it->second.is_string()) return false;
                 auto* mf = load_file(it->second.as_string());
-                if (!mf || !mf->second.contains(key)) return false;
-                const mi::Json& t = mf->second[key];
+                if (!mf || !mf->hdr.contains(key)) return false;
+                const mi::Json& t = mf->hdr[key];
                 dt = mi::parse_dtype(t["dtype"].as_string());
                 const int64_t a = t["data_offsets"][0].as_int(-1), b = t["data_offsets"][1].as_int(-1);
-                if (a < 0 || b < a) return false;
+                if (a < 0 || b < a || static_cast<uint64_t>(b) > mf->data_bytes) return false;
                 shape.clear();
                 for (const mi::Json& d : t["shape"].as_array()) shape.push_back(d.as_int(-1));
-                ptr = mf->first + static_cast<size_t>(a);
+                ptr = mf->data + static_cast<size_t>(a);
                 nbytes = static_cast<size_t>(b - a);
                 return true;
             };
 
             auto is_float_dt = [](mi::DType d) { return d == mi::DType::BF16 || d == mi::DType::F16 || d == mi::DType::F32; };
+            auto dt_bytes = [](mi::DType d) -> size_t { return d == mi::DType::F32 ? 4u : 2u; };
             uint64_t total_rows = 0;
             bool uniform = true;
             uint64_t first_rows = 0;
@@ -287,6 +299,13 @@ public:
                     !parse_tensor(base + ".biases", sh.b_ptr, sh.b_bytes, sh.b_dtype, bsh) || bsh != ssh ||
                     !is_float_dt(sh.s_dtype) || !is_float_dt(sh.b_dtype) || wsh[0] <= 0 || ssh[0] != wsh[0] ||
                     static_cast<uint64_t>(wsh[1]) * 8ull != row_dim || ssh[1] <= 0) {
+                    close();
+                    return false;
+                }
+                const uint64_t w_need = static_cast<uint64_t>(wsh[0]) * static_cast<uint64_t>(wsh[1]) * 4ull;
+                const uint64_t s_need = static_cast<uint64_t>(ssh[0]) * static_cast<uint64_t>(ssh[1]) * dt_bytes(sh.s_dtype);
+                const uint64_t b_need = static_cast<uint64_t>(bsh[0]) * static_cast<uint64_t>(bsh[1]) * dt_bytes(sh.b_dtype);
+                if (sh.w_bytes != w_need || sh.s_bytes != s_need || sh.b_bytes != b_need) {
                     close();
                     return false;
                 }

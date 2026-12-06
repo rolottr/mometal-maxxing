@@ -83,7 +83,7 @@ struct Core {
     Dims d;
     kgen::MoeShape shape;
     id<MTLComputePipelineState> pso[kgen::MOE_COUNT] = {};
-    id<MTLComputePipelineState> f_router = nil, f_router1 = nil, f_gu = nil, f_dn = nil;   // M=1 decode path
+    id<MTLComputePipelineState> f_router1 = nil, f_gu = nil, f_dn = nil;   // M=1 decode path
     // M = 2..8 multi-row router + shared-expert gate/up, specialized for MR in {2, 3, 4, 8}.
     static constexpr uint32_t kRouterMBuckets = 4;
     static constexpr uint32_t kRouterMMr[kRouterMBuckets] = {2, 3, 4, 8};
@@ -147,9 +147,9 @@ struct Core {
             expect(pso[r].maxTotalThreadsPerThreadgroup >= need, "pipeline " + lib.kernels[r] + " allows fewer than " + std::to_string(need) + " threads");
         }
         {   // decode path (M=1..8)
-            const std::string nr = "q4d_router", nr1 = "q4d_router1", ng = "q4d_gu", nd = "q4d_dn";
+            const std::string nr1 = "q4d_router1", ng = "q4d_gu", nd = "q4d_dn";
             std::string src = kgen::prelude() + "\n" + kgen::gemv_helpers() + "\n" + kgen::moe_helpers() + "\n" +
-                              kgen::q4d_helpers() + "\n" + kgen::q4d_moe_router(nr, shape) + "\n\n" +
+                              kgen::q4d_helpers() + "\n" +
                               kgen::q4d_moe_router1(nr1, shape) + "\n\n" +
                               kgen::q4d_moe_gu(ng, shape, gu_r, gu_nsg) + "\n\n" +
                               kgen::q4d_moe_dn(nd, shape, d.HC, dn_r, dn_nsg) + "\n";
@@ -164,12 +164,11 @@ struct Core {
                 expect(p.maxTotalThreadsPerThreadgroup >= need_t, "pipeline " + n);
                 return p;
             };
-            f_router = mk(nr, 0x3F3Bu, 128);
-            f_router1 = mk(nr1, 0x3F3Bu, 128);
-            f_gu = mk(ng, 0xFFu, 32 * gu_nsg);
-            f_dn = mk(nd, 0x3FFu, 32 * dn_nsg);
+            f_router1 = mk(nr1, 0x3F39u, 128);
+            f_gu = mk(ng, 0x3Fu, 32 * gu_nsg);
+            f_dn = mk(nd, 0x3Fu, 32 * dn_nsg);
             for (uint32_t bi = 0; bi < kRouterMBuckets; ++bi)
-                f_router_m[bi] = mk("q4d_router_m" + std::to_string(kRouterMMr[bi]), 0x3F3Bu, 128);
+                f_router_m[bi] = mk("q4d_router_m" + std::to_string(kRouterMMr[bi]), 0x3F39u, 128);
             if (has_router_nb) {
                 id<MTLComputePipelineState> p = mk_pso(fl, "q4d_router_nb", 0x3F39u);
                 if (p.maxTotalThreadsPerThreadgroup >= 256u) f_router_nb = p;

@@ -115,7 +115,7 @@ struct AneProj::Impl {
 
 AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& fmt, const std::vector<bool>& is_attn,
                  const uint32_t channels[PLANES], int max_chunk, bool skip_bundle_check)
-    : impl_(std::make_unique<Impl>()) {
+    : impl_(std::make_shared<Impl>()) {
     const auto t0 = std::chrono::steady_clock::now();
     Impl& I = *impl_;
     I.dev = dev;
@@ -123,11 +123,12 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
     for (int p = 0; p < PLANES; ++p) channels_[p] = channels[p];
 
     // Inspect optional pack family (L<i>_sh) and detect actual OUT_ATTN channel count (with/without index_qk_proj).
-    std::error_code ec;
     auto all_exist = [&](const char* suffix) {
-        for (int L = 0; L < n_layers; ++L)
-            if (!std::filesystem::is_regular_file(dir + "/L" + std::to_string(L) + suffix + fmt + ".mlmodelc/model.mil", ec))
+        for (int L = 0; L < n_layers; ++L) {
+            std::error_code fec;
+            if (!std::filesystem::is_regular_file(dir + "/L" + std::to_string(L) + suffix + fmt + ".mlmodelc/model.mil", fec) || fec)
                 return false;
+        }
         return n_layers > 0;
     };
     has_sh_ = channels_[OUT_D] > 0 && all_exist("_sh_");
@@ -207,13 +208,18 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
                                         &P.pb) != kCVReturnSuccess || P.pb == nullptr)
                     throw std::runtime_error("ANE packs: CVPixelBufferCreate failed");
                 IOSurfaceRef surf = CVPixelBufferGetIOSurface(P.pb);
+                if (surf == nullptr)
+                    throw std::runtime_error("ANE packs: CVPixelBuffer has no backing IOSurface");
                 IOSurfaceLock(surf, 0, nullptr);
                 void* base = IOSurfaceGetBaseAddress(surf);
                 P.bpr = IOSurfaceGetBytesPerRow(surf);
                 const size_t alloc = IOSurfaceGetAllocSize(surf);
-                std::memset(base, 0, P.bpr * channels_[p]);
+                const size_t need_bytes = P.bpr * size_t(channels_[p]);
+                const bool ok_surf = (base != nullptr && alloc >= need_bytes && (reinterpret_cast<uintptr_t>(base) % page) == 0 &&
+                                      (P.bpr % 2) == 0 && IOSurfaceGetPlaneCount(surf) <= 1);
+                if (ok_surf) std::memset(base, 0, need_bytes);
                 IOSurfaceUnlock(surf, 0, nullptr);
-                if (base == nullptr || (reinterpret_cast<uintptr_t>(base) % page) != 0 || P.bpr % 2 != 0 || IOSurfaceGetPlaneCount(surf) > 1)
+                if (!ok_surf)
                     throw std::runtime_error("ANE packs: IOSurface is not page-aligned single-plane memory");
                 if (b == 0 && s == 0) stride_[p] = static_cast<uint32_t>(P.bpr / 2);
                 else if (stride_[p] != P.bpr / 2) throw std::runtime_error("ANE packs: IOSurface row strides differ");
@@ -322,9 +328,7 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
 }
 
 AneProj::~AneProj() {
-    Impl& I = *impl_;
-    // Wait for queued and running predictions (they touch the planes and events); Impl's destructor releases the planes.
-    for (int i = 0; i < 10000 && I.in_flight.load() > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (impl_ && impl_->in_flight.load() > 0) abandon();
 }
 
 id AneProj::buffer(Plane p, int slot, int sub) const { return impl_->plane(p, slot, sub).buf; }
@@ -369,7 +373,7 @@ void AneProj::ping() {
 }
 
 void AneProj::submit(int layer, int slot, int n_subs, uint64_t wait, uint64_t signal, PackKind kind) {
-    Impl* I = impl_.get();
+    std::shared_ptr<Impl> I = impl_;
     auto& vec = (kind == PACK_IN) ? I->packs_in : ((kind == PACK_SH) ? I->packs_sh : I->packs_out);
     if (layer < 0 || size_t(layer) >= vec.size() || slot < 0 || slot >= kSlots || n_subs < 1 || n_subs > subs_)
         throw std::out_of_range("AneProj::submit: bad layer, kind, slot or sub-block count");

@@ -12,7 +12,7 @@ namespace {
 const char* role_tag(int role) {
     static const char* tags[HC_COUNT] = {"tile", "inject", "downv_c1", "downv_c2", "downv_c3", "downv_c4",
                                          "downv_f1", "downv_f2", "downv_f3", "downv_f4", "upv1", "upv2", "upv3", "upv4",
-                                         "norm_c", "norm_f", "down_mm_s", "down_mm_l", "reduce", "up_mm_s", "up_mm_l", "norm_ci",
+                                         "norm_c", "norm_f", "down_mm_s", "reduce", "up_mm_s", "norm_ci",
                                          "down_t", "up_t", "norm_m8", "norm_ci8", "down_c8", "down_f8", "up_m8"};
     return tags[role];
 }
@@ -1142,15 +1142,15 @@ HcGrid hc_grid(int role, const HcShape& s, const HcTune& t, uint32_t M) {
         case HC_NORM_C: case HC_NORM_F: case HC_NORM_CI: g.threads = 256; g.x = M; break;
         case HC_DOWN_T: g.threads = 128; g.x = s.R / 64u; g.y = (M + 63u) / 64u; g.z = hc_split_k_t(s, M); break;
         case HC_UP_T: g.threads = 128; g.x = s.D / (64u / s.HC); g.y = (M + 63u) / 64u; break;
-        case HC_DOWN_MM_S: case HC_DOWN_MM_L: {
-            const uint32_t bm = role == HC_DOWN_MM_S ? t.mm_down_bm_s : t.mm_down_bm;
+        case HC_DOWN_MM_S: {
+            const uint32_t bm = t.mm_down_bm_s;
             g.threads = 128; g.x = s.R / t.mm_down_bn; g.y = (M + bm - 1u) / bm; g.z = hc_split_k(s, t, M);
             break;
         }
         case HC_REDUCE: g.threads = 256; g.x = (M * s.R + 31u) / 32u; break;
-        case HC_UP_MM_S: case HC_UP_MM_L: {
-            const uint32_t bm = role == HC_UP_MM_S ? t.mm_up_bm_s : t.mm_up_bm;
-            g.threads = 128; g.x = s.D / (role == HC_UP_MM_S ? t.mm_up_bd_s : t.mm_up_bd); g.y = (M + bm - 1u) / bm;
+        case HC_UP_MM_S: {
+            const uint32_t bm = t.mm_up_bm_s;
+            g.threads = 128; g.x = s.D / t.mm_up_bd_s; g.y = (M + bm - 1u) / bm;
             break;
         }
         case HC_NORM_M8: case HC_NORM_CI8: g.threads = 256; g.x = M * s.HC; break;
@@ -1177,10 +1177,8 @@ Library hc_library(const HcShape& s, bool aligned, const HcTune& t, std::string*
         else if (role == HC_NORM_C) code = k_norm(name, s, true);
         else if (role == HC_NORM_F) code = k_norm(name, s, false);
         else if (role == HC_DOWN_MM_S) code = k_down_mm(name, s, t.mm_down_bm_s, t.mm_down_bn);
-        else if (role == HC_DOWN_MM_L) code = k_down_mm(name, s, t.mm_down_bm, t.mm_down_bn);
         else if (role == HC_REDUCE) code = k_reduce(name, s);
         else if (role == HC_UP_MM_S) code = k_up_mm(name, s, t.mm_up_bm_s, t.mm_up_bd_s);
-        else if (role == HC_UP_MM_L) code = k_up_mm(name, s, t.mm_up_bm, t.mm_up_bd);
         else if (role == HC_NORM_CI) code = k_norm(name, s, true, true);
         else if (role == HC_DOWN_T) code = k_down_t(name, s, aligned);
         else if (role == HC_UP_T) code = k_up_t(name, s, aligned);

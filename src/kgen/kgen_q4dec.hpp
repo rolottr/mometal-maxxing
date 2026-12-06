@@ -36,7 +36,6 @@ namespace kgen {
 //           [M, Hv Dv], 10 norm weight bf16 [Dv], 11 out half [M, Hv Dv], 12 Q4GdnCoreRt (M tokens, run one after another),
 //           13 state out (may be the state in buffer: each threadgroup reads its rows before it writes them).
 //           Grid Hv threadgroups of 32 * Q4D_GDN_SG.
-std::string q4d_moe_router(const std::string& name, const MoeShape& s);
 std::string q4d_moe_router1(const std::string& name, const MoeShape& s);
 // Multi-row (M <= MR) router + shared gate + shared-expert gate/up (reads W_G/W_U once across all M rows).
 std::string q4d_moe_router_m(const std::string& name, const MoeShape& s, uint32_t MR);
@@ -91,6 +90,9 @@ constexpr uint32_t Q4D_GDN_SG = 32;            // simdgroups per GDN core thread
 constexpr uint32_t Q4D_GDN_SG_FALLBACK = 16;   // 512-thread fallback (2 passes of 4 value rows/sg) for GPUs capping <1024
 std::string q4d_gdn_core(const std::string& name, const GdnRestShape& s, bool gate_sigmoid);
 std::string q4d_gdn_core_512(const std::string& name, const GdnRestShape& s, bool gate_sigmoid);
+// Two-dispatch 512-thread verify fallback for M = 9..32 (when write_tape is set and state is not overwritten).
+std::string q4d_gdn_core_512_p1(const std::string& name, const GdnRestShape& s);
+std::string q4d_gdn_core_512_p2(const std::string& name, const GdnRestShape& s, bool gate_sigmoid);
 
 // Q4GdnCoreRt and the helpers. Needs prelude() and gemv_helpers() before it.
 std::string q4d_helpers();

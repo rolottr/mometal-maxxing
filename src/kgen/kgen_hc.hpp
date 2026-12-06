@@ -49,7 +49,7 @@ enum HcRole : int {
     HC_DOWNV_C1, HC_DOWNV_C2, HC_DOWNV_C3, HC_DOWNV_C4,   // N = R + HC (combine)
     HC_DOWNV_F1, HC_DOWNV_F2, HC_DOWNV_F3, HC_DOWNV_F4,   // N = R (final mixer)
     HC_UPV1, HC_UPV2, HC_UPV3, HC_UPV4,
-    HC_NORM_C, HC_NORM_F, HC_DOWN_MM_S, HC_DOWN_MM_L, HC_REDUCE, HC_UP_MM_S, HC_UP_MM_L,
+    HC_NORM_C, HC_NORM_F, HC_DOWN_MM_S, HC_REDUCE, HC_UP_MM_S,
     HC_NORM_CI,   // NORM_C after h += inject * y (the previous branch's inject), h written back
     HC_DOWN_T, HC_UP_T,   // DOWN_MM and UP_MM on 64 x 64 tiles (DOWN_T split-K: hc_split_k_t)
     HC_NORM_M8, HC_NORM_CI8, HC_DOWN_C8, HC_DOWN_F8, HC_UP_M8,   // fast register-MMA path for M <= 8

@@ -849,15 +849,15 @@ kernel void mma_sk_reduce_rmsnorm_mt_p2_unified(
 
     const device float* sq_row = part_sq + (ulong)row * n_tg.x;
     const uint sg = tid >> 5, lane = tid & 31u;
-    threadgroup float s_inv_rms;
+    threadgroup float s_inv_rms[1];
     if (sg == 0u) {
         float tot = 0.0f;
         for (uint i = lane; i < n_tg.x; i += 32u) tot += sq_row[i];
         tot = simd_sum(tot);
-        if (lane == 0u) s_inv_rms = rsqrt(tot / float(p.N) + p.eps);
+        if (lane == 0u) s_inv_rms[0] = rsqrt(tot / float(p.N) + p.eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_rms = s_inv_rms;
+    const float inv_rms = s_inv_rms[0];
 
     const ulong row_off = (ulong)row * p.N;
     if ((p.N & 3u) == 0u) {
@@ -2332,7 +2332,7 @@ kernel void logit_compact_scan(
     constexpr uint LOCAL_CAP = 256u;
     threadgroup LogitCand   s_cands[LOCAL_CAP];
     threadgroup atomic_uint s_cnt;
-    threadgroup uint        s_base;
+    threadgroup uint        s_base[1];
 
     if (tid == 0u) atomic_store_explicit(&s_cnt, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2376,10 +2376,10 @@ kernel void logit_compact_scan(
     const uint n = min(atomic_load_explicit(&s_cnt, memory_order_relaxed), LOCAL_CAP);
     if (n > 0u) {
         if (tid == 0u) {
-            s_base = atomic_fetch_add_explicit(&cand_cnt[row], n, memory_order_relaxed);
+            s_base[0] = atomic_fetch_add_explicit(&cand_cnt[row], n, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint gbase = s_base;
+        const uint gbase = s_base[0];
         for (uint j = tid; j < n; j += tg_size.x) {
             const uint slot = gbase + j;
             if (slot < p.max_cands) {
@@ -2417,11 +2417,11 @@ kernel void mtp_sample_draft_gpu(
     threadgroup atomic_uint c_cnt;
     threadgroup atomic_uint h_bins[64];
     threadgroup atomic_uint s_best_emitted;
-    threadgroup int   s_chosen_bin;
-    threadgroup float s_max;
-    threadgroup uint  s_best;
-    threadgroup float s_sum;
-    threadgroup uint  s_keep;
+    threadgroup int   s_chosen_bin[1];
+    threadgroup float s_max[1];
+    threadgroup uint  s_best[1];
+    threadgroup float s_sum[1];
+    threadgroup uint  s_keep[1];
 
     // 1. Global maximum and argmax from the argmax_stage1 partials.
     float best_v = -INFINITY;
@@ -2449,13 +2449,13 @@ kernel void mtp_sample_draft_gpu(
             uint  oi = simd_shuffle_down(best_i, off);
             if (is_finite_f32(ov) && (ov > best_v || (ov == best_v && oi < best_i))) { best_v = ov; best_i = oi; }
         }
-        if (lane == 0u) { s_max = best_v; s_best = best_i; }
+        if (lane == 0u) { s_max[0] = best_v; s_best[0] = best_i; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 2. Scan the V logits and compact those within [s_max - margin, s_max] into threadgroup memory.
-    float cut = s_max - p.margin;
-    if (is_finite_f32(s_max)) {
+    // 2. Scan the V logits and compact those within [s_max[0] - margin, s_max[0]] into threadgroup memory.
+    float cut = s_max[0] - p.margin;
+    if (is_finite_f32(s_max[0])) {
         for (uint i = tid; i < p.V; i += tg_size) {
             float v = logits[i];
             if (is_finite_f32(v) && v >= cut) {
@@ -2472,17 +2472,17 @@ kernel void mtp_sample_draft_gpu(
     uint cnt = atomic_load_explicit(&c_cnt, memory_order_relaxed);
     // 2b. When more than 256 logits clear the margin (flat or high-temperature distributions), keep the highest
     //     256 by 64-bin histogram. The boundary bin fills the remaining slots in no particular order.
-    if (is_finite_f32(s_max) && cnt > 256u) {
-        float span = s_max - cut;
+    if (is_finite_f32(s_max[0]) && cnt > 256u) {
+        float span = s_max[0] - cut;
         bool has_span = is_finite_f32(span) && (span > 0.0f);
         float inv_step = has_span ? (64.0f / span) : 0.0f;
         if (tid < 64u) atomic_store_explicit(&h_bins[tid], 0u, memory_order_relaxed);
         if (tid == 0u) {
-            c_val[0] = s_max;
-            c_id[0]  = s_best;
+            c_val[0] = s_max[0];
+            c_id[0]  = s_best[0];
             atomic_store_explicit(&c_cnt, 1u, memory_order_relaxed);
             atomic_store_explicit(&s_best_emitted, 0u, memory_order_relaxed);
-            s_chosen_bin = 0;
+            s_chosen_bin[0] = 0;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2503,18 +2503,18 @@ kernel void mtp_sample_draft_gpu(
                     if (above + hc >= 256u) { chosen = b; break; }
                     above += hc;
                 }
-                s_chosen_bin = chosen;
+                s_chosen_bin[0] = chosen;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            int chosen = s_chosen_bin;
+            int chosen = s_chosen_bin[0];
             // Pass A: emit every candidate above the boundary bin. The bin choice leaves fewer than 256 of them.
             for (uint i = tid; i < p.V; i += tg_size) {
                 float v = logits[i];
                 if (is_finite_f32(v) && v >= cut) {
                     int b = clamp(int((v - cut) * inv_step), 0, 63);
                     if (b > chosen) {
-                        if (i == s_best && atomic_exchange_explicit(&s_best_emitted, 1u, memory_order_relaxed) == 0u) continue;
+                        if (i == s_best[0] && atomic_exchange_explicit(&s_best_emitted, 1u, memory_order_relaxed) == 0u) continue;
                         uint slot = atomic_fetch_add_explicit(&c_cnt, 1u, memory_order_relaxed);
                         if (slot < 256u) { c_val[slot] = v; c_id[slot] = i; }
                     }
@@ -2529,7 +2529,7 @@ kernel void mtp_sample_draft_gpu(
                 if (is_finite_f32(v) && v >= cut) {
                     int b = clamp(int((v - cut) * inv_step), 0, 63);
                     if (b == chosen) {
-                        if (i == s_best && atomic_exchange_explicit(&s_best_emitted, 1u, memory_order_relaxed) == 0u) continue;
+                        if (i == s_best[0] && atomic_exchange_explicit(&s_best_emitted, 1u, memory_order_relaxed) == 0u) continue;
                         uint slot = atomic_fetch_add_explicit(&c_cnt, 1u, memory_order_relaxed);
                         if (slot < 256u) { c_val[slot] = v; c_id[slot] = i; }
                     }
@@ -2540,7 +2540,7 @@ kernel void mtp_sample_draft_gpu(
                 if (atomic_load_explicit(&c_cnt, memory_order_relaxed) >= 256u) break;
                 float v = logits[i];
                 if (is_finite_f32(v) && v >= cut) {
-                    if (i == s_best && atomic_exchange_explicit(&s_best_emitted, 1u, memory_order_relaxed) == 0u) continue;
+                    if (i == s_best[0] && atomic_exchange_explicit(&s_best_emitted, 1u, memory_order_relaxed) == 0u) continue;
                     uint slot = atomic_fetch_add_explicit(&c_cnt, 1u, memory_order_relaxed);
                     if (slot < 256u) { c_val[slot] = v; c_id[slot] = i; }
                 }
@@ -2550,10 +2550,10 @@ kernel void mtp_sample_draft_gpu(
         cnt = min(atomic_load_explicit(&c_cnt, memory_order_relaxed), 256u);
     }
 
-    if (!is_finite_f32(s_max) || cnt == 0u) {
+    if (!is_finite_f32(s_max[0]) || cnt == 0u) {
         // Fall back to the argmax, reported as a point mass (q = 1), which is a valid proposal for rejection sampling.
         if (tid == 0u) {
-            uint b = s_best;
+            uint b = s_best[0];
             tok_out[0] = b;
             dist_out->count = 1u;
             dist_out->sampled_id = b;
@@ -2613,12 +2613,12 @@ kernel void mtp_sample_draft_gpu(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
         float tot = simd_sum((lane < nsg) ? s_v[lane] : 0.0f);
-        if (lane == 0u) s_sum = (tot > 0.0f) ? (1.0f / tot) : 1.0f;
+        if (lane == 0u) s_sum[0] = (tot > 0.0f) ? (1.0f / tot) : 1.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid < cnt) {
-        c_val[tid] = w * s_sum;
+        c_val[tid] = w * s_sum[0];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2639,7 +2639,7 @@ kernel void mtp_sample_draft_gpu(
                 c_val[i] *= inv_c;
             }
         }
-        s_keep = keep;
+        s_keep[0] = keep;
 
         uint h = p.seed_lo ^ (p.seed_hi * 0x9E3779B9u + 0x85EBCA6Bu);
         h = (h ^ (h >> 16)) * 0x7FEB352Du;
@@ -2681,7 +2681,7 @@ kernel void mtp_sample_draft_gpu(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint keep = s_keep;
+    uint keep = s_keep[0];
     if (tid < keep) {
         dist_out->cands[tid].val = c_val[tid];
         dist_out->cands[tid].id  = c_id[tid];
@@ -2717,11 +2717,11 @@ kernel void mtp_sample_draft_batch_gpu(
     threadgroup atomic_uint c_cnt;
     threadgroup atomic_uint h_bins[64];
     threadgroup atomic_uint s_best_emitted;
-    threadgroup int   s_chosen_bin;
-    threadgroup float s_max;
-    threadgroup uint  s_best;
-    threadgroup float s_sum;
-    threadgroup uint  s_keep;
+    threadgroup int   s_chosen_bin[1];
+    threadgroup float s_max[1];
+    threadgroup uint  s_best[1];
+    threadgroup float s_sum[1];
+    threadgroup uint  s_keep[1];
 
     float best_v = -INFINITY;
     uint  best_i = 0u;
@@ -2748,12 +2748,12 @@ kernel void mtp_sample_draft_batch_gpu(
             uint  oi = simd_shuffle_down(best_i, off);
             if (is_finite_f32(ov) && (ov > best_v || (ov == best_v && oi < best_i))) { best_v = ov; best_i = oi; }
         }
-        if (lane == 0u) { s_max = best_v; s_best = best_i; }
+        if (lane == 0u) { s_max[0] = best_v; s_best[0] = best_i; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float cut = s_max - p.margin;
-    if (is_finite_f32(s_max)) {
+    float cut = s_max[0] - p.margin;
+    if (is_finite_f32(s_max[0])) {
         for (uint i = tid; i < p.V; i += tg_size) {
             float v = r_logits[i];
             if (is_finite_f32(v) && v >= cut) {
@@ -2769,17 +2769,17 @@ kernel void mtp_sample_draft_batch_gpu(
 
     uint cnt = atomic_load_explicit(&c_cnt, memory_order_relaxed);
     // When more than 256 logits clear the margin, keep the highest 256 by 64-bin histogram, as in mtp_sample_draft_gpu.
-    if (is_finite_f32(s_max) && cnt > 256u) {
-        float span = s_max - cut;
+    if (is_finite_f32(s_max[0]) && cnt > 256u) {
+        float span = s_max[0] - cut;
         bool has_span = is_finite_f32(span) && (span > 0.0f);
         float inv_step = has_span ? (64.0f / span) : 0.0f;
         if (tid < 64u) atomic_store_explicit(&h_bins[tid], 0u, memory_order_relaxed);
         if (tid == 0u) {
-            c_val[0] = s_max;
-            c_id[0]  = s_best;
+            c_val[0] = s_max[0];
+            c_id[0]  = s_best[0];
             atomic_store_explicit(&c_cnt, 1u, memory_order_relaxed);
             atomic_store_explicit(&s_best_emitted, 0u, memory_order_relaxed);
-            s_chosen_bin = 0;
+            s_chosen_bin[0] = 0;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2800,11 +2800,11 @@ kernel void mtp_sample_draft_batch_gpu(
                     if (above + hc >= 256u) { chosen = b; break; }
                     above += hc;
                 }
-                s_chosen_bin = chosen;
+                s_chosen_bin[0] = chosen;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            int chosen = s_chosen_bin;
+            int chosen = s_chosen_bin[0];
             // Pass A: emit every candidate above the boundary bin. The bin choice leaves fewer than 256 of them.
             for (uint i = tid; i < p.V; i += tg_size) {
                 float v = r_logits[i];
@@ -2812,7 +2812,7 @@ kernel void mtp_sample_draft_batch_gpu(
                     int b = clamp(int((v - cut) * inv_step), 0, 63);
                     if (b > chosen) {
                         uint tok_id = r_map[i];
-                        if (tok_id == s_best && atomic_exchange_explicit(&s_best_emitted, 1u, memory_order_relaxed) == 0u) continue;
+                        if (tok_id == s_best[0] && atomic_exchange_explicit(&s_best_emitted, 1u, memory_order_relaxed) == 0u) continue;
                         uint slot = atomic_fetch_add_explicit(&c_cnt, 1u, memory_order_relaxed);
                         if (slot < 256u) { c_val[slot] = v; c_id[slot] = tok_id; }
                     }
@@ -2828,7 +2828,7 @@ kernel void mtp_sample_draft_batch_gpu(
                     int b = clamp(int((v - cut) * inv_step), 0, 63);
                     if (b == chosen) {
                         uint tok_id = r_map[i];
-                        if (tok_id == s_best && atomic_exchange_explicit(&s_best_emitted, 1u, memory_order_relaxed) == 0u) continue;
+                        if (tok_id == s_best[0] && atomic_exchange_explicit(&s_best_emitted, 1u, memory_order_relaxed) == 0u) continue;
                         uint slot = atomic_fetch_add_explicit(&c_cnt, 1u, memory_order_relaxed);
                         if (slot < 256u) { c_val[slot] = v; c_id[slot] = tok_id; }
                     }
@@ -2840,7 +2840,7 @@ kernel void mtp_sample_draft_batch_gpu(
                 float v = r_logits[i];
                 if (is_finite_f32(v) && v >= cut) {
                     uint tok_id = r_map[i];
-                    if (tok_id == s_best && atomic_exchange_explicit(&s_best_emitted, 1u, memory_order_relaxed) == 0u) continue;
+                    if (tok_id == s_best[0] && atomic_exchange_explicit(&s_best_emitted, 1u, memory_order_relaxed) == 0u) continue;
                     uint slot = atomic_fetch_add_explicit(&c_cnt, 1u, memory_order_relaxed);
                     if (slot < 256u) { c_val[slot] = v; c_id[slot] = tok_id; }
                 }
@@ -2850,9 +2850,9 @@ kernel void mtp_sample_draft_batch_gpu(
         cnt = min(atomic_load_explicit(&c_cnt, memory_order_relaxed), 256u);
     }
 
-    if (!is_finite_f32(s_max) || cnt == 0u) {
+    if (!is_finite_f32(s_max[0]) || cnt == 0u) {
         if (tid == 0u) {
-            uint b = s_best;
+            uint b = s_best[0];
             tok_buf[p.out_tok_idx[row]] = b;
             if (p.out_alt0_idx[row] >= 0) tok_buf[p.out_alt0_idx[row]] = b;
             if (p.out_alt1_idx[row] >= 0) tok_buf[p.out_alt1_idx[row]] = b;
@@ -2912,12 +2912,12 @@ kernel void mtp_sample_draft_batch_gpu(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
         float tot = simd_sum((lane < nsg) ? s_v[lane] : 0.0f);
-        if (lane == 0u) s_sum = (tot > 0.0f) ? (1.0f / tot) : 1.0f;
+        if (lane == 0u) s_sum[0] = (tot > 0.0f) ? (1.0f / tot) : 1.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid < cnt) {
-        c_val[tid] = w * s_sum;
+        c_val[tid] = w * s_sum[0];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2937,7 +2937,7 @@ kernel void mtp_sample_draft_batch_gpu(
                 c_val[i] *= inv_c;
             }
         }
-        s_keep = keep;
+        s_keep[0] = keep;
 
         uint chosen_id = c_id[0];
         float chosen_q = c_val[0];
@@ -2989,7 +2989,7 @@ kernel void mtp_sample_draft_batch_gpu(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint keep = s_keep;
+    uint keep = s_keep[0];
     if (tid < keep) {
         dist_out->cands[tid].val = c_val[tid];
         dist_out->cands[tid].id  = c_id[tid];
@@ -3303,8 +3303,8 @@ kernel void bitscreen_select_cands(
     if (tid == 0u) atomic_store_explicit(&out_n, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    threadgroup float s_lo, s_hi, s_inv, s_cut_strict, s_cut_edge;
-    threadgroup uint  s_best_slot, s_gcnt, s_need_refine, s_refine_above, s_refine_top_bin;
+    threadgroup float s_f[5]; // [0]=lo, [1]=hi, [2]=inv, [3]=cut_strict, [4]=cut_edge
+    threadgroup uint  s_u[5]; // [0]=best_slot, [1]=gcnt, [2]=need_refine, [3]=refine_above, [4]=refine_top_bin
     if (tid == 0u) {
         float gm = -INFINITY, gs = 0.0f;
         uint  bs = 0u, gc = 0u;
@@ -3318,12 +3318,12 @@ kernel void bitscreen_select_cands(
             gs += sm_sum[k];
             gc += sm_cnt[k];
         }
-        s_gcnt = gc;
-        s_best_slot = bs;
-        s_hi = gm;
-        s_need_refine = 0u;
-        s_refine_above = 0u;
-        s_refine_top_bin = 0u;
+        s_u[1] = gc;
+        s_u[0] = bs;
+        s_f[1] = gm;
+        s_u[2] = 0u;
+        s_u[3] = 0u;
+        s_u[4] = 0u;
         if (gc > 0u && is_finite_f32(gm)) {
             // The top-scoring item always goes to cd_r[0], so bin ties or overflow cannot drop it.
             cd_r[0] = tr[bs].idx;
@@ -3332,24 +3332,24 @@ kernel void bitscreen_select_cands(
             if (!is_finite_f32(lo) || lo > gm) lo = gm;
             float span = gm - lo;
             if (!is_finite_f32(span) || span < 1e-3f) span = 1e-3f;
-            s_lo  = lo;
-            s_inv = 63.0f / span;
+            s_f[0] = lo;
+            s_f[2] = 63.0f / span;
         } else {
-            s_lo  = 0.0f;
-            s_inv = 0.0f;
+            s_f[0] = 0.0f;
+            s_f[2] = 0.0f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (s_gcnt == 0u || !is_finite_f32(s_hi)) {
+    if (s_u[1] == 0u || !is_finite_f32(s_f[1])) {
         uint n_ex = min(p.n_extra, 256u);
         if (tid < n_ex) cd_r[tid] = extra_ids[tid];
         if (tid == 0u) cand_cnt[row] = n_ex;
         return;
     }
 
-    const uint best_slot = s_best_slot;
-    const float lo = s_lo, inv = s_inv;
+    const uint best_slot = s_u[0];
+    const float lo = s_f[0], inv = s_f[2];
     #pragma clang loop unroll(full)
     for (uint k = 0u; k < 16u; ++k) {
         const uint slot_id = k * 256u + tid;
@@ -3380,36 +3380,36 @@ kernel void bitscreen_select_cands(
             above += h;
         }
         if (chosen >= 0) {
-            const float gm = s_hi;
+            const float gm = s_f[1];
             float b_lo = lo + float(chosen) / inv;
             float b_hi = (chosen == 63) ? gm : min(gm, lo + float(chosen + 1) / inv);
             if (above + h_chosen > max_rem && (b_hi - b_lo) > 1e-6f) {
                 // The boundary bin overflows max_bs: run a second 64-bin pass over [b_lo, b_hi].
-                s_need_refine = 1u;
-                s_refine_above = (chosen == 63) ? 0u : above;
-                s_refine_top_bin = (chosen == 63) ? 1u : 0u;
-                s_lo = b_lo;
-                s_hi = b_hi;
-                s_inv = 63.0f / (b_hi - b_lo);
-                s_cut_strict = b_hi;
-                s_cut_edge = b_lo;
+                s_u[2] = 1u;
+                s_u[3] = (chosen == 63) ? 0u : above;
+                s_u[4] = (chosen == 63) ? 1u : 0u;
+                s_f[0] = b_lo;
+                s_f[1] = b_hi;
+                s_f[2] = 63.0f / (b_hi - b_lo);
+                s_f[3] = b_hi;
+                s_f[4] = b_lo;
             } else {
-                s_cut_strict = (chosen == 63) ? gm : b_hi;
-                s_cut_edge   = b_lo;
+                s_f[3] = (chosen == 63) ? gm : b_hi;
+                s_f[4] = b_lo;
             }
         } else {
-            s_cut_strict = lo;
-            s_cut_edge   = -INFINITY;
+            s_f[3] = lo;
+            s_f[4] = -INFINITY;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (s_need_refine != 0u) {
+    if (s_u[2] != 0u) {
         if (tid < 64u) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const float lo2 = s_lo, hi2 = s_hi, inv2 = s_inv;
-        const bool is_top = (s_refine_top_bin != 0u);
+        const float lo2 = s_f[0], hi2 = s_f[1], inv2 = s_f[2];
+        const bool is_top = (s_u[4] != 0u);
         #pragma clang loop unroll(full)
         for (uint k = 0u; k < 16u; ++k) {
             const uint slot_id = k * 256u + tid;
@@ -3423,7 +3423,7 @@ kernel void bitscreen_select_cands(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (tid == 0u) {
-            uint above2 = s_refine_above;
+            uint above2 = s_u[3];
             int chosen2 = 0;
             for (int b = 63; b >= 0; --b) {
                 uint h = atomic_load_explicit(&hist[b], memory_order_relaxed);
@@ -3433,14 +3433,14 @@ kernel void bitscreen_select_cands(
                 }
                 above2 += h;
             }
-            s_cut_strict = (chosen2 == 63) ? hi2 : min(hi2, lo2 + float(chosen2 + 1) / inv2);
-            s_cut_edge   = lo2 + float(chosen2) / inv2;
+            s_f[3] = (chosen2 == 63) ? hi2 : min(hi2, lo2 + float(chosen2 + 1) / inv2);
+            s_f[4] = lo2 + float(chosen2) / inv2;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const float cut_hi = s_cut_strict;
-    const float cut_lo = s_cut_edge;
+    const float cut_hi = s_f[3];
+    const float cut_lo = s_f[4];
     #pragma clang loop unroll(full)
     for (uint k = 0u; k < 16u; ++k) {
         const uint slot_id = k * 256u + tid;

@@ -2293,7 +2293,7 @@ void DFlashEngine::encode_kernel_proj_conv_prep(id enc_id,
                        {dyn_f32_buf, dyn_f32_off}, {y_f16_buf, y_f16_off}});
     [enc setBytes:&kp length:sizeof(kp) atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake((G + 1u) >> 1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 void DFlashEngine::encode_qkv_fused(id enc_id,
@@ -2360,7 +2360,8 @@ void DFlashEngine::encode_qkv_fused(id enc_id,
         [enc setBytes:&qp length:sizeof(qp) atIndex:13];
         [enc dispatchThreadgroups:MTLSizeMake(total_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-    if (trailing_barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (trailing_barrier && enc.dispatchType == MTLDispatchTypeConcurrent)
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 void DFlashEngine::encode_o_proj_conv_fin_norm(id enc_id,
@@ -2399,7 +2400,7 @@ void DFlashEngine::encode_o_proj_conv_fin_norm(id enc_id,
                        base_kernel, {h_f32_buf, h_off}, {part_sq_buf, part_sq_off}});
     [enc setBytes:&p1 length:sizeof(p1) atIndex:8];
     [enc dispatchThreadgroups:MTLSizeMake(num_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     if (norm_row_start < M) {
         DFlashRmsNormApplyParamsHost p2{ M, D, num_tiles, norm_row_start, cfg_.rms_eps, 0u };
@@ -2408,7 +2409,7 @@ void DFlashEngine::encode_o_proj_conv_fin_norm(id enc_id,
         [enc setBytes:&p2 length:sizeof(p2) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake((D + 255u) >> 8, M - norm_row_start, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 }
 
@@ -2444,7 +2445,7 @@ void DFlashEngine::encode_sk_reduce_conv_fin_norm(id enc_id,
                        {part_sq_buf, part_sq_off}});
     [enc setBytes:&p1 length:sizeof(p1) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(num_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     if (norm_row_start < M) {
         DFlashRmsNormApplyParamsHost p2{ M, D, num_tiles, norm_row_start, cfg_.rms_eps, 0u };
@@ -2453,7 +2454,7 @@ void DFlashEngine::encode_sk_reduce_conv_fin_norm(id enc_id,
         [enc setBytes:&p2 length:sizeof(p2) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake((D + 255u) >> 8, M - norm_row_start, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 }
 
@@ -2484,7 +2485,7 @@ void DFlashEngine::encode_sk_reduce_rmsnorm(id enc_id,
     [enc setBytes:&p1 length:sizeof(p1) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(num_tiles, (M + 7u) >> 3, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     DFlashRmsNormApplyParamsHost p2{ M, D, num_tiles, 0u, cfg_.rms_eps, 0u };
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_norm_apply];
@@ -2492,7 +2493,7 @@ void DFlashEngine::encode_sk_reduce_rmsnorm(id enc_id,
     [enc setBytes:&p2 length:sizeof(p2) atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake((D + 255u) >> 8, M, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 void DFlashEngine::encode_lmhead_topk_fast(id enc_id,
@@ -2533,7 +2534,7 @@ void DFlashEngine::encode_lmhead_topk_fast(id enc_id,
                        {args.logits_buf, args.logits_off}});
     [enc setBytes:&qp length:sizeof(qp) atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake((V_eff + 31u) >> 5, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     DFlashTopKIndexedParamsHost p1{ M, V_eff, K, num_chunks, args.row_map_buf ? 1u : 0u, V_full };
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_topk_p1_indexed];
@@ -2541,14 +2542,14 @@ void DFlashEngine::encode_lmhead_topk_fast(id enc_id,
                        {args.part_cands_buf, args.part_cands_off}});
     [enc setBytes:&p1 length:sizeof(p1) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(num_chunks, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     DFlashTopKParamsHost p2{ M, V_eff, K, num_chunks };
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_topk_p2];
     bind_buffers(enc, {{args.part_cands_buf, args.part_cands_off}, {args.out_cands_buf, args.out_cands_off}});
     [enc setBytes:&p2 length:sizeof(p2) atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 void DFlashEngine::encode_lmhead_topk(id enc_id,
@@ -2587,14 +2588,14 @@ void DFlashEngine::encode_lmhead_topk(id enc_id,
     [enc setBuffer:(id<MTLBuffer>)args.part_cands_buf offset:args.part_cands_off atIndex:5];
     [enc setBytes:&p1 length:sizeof(p1) atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     DFlashTopKParamsHost p2{ M, V_eff, K, num_tgs };
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_topk_p2];
     bind_buffers(enc, {{args.part_cands_buf, args.part_cands_off}, {args.out_cands_buf, args.out_cands_off}});
     [enc setBytes:&p2 length:sizeof(p2) atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 void DFlashEngine::encode_candidate_select(id enc_id,
@@ -2655,7 +2656,7 @@ void DFlashEngine::encode_candidate_select(id enc_id,
             offset:args.out_draft_dists_buf ? args.out_draft_dists_off : 0u atIndex:6];
     [enc setBytes:&sp length:sizeof(sp) atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 } // namespace mi
