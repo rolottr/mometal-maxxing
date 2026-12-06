@@ -872,7 +872,6 @@ private:
     uint64_t gen_nb_uses_ = 0;
     // Experiment: generated prefill projections (MOMETAL_GEN_PROJ=<dir with gen_proj.metal + gen_proj.txt>): per
     // (N, K, residual, aligned) the 64-row tiled and 8/16/24-row kernels, swapped in at the engine's own tile choice.
-    int gen_proj_count_ = 0;
     id pso_gen_ab16_ = nil;
     void init_gen_proj();
     // Experiment: generated kernels for a 1-row decode step outside the MLP (MOMETAL_GEN_D1=<gen_d1.metal>):

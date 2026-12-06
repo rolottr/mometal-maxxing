@@ -10,7 +10,7 @@
 // mlx-lm bf16 single-block MoE reference) for a third column; without it the bar is the bf16 dump alone. The bar per
 // tensor: max abs and relative L2 against refdump_f32 no larger than mlx-lm bf16's (the smaller of dump and block).
 // Exit code 0 when every check passes.
-#include "../src/qwen4_moe.mm"
+#include "../src/models/qwen4/qwen4_moe.mm"
 
 #include <algorithm>
 #include <chrono>

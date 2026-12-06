@@ -17,51 +17,66 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-add_library(mometal_core STATIC
-    src/safetensors.mm
-    src/metal_ctx.mm
-    src/ane_mlp.mm
-    src/ane_share.mm
-    src/ane_builder.mm
-    src/dflash.mm
-    src/vision.mm
-    src/tokenizer.mm
-    src/sampler.cpp
-    src/kgen.cpp
-    src/kgen_attn.cpp
-    src/kgen_attn_rest.cpp
-    src/kgen_d1.cpp
-    src/kgen_dflash.cpp
-    src/kgen_dflash_rest.cpp
-    src/kgen_gdn.cpp
-    src/kgen_gdn_rest.cpp
-    src/kgen_attn_kv.cpp
-    src/kgen_norm.cpp
-    src/kgen_hc.cpp
-    src/kgen_loop.cpp
-    src/kgen_moe.cpp
-    src/kgen_ple.cpp
-    src/kgen_q4dec.cpp
-    src/kgen_qsa.cpp
-    src/kgen_ane.cpp
-    src/kgen_rows.cpp
-    src/kgen_head.cpp
-    src/qwen38.mm
-    src/qwen4.mm
-    src/qwen4_hc.mm
-    src/qwen4_loop.mm
-    src/qwen4_moe.mm
-    src/qwen4_ple.mm
-    src/qwen4_qsa.mm
-    src/qwen4_ane.mm
-    src/inkling2.mm
-    src/server.cpp
-)
-
-target_include_directories(mometal_core PUBLIC
+set(MOMETAL_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ane
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kgen
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/server
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/models
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen38
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/models/inkling2
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders
 )
+
+add_library(mometal_core STATIC
+    # Core runtime, tokenizer, sampler, vision, safetensors
+    src/core/safetensors.mm
+    src/core/metal_ctx.mm
+    src/core/vision.mm
+    src/core/tokenizer.mm
+    src/core/sampler.cpp
+    # Apple Neural Engine prefill & single-copy ANE-Share
+    src/ane/ane_mlp.mm
+    src/ane/ane_share.mm
+    src/ane/ane_builder.mm
+    # Load-time Metal kernel generators
+    src/kgen/kgen.cpp
+    src/kgen/kgen_attn.cpp
+    src/kgen/kgen_attn_kv.cpp
+    src/kgen/kgen_attn_rest.cpp
+    src/kgen/kgen_d1.cpp
+    src/kgen/kgen_dflash.cpp
+    src/kgen/kgen_dflash_rest.cpp
+    src/kgen/kgen_gdn.cpp
+    src/kgen/kgen_gdn_rest.cpp
+    src/kgen/kgen_norm.cpp
+    src/kgen/kgen_hc.cpp
+    src/kgen/kgen_loop.cpp
+    src/kgen/kgen_moe.cpp
+    src/kgen/kgen_ple.cpp
+    src/kgen/kgen_q4dec.cpp
+    src/kgen/kgen_qsa.cpp
+    src/kgen/kgen_ane.cpp
+    src/kgen/kgen_rows.cpp
+    src/kgen/kgen_head.cpp
+    # Model backends & DFlash 2 drafter
+    src/models/dflash.mm
+    src/models/qwen4/qwen4.mm
+    src/models/qwen4/qwen4_hc.mm
+    src/models/qwen4/qwen4_loop.mm
+    src/models/qwen4/qwen4_moe.mm
+    src/models/qwen4/qwen4_ple.mm
+    src/models/qwen4/qwen4_qsa.mm
+    src/models/qwen4/qwen4_ane.mm
+    src/models/qwen38/qwen38.mm
+    src/models/inkling2/inkling2.mm
+    # HTTP server (OpenAI & Anthropic APIs)
+    src/server/server.cpp
+)
+
+target_include_directories(mometal_core PUBLIC ${MOMETAL_INCLUDE_DIRS})
 
 target_compile_definitions(mometal_core PUBLIC
     MOMETAL_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
@@ -102,7 +117,7 @@ target_link_libraries(mometal_core PUBLIC
 )
 
 add_executable(mometal
-    src/main.mm
+    src/cli/main.mm
 )
 
 target_link_libraries(mometal PRIVATE mometal_core)
@@ -225,24 +240,24 @@ include(CTest)
 if(BUILD_TESTING)
     # Host tests: headers plus the sampler. No model weights, no GPU.
     foreach(_test IN ITEMS test_host_core test_host_speculation)
-        add_executable(${_test} tests/${_test}.mm src/sampler.cpp)
-        target_include_directories(${_test} PRIVATE src shaders)
+        add_executable(${_test} tests/${_test}.mm src/core/sampler.cpp)
+        target_include_directories(${_test} PRIVATE ${MOMETAL_INCLUDE_DIRS})
         mometal_target_defaults(${_test})
         target_compile_options(${_test} PRIVATE -Werror)
         add_test(NAME ${_test} COMMAND ${_test})
     endforeach()
 
     # Kernel generator: library assembly and shape checks (no GPU). With --dump it writes the generated sources.
-    add_executable(test_kgen tests/test_kgen.cpp src/kgen.cpp)
-    target_include_directories(test_kgen PRIVATE src)
+    add_executable(test_kgen tests/test_kgen.cpp src/kgen/kgen.cpp)
+    target_include_directories(test_kgen PRIVATE ${MOMETAL_INCLUDE_DIRS})
     mometal_target_defaults(test_kgen)
     target_compile_options(test_kgen PRIVATE -Werror)
     add_test(NAME test_kgen COMMAND test_kgen)
 
     # Kernel tests: compile the shaders from source and compare kernels with CPU references. No model weights.
     foreach(_test IN ITEMS test_kernels_core test_kernels_parity)
-        add_executable(${_test} tests/${_test}.mm src/kgen.cpp src/kgen_dflash.cpp src/kgen_gdn_rest.cpp)
-        target_include_directories(${_test} PRIVATE src shaders)
+        add_executable(${_test} tests/${_test}.mm src/kgen/kgen.cpp src/kgen/kgen_dflash.cpp src/kgen/kgen_gdn_rest.cpp)
+        target_include_directories(${_test} PRIVATE ${MOMETAL_INCLUDE_DIRS})
         target_link_libraries(${_test} PRIVATE "-framework Metal" "-framework Foundation")
         mometal_target_defaults(${_test})
         target_compile_options(${_test} PRIVATE -Werror)
@@ -259,9 +274,9 @@ if(BUILD_TESTING)
         target_compile_options(${_test} PRIVATE -Werror)
     endforeach()
     target_compile_definitions(test_qwen4_layers PRIVATE QWEN4_TEST_LINK_PARTS)
-    # The MoE test compiles src/qwen4_moe.mm into itself to read the block's intermediate buffers.
-    add_executable(test_qwen4_moe tests/test_qwen4_moe.mm src/kgen_moe.cpp src/kgen_q4dec.cpp src/kgen.cpp src/safetensors.mm)
-    target_include_directories(test_qwen4_moe PRIVATE src)
+    # The MoE test compiles src/models/qwen4/qwen4_moe.mm into itself to read the block's intermediate buffers.
+    add_executable(test_qwen4_moe tests/test_qwen4_moe.mm src/kgen/kgen_moe.cpp src/kgen/kgen_q4dec.cpp src/kgen/kgen.cpp src/core/safetensors.mm)
+    target_include_directories(test_qwen4_moe PRIVATE ${MOMETAL_INCLUDE_DIRS})
     target_link_libraries(test_qwen4_moe PRIVATE "-framework Metal" "-framework Foundation")
     mometal_target_defaults(test_qwen4_moe)
     target_compile_options(test_qwen4_moe PRIVATE -Werror)
