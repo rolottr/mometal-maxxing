@@ -9,7 +9,9 @@
 #include "memory_governor.hpp"
 #include "mometal_abi.h"
 #include "mometal_fc.h"
+#include "output_fsm.hpp"
 #include "prefix_cache.hpp"
+#include "runtime.hpp"
 #include "sampler.hpp"
 #include "spec_engine.hpp"
 #include "state_bank.hpp"
@@ -445,6 +447,38 @@ void test_phase3_spec_and_verify_arena() {
     check(ok_arena, "verify_arena_linear_block_steady_state");
 }
 
+void test_phase5_output_fsm_and_runtime_config() {
+    // 1. OutputFsm incremental 1-byte streaming parity across <think>, <tool_call>, false starts, and flush
+    const std::string stream_in =
+        "Hello <thi world<think>step 1\nstep 2</think>Final <tool_call>{\"name\":\"ls\"}</tool_call> done!<to";
+    mi::text::OutputFsm fsm;
+    std::vector<mi::text::OutputEvent> evs;
+    for (char c : stream_in) {
+        fsm.feed(std::string_view(&c, 1), evs);
+    }
+    fsm.flush(evs);
+
+    std::string text_all, think_all, tool_all;
+    int tc_starts = 0, tc_ends = 0;
+    for (const auto& e : evs) {
+        switch (e.kind) {
+            case mi::text::OutputEventKind::TEXT_DELTA:      text_all  += e.text; break;
+            case mi::text::OutputEventKind::REASONING_DELTA: think_all += e.text; break;
+            case mi::text::OutputEventKind::TOOL_CALL_START: ++tc_starts; break;
+            case mi::text::OutputEventKind::TOOL_CALL_DELTA: tool_all  += e.text; break;
+            case mi::text::OutputEventKind::TOOL_CALL_END:   ++tc_ends; break;
+        }
+    }
+    check(text_all == "Hello <thi worldFinal  done!<to", "output_fsm_text_1byte_exact");
+    check(think_all == "step 1\nstep 2", "output_fsm_reasoning_1byte_exact");
+    check(tool_all == "{\"name\":\"ls\"}" && tc_starts == 1 && tc_ends == 1, "output_fsm_tool_call_1byte_exact");
+
+    // 2. Pure-C++20 runtime.hpp ModelLoadConfig defaults
+    mi::ModelLoadConfig cfg{};
+    check(cfg.max_seq_len == 8192 && cfg.kv_bits == 8 && cfg.enable_pld && cfg.enable_ane_share,
+          "runtime_model_load_config_defaults");
+}
+
 } // namespace
 
 int main() {
@@ -456,6 +490,7 @@ int main() {
     test_streaming_micache_hasher_and_governor();
     test_state_bank_and_ane_policy();
     test_phase3_spec_and_verify_arena();
+    test_phase5_output_fsm_and_runtime_config();
     std::printf("test_v2_invariants: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

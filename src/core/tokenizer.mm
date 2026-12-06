@@ -3905,7 +3905,10 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
                                           const std::vector<std::string>& tools_json,
                                           size_t* out_system_prefix_len,
                                           std::vector<size_t>* out_cache_breakpoints,
-                                          const std::vector<size_t>& tool_breakpoint_indices) {
+                                          const std::vector<size_t>& tool_breakpoint_indices,
+                                          std::vector<Tokenizer::PrefixCacheEntry>* cache_entries = nullptr,
+                                          uint64_t* cache_tick = nullptr,
+                                          size_t max_entries = 0) {
     std::string effort = "high";
     if (reasoning_effort == "none" || reasoning_effort == "off") effort = "off";
     else if (reasoning_effort == "low" || reasoning_effort == "minimal") effort = "low";
@@ -3947,23 +3950,6 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
         }
     };
 
-    special("<|im_start|>");
-    text += "system\nReasoning effort is set to " + effort + ".";
-    if (!tools_json.empty()) {
-        text += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with "
-                "function signatures within <tools></tools> XML tags:\n<tools>\n";
-        for (const std::string& t : tools_json) text += t + "\n";
-        text += "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
-        special("<tool_call>");
-        text += "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n";
-        special("</tool_call>");
-    }
-    special("<|im_end|>");
-    text += "\n";
-    flush();
-    size_t sys_prefix_len = !tools_json.empty() ? out.size() : 0u;
-    if (!tools_json.empty() && !tool_breakpoint_indices.empty()) push_bp(out.size());
-
     // Tool results: a run of tool messages is put in the order of the latest assistant message's call ids when each of
     // them names one of those ids and has text content only; otherwise it keeps its order.
     std::vector<const ChatMessage*> order;
@@ -3998,9 +3984,128 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
     }
     drain();
 
+    // Lossless prefix token cache for Qwen4 multi-turn conversations (reuses unchanged header + leading messages).
+    constexpr size_t kQ4MaxCachedTokens = 262144u;
+    const bool use_q4_cache = (cache_entries != nullptr && cache_tick != nullptr &&
+                               (max_entries > 0u || !cache_entries->empty()));
+    auto q4_hash_mix = [](uint64_t& h1, uint64_t& h2, size_t& nb, std::string_view sv) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(sv.data());
+        for (size_t i = 0; i < sv.size(); ++i) {
+            h1 = (h1 ^ p[i]) * 1099511628211ull;
+            h2 = (h2 ^ static_cast<uint64_t>(p[i] + 0x9Eu)) * 0x9E3779B185EBCA87ull;
+        }
+        h1 ^= 0xFFull; h1 *= 1099511628211ull;
+        h2 ^= 0xA5ull; h2 *= 0x9E3779B185EBCA87ull;
+        nb += sv.size() + 1u;
+    };
+    uint64_t hdr_h1 = 14695981039346656037ull, hdr_h2 = 0x243F6A8885A308D3ull;
+    size_t hdr_bytes = 0u;
+    std::vector<Tokenizer::PrefixCacheEntry::MsgBoundary> cur_bounds;
+    size_t reused_msgs = 0u;
+    size_t sys_prefix_len = 0u;
     bool in_leading_sys = true;
-    for (const ChatMessage* mp : order) {
-        const ChatMessage& m = *mp;
+
+    if (use_q4_cache) {
+        q4_hash_mix(hdr_h1, hdr_h2, hdr_bytes, "qwen4_v1");
+        q4_hash_mix(hdr_h1, hdr_h2, hdr_bytes, effort);
+        for (const std::string& t : tools_json) q4_hash_mix(hdr_h1, hdr_h2, hdr_bytes, t);
+
+        cur_bounds.resize(order.size());
+        uint64_t mh1 = hdr_h1, mh2 = hdr_h2;
+        size_t mb = hdr_bytes;
+        for (size_t idx = 0; idx < order.size(); ++idx) {
+            const ChatMessage& m = *order[idx];
+            q4_hash_mix(mh1, mh2, mb, m.role);
+            q4_hash_mix(mh1, mh2, mb, m.content);
+            q4_hash_mix(mh1, mh2, mb, m.reasoning_content);
+            q4_hash_mix(mh1, mh2, mb, m.name);
+            q4_hash_mix(mh1, mh2, mb, m.tool_call_id);
+            for (const ToolCall& tc : m.tool_calls) {
+                q4_hash_mix(mh1, mh2, mb, tc.name);
+                q4_hash_mix(mh1, mh2, mb, tc.arguments_json);
+            }
+            for (const ContentPart& p : m.parts) {
+                q4_hash_mix(mh1, mh2, mb, p.is_image ? std::string("IMG:") + std::to_string(p.image_tokens) : p.text);
+            }
+            cur_bounds[idx].cum_h1 = mh1;
+            cur_bounds[idx].cum_h2 = mh2;
+            cur_bounds[idx].cum_bytes = mb;
+        }
+
+        // Find best matching cached prefix entry.
+        const Tokenizer::PrefixCacheEntry* best_entry = nullptr;
+        size_t best_k = 0u;
+        for (auto& e : *cache_entries) {
+            if (e.header_h1 != hdr_h1 || e.header_h2 != hdr_h2 || e.header_bytes != hdr_bytes) continue;
+            size_t k = 0u;
+            const size_t lim = std::min(e.boundaries.size(), cur_bounds.size());
+            while (k < lim &&
+                   e.boundaries[k].cum_h1 == cur_bounds[k].cum_h1 &&
+                   e.boundaries[k].cum_h2 == cur_bounds[k].cum_h2 &&
+                   e.boundaries[k].cum_bytes == cur_bounds[k].cum_bytes) {
+                ++k;
+            }
+            if (!best_entry || k > best_k) {
+                best_entry = &e;
+                best_k = k;
+            }
+        }
+        if (best_entry != nullptr && best_entry->header_tok_len <= best_entry->tokens.size()) {
+            const size_t copy_len = (best_k > 0u) ? best_entry->boundaries[best_k - 1u].tok_end
+                                                  : best_entry->header_tok_len;
+            if (copy_len <= best_entry->tokens.size()) {
+                out.assign(best_entry->tokens.begin(), best_entry->tokens.begin() + static_cast<std::ptrdiff_t>(copy_len));
+                reused_msgs = best_k;
+                sys_prefix_len = !tools_json.empty() ? best_entry->header_tok_len : 0u;
+                if (!tools_json.empty() && !tool_breakpoint_indices.empty()) push_bp(best_entry->header_tok_len);
+                for (size_t idx = 0; idx < best_k; ++idx) {
+                    cur_bounds[idx].tok_end = best_entry->boundaries[idx].tok_end;
+                    const ChatMessage& m = *order[idx];
+                    bool has_img = false;
+                    for (const ContentPart& p : m.parts) if (p.is_image) { has_img = true; break; }
+                    if (in_leading_sys && !has_img && (m.role == "system" || m.role == "developer")) {
+                        sys_prefix_len = cur_bounds[idx].tok_end;
+                    } else {
+                        in_leading_sys = false;
+                    }
+                    const bool end_bp = m.cache_breakpoint || (!m.parts.empty() && m.parts.back().cache_breakpoint);
+                    if (end_bp) push_bp(cur_bounds[idx].tok_end);
+                }
+            }
+        }
+    }
+
+    size_t header_tok_len = 0u;
+    if (out.empty()) {
+        special("<|im_start|>");
+        text += "system\nReasoning effort is set to " + effort + ".";
+        if (!tools_json.empty()) {
+            text += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with "
+                    "function signatures within <tools></tools> XML tags:\n<tools>\n";
+            for (const std::string& t : tools_json) text += t + "\n";
+            text += "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
+            special("<tool_call>");
+            text += "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n";
+            special("</tool_call>");
+        }
+        special("<|im_end|>");
+        text += "\n";
+        flush();
+        header_tok_len = out.size();
+        sys_prefix_len = !tools_json.empty() ? out.size() : 0u;
+        if (!tools_json.empty() && !tool_breakpoint_indices.empty()) push_bp(out.size());
+    } else {
+        // Header came from cache; recover header_tok_len for saving updated cache entry.
+        for (const auto& e : *cache_entries) {
+            if (e.header_h1 == hdr_h1 && e.header_h2 == hdr_h2 && e.header_bytes == hdr_bytes) {
+                header_tok_len = e.header_tok_len;
+                break;
+            }
+        }
+    }
+
+    for (size_t idx = reused_msgs; idx < order.size(); ++idx) {
+        const ChatMessage& m = *order[idx];
         if (m.role == "system" || m.role == "developer" || m.role == "user") {
             special("<|im_start|>");
             text += (m.role == "user" ? "user\n" : "system\n");
@@ -4056,9 +4161,41 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
             text += "\n";
             flush();
         }
+        if (use_q4_cache) cur_bounds[idx].tok_end = out.size();
         const bool end_bp = m.cache_breakpoint || (!m.parts.empty() && m.parts.back().cache_breakpoint);
         if (end_bp) push_bp(out.size());
     }
+
+    if (use_q4_cache && max_entries > 0u && out.size() <= kQ4MaxCachedTokens) {
+        Tokenizer::PrefixCacheEntry* dst = nullptr;
+        for (auto& e : *cache_entries) {
+            if (e.header_h1 == hdr_h1 && e.header_h2 == hdr_h2 && e.header_bytes == hdr_bytes) {
+                dst = &e;
+                break;
+            }
+        }
+        if (!dst) {
+            if (cache_entries->size() >= max_entries) {
+                auto victim = std::min_element(cache_entries->begin(), cache_entries->end(),
+                    [](const Tokenizer::PrefixCacheEntry& a, const Tokenizer::PrefixCacheEntry& b) {
+                        return a.lru_tick < b.lru_tick;
+                    });
+                dst = &(*victim);
+            } else {
+                cache_entries->emplace_back();
+                dst = &cache_entries->back();
+            }
+        }
+        dst->header_h1 = hdr_h1;
+        dst->header_h2 = hdr_h2;
+        dst->header_bytes = hdr_bytes;
+        dst->header_tok_len = header_tok_len;
+        dst->sys_prefix_len = sys_prefix_len;
+        dst->tokens = out;
+        dst->boundaries = std::move(cur_bounds);
+        dst->lru_tick = ++(*cache_tick);
+    }
+
     if (out_system_prefix_len) *out_system_prefix_len = sys_prefix_len;
     if (add_generation_prompt) {
         special("<|im_start|>");
@@ -4105,7 +4242,8 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
     if (out_cache_breakpoints) out_cache_breakpoints->clear();
     if (arch_ == "qwen4") {
         return encode_qwen4_chat(*this, messages, add_generation_prompt, reasoning_effort, tools_json,
-                                 out_system_prefix_len, out_cache_breakpoints, tool_breakpoint_indices);
+                                 out_system_prefix_len, out_cache_breakpoints, tool_breakpoint_indices,
+                                 &cache_entries, &cache_tick, max_entries);
     }
 
     constexpr size_t kMaxCachedTokens = 262144u;

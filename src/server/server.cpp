@@ -4755,7 +4755,25 @@ void handle_connection(ServerState& st, int fd) {
                            : ((route == "/v1/chat/completions") ? ApiMode::OPENAI_CHAT
                                                                 : ApiMode::OPENAI_COMPLETION);
     GenerationRequest gen(st, fd, api_mode, client_keep_alive, cors);
-    if (!gen.parse(body) || !gen.run_locked() || !gen.send_response()) return;
+    try {
+        if (!gen.parse(body) || !gen.run_locked() || !gen.send_response()) return;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "[mometal] GPU/inference fault on %s: %s (resetting model state)\n",
+                     route.c_str(), ex.what());
+        {
+            std::lock_guard<std::mutex> lk(st.infer_mtx);
+            try { st.model.reset(); } catch (...) {}
+            st.state_tokens.clear();
+            st.state_image_hashes.clear();
+        }
+        if (fd >= 0) {
+            send_json_response(fd, 503, "Service Unavailable",
+                               make_openai_error_json(std::string("GPU inference fault: ") + ex.what(), "server_error"),
+                               cors);
+            drain_and_halfclose_on_error(fd);
+        }
+        return;
+    }
 
     // Close the client socket first: the disk checkpoint below is started from this thread, under infer_mtx.
     if (fd >= 0) {

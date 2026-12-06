@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../spec/spec_engine.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -57,8 +59,20 @@ public:
     // Resets the KV, recurrent and conv caches to position 0.
     virtual void reset() = 0;
 
+    // Rewinds model state to `target_pos` (default supports rewinding to 0 via reset()).
+    virtual bool rewind_to(int target_pos) {
+        if (target_pos == 0) {
+            reset();
+            return true;
+        }
+        return false;
+    }
+
     // Current sequence position (number of tokens in the cache).
     virtual int position() const = 0;
+
+    // Architectural speculative capabilities (gates Wide-DAG strictly on supports_tree_gdn).
+    virtual spec::SpecCapabilities spec_capabilities() const { return {}; }
 
     // Runs the forward pass on tokens[0..n-1] and advances the cache by n.
     // Returns a pointer to a shared GPU buffer holding the logits [vocab_size] of the last token.

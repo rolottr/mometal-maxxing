@@ -48,6 +48,9 @@ public:
 
     bool has_mtp() const override { return mtp_loaded_ || dflash_loaded_; }
     bool has_dflash() const override { return dflash_loaded_; }
+    spec::SpecCapabilities spec_capabilities() const override {
+        return spec::SpecCapabilities::qwen38(dflash_loaded_, mtp_loaded_);
+    }
     int mtp_depth() const override {
         return dflash_loaded_ ? (dflash_->config().block_size - 1) : (mtp_loaded_ ? mtp_depth_ : 0);
     }
