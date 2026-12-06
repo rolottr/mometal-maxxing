@@ -784,6 +784,8 @@ private:
                                   uint32_t M, uint32_t N, uint32_t K, uint32_t sk);
     void prepare_kv_write(int start_pos, int n_tokens, std::vector<RadixKvPool::CowCopyOp>& out_cow_ops);
     void use_kv_slab_resources(id enc, int layer_idx, bool write) const;
+    const float* read_private_verify_row(id src_private, uint32_t row);
+    const float* read_private_verify_rows_tmp(id src_private, uint32_t n_rows, __strong id& tmp_shared_out);
     void encode_cow_page_copies(id enc, const std::vector<RadixKvPool::CowCopyOp>& cow_ops);
     void flush_cow_page_copies(std::vector<RadixKvPool::CowCopyOp>& cow_ops);
     void invalidate_ram_snapshots_from(int write_start_pos, int mtp_write_start_pos = -1);

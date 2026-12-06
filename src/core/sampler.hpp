@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <random>
 #include <utility>
 #include <vector>
@@ -260,9 +261,53 @@ struct OnlineTempCalibrator {
     }
 };
 
+// Persistent heap-allocated scratch arena reused across speculative verification steps (0 allocs/step).
+struct VerifyArena {
+    struct MergedQ {
+        int      ids[256];
+        double   probs[256];
+        uint32_t count   = 0u;
+        bool     is_det  = true;
+        int      det_tok = -1;
+
+        inline double lookup(int tok) const noexcept {
+            if (is_det) return (tok == det_tok) ? 1.0 : 0.0;
+            uint32_t lo = 0u, hi = count;
+            while (lo < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (ids[mid] < tok) lo = mid + 1u;
+                else hi = mid;
+            }
+            return (lo < count && ids[lo] == tok) ? probs[lo] : 0.0;
+        }
+    };
+
+    std::vector<uint8_t>             obs_added;
+    std::vector<std::vector<int>>    p_ids;
+    std::vector<std::vector<double>> p_vals;
+    std::vector<double>              b;
+    std::vector<double>              rem;
+    std::vector<MergedQ>             qs;
+    std::vector<int>                 scratch_ids;
+    std::vector<double>              scratch_probs;
+
+    void ensure_depth(size_t L) {
+        if (obs_added.size() < L) obs_added.resize(L, 0u);
+        if (p_ids.size() < L) p_ids.resize(L);
+        if (p_vals.size() < L) p_vals.resize(L);
+        if (b.size() < L + 1u) b.resize(L + 1u, 1.0);
+        if (qs.size() < L) qs.resize(L);
+    }
+};
+
 class Sampler {
 public:
     explicit Sampler(SamplerConfig cfg = {});
+    ~Sampler();
+    Sampler(const Sampler&);
+    Sampler& operator=(const Sampler&);
+    Sampler(Sampler&&) noexcept;
+    Sampler& operator=(Sampler&&) noexcept;
 
     void reset(uint64_t seed = 42);
     void observe(int token);
@@ -447,7 +492,13 @@ private:
     std::vector<uint64_t> seen_bits_;
     std::vector<int> seen_tokens_;
     std::vector<std::pair<float, int>> cands_;
-    std::vector<float> probs_;
+    std::vector<double> probs_;
+    std::unique_ptr<VerifyArena> arena_;
+
+    VerifyArena& arena() {
+        if (!arena_) arena_ = std::make_unique<VerifyArena>();
+        return *arena_;
+    }
 
     inline bool is_seen(int token) const noexcept {
         if (token < 0) return false;

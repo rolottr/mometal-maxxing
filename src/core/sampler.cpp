@@ -25,6 +25,36 @@ Sampler::Sampler(SamplerConfig cfg)
     else cfg_.top_p = std::clamp(cfg_.top_p, 0.0f, 1.0f);
 }
 
+Sampler::~Sampler() = default;
+Sampler::Sampler(Sampler&&) noexcept = default;
+Sampler& Sampler::operator=(Sampler&&) noexcept = default;
+Sampler::Sampler(const Sampler& o)
+    : cfg_(o.cfg_),
+      rng_(o.rng_),
+      gumbel_seed_(o.gumbel_seed_),
+      instance_id_(o.instance_id_),
+      seen_epoch_(o.seen_epoch_),
+      seen_bits_(o.seen_bits_),
+      seen_tokens_(o.seen_tokens_),
+      cands_(o.cands_),
+      probs_(o.probs_) {}
+
+Sampler& Sampler::operator=(const Sampler& o) {
+    if (this != &o) {
+        cfg_ = o.cfg_;
+        rng_ = o.rng_;
+        gumbel_seed_ = o.gumbel_seed_;
+        instance_id_ = o.instance_id_;
+        seen_epoch_ = o.seen_epoch_;
+        seen_bits_ = o.seen_bits_;
+        seen_tokens_ = o.seen_tokens_;
+        cands_ = o.cands_;
+        probs_ = o.probs_;
+        arena_.reset();
+    }
+    return *this;
+}
+
 void Sampler::reset(uint64_t seed) {
     rng_.seed(seed);
     gumbel_seed_ = seed;
@@ -442,23 +472,23 @@ size_t Sampler::finalize_candidates(float max_v) {
             probs_.assign(1, 1.0f);
             return 1;
         }
-        const float inv_sum = static_cast<float>(1.0 / sum);
-        for (float& p : probs_) p *= inv_sum;
+        const double inv_sum = 1.0 / sum;
+        for (double& p : probs_) p *= inv_sum;
         size_t keep = probs_.size();
         if (need_top_p) {
             double cum = 0.0;
             const double top_p_d = static_cast<double>(cfg_.top_p);
             for (size_t i = 0; i < probs_.size(); ++i) {
-                cum += static_cast<double>(probs_[i]);
+                cum += probs_[i];
                 if (cum >= top_p_d) { keep = i + 1; break; }
             }
             double renorm = 0.0;
-            for (size_t i = 0; i < keep; ++i) renorm += static_cast<double>(probs_[i]);
+            for (size_t i = 0; i < keep; ++i) renorm += probs_[i];
             if (!(renorm > 0.0) || !std::isfinite(renorm)) {
-                probs_[0] = 1.0f;
+                probs_[0] = 1.0;
                 return 1;
             }
-            const float inv_r = static_cast<float>(1.0 / renorm);
+            const double inv_r = 1.0 / renorm;
             for (size_t i = 0; i < keep; ++i) probs_[i] *= inv_r;
         }
         return keep;
@@ -467,16 +497,16 @@ size_t Sampler::finalize_candidates(float max_v) {
     if (!std::isfinite(max_v)) {
         move_best_to_front();
         cands_.resize(1);
-        probs_.assign(1, 1.0f);
+        probs_.assign(1, 1.0);
         return 1;
     }
 
-    const float inv_t = 1.0f / cfg_.temperature;
+    const double inv_t = 1.0 / static_cast<double>(cfg_.temperature);
     if (!std::isfinite(inv_t)) {
         // A subnormal temperature makes 1/T overflow to +inf: use the greedy limit.
         move_best_to_front();
         cands_.resize(1);
-        probs_.assign(1, 1.0f);
+        probs_.assign(1, 1.0);
         return 1;
     }
 
@@ -486,19 +516,19 @@ size_t Sampler::finalize_candidates(float max_v) {
         probs_.resize(cands_.size());
         double sum = 0.0;
         for (size_t i = 0; i < cands_.size(); ++i) {
-            float p = std::isfinite(cands_[i].first)
-                ? std::exp((cands_[i].first - max_v) * inv_t)
-                : 0.0f;
-            if (!std::isfinite(p) || p < 0.0f) p = 0.0f;
+            double p = std::isfinite(cands_[i].first)
+                ? std::exp((static_cast<double>(cands_[i].first) - static_cast<double>(max_v)) * inv_t)
+                : 0.0;
+            if (!std::isfinite(p) || p < 0.0) p = 0.0;
             probs_[i] = p;
-            sum += static_cast<double>(p);
+            sum += p;
         }
         if (!(sum > 0.0) || !std::isfinite(sum)) {
-            probs_.assign(1, 1.0f);
+            probs_.assign(1, 1.0);
             return 1;
         }
-        const float inv_sum = static_cast<float>(1.0 / sum);
-        for (float& p : probs_) p *= inv_sum;
+        const double inv_sum = 1.0 / sum;
+        for (double& p : probs_) p *= inv_sum;
         return probs_.size();
     }
 
@@ -549,28 +579,28 @@ size_t Sampler::finalize_candidates(float max_v) {
     probs_.resize(cands_.size());
     double sum = 0.0;
     for (size_t i = 0; i < cands_.size(); ++i) {
-        float p = std::isfinite(cands_[i].first)
-            ? std::exp((cands_[i].first - max_v) * inv_t)
-            : 0.0f;
-        if (!std::isfinite(p) || p < 0.0f) p = 0.0f;
+        double p = std::isfinite(cands_[i].first)
+            ? std::exp((static_cast<double>(cands_[i].first) - static_cast<double>(max_v)) * inv_t)
+            : 0.0;
+        if (!std::isfinite(p) || p < 0.0) p = 0.0;
         probs_[i] = p;
-        sum += static_cast<double>(p);
+        sum += p;
     }
     const double denom = has_full_exp_sum ? std::max(full_exp_sum, sum) : sum;
     if (!(denom > 0.0) || !std::isfinite(denom)) {
-        std::fill(probs_.begin(), probs_.end(), 0.0f);
-        probs_[0] = 1.0f;
+        std::fill(probs_.begin(), probs_.end(), 0.0);
+        probs_[0] = 1.0;
         return 1;
     }
-    const float inv_sum = static_cast<float>(1.0 / denom);
-    for (float& p : probs_) p *= inv_sum;
+    const double inv_sum = 1.0 / denom;
+    for (double& p : probs_) p *= inv_sum;
 
     size_t keep = probs_.size();
     if (need_top_p) {
         double cum = 0.0;
         const double top_p_d = static_cast<double>(cfg_.top_p);
         for (size_t i = 0; i < probs_.size(); ++i) {
-            cum += static_cast<double>(probs_[i]);
+            cum += probs_[i];
             if (cum >= top_p_d) {
                 keep = i + 1;
                 break;
@@ -578,12 +608,12 @@ size_t Sampler::finalize_candidates(float max_v) {
         }
     }
     double renorm = 0.0;
-    for (size_t i = 0; i < keep; ++i) renorm += static_cast<double>(probs_[i]);
+    for (size_t i = 0; i < keep; ++i) renorm += probs_[i];
     if (!(renorm > 0.0) || !std::isfinite(renorm)) {
-        probs_[0] = 1.0f;
+        probs_[0] = 1.0;
         return 1;
     }
-    const float inv_r = static_cast<float>(1.0 / renorm);
+    const double inv_r = 1.0 / renorm;
     for (size_t i = 0; i < keep; ++i) probs_[i] *= inv_r;
     return keep;
 }
@@ -810,9 +840,9 @@ int Sampler::sample_or_accept_draft_dist(
             fallback_tok = cands_[i].second;
         }
         const double diff = pi - lookup_q(cands_[i].second);
-        const float wf = (diff > 0.0) ? static_cast<float>(diff) : 0.0f;
-        probs_[i] = wf;
-        rem_sum += static_cast<double>(wf);
+        const double wd = (diff > 0.0) ? diff : 0.0;
+        probs_[i] = wd;
+        rem_sum += wd;
     }
     if (rem_sum <= 1e-12) {
         // The residual cancelled to zero in floating point: return the most probable token other than the draft.
@@ -917,9 +947,9 @@ int Sampler::verify_tree_node_dist(
             nonchild_tok = tok;
         }
         const double diff = pi - lookup_q0(tok);
-        const float wf = (diff > 0.0) ? static_cast<float>(diff) : 0.0f;
-        probs_[i] = wf;
-        rem_sum += static_cast<double>(wf);
+        const double wd = (diff > 0.0) ? diff : 0.0;
+        probs_[i] = wd;
+        rem_sum += wd;
     }
     if (rem_sum <= 1e-12) {
         // The residual cancelled to zero in floating point: return the most probable token other than child 0.
@@ -1252,9 +1282,8 @@ int Sampler::verify_tree_node_kantorovich(
             const double pv = static_cast<double>(probs_[i]);
             const double qv = lookup_q_ns(cands_[i].second);
             const double w = (pv > qv) ? (pv - qv) : 0.0;
-            const float wf = static_cast<float>(w);
-            probs_[i] = wf;
-            next_rem += static_cast<double>(wf);
+            probs_[i] = w;
+            next_rem += w;
         }
         rem_sum = next_rem;
         if (rem_sum <= 1e-12) {
@@ -1691,12 +1720,12 @@ LinearBlockVerifyResult Sampler::verify_linear_block(
         return res;
     }
 
+    VerifyArena& va = arena();
+
     if (K == 0 || !draft_toks) {
-        std::vector<int> ids;
-        std::vector<double> probs;
-        const size_t n = extract_row(0, ids, probs);
+        const size_t n = extract_row(0, va.scratch_ids, va.scratch_probs);
         res.accepted_count = 0;
-        res.bonus_token = (n > 0u) ? sample_from_dist(ids.data(), probs.data(), n) : 0;
+        res.bonus_token = (n > 0u) ? sample_from_dist(va.scratch_ids.data(), va.scratch_probs.data(), n) : 0;
         res.stopped_at_eos = (eos_token_id >= 0 && res.bonus_token == eos_token_id);
         return res;
     }
@@ -1712,40 +1741,16 @@ LinearBlockVerifyResult Sampler::verify_linear_block(
     const int L = ends_with_eos ? (eos_pos + 1) : K;
 
     const bool track_pen = observe_tokens && has_penalties();
-    std::vector<bool> obs_added(static_cast<size_t>(L), false);
-
-    // Extract target distributions p_0..p_{L-1} and compute forward budgets b_0..b_L.
-    std::vector<std::vector<int>> p_ids(static_cast<size_t>(L));
-    std::vector<std::vector<double>> p_vals(static_cast<size_t>(L));
-    std::vector<double> b(static_cast<size_t>(L + 1), 1.0);
-
-    // Merged, normalized draft distribution for each depth i in [0..L-1].
-    struct MergedQ {
-        int ids[256];
-        double probs[256];
-        uint32_t count = 0u;
-        bool is_det = true;
-        int det_tok = -1;
-
-        double lookup(int tok) const noexcept {
-            if (is_det) return (tok == det_tok) ? 1.0 : 0.0;
-            uint32_t lo = 0u, hi = count;
-            while (lo < hi) {
-                const uint32_t mid = lo + ((hi - lo) >> 1u);
-                if (ids[mid] < tok) lo = mid + 1u;
-                else hi = mid;
-            }
-            return (lo < count && ids[lo] == tok) ? probs[lo] : 0.0;
-        }
-    };
-    std::vector<MergedQ> qs(static_cast<size_t>(L));
+    va.ensure_depth(static_cast<size_t>(L));
+    std::fill(va.obs_added.begin(), va.obs_added.begin() + L, static_cast<uint8_t>(0u));
+    va.b[0] = 1.0;
 
     int active_L = L;
     for (int i = 0; i < L; ++i) {
-        extract_row(i, p_ids[i], p_vals[i]);
+        extract_row(i, va.p_ids[i], va.p_vals[i]);
         const int xi = draft_toks[i];
 
-        MergedQ& mq = qs[i];
+        VerifyArena::MergedQ& mq = va.qs[i];
         mq.det_tok = xi;
         mq.is_det = true;
         if (draft_dists != nullptr && draft_dists[i].count > 0u && draft_dists[i].count <= 256u) {
@@ -1782,36 +1787,34 @@ LinearBlockVerifyResult Sampler::verify_linear_block(
         }
 
         double p_xi = 0.0;
-        for (size_t k = 0; k < p_ids[i].size(); ++k) {
-            if (p_ids[i][k] == xi) { p_xi = p_vals[i][k]; break; }
+        for (size_t k = 0; k < va.p_ids[i].size(); ++k) {
+            if (va.p_ids[i][k] == xi) { p_xi = va.p_vals[i][k]; break; }
         }
         const double q_xi = mq.lookup(xi);
-        b[i + 1] = (q_xi > 0.0 && p_xi > 0.0) ? std::min(1.0, b[i] * p_xi / q_xi) : 0.0;
+        va.b[i + 1] = (q_xi > 0.0 && p_xi > 0.0) ? std::min(1.0, va.b[i] * p_xi / q_xi) : 0.0;
 
-        if (b[i + 1] <= 0.0) {
+        if (va.b[i + 1] <= 0.0) {
             active_L = i + 1;
             break;
         }
         // Observe xi before extracting row i+1, unless xi is EOS at the last position.
         if (track_pen && !(ends_with_eos && i == L - 1)) {
-            obs_added[i] = observe_reversible(xi);
+            va.obs_added[i] = observe_reversible(xi) ? 1u : 0u;
         }
     }
 
     // Leaf acceptance test with probability b[L], only if the forward pass reached depth L.
     std::uniform_real_distribution<double> u01(0.0, 1.0);
-    if (active_L == L && b[L] > 0.0 && (b[L] >= 1.0 || u01(rng_) < b[L])) {
+    if (active_L == L && va.b[L] > 0.0 && (va.b[L] >= 1.0 || u01(rng_) < va.b[L])) {
         if (ends_with_eos) {
             // Accepted draft_toks[0..eos_pos-1]; the EOS at draft_toks[eos_pos] is returned as the bonus.
             res.accepted_count = eos_pos;
             res.bonus_token = eos_token_id;
             res.stopped_at_eos = true;
         } else {
-            std::vector<int> leaf_ids;
-            std::vector<double> leaf_probs;
-            const size_t ln = extract_row(K, leaf_ids, leaf_probs);
+            const size_t ln = extract_row(K, va.scratch_ids, va.scratch_probs);
             res.accepted_count = K;
-            res.bonus_token = (ln > 0u) ? sample_from_dist(leaf_ids.data(), leaf_probs.data(), ln) : 0;
+            res.bonus_token = (ln > 0u) ? sample_from_dist(va.scratch_ids.data(), va.scratch_probs.data(), ln) : 0;
             res.stopped_at_eos = (eos_token_id >= 0 && res.bonus_token == eos_token_id);
         }
         if (observe_tokens && !track_pen) {
@@ -1822,36 +1825,38 @@ LinearBlockVerifyResult Sampler::verify_linear_block(
 
     // Backward walk from j = active_L - 1 down to 0.
     for (int j = active_L - 1; j >= 0; --j) {
-        if (track_pen && obs_added[j]) {
+        if (track_pen && va.obs_added[j]) {
             unobserve_reversible(draft_toks[j], true);
-            obs_added[j] = false;
+            va.obs_added[j] = 0u;
         }
 
-        const size_t pn = p_ids[j].size();
+        const size_t pn = va.p_ids[j].size();
         double Z_j = 0.0;
-        std::vector<double> rem(pn, 0.0);
+        va.rem.resize(pn);
         for (size_t k = 0; k < pn; ++k) {
-            const double w = b[j] * p_vals[j][k] - qs[j].lookup(p_ids[j][k]);
+            const double w = va.b[j] * va.p_vals[j][k] - va.qs[j].lookup(va.p_ids[j][k]);
             if (w > 0.0) {
-                rem[k] = w;
+                va.rem[k] = w;
                 Z_j += w;
+            } else {
+                va.rem[k] = 0.0;
             }
         }
-        const double denom = std::max(0.0, 1.0 - b[j]) + Z_j;
+        const double denom = std::max(0.0, 1.0 - va.b[j]) + Z_j;
         const bool stop_here = (j == 0) || (denom <= 1e-15) || (u01(rng_) * denom < Z_j);
         if (stop_here) {
-            int bonus = (pn > 0u) ? p_ids[j][0] : 0;
+            int bonus = (pn > 0u) ? va.p_ids[j][0] : 0;
             if (Z_j > 1e-15) {
                 const double r = u01(rng_) * Z_j;
                 double acc = 0.0;
                 for (size_t k = 0; k < pn; ++k) {
-                    if (rem[k] <= 0.0) continue;
-                    bonus = p_ids[j][k];
-                    acc += rem[k];
+                    if (va.rem[k] <= 0.0) continue;
+                    bonus = va.p_ids[j][k];
+                    acc += va.rem[k];
                     if (r <= acc) break;
                 }
             } else if (pn > 0u) {
-                bonus = sample_from_dist(p_ids[j].data(), p_vals[j].data(), pn);
+                bonus = sample_from_dist(va.p_ids[j].data(), va.p_vals[j].data(), pn);
             }
             res.accepted_count = j;
             res.bonus_token = bonus;

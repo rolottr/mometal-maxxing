@@ -2004,7 +2004,7 @@ struct Qwen4Model::Impl {
         uint32_t keep = 0, vM = 0;
         std::vector<q4m::GdnVerify> gv;   // per recurrent layer
         static constexpr uint32_t kMaxVerifyCands = 4096u;
-        id vlogits = nil, vargmax = nil;  // verify: logits float [kVerifyRows, V], argmax uint [kVerifyRows] (shared)
+        id vlogits = nil, vargmax = nil;  // verify: logits float [kVerifyRows, V] (GPU-private), argmax uint [kVerifyRows] (shared)
         id vcands = nil, vcnt = nil;      // verify sampled candidate compaction: LogitCand [kVerifyRows, kMaxVerifyCands], uint [kVerifyRows]
         id p_vc_clear = nil, p_vc_scan = nil;
         // Draft head on one row of x: BitScreen (kgen_head: sign bits of the first bs_vocab lm_head rows, a popcount
@@ -2168,6 +2168,36 @@ struct Qwen4Model::Impl {
     void load_dflash(const std::string& model_dir, const std::string& dflash_dir);
     void init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int vocab);
     void init_verify_compact(id<MTLDevice> dev);
+    const float* read_private_vlogits_row(uint32_t row) const {
+        if (mtp.vlogits == nil || logits == nil) return nullptr;
+        const size_t row_bytes = size_t(info.vocab_size) * sizeof(float);
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromBuffer:(id<MTLBuffer>)mtp.vlogits sourceOffset:size_t(row) * row_bytes
+                        toBuffer:(id<MTLBuffer>)logits destinationOffset:0 size:row_bytes];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return nullptr;
+        }
+        return static_cast<const float*>([(id<MTLBuffer>)logits contents]);
+    }
+    const float* read_private_vlogits_tmp(uint32_t n_rows, __strong id& tmp_out) const {
+        if (mtp.vlogits == nil || n_rows == 0u) return nullptr;
+        const size_t bytes = size_t(n_rows) * size_t(info.vocab_size) * sizeof(float);
+        tmp_out = ctx.alloc_shared(bytes);
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromBuffer:(id<MTLBuffer>)mtp.vlogits sourceOffset:0 toBuffer:(id<MTLBuffer>)tmp_out destinationOffset:0 size:bytes];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.error || cb.status != MTLCommandBufferStatusCompleted) { tmp_out = nil; return nullptr; }
+        }
+        return static_cast<const float*>([(id<MTLBuffer>)tmp_out contents]);
+    }
     void encode_df_capture(id<MTLComputeCommandEncoder> enc, id src_f16, uint32_t src_row_off, uint32_t dst_row_off,
                            uint32_t n_rows, uint32_t slot_idx) const;
     void encode_df_linear(id<MTLComputeCommandEncoder> enc, const DFlashQ4Weight& w, const __strong id* pso_set,
@@ -2788,7 +2818,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         T.nacc = buf(16, true);
         T.logits = buf(size_t(vocab) * 4, false);
         T.argmax = buf(16, true);
-        T.vlogits = buf(size_t(q4m::Branches::kVerifyRows) * vocab * 4, true);
+        T.vlogits = buf(size_t(q4m::Branches::kVerifyRows) * vocab * 4, false);
         T.vargmax = buf(size_t(q4m::Branches::kVerifyRows) * 4, true);
         I.init_verify_compact(dev);
         // RMSNorms of the input fusion (rows of D and of HC D, half out) and the fusion add, from the kgen templates.
@@ -5072,7 +5102,7 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
 
     // Shared verify state (reuses mtp.gv / mtp.vlogits / mtp.vargmax with the GDN verify tape).
     for (int j = 0; j < n_gdn; ++j) mtp.gv.push_back(br.new_gdn_verify());
-    mtp.vlogits = buf(size_t(q4m::Branches::kVerifyRows) * vocab * 4u, true);
+    mtp.vlogits = buf(size_t(q4m::Branches::kVerifyRows) * vocab * 4u, false);
     mtp.vargmax = buf(size_t(q4m::Branches::kVerifyRows) * 4u, true);
     init_verify_compact(dev);
     df.dyn.init_priors(static_cast<int>(exec_steps.size()), static_cast<int>(layers.size()));
@@ -6455,16 +6485,23 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         }
     } else if (!used_pld) {
         // Linear block verification (Sun et al. 2024, Algorithm 2) with GPU-compacted target candidates.
-        const float* lg = static_cast<const float*>([(id<MTLBuffer>)I.mtp.vlogits contents]);
         const DraftDist* dds = static_cast<const DraftDist*>([(id<MTLBuffer>)D.buf_draft_dists contents]);
         const bool has_vc = (v_margin > 0.0f && I.mtp.vcands != nil && I.mtp.vcnt != nil &&
                              I.mtp.p_vc_clear != nil && I.mtp.p_vc_scan != nil);
         const LogitCand* all_cands = has_vc ? static_cast<const LogitCand*>([(id<MTLBuffer>)I.mtp.vcands contents]) : nullptr;
         const uint32_t* cand_cnts = has_vc ? static_cast<const uint32_t*>([(id<MTLBuffer>)I.mtp.vcnt contents]) : nullptr;
+        bool need_full = (all_cands == nullptr || cand_cnts == nullptr);
+        if (!need_full) {
+            for (int j = 0; j <= k; ++j) {
+                if (cand_cnts[j] == 0u || cand_cnts[j] > Impl::Mtp::kMaxVerifyCands) { need_full = true; break; }
+            }
+        }
+        id tmp_lg = nil;
+        const float* lg = need_full ? I.read_private_vlogits_tmp(static_cast<uint32_t>(k + 1), tmp_lg) : nullptr;
         const float* lg_rows[q4m::Branches::kVerifyRows]{};
         const LogitCand* gc_rows[q4m::Branches::kVerifyRows]{};
         for (int j = 0; j <= k; ++j) {
-            lg_rows[j] = lg + static_cast<size_t>(j) * V;
+            lg_rows[j] = lg ? (lg + static_cast<size_t>(j) * V) : nullptr;
             gc_rows[j] = all_cands ? (all_cands + static_cast<size_t>(j) * Impl::Mtp::kMaxVerifyCands) : nullptr;
         }
         int eos_for_call = eos.empty() ? -1 : eos[0];
@@ -6475,7 +6512,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
             }
         }
         const LinearBlockVerifyResult lbr = sampler->verify_linear_block(
-            k, vt.data() + 1, dds, lg_rows, V,
+            k, vt.data() + 1, dds, lg ? lg_rows : nullptr, V,
             all_cands ? gc_rows : nullptr, cand_cnts,
             all_cands ? Impl::Mtp::kMaxVerifyCands : 0u,
             /*observe_tokens=*/true, eos_for_call);
@@ -6484,11 +6521,14 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         out_tokens.push_back(lbr.bonus_token);
         hit_eos_stop = lbr.stopped_at_eos || is_eos(lbr.bonus_token);
     } else {
-        const float* lg = static_cast<const float*>([(id<MTLBuffer>)I.mtp.vlogits contents]);
         const bool has_vc = (v_margin > 0.0f && I.mtp.vcands != nil && I.mtp.vcnt != nil &&
                              I.mtp.p_vc_clear != nil && I.mtp.p_vc_scan != nil);
         const LogitCand* all_cands = has_vc ? static_cast<const LogitCand*>([(id<MTLBuffer>)I.mtp.vcands contents]) : nullptr;
         const uint32_t* cand_cnts = has_vc ? static_cast<const uint32_t*>([(id<MTLBuffer>)I.mtp.vcnt contents]) : nullptr;
+        auto lazy_row_lg = [&](int row_idx) -> const float* {
+            if (all_cands && cand_cnts && cand_cnts[row_idx] > 0u && cand_cnts[row_idx] <= Impl::Mtp::kMaxVerifyCands) return nullptr;
+            return I.read_private_vlogits_row(static_cast<uint32_t>(row_idx));
+        };
         bool stopped = false;
         for (; n < k; ++n) {
             const int d = vt[static_cast<size_t>(n + 1)];
@@ -6496,7 +6536,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
             const LogitCand* gc = all_cands ? (all_cands + static_cast<size_t>(n) * Impl::Mtp::kMaxVerifyCands) : nullptr;
             const uint32_t cnt = cand_cnts ? cand_cnts[n] : 0u;
             const int t = sampler->sample_or_accept_draft_dist(gc, cnt, all_cands ? Impl::Mtp::kMaxVerifyCands : 0u,
-                                                               lg + size_t(n) * V, V, d, nullptr, ok);
+                                                               lazy_row_lg(n), V, d, nullptr, ok);
             out_tokens.push_back(t);
             if (!ok) {
                 if (is_eos(t)) hit_eos_stop = true;
@@ -6513,8 +6553,8 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         if (!stopped) {
             const LogitCand* gc = all_cands ? (all_cands + static_cast<size_t>(k) * Impl::Mtp::kMaxVerifyCands) : nullptr;
             const uint32_t cnt = cand_cnts ? cand_cnts[k] : 0u;
-            const int bonus = gc ? sampler->sample_from_cands(gc, cnt, Impl::Mtp::kMaxVerifyCands, lg + size_t(k) * V, V)
-                                 : sampler->sample(lg + size_t(k) * V, V);
+            const int bonus = gc ? sampler->sample_from_cands(gc, cnt, Impl::Mtp::kMaxVerifyCands, lazy_row_lg(k), V)
+                                 : sampler->sample(lazy_row_lg(k), V);
             out_tokens.push_back(bonus);
             if (is_eos(bonus)) hit_eos_stop = true;
         }
@@ -6724,7 +6764,9 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
     I.prof_on = prof_env != nullptr;
     I.prof_verify = prof_env != nullptr && std::string(prof_env) == "2";
     if (I.prof_verify) std::fill(std::begin(I.prof_ms), std::end(I.prof_ms), 0.0);
-    I.run_chunk(vt.data(), M, true, &ms, /*verify=*/true, fill_last, /*write_vlogits=*/(sampler != nullptr));
+    const float v_margin = (sampler != nullptr && !sampler->is_greedy()) ? sampler->compact_margin() : 0.0f;
+    const float v_rp = (sampler != nullptr) ? sampler->config().repeat_penalty : 1.0f;
+    I.run_chunk(vt.data(), M, true, &ms, /*verify=*/true, fill_last, /*write_vlogits=*/(sampler != nullptr), v_margin, v_rp);
     if (I.prof_verify) {
         static const char* names[Impl::kProfCount] = {"commit", "tile", "ple", "loop", "hc mix", "gdn", "attn", "hc inject", "moe", "head", "mtp"};
         double sum = 0.0;
@@ -6765,13 +6807,23 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
             T.c1 = I.draft_conf();
         }
     } else {
-        const float* lg = static_cast<const float*>([(id<MTLBuffer>)T.vlogits contents]);
+        const bool has_vc = (v_margin > 0.0f && T.vcands != nil && T.vcnt != nil &&
+                             T.p_vc_clear != nil && T.p_vc_scan != nil);
+        const LogitCand* all_cands = has_vc ? static_cast<const LogitCand*>([(id<MTLBuffer>)T.vcands contents]) : nullptr;
+        const uint32_t* cand_cnts = has_vc ? static_cast<const uint32_t*>([(id<MTLBuffer>)T.vcnt contents]) : nullptr;
+        auto lazy_mtp_row_lg = [&](int row_idx) -> const float* {
+            if (all_cands && cand_cnts && cand_cnts[row_idx] > 0u && cand_cnts[row_idx] <= Impl::Mtp::kMaxVerifyCands) return nullptr;
+            return I.read_private_vlogits_row(static_cast<uint32_t>(row_idx));
+        };
         const std::vector<int>& eos = I.info.eos_token_ids;
         bool stopped = false;
         for (; n < k; ++n) {
             const int d = vt[static_cast<size_t>(n) + 1];
             bool ok = false;
-            const int t = sampler->sample_or_accept_draft_dist(nullptr, 0, 0, lg + size_t(n) * V, V, d, nullptr, ok);
+            const LogitCand* gc = all_cands ? (all_cands + static_cast<size_t>(n) * Impl::Mtp::kMaxVerifyCands) : nullptr;
+            const uint32_t cnt = cand_cnts ? cand_cnts[n] : 0u;
+            const int t = sampler->sample_or_accept_draft_dist(gc, cnt, all_cands ? Impl::Mtp::kMaxVerifyCands : 0u,
+                                                               lazy_mtp_row_lg(n), V, d, nullptr, ok);
             out_tokens.push_back(t);
             if (!ok) {
                 stopped = true;
@@ -6783,7 +6835,12 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
             }
             sampler->observe(d);
         }
-        if (!stopped) out_tokens.push_back(sampler->sample(lg + size_t(k) * V, V));
+        if (!stopped) {
+            const LogitCand* gc = all_cands ? (all_cands + static_cast<size_t>(k) * Impl::Mtp::kMaxVerifyCands) : nullptr;
+            const uint32_t cnt = cand_cnts ? cand_cnts[k] : 0u;
+            out_tokens.push_back(sampler->sample_from_cands(gc, cnt, all_cands ? Impl::Mtp::kMaxVerifyCands : 0u,
+                                                            lazy_mtp_row_lg(k), V));
+        }
         const int t_next = out_tokens.back();
         if (static_cast<uint32_t>(n) == n_gpu && t_next == static_cast<int>(a[n])) {
             T.guess = t_next;

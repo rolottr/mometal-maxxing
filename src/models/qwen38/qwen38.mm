@@ -1608,7 +1608,7 @@ void Qwen38Model::alloc_verify_buffers(size_t& kv_bytes) {
                 kv_bytes += nl * (rec_wy_k_stride_ + rec_wy_u_stride_ + rec_wy_gamma_stride_);
             }
         }
-        buf_mtp_logits_     = ctx_.alloc_shared(16ull * vocab_size_ * sizeof(float));
+        buf_mtp_logits_     = ctx_.alloc_private(16ull * vocab_size_ * sizeof(float));
         buf_mtp_argmax_     = ctx_.alloc_shared(16ull * sizeof(uint32_t));
         buf_verify_row_max_ = ctx_.alloc_private(16ull * sizeof(float));
         buf_verify_cands_   = ctx_.alloc_shared(16ull * MAX_VERIFY_CANDS * sizeof(LogitCand));
@@ -2353,6 +2353,48 @@ void Qwen38Model::prepare_kv_write(int start_pos, int n_tokens, std::vector<Radi
         throw std::runtime_error("Paged COW Radix KV pool exhausted (needed=" + std::to_string(needed) + ")");
     }
     sync_page_table_gpu(static_cast<size_t>(first_p));
+}
+
+const float* Qwen38Model::read_private_verify_row(id src_private, uint32_t row) {
+    if (src_private == nil || buf_logits_ == nil) return nullptr;
+    const size_t row_bytes = static_cast<size_t>(vocab_size_) * sizeof(float);
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:(id<MTLBuffer>)src_private
+                sourceOffset:static_cast<size_t>(row) * row_bytes
+                    toBuffer:(id<MTLBuffer>)buf_logits_
+           destinationOffset:0
+                        size:row_bytes];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return nullptr;
+    }
+    return reinterpret_cast<const float*>([(id<MTLBuffer>)buf_logits_ contents]);
+}
+
+const float* Qwen38Model::read_private_verify_rows_tmp(id src_private, uint32_t n_rows, __strong id& tmp_shared_out) {
+    if (src_private == nil || n_rows == 0u) return nullptr;
+    const size_t total_bytes = static_cast<size_t>(n_rows) * static_cast<size_t>(vocab_size_) * sizeof(float);
+    tmp_shared_out = ctx_.alloc_shared(total_bytes);
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:(id<MTLBuffer>)src_private
+                sourceOffset:0
+                    toBuffer:(id<MTLBuffer>)tmp_shared_out
+           destinationOffset:0
+                        size:total_bytes];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error || cb.status != MTLCommandBufferStatusCompleted) {
+            tmp_shared_out = nil;
+            return nullptr;
+        }
+    }
+    return reinterpret_cast<const float*>([(id<MTLBuffer>)tmp_shared_out contents]);
 }
 
 void Qwen38Model::use_kv_slab_resources(id enc_id, int layer_idx, bool write) const {
@@ -8555,10 +8597,13 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
     }
 
     const uint32_t* preds = reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_mtp_argmax_ contents]);
-    const float* all_logits = reinterpret_cast<const float*>([(id<MTLBuffer>)buf_mtp_logits_ contents]);
     const LogitCand* all_cands = reinterpret_cast<const LogitCand*>([(id<MTLBuffer>)buf_verify_cands_ contents]);
     const uint32_t* cand_cnts = reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_verify_cnt_ contents]);
     const DraftDist* draft_dists = reinterpret_cast<const DraftDist*>([(id<MTLBuffer>)buf_draft_dists_ contents]);
+    auto lazy_row_logits = [&](int row_idx) -> const float* {
+        if (v_margin > 0.0f && cand_cnts[row_idx] > 0u && cand_cnts[row_idx] <= MAX_VERIFY_CANDS) return nullptr;
+        return read_private_verify_row(buf_mtp_logits_, static_cast<uint32_t>(row_idx));
+    };
 
     auto is_eos_token = [&](int tok) -> bool {
         for (int e : info_.eos_token_ids) {
@@ -8580,7 +8625,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
             if (is_greedy) {
                 bonus_tok = static_cast<int>(preds[cur]);
             } else {
-                const float* row_lg = all_logits + static_cast<size_t>(cur) * vocab_size_;
+                const float* row_lg = lazy_row_logits(cur);
                 const LogitCand* row_cands = (v_margin > 0.0f) ? (all_cands + static_cast<size_t>(cur) * MAX_VERIFY_CANDS) : nullptr;
                 bonus_tok = sampler->sample_from_cands(row_cands, cand_cnts[cur], MAX_VERIFY_CANDS, row_lg, vocab_size_);
             }
@@ -8615,7 +8660,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
                 break;
             }
         } else {
-            const float* row_lg = all_logits + static_cast<size_t>(cur) * vocab_size_;
+            const float* row_lg = lazy_row_logits(cur);
             const LogitCand* row_cands = (v_margin > 0.0f) ? (all_cands + static_cast<size_t>(cur) * MAX_VERIFY_CANDS) : nullptr;
             const DraftDist* dd0 = (prefilled[children[cur][0]] == 0) ? &draft_dists[cur] : nullptr;
             int chosen_b = -1;
@@ -9196,7 +9241,7 @@ void Qwen38Model::ensure_wide_dag_buffers(uint32_t cap_m, bool need_cands, bool 
         wide_rec_cap_ = target_cap;
     }
     if (need_logits && buf_wide_logits_ == nil) {
-        buf_wide_logits_ = ctx_.alloc_shared(static_cast<size_t>(WIDE_LM_STRIPE) * vocab_size_ * sizeof(float));
+        buf_wide_logits_ = ctx_.alloc_private(static_cast<size_t>(WIDE_LM_STRIPE) * vocab_size_ * sizeof(float));
     }
     if (buf_wide_am_parts_ == nil) {
         const size_t n_parts_max = std::max<size_t>(128u, ceil_div(static_cast<uint32_t>(vocab_size_), 64u));
@@ -9547,7 +9592,7 @@ void Qwen38Model::encode_wide_dag_lmhead_verify(
     }
     // buf_wide_logits_ is allocated only when the striped lm_head runs.
     if (buf_wide_logits_ == nil) {
-        buf_wide_logits_ = ctx_.alloc_shared(static_cast<size_t>(WIDE_LM_STRIPE) * vocab_size_ * sizeof(float));
+        buf_wide_logits_ = ctx_.alloc_private(static_cast<size_t>(WIDE_LM_STRIPE) * vocab_size_ * sizeof(float));
     }
     const uint32_t n_tg_am = 128u;
     for (uint32_t r0 = 0u; r0 < M; r0 += WIDE_LM_STRIPE) {
@@ -10161,11 +10206,10 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
         const uint32_t* cnts = (v_margin > 0.0f)
             ? reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_wide_cnt_ contents]) : nullptr;
 
-        // With M <= WIDE_LM_STRIPE, buf_wide_logits_ holds full logits for every row. With more rows, compute
-        // a row's logits on demand when there are no compacted candidates (compact_margin <= 0), or when a
-        // row overflowed MAX_VERIFY_CANDS or has no finite candidate.
-        bool need_ondemand_lmhead = (M > WIDE_LM_STRIPE) && (cands == nullptr || cnts == nullptr);
-        if (!need_ondemand_lmhead && M > WIDE_LM_STRIPE) {
+        // buf_wide_logits_ is GPU-private. Use compacted GPU candidates when every row fits within
+        // MAX_VERIFY_CANDS; otherwise compute any overflowing row's full logits on demand into 1-row buf_logits_.
+        bool need_ondemand_lmhead = (cands == nullptr || cnts == nullptr);
+        if (!need_ondemand_lmhead) {
             for (uint32_t u = 0u; u < M; ++u) {
                 const uint32_t rc = cnts[u];
                 if (rc == 0u || rc > MAX_VERIFY_CANDS ||
@@ -10177,10 +10221,8 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
         }
 
         if (!need_ondemand_lmhead) {
-            const float* full_lg = (M <= WIDE_LM_STRIPE)
-                ? reinterpret_cast<const float*>([(id<MTLBuffer>)buf_wide_logits_ contents]) : nullptr;
             vr = verify_wide_dag(
-                dag, *sampler, full_lg, vocab_size_, cands, cnts, MAX_VERIFY_CANDS,
+                dag, *sampler, /*full_logits=*/nullptr, vocab_size_, cands, cnts, MAX_VERIFY_CANDS,
                 /*draft_dists=*/nullptr, 0, /*observe_tokens=*/has_pen, /*use_gumbel_clock=*/!has_pen,
                 &info_.eos_token_ids);
         } else {
@@ -11433,9 +11475,16 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             vr = verify_wide_dag_greedy_argmax(m8_dag, i_preds);
         } else {
             const bool has_pen = (sampler->config().presence_penalty != 0.0f || sampler->config().repeat_penalty != 1.0f);
-            const float* all_logits    = reinterpret_cast<const float*>([(id<MTLBuffer>)buf_mtp_logits_ contents]);
             const LogitCand* all_cands = (v_margin > 0.0f) ? reinterpret_cast<const LogitCand*>([(id<MTLBuffer>)buf_verify_cands_ contents]) : nullptr;
             const uint32_t* cand_cnts  = (v_margin > 0.0f) ? reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_verify_cnt_ contents]) : nullptr;
+            bool need_full = (all_cands == nullptr || cand_cnts == nullptr);
+            if (!need_full) {
+                for (uint32_t r = 0; r < m8_dag.n_nodes; ++r) {
+                    if (cand_cnts[r] == 0u || cand_cnts[r] > MAX_VERIFY_CANDS) { need_full = true; break; }
+                }
+            }
+            id tmp_logits = nil;
+            const float* all_logits = need_full ? read_private_verify_rows_tmp(buf_mtp_logits_, m8_dag.n_nodes, tmp_logits) : nullptr;
             vr = verify_wide_dag_btv(
                 m8_dag, *sampler, all_logits, vocab_size_, all_cands, cand_cnts, MAX_VERIFY_CANDS,
                 (use_sampled_q && m8_btv_num_dists > 0) ? m8_btv_dists : nullptr,
@@ -11487,13 +11536,20 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
         for (int j = 0; j <= accepted; ++j) win_path[j] = static_cast<uint32_t>(j);
     } else if (use_sampled_q) {
         // Linear block verification (Sun et al. 2024, Algorithm 2).
-        const float* all_logits    = reinterpret_cast<const float*>([(id<MTLBuffer>)buf_mtp_logits_ contents]);
         const LogitCand* all_cands = (v_margin > 0.0f) ? reinterpret_cast<const LogitCand*>([(id<MTLBuffer>)buf_verify_cands_ contents]) : nullptr;
         const uint32_t* cand_cnts  = (v_margin > 0.0f) ? reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_verify_cnt_ contents]) : nullptr;
+        bool need_full = (all_cands == nullptr || cand_cnts == nullptr);
+        if (!need_full) {
+            for (int d = 0; d <= verify_K; ++d) {
+                if (cand_cnts[d] == 0u || cand_cnts[d] > MAX_VERIFY_CANDS) { need_full = true; break; }
+            }
+        }
+        id tmp_logits = nil;
+        const float* all_logits = need_full ? read_private_verify_rows_tmp(buf_mtp_logits_, static_cast<uint32_t>(verify_K + 1), tmp_logits) : nullptr;
         const float* lg_rows[MAX_VERIFY + 1]{};
         const LogitCand* gc_rows[MAX_VERIFY + 1]{};
         for (int d = 0; d <= verify_K; ++d) {
-            lg_rows[d] = all_logits + static_cast<size_t>(d) * vocab_size_;
+            lg_rows[d] = all_logits ? (all_logits + static_cast<size_t>(d) * vocab_size_) : nullptr;
             gc_rows[d] = all_cands ? (all_cands + static_cast<size_t>(d) * MAX_VERIFY_CANDS) : nullptr;
         }
         int eos_for_call = info_.eos_token_ids.empty() ? -1 : info_.eos_token_ids[0];
@@ -11501,7 +11557,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             if (is_eos_token(draft[d])) { eos_for_call = draft[d]; break; }
         }
         const LinearBlockVerifyResult lbr = sampler->verify_linear_block(
-            verify_K, draft, active_df_dists, lg_rows, vocab_size_,
+            verify_K, draft, active_df_dists, all_logits ? lg_rows : nullptr, vocab_size_,
             all_cands ? gc_rows : nullptr,
             cand_cnts,
             all_cands ? MAX_VERIFY_CANDS : 0u,
@@ -11515,14 +11571,17 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
         for (int j = 0; j < accepted; ++j) committed_toks[j + 1] = draft[j];
         for (int j = 0; j <= accepted; ++j) win_path[j] = static_cast<uint32_t>(j);
     } else {
-        const float* all_logits    = reinterpret_cast<const float*>([(id<MTLBuffer>)buf_mtp_logits_ contents]);
         const LogitCand* all_cands = reinterpret_cast<const LogitCand*>([(id<MTLBuffer>)buf_verify_cands_ contents]);
         const uint32_t* cand_cnts  = reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_verify_cnt_ contents]);
+        auto lazy_df_row_lg = [&](int row_idx) -> const float* {
+            if (v_margin > 0.0f && cand_cnts[row_idx] > 0u && cand_cnts[row_idx] <= MAX_VERIFY_CANDS) return nullptr;
+            return read_private_verify_row(buf_mtp_logits_, static_cast<uint32_t>(row_idx));
+        };
         const bool has_pen = (sampler->config().presence_penalty != 0.0f || sampler->config().repeat_penalty != 1.0f);
         const bool use_clock_det = (!use_sampled_q && !has_pen);
         bool stopped = false;
         for (int d = 0; d < verify_K; ++d) {
-            const float* row_lg        = all_logits + static_cast<size_t>(d) * vocab_size_;
+            const float* row_lg        = lazy_df_row_lg(d);
             const LogitCand* row_cands = (v_margin > 0.0f) ? (all_cands + static_cast<size_t>(d) * MAX_VERIFY_CANDS) : nullptr;
             bool ok = false;
             int tok = 0;
@@ -11555,7 +11614,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             }
         }
         if (!stopped) {
-            const float* last_lg        = all_logits + static_cast<size_t>(verify_K) * vocab_size_;
+            const float* last_lg        = lazy_df_row_lg(verify_K);
             const LogitCand* last_cands = (v_margin > 0.0f) ? (all_cands + static_cast<size_t>(verify_K) * MAX_VERIFY_CANDS) : nullptr;
             bonus_tok = use_clock_det
                 ? sampler->sample_gumbel_clock(
@@ -11605,9 +11664,12 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
         }
         float bonus_H = -1.0f;
         if (!is_greedy) {
-            const float* all_logits    = reinterpret_cast<const float*>([(id<MTLBuffer>)buf_mtp_logits_ contents]);
             const LogitCand* all_cands = (v_margin > 0.0f) ? reinterpret_cast<const LogitCand*>([(id<MTLBuffer>)buf_verify_cands_ contents]) : nullptr;
             const uint32_t* cand_cnts  = (v_margin > 0.0f) ? reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_verify_cnt_ contents]) : nullptr;
+            auto lazy_cal_row_lg = [&](uint32_t r_idx) -> const float* {
+                if (all_cands && cand_cnts && cand_cnts[r_idx] > 0u && cand_cnts[r_idx] <= MAX_VERIFY_CANDS) return nullptr;
+                return read_private_verify_row(buf_mtp_logits_, r_idx);
+            };
             const uint32_t b_row = win_path[accepted];
             bool b_row_extracted = false;
             if (use_sampled_q) {
@@ -11621,7 +11683,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                         all_cands ? (all_cands + static_cast<size_t>(r_idx) * MAX_VERIFY_CANDS) : nullptr,
                         cand_cnts ? cand_cnts[r_idx] : 0u,
                         all_cands ? MAX_VERIFY_CANDS : 0u,
-                        all_logits + static_cast<size_t>(r_idx) * vocab_size_,
+                        lazy_cal_row_lg(r_idx),
                         vocab_size_, cal_p_ids_, cal_p_probs_);
                     if (pn > 0u) {
                         temp_cal_.update_depth(d, cal_p_ids_.data(), cal_p_probs_.data(), pn, q_raw);
@@ -11637,7 +11699,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                     all_cands ? (all_cands + static_cast<size_t>(b_row) * MAX_VERIFY_CANDS) : nullptr,
                     cand_cnts ? cand_cnts[b_row] : 0u,
                     all_cands ? MAX_VERIFY_CANDS : 0u,
-                    all_logits + static_cast<size_t>(b_row) * vocab_size_,
+                    lazy_cal_row_lg(b_row),
                     vocab_size_, cal_p_ids_, cal_p_probs_);
                 if (b_pn > 0u) bonus_H = compute_dist_entropy(cal_p_probs_.data(), b_pn);
             }
