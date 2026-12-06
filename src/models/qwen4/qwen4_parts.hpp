@@ -1,8 +1,8 @@
 // Contracts between the Qwen4-35B-A3B model (qwen4.mm) and its parts: the MoE block (qwen4_moe.mm), the
 // hyper-connection residual (qwen4_hc.mm) and the n-gram per-layer embedding (qwen4_ple.mm).
 //
-// Each part writes its Metal kernels as generator templates in its own src/kgen_<part>.{hpp,cpp} (the style of
-// src/kgen.cpp: C++ string templates with the model's shapes baked in), compiles them once in init() for the shapes it
+// Each part writes its Metal kernels as generator templates in its own src/kgen/kgen_<part>.{hpp,cpp} (the style of
+// src/kgen/kgen.cpp: C++ string templates with the model's shapes baked in), compiles them once in init() for the shapes it
 // is given, and records work into a compute encoder that the caller owns. encode_* never commits, waits or ends the
 // encoder, and every buffer it reads or writes is passed in or owned by the part.
 //

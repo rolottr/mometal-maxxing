@@ -149,7 +149,6 @@ struct GdnRecRt { uint M; uint Hk; uint Hv; uint Dk; uint Dv; uint C; };
 struct GdnNormRt { uint M; uint Hv; uint Dv; float eps; };
 struct GdnWyRt { uint M; uint Hk; uint Hv; uint Dk; uint Dv; uint num_chunks; uint sr_salt; uint flags; };
 struct GdnCommitRt { uint len; uint Hk; uint Hv; uint Dk; uint Dv; uint k_slot_base; uint u_slot_base; uint sr_salt; ushort path[192]; };
-struct GdnReplayRt { uint len; uint pre_pos; uint Hkv; uint D; uint kv_bits; uint flags; uint pad1; uint pad2; uint path[16]; };
 inline uint gr_hash(uint x) { x ^= x >> 16u; x *= 0x85EBCA6Bu; x ^= x >> 13u; x *= 0xC2B2AE35u; x ^= x >> 16u; return x; }
 inline uint gr_sr_seed(float g, float beta, float4 kv, float4 vv) {
     const uint kh = as_type<uint>(kv.x) ^ (as_type<uint>(kv.y) * 0x85EBCA6Bu) ^ (as_type<uint>(kv.z) * 0xC2B2AE35u) ^ (as_type<uint>(kv.w) * 0x27D4EB2Du);
@@ -923,47 +922,11 @@ kernel void $(const device float* k_in [[buffer(0)]], const device float* u_in [
              name, s.Hk, s.Hv, s.Dk, s.Dv, s.Hv / s.Hk, kSimdFrag);
 }
 
-std::string gdn_replay_conv(const std::string& name, const GdnRestShape& s) {
-    check_layer(s, "gdn_replay_conv");
-    return F(R"K(// The conv state after the first min(p.M, 16) path nodes (pr.path), in place. Same grid and bindings as the engine's replay
-// prework; only for GDN_REPLAY_FLAG_CONV_STATE_ONLY (pr.flags is not read).
-kernel void $(const device float* qkv_in [[buffer(0)]], const device float* conv_state_in [[buffer(2)]],
-    device float* conv_state_out [[buffer(3)]], constant GdnPrepRt& p [[buffer(13)]], constant GdnReplayRt& pr [[buffer(14)]],
-    uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    constexpr uint HK = $u, DK = $u, HV = $u, DV = $u, C = $u, KEY = $u;
-    uint c = tgid * DK + tid;   // Q heads, then K heads
-    if (tgid >= 2u * HK) {
-        const uint hv = tgid - 2u * HK;
-        if (hv >= HV || tid >= DV) return;
-        c = 2u * KEY + hv * DV + tid;
-    }
-    const uint M_len = min(p.M, 16u);
-    float s0 = conv_state_in[c], s1 = conv_state_in[C + c], s2 = conv_state_in[2u * C + c];
-    if (M_len >= 3u) {
-        s0 = qkv_in[(ulong)pr.path[M_len - 3u] * C + c];
-        s1 = qkv_in[(ulong)pr.path[M_len - 2u] * C + c];
-        s2 = qkv_in[(ulong)pr.path[M_len - 1u] * C + c];
-    } else if (M_len == 2u) {
-        s0 = s2;
-        s1 = qkv_in[(ulong)pr.path[0] * C + c];
-        s2 = qkv_in[(ulong)pr.path[1] * C + c];
-    } else if (M_len == 1u) {
-        s0 = s1;
-        s1 = s2;
-        s2 = qkv_in[(ulong)pr.path[0] * C + c];
-    }
-    conv_state_out[c] = s0;
-    conv_state_out[C + c] = s1;
-    conv_state_out[2u * C + c] = s2;
-})K",
-             name, s.Hk, s.Dk, s.Hv, s.Dv, s.C(), s.Hk * s.Dk);
-}
-
 // ------------------------------------------------------------------------------------------------ library
 std::string gdn_rest_name(int role, const GdnRestShape& s) {
     static const char* base[GR_COUNT] = {"g_gdn_pf_prework_f16", "g_gdn_pf_prework_f32", "g_gdn_conv_update", "g_gdn_rec_f16",
                                           "g_gdn_rec_f32", "g_gdn_gnorm_f16in", "g_gdn_gnorm_f32in", "g_gdn_wy_factor",
-                                          "g_gdn_wy_rec", "g_gdn_wy_commit", "g_gdn_replay_conv"};
+                                          "g_gdn_wy_rec", "g_gdn_wy_commit"};
     check(role >= 0 && role < GR_COUNT, "gdn_rest_name role");
     return std::string(base[role]) + "_" + tag(s);
 }
@@ -990,7 +953,6 @@ Library gdn_rest_library(const GdnRestShape& s, bool with_prelude, std::string* 
     put(GR_WY_FACTOR, gdn_wy_factor(gdn_rest_name(GR_WY_FACTOR, s), s));
     put(GR_WY_REC, gdn_wy_recurrence(gdn_rest_name(GR_WY_REC, s), s));
     put(GR_COMMIT, gdn_tree_wy_commit(gdn_rest_name(GR_COMMIT, s), s));
-    put(GR_REPLAY_CONV, gdn_replay_conv(gdn_rest_name(GR_REPLAY_CONV, s), s));
     Library out;
     std::vector<std::string> parts;
     if (with_prelude) parts.push_back(prelude());

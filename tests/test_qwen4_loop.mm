@@ -18,6 +18,7 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -267,8 +268,16 @@ int main() {
             return v;
         };
 
-        const std::filesystem::path tmpdir = std::filesystem::temp_directory_path() / "mometal_test_qwen4_loop";
+        const std::filesystem::path tmpdir =
+            std::filesystem::temp_directory_path() / ("mometal_test_qwen4_loop_" + std::to_string(::getpid()));
         std::filesystem::create_directories(tmpdir);
+        struct TmpCleanup {
+            std::filesystem::path p;
+            ~TmpCleanup() {
+                std::error_code ec;
+                std::filesystem::remove_all(p, ec);
+            }
+        } tmp_cleanup{tmpdir};
 
         for (int cfg_idx = 0; cfg_idx < 2; ++cfg_idx) {
             const bool v4 = (cfg_idx == 0);

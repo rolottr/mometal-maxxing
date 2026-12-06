@@ -2931,7 +2931,7 @@ void Qwen38Model::maybe_widen_draft_vocab(int tok) {
 void Qwen38Model::encode_qmm_q4_f16x(
     id enc_id, const Q4Weight& w, id x_buf, size_t x_off, id y_buf, size_t y_off, uint32_t M, bool add_res
 ) {
-    // Generated kernels for this weight's (N, K) at every row count (init_kgen_mlp, src/kgen.cpp).
+    // Generated kernels for this weight's (N, K) at every row count (init_kgen_mlp, src/kgen/kgen.cpp).
     id<MTLComputeCommandEncoder> enc = enc_id;
     const uint32_t N = w.out_dim, K = w.in_dim, H = static_cast<uint32_t>(hidden_size_);
     const int st = add_res ? 1 : 0;   // LINx_ST + 1 == LINx_RES
@@ -3100,7 +3100,7 @@ void Qwen38Model::encode_sk_reduce_norm_mt(
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
-// The MLP kernels, generated at load for the shapes the loaded weights use (src/kgen.cpp) and compiled with the
+// The MLP kernels, generated at load for the shapes the loaded weights use (src/kgen/kgen.cpp) and compiled with the
 // engine's math options: gate/up + SwiGLU for the target, MTP head and DFlash drafter at every row count, and the
 // fused down + reduce + norm paths for the target when the shape fits. MOMETAL_HAND_MLP=1 skips the fused paths.
 void Qwen38Model::init_kgen_mlp() {

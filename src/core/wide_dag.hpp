@@ -2379,7 +2379,7 @@ public:
         const bool is_greedy_pq = (!sampled || !sampler || forced_mode == BtvTreeMode::GREEDY_PQ);
         const bool has_est_alpha = (est_accept_rate > 0.02f && est_accept_rate < 0.99f && std::isfinite(est_accept_rate));
         // T == 0: the caller already calibrates the temperature of `dflash_dists` (cal_temp up to 2.5 in
-        // src/qwen38.mm), so q0 and c_probs are not calibrated again here. A gamma in [1, 1.30] is
+        // src/models/qwen38/qwen38.mm), so q0 and c_probs are not calibrated again here. A gamma in [1, 1.30] is
         // applied only when est_accept_rate < 0.35.
         const float greedy_gamma = (!sampled && has_est_alpha)
             ? std::clamp(1.0f + 0.85f * std::max(0.0f, 0.35f - est_accept_rate), 1.0f, 1.30f)

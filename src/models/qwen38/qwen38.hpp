@@ -538,7 +538,7 @@ private:
     id pso_qmv_q4_f16x_max_ = nil;
     id pso_qmv_q4_f16x_max_a16_ = nil;
     id pso_qmv_q4_f16x_indexed_max_ = nil;
-    // Generated MLP kernels (init_kgen_mlp, src/kgen.cpp). 8 rows: 0 gate/up/SwiGLU, 1 split-K down,
+    // Generated MLP kernels (init_kgen_mlp, src/kgen/kgen.cpp). 8 rows: 0 gate/up/SwiGLU, 1 split-K down,
     // 2 reduce + residual + sum of squares, 3 RMSNorm apply.
     id pso_gen_mlp_[6] = {nil, nil, nil, nil, nil, nil};  // 4, 5: gate/up and down for unaligned weights
     uint32_t gen_mlp_sk_ = 0;

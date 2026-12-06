@@ -45,15 +45,13 @@ std::string gdn_gated_norm(const std::string& name, const GdnRestShape& s, bool 
 std::string gdn_wy_factor(const std::string& name, const GdnRestShape& s, bool f32 = false);
 std::string gdn_wy_recurrence(const std::string& name, const GdnRestShape& s, bool f32 = false);
 
-// ---- after a Tree-WY verify round (1..8 rows): the rank-L state commit along the winning path, and the conv state
-// shifted along the same path. Replace qwen_gdn_tree_wy_commit and qwen_gdn_prework_replay_unified (narrow) when it
-// runs with GDN_REPLAY_FLAG_CONV_STATE_ONLY.
+// ---- after a Tree-WY verify round (1..8 rows): the rank-L state commit along the winning path.
+// Replaces qwen_gdn_tree_wy_commit.
 std::string gdn_tree_wy_commit(const std::string& name, const GdnRestShape& s);
-std::string gdn_replay_conv(const std::string& name, const GdnRestShape& s);
 
 enum GdnRestRole : int {
     GR_PREWORK_F16 = 0, GR_PREWORK_F32, GR_CONV_UPDATE, GR_REC_F16, GR_REC_F32, GR_NORM_F16, GR_NORM_F32,
-    GR_WY_FACTOR, GR_WY_REC, GR_COMMIT, GR_REPLAY_CONV, GR_COUNT
+    GR_WY_FACTOR, GR_WY_REC, GR_COMMIT, GR_COUNT
 };
 std::string gdn_rest_name(int role, const GdnRestShape& s);
 bool gdn_rest_supported(const GdnRestShape& s, std::string* why_not = nullptr);

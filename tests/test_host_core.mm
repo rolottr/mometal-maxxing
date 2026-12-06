@@ -8,14 +8,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "json.hpp"
+#include "model_spec.hpp"
 #include "radix_kv.hpp"
 #include "sampler.hpp"
 #include "suffix_cache.hpp"
@@ -956,6 +960,178 @@ bool test_sampler_hardening_regressions() {
                   "Compacted vs full-logit prob mismatch at %zu: %.8f vs %.8f", i, p_full[i], p_cand[i]);
         }
     }
+
+    // verify_linear_block with K=0 and draft_toks==nullptr must work cleanly in both greedy and sampled modes.
+    {
+        float row0[4] = {0.2f, 3.5f, 1.0f, -2.0f};
+        const float* rows[1] = {row0};
+        SamplerConfig gcfg{};
+        gcfg.temperature = 0.0f;
+        Sampler sg(gcfg);
+        auto res_g = sg.verify_linear_block(0, nullptr, nullptr, rows, 4);
+        CHECK(res_g.accepted_count == 0 && res_g.bonus_token == 1,
+              "verify_linear_block greedy NULL draft_toks failed (acc=%d bonus=%d)",
+              res_g.accepted_count, res_g.bonus_token);
+
+        SamplerConfig scfg{};
+        scfg.temperature = 1.0f;
+        scfg.top_k = 0;
+        scfg.top_p = 1.0f;
+        scfg.seed = 99;
+        Sampler ss(scfg);
+        auto res_s = ss.verify_linear_block(0, nullptr, nullptr, rows, 4);
+        CHECK(res_s.accepted_count == 0 && res_s.bonus_token >= 0 && res_s.bonus_token < 4,
+              "verify_linear_block sampled NULL draft_toks failed (acc=%d bonus=%d)",
+              res_s.accepted_count, res_s.bonus_token);
+    }
+
+    // verify_linear_block MergedQ::is_det regression:
+    // (a) When draft_toks[0] is missing from a non-empty DraftDist (q(draft_tok) == 0), MergedQ must fall back
+    //     to deterministic delta(draft_tok) so acceptance is p(draft_tok) (lossless), NOT 0%.
+    // (b) When draft_toks[0] IS present in DraftDist with q == p, MergedQ must stay non-deterministic (100% accept).
+    {
+        // (a) Target p = {0: 0.5, 1: 0.25, 2: 0.25}; draft_tok = 0 absent from DraftDist {1: 0.5, 2: 0.5}.
+        float row0[4] = {std::log(2.0f), 0.0f, 0.0f, -100.0f};
+        float row1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const float* rows[2] = {row0, row1};
+        int dtoks[1] = {0};
+        DraftDist dd{};
+        dd.count = 2;
+        dd.sampled_id = 1;
+        dd.sampled_q = 0.5f;
+        dd.cands[0] = LogitCand{0.5f, 1u};
+        dd.cands[1] = LogitCand{0.5f, 2u};
+
+        SamplerConfig cfg{};
+        cfg.temperature = 1.0f;
+        cfg.top_k = 0;
+        cfg.top_p = 1.0f;
+        cfg.seed = 2026;
+        Sampler s(cfg);
+        constexpr int N = 10000;
+        int acc_cnt = 0;
+        int hist[4] = {0, 0, 0, 0};
+        for (int n = 0; n < N; ++n) {
+            auto r = s.verify_linear_block(1, dtoks, &dd, rows, 4);
+            if (r.accepted_count == 1) {
+                ++acc_cnt;
+                ++hist[0];
+            } else {
+                CHECK(r.bonus_token == 1 || r.bonus_token == 2,
+                      "MergedQ fallback emitted unexpected residual token %d", r.bonus_token);
+                ++hist[r.bonus_token];
+            }
+        }
+        const double emp0 = static_cast<double>(hist[0]) / N;
+        const double emp1 = static_cast<double>(hist[1]) / N;
+        const double emp2 = static_cast<double>(hist[2]) / N;
+        CHECK(std::fabs(emp0 - 0.50) < 0.025 && std::fabs(emp1 - 0.25) < 0.025 && std::fabs(emp2 - 0.25) < 0.025,
+              "MergedQ::is_det fallback not lossless: acc=%d/%d emp={%.4f, %.4f, %.4f}",
+              acc_cnt, N, emp0, emp1, emp2);
+
+        // (b) When draft_tok=0 IS in DraftDist with q == p = {0: 0.5, 1: 0.25, 2: 0.25}, every trial must accept.
+        DraftDist dd_match{};
+        dd_match.count = 3;
+        dd_match.sampled_id = 0;
+        dd_match.sampled_q = 0.5f;
+        dd_match.cands[0] = LogitCand{0.50f, 0u};
+        dd_match.cands[1] = LogitCand{0.25f, 1u};
+        dd_match.cands[2] = LogitCand{0.25f, 2u};
+        for (int n = 0; n < 200; ++n) {
+            auto r = s.verify_linear_block(1, dtoks, &dd_match, rows, 4);
+            CHECK(r.accepted_count == 1,
+                  "MergedQ exact q==p should accept 100%%, got acc=%d bonus=%d",
+                  r.accepted_count, r.bonus_token);
+        }
+
+        // observe_reversible with no penalties must be a safe no-op.
+        CHECK(!s.has_penalties(), "Expected no penalties");
+        CHECK(!s.observe_reversible(1), "observe_reversible without penalties should return false");
+    }
+    return true;
+}
+
+bool test_model_spec_regressions() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("mometal_test_modelspec_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    CHECK(!ec, "Failed to create temp root for model_spec tests");
+
+    struct Cleanup {
+        fs::path root;
+        fs::path orig_cwd;
+        bool had_hub_cache = false;
+        std::string orig_hub_cache;
+        ~Cleanup() {
+            std::error_code cec;
+            if (!orig_cwd.empty()) fs::current_path(orig_cwd, cec);
+            if (had_hub_cache) ::setenv("HF_HUB_CACHE", orig_hub_cache.c_str(), 1);
+            else ::unsetenv("HF_HUB_CACHE");
+            fs::remove_all(root, cec);
+        }
+    } guard;
+    guard.root = root;
+    guard.orig_cwd = fs::current_path(ec);
+    if (const char* prev = std::getenv("HF_HUB_CACHE"); prev != nullptr) {
+        guard.had_hub_cache = true;
+        guard.orig_hub_cache = prev;
+    }
+
+    const fs::path hub = root / "hub";
+    const fs::path q4_snap = hub / "models--mlx-community--Qwen4-35B-A3B-4bit" / "snapshots" / "rev_q4";
+    fs::create_directories(q4_snap, ec);
+    { std::ofstream f(q4_snap / "config.json"); f << "{}"; }
+
+    // Create an empty local dir named "qwen4" (no config.json) in a temp cwd: alias resolution must NOT be shadowed.
+    const fs::path work = root / "work";
+    fs::create_directories(work / "qwen4", ec);
+    fs::current_path(work, ec);
+    ::setenv("HF_HUB_CACHE", hub.c_str(), 1);
+    {
+        const std::string resolved = resolve_model_spec("qwen4", /*require_config=*/true);
+        CHECK(resolved == q4_snap.string(),
+              "Unusable local dir 'qwen4' shadowed HF alias: got %s, expected %s",
+              resolved.c_str(), q4_snap.c_str());
+    }
+
+    // refs/main path traversal must be ignored in favor of a valid snapshot.
+    const fs::path trav_repo = hub / "models--testorg--testrepo";
+    const fs::path trav_evil = trav_repo / "evil";
+    const fs::path trav_good = trav_repo / "snapshots" / "goodrev";
+    fs::create_directories(trav_repo / "refs", ec);
+    fs::create_directories(trav_evil, ec);
+    fs::create_directories(trav_good, ec);
+    { std::ofstream f(trav_evil / "config.json"); f << "{}"; }
+    { std::ofstream f(trav_good / "config.json"); f << "{}"; }
+    { std::ofstream f(trav_repo / "refs" / "main"); f << "../evil\n"; }
+    {
+        const std::string resolved = resolve_model_spec("testorg/testrepo", /*require_config=*/true);
+        CHECK(resolved == trav_good.string(),
+              "refs/main traversal was not rejected: got %s, expected %s",
+              resolved.c_str(), trav_good.c_str());
+    }
+
+    // Path traversal inside org/repo must throw.
+    {
+        bool threw = false;
+        try {
+            (void)resolve_model_spec("testorg/repo..evil", /*require_config=*/true);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw, "Invalid org/repo containing '..' did not throw");
+    }
+
+    // default_model_id: repo containing "--", trailing slash, and relative "." path.
+    {
+        const std::string id1 = default_model_id("/tmp/hub/models--mlx-community--Qwen4--35B--A3B/snapshots/abcdef/");
+        CHECK(id1 == "Qwen4--35B--A3B", "default_model_id failed for repo with '--': got '%s'", id1.c_str());
+
+        const std::string id2 = default_model_id(".");
+        CHECK(id2 == "work", "default_model_id('.') should resolve cwd basename 'work', got '%s'", id2.c_str());
+    }
     return true;
 }
 
@@ -992,6 +1168,7 @@ int main() {
     run("3.  RadixKvPool lowest-slab, trim, COW retain/rollback & alloc rollback", test_radix_kv_pool_regressions);
     run("4.  SuffixCache arena isolation, non-periodic, Mode-2 & prefix dedup", test_suffix_cache_regressions);
     run("5.  BetaGeomHazardEstimator & SubmodularTreeDP regressions", test_hazard_and_dp_regressions);
+    run("6.  CLI model_spec resolution, traversal rejection & default_model_id", test_model_spec_regressions);
 
     std::printf("=== CPU Summary: %d PASSED, %d FAILED ===\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

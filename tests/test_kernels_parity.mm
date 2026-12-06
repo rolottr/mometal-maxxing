@@ -175,7 +175,7 @@ id<MTLLibrary> compile_kgen(id<MTLDevice> dev, const std::string& src) {
     return lib;
 }
 
-// The generated recurrent-layer kernels (src/kgen_gdn_rest.cpp) for one layer shape.
+// The generated recurrent-layer kernels (src/kgen/kgen_gdn_rest.cpp) for one layer shape.
 id<MTLLibrary> compile_gdn_rest(id<MTLDevice> dev, const kgen::GdnRestShape& s) {
     std::string why;
     const kgen::Library lib = kgen::gdn_rest_library(s, true, &why);
@@ -186,7 +186,7 @@ id<MTLLibrary> compile_gdn_rest(id<MTLDevice> dev, const kgen::GdnRestShape& s) 
     return compile_kgen(dev, lib.source);
 }
 
-// The generated DFlash drafter kernels (src/kgen_dflash.cpp) for one drafter shape.
+// The generated DFlash drafter kernels (src/kgen/kgen_dflash.cpp) for one drafter shape.
 id<MTLLibrary> compile_dflash(id<MTLDevice> dev, const kgen::DflashShapes& s) {
     std::string why;
     const kgen::Library lib = kgen::dflash_library(s, &why);

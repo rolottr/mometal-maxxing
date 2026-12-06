@@ -1,5 +1,5 @@
 // Qwen4 hyper-connection residual (layers.py GatedResidual, _inject; model.py tile and hyper_connection_mixer).
-// Kernels come from src/kgen_hc.cpp, compiled once in init() for the model's (D, HC, R).
+// Kernels come from src/kgen/kgen_hc.cpp, compiled once in init() for the model's (D, HC, R).
 //
 // encode_mix / encode_final pick a path by M:
 //   M <= small_max (default 4): per chunk of up to 4 rows, DOWNV (norm folded into the down GEMV; writes a, inject and

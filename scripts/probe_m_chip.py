@@ -4,7 +4,7 @@
 
 Checks on the local Apple Silicon Mac:
   1. SoC, macOS version, Metal GPU family, and ANE architecture (h13g M1 .. h17g M5)
-  2. Metal 3.0 compilation of all 5 mometal shaders (common, qwen38, dflash, inkling2, vision)
+  2. Metal 3.0 compilation of all 7 mometal shaders (common, ane_mlp, unified_attn, qwen38, dflash, inkling2, vision)
   3. /Library/Caches/com.apple.aned readability & MAP_SHARED mmap permissions
   4. (If coremltools is installed) Compiles & executes universal `lut4` (M1-M5) and
      native `hf4` (M4/M5+) 4-bit linears on ANE, reports NeuralEngine placement,
@@ -55,6 +55,27 @@ def detect_ane_info():
     except Exception:
         pass
     return info
+
+
+def _expand_local_includes(path, seen=None):
+    if seen is None:
+        seen = set()
+    real = os.path.realpath(path)
+    if real in seen:
+        return ""
+    seen.add(real)
+    base_dir = os.path.dirname(real)
+    out = []
+    with open(real, "r", encoding="utf-8") as f:
+        for line in f:
+            m = re.match(r'^\s*#include\s+"([^"]+)"\s*$', line)
+            if m:
+                inc = os.path.join(base_dir, m.group(1))
+                if os.path.isfile(inc):
+                    out.append(_expand_local_includes(inc, seen))
+                    continue
+            out.append(line)
+    return "".join(out)
 
 
 def check_metal_shaders():
@@ -111,10 +132,22 @@ int main(int argc, char** argv) {
         if cc.returncode != 0:
             print(f"  [FAIL] clang++ failed compiling Metal probe:\n{cc.stderr.strip()}")
             return False
-        shaders = [
-            os.path.join(REPO_ROOT, "shaders", f)
-            for f in ("common.metal", "qwen38.metal", "dflash.metal", "inkling2.metal", "vision.metal")
-        ]
+        shader_names = (
+            "common.metal",
+            "ane_mlp.metal",
+            "unified_attn.metal",
+            "qwen38.metal",
+            "dflash.metal",
+            "inkling2.metal",
+            "vision.metal",
+        )
+        shaders = []
+        for name in shader_names:
+            src_path = os.path.join(REPO_ROOT, "shaders", name)
+            dst_path = os.path.join(tmp, name)
+            with open(dst_path, "w", encoding="utf-8") as sf:
+                sf.write(_expand_local_includes(src_path))
+            shaders.append(dst_path)
         r = subprocess.run([exe] + shaders, capture_output=True, text=True)
         if r.stdout.strip():
             print(r.stdout.strip())
@@ -241,7 +274,7 @@ def parse_hwx_chunks(path):
 
 
 def pack_group0_bytes(wf, data_off, K, G=8, n_bytes=32):
-    """Mirror of pack_rows_nibbles in src/ane_share.mm, for groups of 8 or 32 rows."""
+    """Mirror of pack_rows_nibbles in src/ane/ane_share.mm, for groups of 8 or 32 rows."""
     rb = K // 2
     stride_k = G // 2
     nk = n_bytes // stride_k

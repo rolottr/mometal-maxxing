@@ -1,4 +1,4 @@
-// Generated kernels for Qwen4 recurrent-depth loop adapters (src/qwen4_loop.mm):
+// Generated kernels for Qwen4 recurrent-depth loop adapters (src/models/qwen4/qwen4_loop.mm):
 //   - FourStreamWorkspaceEntry (ENTRY_PREP -> PROJ_A [+ REDUCE] -> ENTRY_APPLY)
 //   - GroupedCrossPassMixer    (MIXER_PREP -> PROJ_A [+ REDUCE] -> MIXER_APPLY)
 //   - LoopCD-Hidden            (LOOP_CD: per-stream or global RMS-matched extrapolation)

@@ -30,7 +30,6 @@ REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL = os.environ.get("MOMETAL_MODEL", "")
 BIN = os.environ.get("MOMETAL_BIN", os.path.join(REPO_DIR, "build", "mometal"))
 OUT_DIR = os.environ.get("MOMETAL_OUT_DIR", os.path.join(REPO_DIR, "benchmarks", "out"))
-os.makedirs(OUT_DIR, exist_ok=True)
 PORT = int(os.environ.get("MOMETAL_PORT", "8098"))
 URL = f"http://127.0.0.1:{PORT}"
 ALLOW_GPU_FALLBACK = False

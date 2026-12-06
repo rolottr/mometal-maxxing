@@ -15,7 +15,7 @@
 
 namespace kgen {
 
-// The drafter's parameter structs (layouts of src/qwen38.mm and src/dflash.mm) and its shared helpers.
+// The drafter's parameter structs (layouts of src/models/qwen38/qwen38.mm and src/models/dflash.mm) and its shared helpers.
 std::string dflash_helpers();
 
 // ---- Norms and reducers (replace dflash_rmsnorm_f16, dflash_rmsnorm_apply_f16, dflash_sk_reduce_sq_p1,
@@ -88,7 +88,7 @@ enum DflashRole : int {
     DF_LMH_TOPK_A16, DF_LMH_TOPK_U, // dflash_lmhead_q4_topk16_p1
     DF_COUNT
 };
-// Split-K factors the engine picks (src/qwen38.mm): fc over 2..8 rows and down_proj.
+// Split-K factors the engine picks (src/models/qwen38/qwen38.mm): fc over 2..8 rows and down_proj.
 uint32_t df_fc_sk(const DflashShapes& s);
 uint32_t df_down_sk(const DflashShapes& s);
 std::string df_name(int role, const DflashShapes& s);

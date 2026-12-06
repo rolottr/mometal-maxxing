@@ -39,7 +39,7 @@ python3 benchmarks/h2h.py prompts --model $M --out $OUT/prompts.json   # needs d
 python3 benchmarks/h2h.py run --model $M --dflash $D --out $OUT        # stdlib only, about 90 minutes
 python3 benchmarks/harden_suite.py --model $M --out-dir /tmp/q ppl && cp /tmp/q/hardening_results.json $OUT/quality.json
 python3 benchmarks/h2h.py report --out $OUT                            # summary.json and table.md
-python3 benchmarks/h2h.py report --out $OUT --check README.md          # exit 1 if the README block is stale
+python3 benchmarks/h2h.py report --out $OUT --check docs/benchmarks.md # exit 1 if the benchmark doc block is stale
 ```
 
 `prompts.json` holds WikiText-2 text (Creative Commons Attribution-ShareAlike), cut to length with a passkey inserted.

@@ -1,9 +1,9 @@
 // Qwen4-35B-A3B (qwen4_moe): 40 layers, every 4th full attention (3, 7, ..., 39) and the rest Gated DeltaNet, each followed
 // by a sparse MoE block; a 4-stream hyper-connection residual (HyperConn), and an n-gram per-layer embedding at the
-// layers in ple_layer_ids. The MoE, hyper-connection and PLE parts are behind src/qwen4_parts.hpp; this file holds the
+// layers in ple_layer_ids. The MoE, hyper-connection and PLE parts are behind src/models/qwen4/qwen4_parts.hpp; this file holds the
 // recurrent and attention branches, the Q4 linear layers, the LM head and the model.
 //
-// The spec is mlx-lm's qwen4_exp (layers.py, model.py). The QSA indexer and sparse attention are in src/qwen4_qsa.*: up
+// The spec is mlx-lm's qwen4_exp (layers.py, model.py). The QSA indexer and sparse attention are in src/models/qwen4/qwen4_qsa.*: up
 // to indexer_budget (2048) visible tokens per query the attention layers run their dense causal pass; past it, each query
 // attends to its indexer_budget / indexer_compress_ratio best key blocks and its own partial block.
 #pragma once

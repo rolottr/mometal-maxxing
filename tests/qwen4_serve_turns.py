@@ -50,17 +50,22 @@ def health(port):
 
 def start(binary, model, port, flags, log_path):
     log = open(log_path, "w")
-    cmd = [binary, "serve", "--model", model, "--host", "127.0.0.1", "--port", str(port), "--no-keep-warm"] + flags
-    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
-    t0 = time.time()
-    while time.time() - t0 < 300:
-        if proc.poll() is not None:
-            raise RuntimeError(f"server exited with {proc.returncode} during startup (log: {log_path})")
-        if health(port):
-            return proc
-        time.sleep(0.5)
-    proc.kill()
-    raise RuntimeError(f"server not up after 300 s (log: {log_path})")
+    try:
+        cmd = [binary, "serve", "--model", model, "--host", "127.0.0.1", "--port", str(port), "--no-keep-warm"] + flags
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+        t0 = time.time()
+        while time.time() - t0 < 300:
+            if proc.poll() is not None:
+                raise RuntimeError(f"server exited with {proc.returncode} during startup (log: {log_path})")
+            if health(port):
+                return proc, log
+            time.sleep(0.5)
+        proc.kill()
+        proc.wait()
+        raise RuntimeError(f"server not up after 300 s (log: {log_path})")
+    except Exception:
+        log.close()
+        raise
 
 
 def stop(proc):
@@ -91,7 +96,7 @@ def chat(port, messages, max_tokens):
 
 def run(binary, model, port, flags, long_text, log_path, turn1_replies=None):
     """Turn 1 and turn 2 for every prompt; turn 2 carries turn1_replies[i] when given, else the server's own reply."""
-    proc = start(binary, model, port, flags, log_path)
+    proc, log = start(binary, model, port, flags, log_path)
     out = []
     try:
         for i, p in enumerate(PROMPTS):
@@ -105,6 +110,7 @@ def run(binary, model, port, flags, long_text, log_path, turn1_replies=None):
         alive = health(port) and proc.poll() is None
     finally:
         stop(proc)
+        log.close()
     return out, alive
 
 

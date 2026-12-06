@@ -81,7 +81,7 @@ std::string read_text_file(const std::string& path) {
     }
 }
 
-// Compiles a .metal file under MTLMathModeRelaxed, as src/metal_ctx.mm does.
+// Compiles a .metal file under MTLMathModeRelaxed, as src/core/metal_ctx.mm does.
 id<MTLLibrary> compile_metal_file(id<MTLDevice> dev, const std::string& path, bool use_m31,
                                   double& out_ms, std::string& out_err) {
     const std::string src = read_text_file(path);
@@ -214,7 +214,7 @@ id<MTLLibrary> compile_kgen(id<MTLDevice> dev, const std::string& src) {
     return lib;
 }
 
-// The generated recurrent-layer kernels (src/kgen_gdn_rest.cpp) for one layer shape.
+// The generated recurrent-layer kernels (src/kgen/kgen_gdn_rest.cpp) for one layer shape.
 id<MTLLibrary> compile_gdn_rest(id<MTLDevice> dev, const kgen::GdnRestShape& s) {
     std::string why;
     const kgen::Library lib = kgen::gdn_rest_library(s, true, &why);
@@ -225,7 +225,7 @@ id<MTLLibrary> compile_gdn_rest(id<MTLDevice> dev, const kgen::GdnRestShape& s) 
     return compile_kgen(dev, lib.source);
 }
 
-// The generated DFlash drafter kernels (src/kgen_dflash.cpp) for one drafter shape.
+// The generated DFlash drafter kernels (src/kgen/kgen_dflash.cpp) for one drafter shape.
 id<MTLLibrary> compile_dflash(id<MTLDevice> dev, const kgen::DflashShapes& s) {
     std::string why;
     const kgen::Library lib = kgen::dflash_library(s, &why);
@@ -400,7 +400,7 @@ bool test_q4_bias_fix_fp64(GpuCtx& g) {
     const uint32_t n_tiles = ceil_div(N, 64u);
     id<MTLBuffer> bParts = mk_buf(nullptr, M * n_tiles * sizeof(ArgmaxOut));
 
-    // SwiGLU and the linear 64-row tiles: the generated kernels for this shape (src/kgen.cpp), compiled as the engine does.
+    // SwiGLU and the linear 64-row tiles: the generated kernels for this shape (src/kgen/kgen.cpp), compiled as the engine does.
     bool mlp_ok = false;
     std::string why;
     const kgen::Library sw_lib = kgen::engine_library({{N, K}}, {{N, K, true}}, 0u, 0u, &mlp_ok, &why);
@@ -496,7 +496,7 @@ bool test_q4_bias_fix_fp64(GpuCtx& g) {
 }
 
 // ============================================================================
-// Generated gate/up + SwiGLU (src/kgen.cpp) at every row count against FP64, for both weight layouts
+// Generated gate/up + SwiGLU (src/kgen/kgen.cpp) at every row count against FP64, for both weight layouts
 // ============================================================================
 
 // Each row count takes the kernel and geometry the engine's encode_swiglu picks. Rows < M are checked against an FP64
@@ -617,7 +617,7 @@ bool test_kgen_swiglu_fp64(GpuCtx& g) {
 }
 
 // ============================================================================
-// Generated Q4 linear layer (src/kgen.cpp) at every row count against FP64: store, residual add, split-K + reduce
+// Generated Q4 linear layer (src/kgen/kgen.cpp) at every row count against FP64: store, residual add, split-K + reduce
 // ============================================================================
 
 // Each case takes the kernel and geometry the engine's encode_qmm_q4_f16x picks. Rows < M are checked against FP64

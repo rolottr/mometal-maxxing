@@ -8,7 +8,7 @@
 //            with the sigmoid (or SiLU) gate
 //   attn     kgen_attn: Q prep (q_norm, RoPE, gate split) and the split combine; kgen_attn_kv: KV prep into a flat
 //            16-bit cache and the flat 24-query-row attention pass (FP32 scores and P V accumulators)
-//   qsa      kgen_qsa (src/qwen4_qsa.mm): the indexer prep, scores, top-k and the sparse attention pass
+//   qsa      kgen_qsa (src/models/qwen4/qwen4_qsa.mm): the indexer prep, scores, top-k and the sparse attention pass
 //   decode   kgen_q4dec: the 1-row GEMV, the fused GDN core of 1..8 tokens, the 1-row output projections with the HC inject
 //   verify   kgen_rows gemv_rows with the argmax epilogue (the LM head of a speculative verify call's rows), and the MTP
 //            head's input fusion, embedding gather and accepted-row pick

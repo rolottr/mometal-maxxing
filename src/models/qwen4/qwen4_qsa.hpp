@@ -1,5 +1,5 @@
 // QSA indexer and sparse attention of Qwen4's attention layers (mlx-lm qwen4_exp QSAIndexer and
-// Attention._sparse_attention), on kernels generated from src/kgen_qsa.cpp.
+// Attention._sparse_attention), on kernels generated from src/kgen/kgen_qsa.cpp.
 //
 // While a token has at most topk complete blocks before it (positions up to compress * topk + compress - 2: 2050 for
 // budget 2048), the selection is every block and the model keeps its dense causal pass. Past that, each query attends to

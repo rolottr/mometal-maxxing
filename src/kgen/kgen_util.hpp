@@ -1,4 +1,4 @@
-// Helpers shared by the kernel generator's template files (src/kgen*.cpp). Internal to the generator.
+// Helpers shared by the kernel generator's template files (src/kgen/kgen*.cpp). Internal to the generator.
 #pragma once
 
 #include <cstdint>

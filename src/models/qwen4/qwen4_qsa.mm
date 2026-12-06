@@ -1,4 +1,4 @@
-// QSA indexer and sparse attention (see qwen4_qsa.hpp). Kernels from src/kgen_qsa.cpp, compiled once in init().
+// QSA indexer and sparse attention (see qwen4_qsa.hpp). Kernels from src/kgen/kgen_qsa.cpp, compiled once in init().
 //
 // Per chunk of M tokens at pos, after the caller's index_qk_proj projection:
 //   prep    one dispatch: q RMSNorm + RoPE (sparse chunks only), raw keys into the ring, keys of the completed blocks

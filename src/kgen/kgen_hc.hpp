@@ -1,4 +1,4 @@
-// Generated kernels for the Qwen4 hyper-connection residual (src/qwen4_hc.mm): layers.py GatedResidual (with and
+// Generated kernels for the Qwen4 hyper-connection residual (src/models/qwen4/qwen4_hc.mm): layers.py GatedResidual (with and
 // without combine), _inject, and the tile of the embedding into HC streams.
 //
 // Shapes are baked into the source; eps and the row count stay run-time values. Two paths cover M = 1 .. max_rows:

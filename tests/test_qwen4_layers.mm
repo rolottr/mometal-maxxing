@@ -6,11 +6,7 @@
 // Loads the weights of these two layers and lm_head only (SafetensorsStore::load_dir_only).
 //
 // Build (from the repository root):
-//   xcrun clang++ -std=c++20 -O2 -fobjc-arc -x objective-c++ -Isrc -Ishaders \
-//     tests/test_qwen4_layers.mm src/qwen4.mm src/safetensors.mm src/metal_ctx.mm \
-//     -x c++ src/kgen.cpp src/kgen_gdn_rest.cpp src/kgen_attn.cpp src/kgen_attn_kv.cpp src/kgen_attn_rest.cpp src/kgen_norm.cpp \
-//     -framework Foundation -framework Metal -o build/test_qwen4_layers
-// (With the parts linked as well, e.g. against mometal_core, add -DQWEN4_TEST_LINK_PARTS.)
+//   cmake --build build --target test_qwen4_layers
 // Run:
 //   build/test_qwen4_layers MODEL_DIR REFDUMP_F32_DIR REFDUMP_BF16_DIR
 // Exit status 0 when every engine error (max abs and relative L2) is at most the bf16 error on the same tensor.

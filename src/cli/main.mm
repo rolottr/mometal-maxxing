@@ -12,6 +12,7 @@
 #include "sampler.hpp"
 #include "server.hpp"
 #include "tokenizer.hpp"
+#include "version.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -36,13 +37,7 @@
 using namespace mi;
 
 static void print_version() {
-#ifndef MOMETAL_VERSION
-#define MOMETAL_VERSION "0.1.0"
-#endif
-#ifndef MOMETAL_GIT_HASH
-#define MOMETAL_GIT_HASH "unknown"
-#endif
-    std::fprintf(stdout, "mometal %s (%s)\n", MOMETAL_VERSION, MOMETAL_GIT_HASH);
+    std::fprintf(stdout, "mometal %s (%s)\n", mometal_version(), mometal_git_hash());
 }
 
 static void print_usage() {

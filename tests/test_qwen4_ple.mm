@@ -1,4 +1,4 @@
-// Qwen4 n-gram per-layer embedding (src/qwen4_ple.mm, src/kgen_ple.cpp) against the mlx-lm reference.
+// Qwen4 n-gram per-layer embedding (src/models/qwen4/qwen4_ple.mm, src/kgen/kgen_ple.cpp) against the mlx-lm reference.
 //
 //  1. Hash: table sizes, offsets and multipliers against the official checkpoint's stored constants (HTTP range requests
 //     to huggingface.co/Qwen/Qwen4-35B-A3B: the index, the shard's safetensors header, then the three tensors), and the
@@ -18,10 +18,8 @@
 // "mults ...", then "case NAME n_calls call_sizes... n_tokens tokens... rows[token][head]...".
 //
 // Loads only layer 1's PLE weights (key/value projections, norms, conv) as Metal buffers; the n-gram tables are read
-// through CpuMmapQ4Weight. Build from the repository root (no CMake target):
-//   mkdir -p build && xcrun clang++ -std=c++20 -O2 -fobjc-arc -Wall -Wextra -Isrc tests/test_qwen4_ple.mm \
-//     src/qwen4_ple.mm src/kgen_ple.cpp src/kgen.cpp src/safetensors.mm -framework Foundation -framework Metal \
-//     -o build/test_qwen4_ple
+// through CpuMmapQ4Weight. Build from the repository root:
+//   cmake --build build --target test_qwen4_ple
 // (MOMETAL_STRICT_MATH=1 compiles the kernels with safe math, as the engine does.)
 // Run: build/test_qwen4_ple --model MODEL_DIR --ref REFDUMP_F32 --ref-bf16 REFDUMP_BF16 --hash ref_hash.txt
 //      [--no-net] [--no-timing] [--no-gpu]

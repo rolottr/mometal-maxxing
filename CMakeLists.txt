@@ -30,6 +30,7 @@ endif()
 
 set(MOMETAL_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cli
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
     ${CMAKE_CURRENT_SOURCE_DIR}/src/ane
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kgen
@@ -92,8 +93,6 @@ target_include_directories(mometal_core PUBLIC ${MOMETAL_INCLUDE_DIRS})
 target_compile_definitions(mometal_core PUBLIC
     MOMETAL_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
     MOMETAL_METALLIB_DIR="${CMAKE_CURRENT_BINARY_DIR}"
-    MOMETAL_VERSION="${PROJECT_VERSION}"
-    MOMETAL_GIT_HASH="${MOMETAL_GIT_HASH}"
 )
 
 option(MOMETAL_ENABLE_LTO "Enable ThinLTO in Release builds (AppleClang)" ON)
@@ -129,8 +128,15 @@ target_link_libraries(mometal_core PUBLIC
     "-framework IOSurface"
 )
 
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/version.cpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/version.cpp"
+    @ONLY
+)
+
 add_executable(mometal
     src/cli/main.mm
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/version.cpp"
 )
 
 target_link_libraries(mometal PRIVATE mometal_core)
@@ -209,7 +215,7 @@ if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
     message(STATUS "mometal: Metal offline compiler flags: ${_MOMETAL_MIN_OS_FLAG} ${_MOMETAL_OPT_FLAG} ${_MOMETAL_MATH_FLAGS}")
 
     set(MOMETAL_METALLIBS "")
-    file(GLOB MOMETAL_SHADER_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.h")
+    file(GLOB MOMETAL_SHADER_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.h")
     function(mometal_add_metallib TAG SRC_NAME STD_VER OUT_SUFFIX)
         set(SRC_PATH "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SRC_NAME}")
         set(AIR_PATH "${CMAKE_CURRENT_BINARY_DIR}/${TAG}_${OUT_SUFFIX}.air")
@@ -274,11 +280,11 @@ if(BUILD_TESTING)
         target_link_libraries(${_test} PRIVATE "-framework Metal" "-framework Foundation")
         mometal_target_defaults(${_test})
         target_compile_options(${_test} PRIVATE -Werror)
-        add_test(NAME ${_test} COMMAND ${_test} "${CMAKE_SOURCE_DIR}/shaders")
+        add_test(NAME ${_test} COMMAND ${_test} "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
     endforeach()
 
     # Qwen4-35B-A3B parts against mlx-lm reference activations (single layers of the real model). They run only when
-    # MOMETAL_QWEN4_REF names a directory holding refdump_f32/ and refdump/; otherwise they pass with a message. See
+    # MOMETAL_QWEN4_REF names a directory holding refdump_f32/ and refdump/; otherwise they report Skipped. See
     # tests/qwen4_ref_test.sh for the variables.
     foreach(_test IN ITEMS test_qwen4_hc test_qwen4_ple test_qwen4_layers test_qwen4_ane test_qwen4_model)
         add_executable(${_test} tests/${_test}.mm)
@@ -295,14 +301,16 @@ if(BUILD_TESTING)
     target_compile_options(test_qwen4_moe PRIVATE -Werror)
     foreach(_test IN ITEMS test_qwen4_hc test_qwen4_moe test_qwen4_ple test_qwen4_layers test_qwen4_ane)
         add_test(NAME ${_test}
-                 COMMAND sh "${CMAKE_SOURCE_DIR}/tests/qwen4_ref_test.sh" ${_test} $<TARGET_FILE:${_test}> "${CMAKE_SOURCE_DIR}")
+                 COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_ref_test.sh" ${_test} $<TARGET_FILE:${_test}> "${CMAKE_CURRENT_SOURCE_DIR}")
+        set_tests_properties(${_test} PROPERTIES SKIP_REGULAR_EXPRESSION ": skipped ")
     endforeach()
     # The whole model in the default setup (ANE prefill and MTP) against the GPU-only model: follow-up turns after MTP
     # rounds, ANE pair splits, the MTP head's effect on prefill, and failed calls (see tests/test_qwen4_model.mm).
     foreach(_mode IN ITEMS turns pairs mtphead abort cache)
         add_test(NAME test_qwen4_model_${_mode}
-                 COMMAND sh "${CMAKE_SOURCE_DIR}/tests/qwen4_ref_test.sh" test_qwen4_model_${_mode} $<TARGET_FILE:test_qwen4_model>
-                         "${CMAKE_SOURCE_DIR}")
+                 COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_ref_test.sh" test_qwen4_model_${_mode} $<TARGET_FILE:test_qwen4_model>
+                         "${CMAKE_CURRENT_SOURCE_DIR}")
+        set_tests_properties(test_qwen4_model_${_mode} PROPERTIES SKIP_REGULAR_EXPRESSION ": skipped ")
     endforeach()
 
     # Qwen4 QSA indexer and sparse attention: the kernels against a CPU reference on random data (no model weights), and
@@ -312,7 +320,8 @@ if(BUILD_TESTING)
     mometal_target_defaults(test_qwen4_qsa)
     target_compile_options(test_qwen4_qsa PRIVATE -Werror)
     add_test(NAME test_qwen4_qsa COMMAND test_qwen4_qsa --synthetic)
-    add_test(NAME test_qwen4_qsa_layer COMMAND sh "${CMAKE_SOURCE_DIR}/tests/qwen4_qsa_test.sh" $<TARGET_FILE:test_qwen4_qsa>)
+    add_test(NAME test_qwen4_qsa_layer COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_qsa_test.sh" $<TARGET_FILE:test_qwen4_qsa>)
+    set_tests_properties(test_qwen4_qsa_layer PROPERTIES SKIP_REGULAR_EXPRESSION ": skipped ")
 
     add_executable(test_qwen4_loop tests/test_qwen4_loop.mm)
     target_link_libraries(test_qwen4_loop PRIVATE mometal_core)
@@ -340,12 +349,17 @@ if(BUILD_TESTING)
     add_test(
         NAME test_e2e_synthetic
         COMMAND test_e2e_synthetic
-        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     )
 
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
-        file(GLOB MOMETAL_PY_FILES "${CMAKE_SOURCE_DIR}/benchmarks/*.py" "${CMAKE_SOURCE_DIR}/scripts/*.py")
+        file(GLOB MOMETAL_PY_FILES CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/*.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/*.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.py"
+        )
         add_test(NAME python_syntax COMMAND "${Python3_EXECUTABLE}" -m py_compile ${MOMETAL_PY_FILES})
+        set_tests_properties(python_syntax PROPERTIES ENVIRONMENT "PYTHONPYCACHEPREFIX=${CMAKE_CURRENT_BINARY_DIR}/pycache")
     endif()
 endif()

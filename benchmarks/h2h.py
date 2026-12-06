@@ -352,6 +352,7 @@ def run_arm(a, arm_id, arm, prompts, raw_f, out_dir):
     time.sleep(a.cooldown)
     base, swap0 = vm_stat(), swap_used_mb()
     proc = None
+    log = None
     session = [c for c in arm["cells"] if c != "decode" and c in a.cells]
     if "decode" in arm["cells"] and "decode_session" in a.cells:
         session.insert(0, "decode_session")
@@ -372,6 +373,7 @@ def run_arm(a, arm_id, arm, prompts, raw_f, out_dir):
             if n == 1:
                 kill(proc)
                 log.close()
+                log = None
         rec_arm["model_id"] = model_id
         rec_arm["has_usage"] = r["has_usage"]
         chat(model_id, nonce() + "Write a 3-line Python hello function.", 32)   # warm-up, not recorded
@@ -417,6 +419,8 @@ def run_arm(a, arm_id, arm, prompts, raw_f, out_dir):
         print(f"  FAILED: {e}", flush=True)
     finally:
         kill(proc)
+        if log is not None:
+            log.close()
     raw_f.write(json.dumps(rec_arm) + "\n")
     raw_f.flush()
 
@@ -498,16 +502,19 @@ def scrub(obj):
 
 def cmd_report(a):
     raw_path = os.path.join(a.out, "raw.jsonl")
-    rows = [scrub(json.loads(l)) for l in open(raw_path) if l.strip()]
+    with open(raw_path) as rf:
+        rows = [scrub(json.loads(l)) for l in rf if l.strip()]
     with open(raw_path + ".tmp", "w") as f:
         f.write("".join(json.dumps(r) + "\n" for r in rows))
     os.replace(raw_path + ".tmp", raw_path)
     for name in os.listdir(os.path.join(a.out, "logs")) + ["../env.txt"]:
         lp = os.path.join(a.out, "logs", name)
         if os.path.isfile(lp):
-            txt = open(lp, errors="ignore").read()
+            with open(lp, errors="ignore") as lf:
+                txt = lf.read()
             txt = "\n".join(l for l in txt.splitlines() if not l.startswith("top_rss:")) + "\n"
-            open(lp, "w").write(scrub(txt))
+            with open(lp, "w") as lf:
+                lf.write(scrub(txt))
 
     envs = [r for r in rows if r["type"] == "env"]
     env = envs[0]
@@ -627,7 +634,8 @@ def cmd_report(a):
     summary["derived"] = d
     quality = os.path.join(a.out, "quality.json")
     if os.path.exists(quality):
-        summary["quality_wikitext2"] = scrub(json.load(open(quality)))
+        with open(quality) as qf:
+            summary["quality_wikitext2"] = scrub(json.load(qf))
     with open(os.path.join(a.out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
 
@@ -737,13 +745,19 @@ def cmd_report(a):
         f.write(text)
     print(text)
     if a.readme:
-        doc = open(a.readme).read()
+        with open(a.readme) as rf:
+            doc = rf.read()
         begin, end = "<!-- h2h:begin -->\n", "<!-- h2h:end -->"
-        i, j = doc.index(begin) + len(begin), doc.index(end)
-        open(a.readme, "w").write(doc[:i] + text + doc[j:])
+        if begin not in doc or end not in doc:
+            raise SystemExit(f"Error: {a.readme} does not contain both '{begin.strip()}' and '{end}' markers.")
+        i = doc.index(begin) + len(begin)
+        j = doc.index(end, i)
+        with open(a.readme, "w") as wf:
+            wf.write(doc[:i] + text + doc[j:])
         print(f"updated {a.readme}")
     if a.check:
-        doc = open(a.check).read()
+        with open(a.check) as cf:
+            doc = cf.read()
         ok = text in doc
         print(f"{a.check}: generated block {'matches' if ok else 'DOES NOT MATCH'}")
         sys.exit(0 if ok else 1)

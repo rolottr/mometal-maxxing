@@ -1,4 +1,4 @@
-// Qwen4 hyper-connection residual (src/qwen4_hc.mm) against the mlx-lm reference activations.
+// Qwen4 hyper-connection residual (src/models/qwen4/qwen4_hc.mm) against the mlx-lm reference activations.
 //
 // Loads only the hyper-connection weights of layers 0, 3 and 39 and of the final mixer. Inputs are the f32 reference
 // activations of prompt p_chat; every output is compared with the f32 reference (refdump_f32), and the mlx-lm bf16 run
@@ -6,8 +6,7 @@
 // relative L2). Rows: the 31 p_chat tokens, the dec0 and dec1 decode tokens, then p_chat rows 0..3 again (M = 37).
 //
 // Build (from the repository root):
-//   clang++ -std=c++20 -O2 -fobjc-arc -Isrc tests/test_qwen4_hc.mm src/qwen4_hc.mm src/kgen_hc.cpp src/kgen.cpp \
-//       src/safetensors.mm -framework Metal -framework Foundation -o test_qwen4_hc
+//   cmake --build build --target test_qwen4_hc
 // Run:
 //   ./test_qwen4_hc MODEL_DIR REFDUMP_F32_DIR REFDUMP_BF16_DIR [--time]
 #import <Foundation/Foundation.h>

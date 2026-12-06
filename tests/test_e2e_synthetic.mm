@@ -878,13 +878,13 @@ static bool test_http_server_protocol_and_sse(MetalContext& ctx, const std::stri
     scfg.model_id = "tiny-qwen38";
     scfg.enable_keep_warm = false;
 
-    auto send_http = [&](const std::string& raw_req) -> std::string {
+    auto send_http_cfg = [&](const ServerConfig& cfg_in, const std::string& raw_req) -> std::string {
         int fds[2] = {-1, -1};
         if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
             throw std::runtime_error("socketpair failed");
         }
         std::thread srv_thr([&]() {
-            serve_single_http_connection(m, tok, scfg, fds[0]);
+            serve_single_http_connection(m, tok, cfg_in, fds[0]);
         });
         size_t sent = 0;
         while (sent < raw_req.size()) {
@@ -902,6 +902,9 @@ static bool test_http_server_protocol_and_sse(MetalContext& ctx, const std::stri
         ::close(fds[1]);
         srv_thr.join();
         return resp;
+    };
+    auto send_http = [&](const std::string& raw_req) -> std::string {
+        return send_http_cfg(scfg, raw_req);
     };
 
     // 1. GET /health -> 200 OK
@@ -989,7 +992,114 @@ static bool test_http_server_protocol_and_sse(MetalContext& ctx, const std::stri
               "Anthropic SSE AsyncSseWriter stream failed: %s", r.c_str());
     }
 
-    std::printf("    HTTP server (health, HTTP/1.0 TE & chunk smuggling, role/JSON reject, Anthropic usage, AsyncSseWriter SSE) OK\n");
+    // 7. Host header validation (missing HTTP/1.1 Host, duplicate Host, authority injection, DNS rebinding).
+    {
+        std::string r_miss = send_http("GET /health HTTP/1.1\r\n\r\n");
+        CHECK(r_miss.find("HTTP/1.1 400 Bad Request") == 0,
+              "Missing HTTP/1.1 Host was not rejected with 400: %s", r_miss.c_str());
+
+        std::string r_dup = send_http("GET /health HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\n\r\n");
+        CHECK(r_dup.find("HTTP/1.1 400 Bad Request") == 0,
+              "Duplicate Host was not rejected with 400: %s", r_dup.c_str());
+
+        std::string r_at = send_http("GET /health HTTP/1.1\r\nHost: localhost@evil.com\r\n\r\n");
+        CHECK(r_at.find("HTTP/1.1 400 Bad Request") == 0,
+              "Host with userinfo '@' was not rejected with 400: %s", r_at.c_str());
+
+        std::string r_rebind = send_http("GET /health HTTP/1.1\r\nHost: evil.com\r\n\r\n");
+        CHECK(r_rebind.find("HTTP/1.1 403 Forbidden") == 0,
+              "Foreign Host on loopback was not rejected with 403: %s", r_rebind.c_str());
+    }
+
+    // 8. Origin validation (spoofed userinfo, IPv6 trailing garbage, duplicate Origin) & CORS header sanitization.
+    {
+        std::string r_o1 = send_http(
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost@evil.com\r\n\r\n");
+        CHECK(r_o1.find("HTTP/1.1 403 Forbidden") == 0,
+              "Spoofed Origin localhost@evil.com was not rejected with 403: %s", r_o1.c_str());
+
+        std::string r_o2 = send_http(
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nOrigin: http://[::1]evil.com\r\n\r\n");
+        CHECK(r_o2.find("HTTP/1.1 403 Forbidden") == 0,
+              "Spoofed Origin [::1]evil.com was not rejected with 403: %s", r_o2.c_str());
+
+        std::string r_odup = send_http(
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\n"
+            "Origin: http://evil.com\r\n\r\n");
+        CHECK(r_odup.find("HTTP/1.1 400 Bad Request") == 0,
+              "Duplicate Origin was not rejected with 400: %s", r_odup.c_str());
+
+        std::string r_opt = send_http(
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\n"
+            "Access-Control-Request-Headers: Content-Type, Bad Header, X-Custom\r\n\r\n");
+        CHECK(r_opt.find("HTTP/1.1 204 No Content") == 0 &&
+              r_opt.find("Access-Control-Allow-Headers: Content-Type, X-Custom\r\n") != std::string::npos,
+              "OPTIONS CORS header sanitization failed: %s", r_opt.c_str());
+    }
+
+    // 9. Pre-body auth: unauthenticated POST with Expect: 100-continue must get 401 without 100 Continue or body read.
+    {
+        ServerConfig auth_cfg = scfg;
+        auth_cfg.api_key = "test-secret-token";
+        std::string r_unauth = send_http_cfg(
+            auth_cfg,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+            "Expect: 100-continue\r\nContent-Length: 1024\r\n\r\n");
+        CHECK(r_unauth.find("HTTP/1.1 401 Unauthorized") == 0 &&
+              r_unauth.find("100 Continue") == std::string::npos,
+              "Unauthenticated Expect: 100-continue did not fail pre-body with 401: %s", r_unauth.c_str());
+    }
+
+    // 10. Invalid reasoning_effort / effort must be rejected with 400 Bad Request.
+    {
+        std::string b_oai = R"({"model":"tiny-qwen38","reasoning_effort":"bogus","messages":[{"role":"user","content":"hi"}]})";
+        std::string r_oai = send_http(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+            std::to_string(b_oai.size()) + "\r\n\r\n" + b_oai);
+        CHECK(r_oai.find("HTTP/1.1 400 Bad Request") == 0,
+              "Invalid OpenAI reasoning_effort was not rejected: %s", r_oai.c_str());
+
+        std::string b_anth = R"({"model":"tiny-qwen38","max_tokens":4,"effort":"bogus","messages":[{"role":"user","content":"hi"}]})";
+        std::string r_anth = send_http(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+            std::to_string(b_anth.size()) + "\r\n\r\n" + b_anth);
+        CHECK(r_anth.find("HTTP/1.1 400 Bad Request") == 0,
+              "Invalid Anthropic effort was not rejected: %s", r_anth.c_str());
+    }
+
+    // 11. ServerConfig::default_effort is applied when OpenAI chat request omits reasoning_effort.
+    {
+        std::string b = R"({"model":"tiny-qwen38","max_tokens":2,"temperature":0.0,"messages":[{"role":"user","content":"hello world"}]})";
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                          std::to_string(b.size()) + "\r\n\r\n" + b;
+
+        ServerConfig cfg_none = scfg;
+        cfg_none.default_effort = "none";
+        std::string r_none = send_http_cfg(cfg_none, req);
+        CHECK(r_none.find("HTTP/1.1 200 OK") == 0, "default_effort=none failed: %s", r_none.c_str());
+        size_t s_none = r_none.find("\r\n\r\n");
+        CHECK(s_none != std::string::npos, "Missing body separator for default_effort=none");
+        int64_t ptok_none = parse_json(r_none.substr(s_none + 4))["usage"]["prompt_tokens"].as_int(-1);
+
+        ServerConfig cfg_med = scfg;
+        cfg_med.default_effort = "medium";
+        std::string r_med = send_http_cfg(cfg_med, req);
+        CHECK(r_med.find("HTTP/1.1 200 OK") == 0, "default_effort=medium failed: %s", r_med.c_str());
+        size_t s_med = r_med.find("\r\n\r\n");
+        CHECK(s_med != std::string::npos, "Missing body separator for default_effort=medium");
+        int64_t ptok_med = parse_json(r_med.substr(s_med + 4))["usage"]["prompt_tokens"].as_int(-1);
+
+        std::vector<ChatMessage> cms{ChatMessage{"user", "hello world", {}, {}, {}, {}, {}}};
+        const int64_t exp_none = static_cast<int64_t>(tok.encode_chat_template(cms, true, "none").size());
+        const int64_t exp_med  = static_cast<int64_t>(tok.encode_chat_template(cms, true, "medium").size());
+        CHECK(exp_none != exp_med, "Synthetic chat template should differ between effort none and medium");
+        CHECK(ptok_none == exp_none && ptok_med == exp_med,
+              "default_effort mismatch: none=%lld (exp %lld), med=%lld (exp %lld)",
+              static_cast<long long>(ptok_none), static_cast<long long>(exp_none),
+              static_cast<long long>(ptok_med), static_cast<long long>(exp_med));
+    }
+
+    std::printf("    HTTP server (health, Host/Origin/CORS, pre-body auth, effort, default_effort, chunk smuggling, Anthropic usage, SSE) OK\n");
     return true;
 }
 

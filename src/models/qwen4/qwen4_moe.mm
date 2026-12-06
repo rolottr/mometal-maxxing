@@ -1,4 +1,4 @@
-// Qwen4 sparse MoE block (layers.py SparseMoeBlock): q4m::load_moe and q4m::Moe. Kernels come from src/kgen_moe.cpp.
+// Qwen4 sparse MoE block (layers.py SparseMoeBlock): q4m::load_moe and q4m::Moe. Kernels come from src/kgen/kgen_moe.cpp.
 //
 // encode() records, with a buffer barrier (memoryBarrierWithScope: buffers) between dependent dispatches and none before
 // the first or after the last, so it works in serial and concurrent encoders alike:

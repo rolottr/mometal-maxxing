@@ -1,9 +1,8 @@
 // Qwen4 sparse MoE block against the mlx-lm reference activations, plus timing of one layer.
 //
-// Build (from the repository root; the test compiles src/qwen4_moe.mm into itself to read the block's intermediate
-// buffers through q4m::moe_detail::Core):
-//   clang++ -std=c++20 -O2 -fobjc-arc -Wall -Wextra -Isrc tests/test_qwen4_moe.mm src/kgen_moe.cpp src/kgen.cpp \
-//       src/safetensors.mm -framework Metal -framework Foundation -o /tmp/test_qwen4_moe
+// Build (from the repository root; the test compiles src/models/qwen4/qwen4_moe.mm into itself to read the block's
+// intermediate buffers through q4m::moe_detail::Core):
+//   cmake --build build --target test_qwen4_moe
 // Run:
 //   test_qwen4_moe --refdir DIR --model DIR [--layers 0,3,21] [--unaligned 0|1] [--iso DIR] [--time 0|1] [--out DIR]
 // --refdir names refdump_f32 (with sibling refdump/ for bf16). --iso DIR reads <DIR>/L<i>_bf16_<key>.f32 (optional
