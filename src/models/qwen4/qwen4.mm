@@ -1,7 +1,7 @@
 // Qwen4-35B-A3B: the recurrent and attention branches, the Q4 linear layers, the LM head and the model. See qwen4.hpp.
 //
 // Every kernel here comes from a kgen template, generated at load for the model's shapes:
-//   linear   kgen.cpp linear sets (store epilogue) for each (out, in, alignment), kgen_norm ab_proj8/ab_proj16 for the
+//   linear   kgen.cpp linear sets (store epilogue) for each (out, in, alignment), offline TFC ab_proj8/ab_proj16 for the
 //            a/b projections (out = Hv), gemv1 with the argmax epilogue for the LM head, kgen_attn argmax2, a row copy
 //   gdn      kgen_gdn_rest: prefill prework (conv1d + SiLU, q/k normalize, g and beta) in FP32, conv-state update, the
 //            recurrence with an FP32 state (token by token below 64 rows, chunkwise WY in FP32 above), the gated RMSNorm
@@ -25,8 +25,6 @@
 #include "kgen_dflash.hpp"
 #include "kgen_dflash_rest.hpp"
 #include "kgen_gdn_rest.hpp"
-#include "kgen_head.hpp"
-#include "kgen_norm.hpp"
 #include "kgen_q4dec.hpp"
 #include "metal_bind.hpp"
 #include "mometal_fc.h"
@@ -141,59 +139,10 @@ std::string df_capture_f16_kernel(const std::string& name) {
 })K";
 }
 
-// Exact top-K (K <= 32) over up to 256 rescored BitScreen candidates per row, emitting DFlashLogitCand [M, K] sorted descending.
-// Grid: (1, M, 1), Threadgroup: (256, 1, 1).
-std::string df_bs_topk_kernel(const std::string& name) {
-    return R"K(struct DFlashBsTopkParams { uint M; uint K; };
-kernel void )K" + name + R"K((
-    const device float* Y [[buffer(0)]],
-    const device uint* cands [[buffer(1)]],
-    const device uint* cand_cnt [[buffer(2)]],
-    device DFlashLogitCand* out_cands [[buffer(3)]],
-    constant DFlashBsTopkParams& p [[buffer(4)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
-    const uint row = tgid.y;
-    if (row >= p.M) return;
-    const uint K = min(p.K, 32u);
-    const uint cnt = min(cand_cnt[row], 256u);
-    float v = -FLT_MAX;
-    uint id = 0xFFFFFFFFu;
-    if (tid < cnt) {
-        const float raw = Y[(ulong)row * 256u + tid];
-        if (is_finite(raw)) {
-            v = raw;
-            id = cands[(ulong)row * 256u + tid];
-        }
-    }
-    df_warp_bitonic_sort32(v, id, lane, true);
-    threadgroup float sm_v[8][32];
-    threadgroup uint sm_id[8][32];
-    if (lane < K) {
-        sm_v[sg][lane] = v;
-        sm_id[sg][lane] = id;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float run_v = (lane < K) ? sm_v[0][lane] : -FLT_MAX;
-        uint run_id = (lane < K) ? sm_id[0][lane] : 0xFFFFFFFFu;
-        const uint rev = 31u - lane;
-        for (uint s = 1u; s < 8u; ++s) {
-            const float new_v = (rev < K) ? sm_v[s][rev] : -FLT_MAX;
-            const uint new_id = (rev < K) ? sm_id[s][rev] : 0xFFFFFFFFu;
-            if (df_cand_better(new_v, new_id, run_v, run_id)) {
-                run_v = new_v;
-                run_id = new_id;
-            }
-            df_warp_bitonic_merge32_desc(run_v, run_id, lane);
-        }
-        if (lane < K) {
-            out_cands[(ulong)row * K + lane] = DFlashLogitCand{(run_id != 0xFFFFFFFFu) ? run_v : -INFINITY, run_id};
-        }
-    }
-})K";
+inline std::string tfc_bs_score_name(uint32_t D, uint32_t NB) {
+    const uint32_t nsg = ((D / 32u) + 31u) / 32u;
+    const uint32_t cap = (nsg <= 2u) ? 2u : ((nsg <= 4u) ? 4u : 8u);
+    return "tfc_bs_score_p" + std::to_string(NB) + "_nsg" + std::to_string(cap);
 }
 
 // Exact FP32 rank-R orthogonal/ablation projection on branch or MoE output Y [M, D]:
@@ -590,22 +539,15 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     bool mlp_ok = false;
     std::string why_not;
     kgen::Library L1 = kgen::engine_library({}, shapes, d.D, 0u, &mlp_ok, &why_not);   // I = 0: linear sets only
-    const std::string ab8_name = "q4_ab8_n" + std::to_string(d.Hv) + "_k" + std::to_string(d.D);
-    const std::string ab16_name = "q4_ab16_n" + std::to_string(d.Hv) + "_k" + std::to_string(d.D);
-    L1.source += "\n\n" + kgen::ab_proj8(ab8_name, d.Hv, d.D) + "\n\n" + kgen::ab_proj16(ab16_name, d.Hv, d.D) + "\n\n" +
-                 kgen::argmax2("q4_argmax2") + "\n\n" + copy_f32_kernel("q4_copy_f32") + "\n";
-    // LM head: gemv1 with the argmax epilogue for one row; head_mma_max for 4..8 rows; offline TFC gemv_q4_m{2..16} otherwise.
-    std::string head_name, head_mma_name;
+    L1.source += "\n\n" + copy_f32_kernel("q4_copy_f32") + "\n";
+    // LM head: gemv1 with the argmax epilogue for one row; offline TFC head_mma_max for 3..8 rows & gemv_q4_m{2..16} otherwise.
+    std::string head_name;
     if (head != nullptr) {
         if (head->in != d.D || head->out % 8u != 0u) throw std::runtime_error("qwen4: lm_head must be [V, hidden] with V % 8 == 0");
         I.head_n = head->out;
         I.head_k = head->in;
         head_name = "q4_head_max_n" + std::to_string(head->out) + "_k" + std::to_string(head->in);
         L1.source += "\n\n" + kgen::gemv1(head_name, head->out, head->in, 1, 1, "argmax") + "\n";
-        if (head->out % 32u == 0u && head->in % 64u == 0u) {
-            head_mma_name = "q4_head_mma8_n" + std::to_string(head->out) + "_k" + std::to_string(head->in);
-            L1.source += "\n" + kgen::head_mma_max(head_mma_name, head->out, head->in, aligned16(*head)) + "\n";
-        }
     }
 
     // Library 2: recurrent layer.
@@ -765,9 +707,13 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
                 if ((s.roles >> r) & 1u) set.pso[r] = make_pipeline(dev, lib1, kgen::linear_name(r, s.N, s.K, s.a16), 0x7u);
             I.lins.push_back(set);
         }
-        I.ab8 = make_pipeline(dev, lib1, ab8_name, 0x3Fu);
-        I.ab16 = make_pipeline(dev, lib1, ab16_name, 0x3Fu);
-        I.argmax2 = make_pipeline(dev, lib1, "q4_argmax2", 0x0u);
+        id<MTLLibrary> tfc_head_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_head_m30.metallib");
+        if (tfc_head_lib == nil) throw std::runtime_error("qwen4: embedded tfc_head_m30.metallib unavailable");
+        I.ab8 = make_tfc_pipeline(dev, tfc_head_lib, "tfc_ab_proj8",
+                                  {{mi::fc::FC_DIM_N, d.Hv}, {mi::fc::FC_DIM_K, d.D}}, {}, 0x3Fu, true);
+        I.ab16 = make_tfc_pipeline(dev, tfc_head_lib, "tfc_ab_proj16",
+                                   {{mi::fc::FC_DIM_N, d.Hv}, {mi::fc::FC_DIM_K, d.D}}, {}, 0x3Fu, true);
+        I.argmax2 = make_pipeline(dev, tfc_head_lib, "tfc_argmax2", 0x0u);
         I.copy = make_pipeline(dev, lib1, "q4_copy_f32", 0x0u, /*tg_mult32=*/false);
         id<MTLLibrary> tfc_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_ops_m30.metallib");
         if (tfc_lib != nil) {
@@ -792,9 +738,14 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         }
         if (head != nullptr) {
             I.head_max = make_pipeline(dev, lib1, head_name, 0x7u);
-            if (!head_mma_name.empty()) I.head_mma8 = make_pipeline(dev, lib1, head_mma_name, 0x7u);
-            if (tfc_lib == nil) throw std::runtime_error("qwen4: embedded tfc_ops_m30.metallib unavailable for LM head rows");
             const bool head_a16 = aligned16(*head);
+            if (head->out % 32u == 0u && head->in % 64u == 0u) {
+                I.head_mma8 = make_tfc_pipeline(
+                    dev, tfc_head_lib, "tfc_head_mma_max",
+                    {{mi::fc::FC_DIM_N, head->out}, {mi::fc::FC_DIM_K, head->in}},
+                    {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
+            }
+            if (tfc_lib == nil) throw std::runtime_error("qwen4: embedded tfc_ops_m30.metallib unavailable for LM head rows");
             for (uint32_t bi = 0; bi < 5u; ++bi) {
                 const uint32_t mr = Impl::kHeadRowsMr[bi];
                 I.head_rows_m[bi] = make_tfc_pipeline(
@@ -2847,17 +2798,13 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 dev, tfc_lib, "tfc_mtp_pick",
                 {{mi::fc::FC_DIM_D, static_cast<uint32_t>(D)}, {mi::fc::FC_HC_BRANCHES, dm.HC}});
             if (T.bs) {
-                std::vector<std::string> parts{
-                    kgen::prelude(), kgen::head_helpers(), kgen::bs_build("q4_bs_build", dm.D),
-                    kgen::bs_quant_x("q4_bs_quant_x", dm.D), kgen::bs_score("q4_bs_score1", dm.D, 1),
-                    kgen::bs_select("q4_bs_select"), kgen::bs_rescore("q4_bs_rescore", dm.D),
-                    kgen::argmax2("q4_bs_argmax2")};
-                id<MTLLibrary> lib = q4m::compile_library(dev, q4m::join_src(parts), "MTP BitScreen draft head");
-                T.p_quant = q4m::make_pipeline(dev, lib, "q4_bs_quant_x");
-                T.p_score = q4m::make_pipeline(dev, lib, "q4_bs_score1");
-                T.p_select = q4m::make_pipeline(dev, lib, "q4_bs_select");
-                T.p_rescore = q4m::make_pipeline(dev, lib, "q4_bs_rescore");
-                T.p_argmax = q4m::make_pipeline(dev, lib, "q4_bs_argmax2");
+                id<MTLLibrary> tfc_head_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_head_m30.metallib");
+                if (tfc_head_lib == nil) throw std::runtime_error("qwen4: embedded tfc_head_m30.metallib unavailable for MTP BitScreen");
+                T.p_quant = q4m::make_tfc_pipeline(dev, tfc_head_lib, "tfc_bs_quant_x", {{mi::fc::FC_DIM_D, dm.D}});
+                T.p_score = q4m::make_tfc_pipeline(dev, tfc_head_lib, q4m::tfc_bs_score_name(dm.D, 1u), {{mi::fc::FC_DIM_D, dm.D}});
+                T.p_select = q4m::make_pipeline(dev, tfc_head_lib, "tfc_bs_select");
+                T.p_rescore = q4m::make_tfc_pipeline(dev, tfc_head_lib, "tfc_bs_rescore", {{mi::fc::FC_DIM_K, dm.D}});
+                T.p_argmax = q4m::make_pipeline(dev, tfc_head_lib, "tfc_argmax2");
                 T.bs_w = buf(size_t(T.bs_vocab) * KW * 4, false);
                 T.bs_meta = buf(size_t(T.bs_vocab) * 8, false);
                 if (T.bs_small != 0) {
@@ -2873,7 +2820,8 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 T.bs_y = buf(size_t(256) * 4, true);
                 T.bs_parts = buf(size_t(64) * 8, false);
                 // sign(W) bits and row statistics of each table, once (the layout depends on the row count).
-                id<MTLComputePipelineState> build = (id<MTLComputePipelineState>)q4m::make_pipeline(dev, lib, "q4_bs_build");
+                id<MTLComputePipelineState> build = (id<MTLComputePipelineState>)q4m::make_tfc_pipeline(
+                    dev, tfc_head_lib, "tfc_bs_build", {{mi::fc::FC_DIM_D, dm.D}});
                 id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 [enc setComputePipelineState:build];
@@ -5168,22 +5116,14 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     }
     if (df.bs) {
         const uint32_t KW = H / 32u;
-        const std::vector<std::string> bs_parts = {
-            kgen::prelude(), kgen::gemv_helpers(), kgen::head_helpers(), kgen::dflash_helpers(),
-            kgen::bs_build("q4_df_bs_build", H),
-            kgen::bs_quant_x("q4_df_bs_quant_x", H),
-            kgen::bs_score("q4_df_bs_score", H, P),
-            kgen::bs_select("q4_df_bs_select"),
-            kgen::bs_rescore("q4_df_bs_rescore", H),
-            q4m::df_bs_topk_kernel("q4_df_bs_topk"),
-        };
         @autoreleasepool {
-            id<MTLLibrary> lib_bs = q4m::compile_library(dev, q4m::join_src(bs_parts), "DFlash BitScreen");
-            df.p_bs_quant = q4m::make_pipeline(dev, lib_bs, "q4_df_bs_quant_x");
-            df.p_bs_score = q4m::make_pipeline(dev, lib_bs, "q4_df_bs_score");
-            df.p_bs_select = q4m::make_pipeline(dev, lib_bs, "q4_df_bs_select");
-            df.p_bs_rescore = q4m::make_pipeline(dev, lib_bs, "q4_df_bs_rescore");
-            df.p_bs_topk = q4m::make_pipeline(dev, lib_bs, "q4_df_bs_topk");
+            id<MTLLibrary> tfc_head_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_head_m30.metallib");
+            if (tfc_head_lib == nil) throw std::runtime_error("qwen4: embedded tfc_head_m30.metallib unavailable for DFlash BitScreen");
+            df.p_bs_quant = q4m::make_tfc_pipeline(dev, tfc_head_lib, "tfc_bs_quant_x", {{mi::fc::FC_DIM_D, H}});
+            df.p_bs_score = q4m::make_tfc_pipeline(dev, tfc_head_lib, q4m::tfc_bs_score_name(H, P), {{mi::fc::FC_DIM_D, H}});
+            df.p_bs_select = q4m::make_pipeline(dev, tfc_head_lib, "tfc_bs_select");
+            df.p_bs_rescore = q4m::make_tfc_pipeline(dev, tfc_head_lib, "tfc_bs_rescore", {{mi::fc::FC_DIM_K, H}});
+            df.p_bs_topk = q4m::make_pipeline(dev, tfc_head_lib, "tfc_df_bs_topk");
             df.bs_w = buf(size_t(df.bs_vocab) * KW * 4u, false);
             df.bs_meta = buf(size_t(df.bs_vocab) * 8u, false);
             if (df.bs_small != 0u) {
@@ -5199,7 +5139,8 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
             df.bs_y = buf(size_t(P) * 256u * 4u, false);
             df.bs_parts = buf(size_t(P) * 64u * 8u, false);
 
-            id<MTLComputePipelineState> p_build = (id<MTLComputePipelineState>)q4m::make_pipeline(dev, lib_bs, "q4_df_bs_build");
+            id<MTLComputePipelineState> p_build = (id<MTLComputePipelineState>)q4m::make_tfc_pipeline(
+                dev, tfc_head_lib, "tfc_bs_build", {{mi::fc::FC_DIM_D, H}});
             id<MTLCommandBuffer> bcb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
             id<MTLComputeCommandEncoder> benc = [bcb computeCommandEncoder];
             [benc setComputePipelineState:p_build];

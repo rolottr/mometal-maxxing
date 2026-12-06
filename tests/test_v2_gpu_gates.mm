@@ -405,6 +405,47 @@ void test_embedded_metallibs_and_tfc_ops() {
     id<MTLComputePipelineState> pso_g4 = fn_g4 ? [dev newComputePipelineStateWithFunction:fn_g4 error:&err] : nil;
     check(pso_g1 != nil && pso_g1.maxTotalThreadsPerThreadgroup >= 128u, "tfc_gemv_q4_m1_occupancy_128");
     check(pso_g4 != nil && pso_g4.maxTotalThreadsPerThreadgroup >= 128u, "tfc_gemv_q4_m4_occupancy_128");
+
+    // 4. Verify embedded tfc_head_m30.metallib (ab_proj8/16, head_mma_max, BitScreen, argmax2)
+    check(mi::find_embedded_metallib("tfc_head_m30.metallib") != nullptr, "embedded_tfc_head_m30_present");
+    id<MTLLibrary> head_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_head_m30.metallib");
+    check(head_lib != nil, "embedded_tfc_head_newLibraryWithData_ok");
+    if (head_lib) {
+        MTLFunctionConstantValues* fcv_ab = [[MTLFunctionConstantValues alloc] init];
+        uint32_t ab_n = 32u, ab_k = 2048u;
+        [fcv_ab setConstantValue:&ab_n type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_N];
+        [fcv_ab setConstantValue:&ab_k type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_K];
+        id<MTLFunction> fn_ab8  = [head_lib newFunctionWithName:@"tfc_ab_proj8" constantValues:fcv_ab error:&err];
+        id<MTLFunction> fn_ab16 = [head_lib newFunctionWithName:@"tfc_ab_proj16" constantValues:fcv_ab error:&err];
+        id<MTLComputePipelineState> pso_ab8  = fn_ab8  ? [dev newComputePipelineStateWithFunction:fn_ab8  error:&err] : nil;
+        id<MTLComputePipelineState> pso_ab16 = fn_ab16 ? [dev newComputePipelineStateWithFunction:fn_ab16 error:&err] : nil;
+        check(pso_ab8 != nil && pso_ab8.maxTotalThreadsPerThreadgroup >= 128u, "tfc_ab_proj8_occupancy_128");
+        check(pso_ab16 != nil && pso_ab16.maxTotalThreadsPerThreadgroup >= 128u, "tfc_ab_proj16_occupancy_128");
+
+        MTLFunctionConstantValues* fcv_hm = [[MTLFunctionConstantValues alloc] init];
+        uint32_t hm_n = 4096u, hm_k = 2048u;
+        bool hm_a16 = true;
+        [fcv_hm setConstantValue:&hm_n type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_N];
+        [fcv_hm setConstantValue:&hm_k type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_K];
+        [fcv_hm setConstantValue:&hm_a16 type:MTLDataTypeBool atIndex:mi::fc::FC_ALIGNED16];
+        id<MTLFunction> fn_hm = [head_lib newFunctionWithName:@"tfc_head_mma_max" constantValues:fcv_hm error:&err];
+        id<MTLComputePipelineState> pso_hm = fn_hm ? [dev newComputePipelineStateWithFunction:fn_hm error:&err] : nil;
+        check(pso_hm != nil && pso_hm.maxTotalThreadsPerThreadgroup >= 256u, "tfc_head_mma_max_occupancy_256");
+
+        MTLFunctionConstantValues* fcv_bs = [[MTLFunctionConstantValues alloc] init];
+        uint32_t bs_d = 3072u;
+        [fcv_bs setConstantValue:&bs_d type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_D];
+        id<MTLFunction> fn_bss = [head_lib newFunctionWithName:@"tfc_bs_score_p8_nsg4" constantValues:fcv_bs error:&err];
+        id<MTLComputePipelineState> pso_bss = fn_bss ? [dev newComputePipelineStateWithFunction:fn_bss error:&err] : nil;
+        check(pso_bss != nil && pso_bss.maxTotalThreadsPerThreadgroup >= 128u, "tfc_bs_score_p8_nsg4_occupancy_128");
+
+        id<MTLFunction> fn_bsel = [head_lib newFunctionWithName:@"tfc_bs_select"];
+        id<MTLFunction> fn_btop = [head_lib newFunctionWithName:@"tfc_df_bs_topk"];
+        id<MTLComputePipelineState> pso_bsel = fn_bsel ? [dev newComputePipelineStateWithFunction:fn_bsel error:&err] : nil;
+        id<MTLComputePipelineState> pso_btop = fn_btop ? [dev newComputePipelineStateWithFunction:fn_btop error:&err] : nil;
+        check(pso_bsel != nil && pso_bsel.maxTotalThreadsPerThreadgroup >= 256u, "tfc_bs_select_occupancy_256");
+        check(pso_btop != nil && pso_btop.maxTotalThreadsPerThreadgroup >= 256u, "tfc_df_bs_topk_occupancy_256");
+    }
 }
 
 } // namespace

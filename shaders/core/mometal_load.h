@@ -12,6 +12,17 @@ inline uint tfc_ld_u32(const device uchar* base, ulong idx) {
     return as_type<uint>(uchar4(*(const device packed_uchar4*)(base + (idx << 2))));
 }
 
+inline uint2 tfc_ld_u32x2(const device uchar* base, ulong word_idx, bool aligned16) {
+    const device uchar* p = base + (word_idx << 2);
+    if (aligned16) {
+        return *(const device uint2*)p;
+    }
+    return uint2(
+        as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 0u))),
+        as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 4u)))
+    );
+}
+
 inline uint4 tfc_ld_u32x4(const device uchar* base, ulong word_idx, bool aligned16) {
     const device uchar* p = base + (word_idx << 2);
     if (aligned16) {
