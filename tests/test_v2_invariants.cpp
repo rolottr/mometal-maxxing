@@ -11,6 +11,7 @@
 #include "mometal_fc.h"
 #include "prefix_cache.hpp"
 #include "sampler.hpp"
+#include "spec_engine.hpp"
 #include "state_bank.hpp"
 #include "vm_stats.hpp"
 
@@ -381,6 +382,69 @@ void test_state_bank_and_ane_policy() {
     else ::unsetenv("MOMETAL_SIMULATE_SIP");
 }
 
+void test_phase3_spec_and_verify_arena() {
+    // 1. SpecCapabilities Wide-DAG guardrail (strictly gated on supports_tree_gdn)
+    constexpr auto cap38 = mi::spec::SpecCapabilities::qwen38(true, true);
+    constexpr auto cap4  = mi::spec::SpecCapabilities::qwen4_moe(true, true);
+    static_assert(cap38.supports_wide_dag(), "Qwen3.8 must support Wide-DAG");
+    static_assert(!cap4.supports_wide_dag(), "Qwen4 MoE must NOT enable Wide-DAG");
+    check(cap38.supports_wide_dag() && !cap4.supports_wide_dag(), "spec_wide_dag_guardrail");
+
+    // 2. 31 KB SeenBitsetMirror incremental sync + reset on Sampler epoch change
+    constexpr uint32_t V = 248320u;
+    check(mi::spec::SeenBitsetMirror::byte_size_for(V) == 31040u, "seen_bitset_31kb_size");
+    std::vector<uint32_t> words(mi::spec::SeenBitsetMirror::word_count_for(V), 0u);
+    mi::SamplerConfig sc{};
+    sc.temperature = 0.8f;
+    sc.presence_penalty = 1.2f;
+    sc.repeat_penalty = 1.1f;
+    mi::Sampler sampler(sc);
+    sampler.observe(5);
+    sampler.observe(1023);
+    sampler.observe(248319);
+    mi::spec::SeenBitsetMirror mirror;
+    mirror.sync(&sampler, words.data(), V);
+    const bool bits_ok = ((words[0] >> 5u) & 1u) == 1u &&
+                         ((words[1023u >> 5u] >> (1023u & 31u)) & 1u) == 1u &&
+                         ((words[248319u >> 5u] >> (248319u & 31u)) & 1u) == 1u &&
+                         mirror.set_count() == 3u;
+    check(bits_ok, "seen_bitset_incremental_sync");
+    sampler.reset(123);
+    mirror.sync(&sampler, words.data(), V);
+    bool cleared = (mirror.set_count() == 0u);
+    for (uint32_t w : words) if (w != 0u) cleared = false;
+    check(cleared, "seen_bitset_reset_on_epoch_change");
+
+    // 3. Dimensionless DynHorizon monotonic horizon selection
+    mi::spec::DynHorizon dh;
+    dh.init_priors(40, 40, nullptr);
+    const float hi_confs[7] = {0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f};
+    const float lo_confs[7] = {0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f};
+    const int k_hi = dh.choose_k(7, hi_confs);
+    const int k_lo = dh.choose_k(7, lo_confs);
+    check(k_hi > k_lo && k_lo == 1, "dyn_horizon_monotonic_k");
+
+    // 4. VerifyArena steady-state pure-FP64 verify_linear_block with penalties & EOS cutoff
+    const int vocab = 8;
+    float row0[8] = {4.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float row1[8] = {0.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float row2[8] = {0.0f, 0.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const float* rows[3] = {row0, row1, row2};
+    const int drafts[2] = {0, 1};
+    mi::DraftDist dds[2]{};
+    dds[0].count = 1; dds[0].cands[0] = {1.0f, 0u};
+    dds[1].count = 1; dds[1].cands[0] = {1.0f, 1u};
+    bool ok_arena = true;
+    for (int iter = 0; iter < 8; ++iter) {
+        sampler.reset(1000u + static_cast<uint64_t>(iter));
+        const auto res = sampler.verify_linear_block(2, drafts, dds, rows, vocab, nullptr, nullptr, 0u, true, /*eos=*/7);
+        if (res.accepted_count < 0 || res.accepted_count > 2 || res.bonus_token < 0 || res.bonus_token >= vocab) {
+            ok_arena = false;
+        }
+    }
+    check(ok_arena, "verify_arena_linear_block_steady_state");
+}
+
 } // namespace
 
 int main() {
@@ -391,6 +455,7 @@ int main() {
     test_mach_vm_telemetry();
     test_streaming_micache_hasher_and_governor();
     test_state_bank_and_ane_policy();
+    test_phase3_spec_and_verify_arena();
     std::printf("test_v2_invariants: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

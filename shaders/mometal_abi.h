@@ -197,6 +197,17 @@ struct KvPagedTransferParams {
     MOMETAL_U32 pad0;
 };
 
+struct PenaltyCompactParams {
+    MOMETAL_U32 V;
+    MOMETAL_U32 n_parts;
+    MOMETAL_U32 max_cands;
+    MOMETAL_F32 margin;
+    MOMETAL_F32 repeat_penalty;
+    MOMETAL_F32 presence_penalty;
+    MOMETAL_F32 inv_temp;
+    MOMETAL_U32 seen_words;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(QmmParams)             == 16,  "QmmParams ABI mismatch");
 static_assert(sizeof(QmmSkParams)           == 20,  "QmmSkParams ABI mismatch");
@@ -215,6 +226,7 @@ static_assert(sizeof(FullAttnParams)        == 56,  "FullAttnParams ABI mismatch
 static_assert(sizeof(QuestParams)           == 48,  "QuestParams ABI mismatch");
 static_assert(sizeof(KvCopyPageParams)      == 32,  "KvCopyPageParams ABI mismatch");
 static_assert(sizeof(KvPagedTransferParams) == 32,  "KvPagedTransferParams ABI mismatch");
+static_assert(sizeof(PenaltyCompactParams)  == 32,  "PenaltyCompactParams ABI mismatch");
 
 static_assert(std::is_trivially_copyable_v<QmmParams>);
 static_assert(std::is_trivially_copyable_v<UnifiedAttnParams>);

@@ -11,6 +11,29 @@ constant bool FC_COMMON_OUT_F16 [[function_constant(3)]]; // false=FP32 output, 
 constant bool FC_COMMON_DUAL    [[function_constant(4)]]; // false=single output, true=dual FP32+FP16 output
 constant bool FC_COMMON_INDEXED [[function_constant(5)]]; // false=dense rows, true=row_map indexed rows
 constant uint FC_BS_NB          [[function_constant(6)]]; // BitScreen batch size: 1, 2, or 3
+constant bool FC_HAS_PENALTIES  [[function_constant(38)]]; // mometal_fc.h slot 38: SeenBitset penalty-aware compaction
+
+// Exact 52-bit SplitMix64 draw in [0, 2^52 - 1] for relaxed-math-immune fixed-point CDF sampling.
+inline ulong splitmix64_u52(ulong seed) {
+    ulong z = seed + 0x9E3779B97F4A7C15ul;
+    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ul;
+    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBul;
+    z = z ^ (z >> 31u);
+    return z >> 12u;
+}
+
+// Convert normalized probability p in [0, 1] to exact 52-bit unsigned fixed-point weight in [0, 2^52].
+inline ulong prob_to_q52(float p) {
+    if (!is_finite_f32(p) || p <= 0.0f) return 0ul;
+    if (p >= 1.0f) return (1ul << 52u);
+    // Split into 24-bit exact float mantissa bits shifted to Q52 via ldexp/integer multiply (no double needed).
+    uint bits = as_type<uint>(p);
+    int exp2 = int((bits >> 23u) & 0xFFu) - 127;
+    if (exp2 < -52) return 0ul;
+    ulong mant = ulong((bits & 0x007FFFFFu) | 0x00800000u); // 24-bit significand * 2^(exp2 - 23)
+    int sh = exp2 + 29; // (exp2 - 23) + 52
+    return (sh >= 0) ? (mant << uint(sh)) : (mant >> uint(-sh));
+}
 
 inline uint4 q4_load_u32x4(const device uchar* base, ulong word_idx) {
     const device uchar* p = base + (word_idx << 2);
@@ -2389,6 +2412,130 @@ kernel void logit_compact_scan(
     }
 }
 
+// Phase 3C: Penalty-aware logit compaction specialized by FC_HAS_PENALTIES (slot 38).
+// - FC_HAS_PENALTIES == false: 1-pass unpenalized fast path (cut = rm - margin).
+// - FC_HAS_PENALTIES == true : reads 31 KB packed uint32 SeenBitset, computes exact post-penalty logits,
+//   filters strictly against post-penalty cutoff, and accumulates relaxed-math-immune 64-bit unsigned
+//   fixed-point Z_global (Q32.32, stored as split lo/hi uint32 words in z_fixed_out[row*2..+1]).
+kernel void v2_logit_compact_scan(
+    const device float*           logits       [[buffer(0)]],
+    const device float*           row_max      [[buffer(1)]],
+    device LogitCand*             cands        [[buffer(2)]],
+    device atomic_uint*           cand_cnt     [[buffer(3)]],
+    constant PenaltyCompactParams& p           [[buffer(4)]],
+    const device uint*            seen_bitset  [[buffer(5), function_constant(FC_HAS_PENALTIES)]],
+    device atomic_uint*           z_fixed_lo   [[buffer(6), function_constant(FC_HAS_PENALTIES)]],
+    device atomic_uint*           z_fixed_hi   [[buffer(7), function_constant(FC_HAS_PENALTIES)]],
+    uint2 tgid                                 [[threadgroup_position_in_grid]],
+    uint  tid                                  [[thread_index_in_threadgroup]],
+    uint2 tg_size                              [[threads_per_threadgroup]],
+    uint2 n_tg                                 [[threadgroups_per_grid]]
+) {
+    constexpr uint LOCAL_CAP = 256u;
+    threadgroup LogitCand   s_cands[LOCAL_CAP];
+    threadgroup atomic_uint s_cnt;
+    threadgroup uint        s_base[1];
+    threadgroup ulong       s_z_sg[32];
+
+    if (tid == 0u) atomic_store_explicit(&s_cnt, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint row = tgid.y;
+    const float rm = row_max[row];
+    const device float* lr = logits + (ulong)row * p.V;
+    device LogitCand* cr = cands + (ulong)row * p.max_cands;
+    const uint stride = tg_size.x * n_tg.x;
+    const float rp = p.repeat_penalty;
+    const float pp = p.presence_penalty;
+
+    float cut = rm - p.margin;
+    if (FC_HAS_PENALTIES) {
+        if (rp > 1.0f) {
+            cut = ((rm > 0.0f) ? (rm / rp) : (rm * rp)) - abs(pp) - p.margin;
+        } else if (rp > 0.0f && rp < 1.0f) {
+            const float t = rm - abs(pp) - p.margin;
+            cut = (t > 0.0f) ? (t * rp) : (t / rp);
+        } else {
+            cut = rm - abs(pp) - p.margin;
+        }
+    }
+
+    ulong local_z_q32 = 0ul;
+    if (is_finite_f32(rm)) {
+        for (uint i = tgid.x * tg_size.x + tid; i < p.V; i += stride) {
+            const float raw_v = lr[i];
+            if (!is_finite_f32(raw_v)) continue;
+            float eff_v = raw_v;
+            if (FC_HAS_PENALTIES) {
+                const uint widx = i >> 5u;
+                const bool seen = (widx < p.seen_words) && (((seen_bitset[widx] >> (i & 31u)) & 1u) != 0u);
+                if (seen) {
+                    if (pp != 0.0f) eff_v -= pp;
+                    if (rp != 1.0f) eff_v = (eff_v > 0.0f) ? (eff_v / rp) : (eff_v * rp);
+                }
+                if (eff_v >= cut && p.inv_temp > 0.0f) {
+                    const float ex = exp(clamp((eff_v - rm) * p.inv_temp, -40.0f, 0.0f));
+                    if (is_finite_f32(ex) && ex > 0.0f) {
+                        local_z_q32 += ulong(ex * 4294967296.0f);
+                    }
+                }
+            }
+            if (eff_v >= cut) {
+                const uint local_slot = atomic_fetch_add_explicit(&s_cnt, 1u, memory_order_relaxed);
+                if (local_slot < LOCAL_CAP) {
+                    s_cands[local_slot].val = raw_v;
+                    s_cands[local_slot].id  = i;
+                } else {
+                    const uint slot = atomic_fetch_add_explicit(&cand_cnt[row], 1u, memory_order_relaxed);
+                    if (slot < p.max_cands) {
+                        cr[slot].val = raw_v;
+                        cr[slot].id  = i;
+                    }
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (FC_HAS_PENALTIES) {
+        // Relaxed-math-immune 64-bit unsigned fixed-point reduction for Z_global (split uint2 for Metal 3.0 simd_shuffle).
+        const uint sg = tid >> 5u, lane = tid & 31u, nsg = (tg_size.x + 31u) >> 5u;
+        for (ushort off = 16; off > 0; off >>= 1) {
+            const uint2 cur2 = uint2(uint(local_z_q32 & 0xFFFFFFFFul), uint(local_z_q32 >> 32u));
+            const uint2 sh2 = simd_shuffle_down(cur2, off);
+            local_z_q32 += (ulong(sh2.y) << 32u) | ulong(sh2.x);
+        }
+        if (lane == 0u) s_z_sg[sg] = local_z_q32;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            ulong tg_z = 0ul;
+            for (uint s = 0u; s < nsg; ++s) tg_z += s_z_sg[s];
+            const uint lo = uint(tg_z & 0xFFFFFFFFul);
+            const uint hi = uint(tg_z >> 32u);
+            const uint prev_lo = atomic_fetch_add_explicit(&z_fixed_lo[row], lo, memory_order_relaxed);
+            const uint carry = (prev_lo + lo < prev_lo) ? 1u : 0u;
+            if (hi + carry != 0u) {
+                atomic_fetch_add_explicit(&z_fixed_hi[row], hi + carry, memory_order_relaxed);
+            }
+        }
+    }
+
+    const uint n = min(atomic_load_explicit(&s_cnt, memory_order_relaxed), LOCAL_CAP);
+    if (n > 0u) {
+        if (tid == 0u) {
+            s_base[0] = atomic_fetch_add_explicit(&cand_cnt[row], n, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint gbase = s_base[0];
+        for (uint j = tid; j < n; j += tg_size.x) {
+            const uint slot = gbase + j;
+            if (slot < p.max_cands) {
+                cr[slot] = s_cands[j];
+            }
+        }
+    }
+}
+
 struct DraftDistGpu {
     uint      count;
     uint      sampled_id;
@@ -2641,18 +2788,24 @@ kernel void mtp_sample_draft_gpu(
         }
         s_keep[0] = keep;
 
-        uint h = p.seed_lo ^ (p.seed_hi * 0x9E3779B9u + 0x85EBCA6Bu);
-        h = (h ^ (h >> 16)) * 0x7FEB352Du;
-        h = (h ^ (h >> 15)) * 0x846CA68Bu;
-        h = h ^ (h >> 16);
-        float u = float(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+        // Exact 52-bit unsigned fixed-point CDF draw (immune to FP32 mantissa truncation on tail probabilities).
+        const ulong seed64 = (ulong(p.seed_hi) << 32u) | ulong(p.seed_lo);
+        const ulong u52 = splitmix64_u52(seed64);
+        ulong total_q52 = 0ul;
+        for (uint i = 0u; i < keep; ++i) total_q52 += prob_to_q52(c_val[i]);
+        // Scale u52 into [0, total_q52) using 128-bit high-product equivalent via 26-bit split (overflow-free).
+        const ulong u_hi = u52 >> 26u, u_lo = u52 & 0x3FFFFFFul;
+        const ulong t_hi = total_q52 >> 26u, t_lo = total_q52 & 0x3FFFFFFul;
+        const ulong thresh = u_hi * t_hi + ((u_hi * t_lo + u_lo * t_hi + ((u_lo * t_lo) >> 26u)) >> 26u);
 
-        float acc = 0.0f;
+        ulong acc_q52 = 0ul;
         uint chosen_id = c_id[keep - 1u];
         float chosen_q = c_val[keep - 1u];
         for (uint i = 0u; i < keep; ++i) {
-            acc += c_val[i];
-            if (u <= acc) {
+            const ulong w52 = prob_to_q52(c_val[i]);
+            if (w52 == 0ul) continue;
+            acc_q52 += w52;
+            if (thresh < acc_q52) {
                 chosen_id = c_id[i];
                 chosen_q  = c_val[i];
                 break;
@@ -2942,18 +3095,22 @@ kernel void mtp_sample_draft_batch_gpu(
         uint chosen_id = c_id[0];
         float chosen_q = c_val[0];
         if (p.greedy == 0u) {
-            uint h = (p.seed_lo + row * 0x9E3779B9u) ^ ((p.seed_hi ^ (row * 0x85EBCA6Bu)) * 0x9E3779B9u + 0x85EBCA6Bu);
-            h = (h ^ (h >> 16)) * 0x7FEB352Du;
-            h = (h ^ (h >> 15)) * 0x846CA68Bu;
-            h = h ^ (h >> 16);
-            float u = float(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+            const ulong seed64 = ((ulong(p.seed_hi) << 32u) | ulong(p.seed_lo)) ^ (ulong(row) * 0x9E3779B97F4A7C15ul);
+            const ulong u52 = splitmix64_u52(seed64);
+            ulong total_q52 = 0ul;
+            for (uint i = 0u; i < keep; ++i) total_q52 += prob_to_q52(c_val[i]);
+            const ulong u_hi = u52 >> 26u, u_lo = u52 & 0x3FFFFFFul;
+            const ulong t_hi = total_q52 >> 26u, t_lo = total_q52 & 0x3FFFFFFul;
+            const ulong thresh = u_hi * t_hi + ((u_hi * t_lo + u_lo * t_hi + ((u_lo * t_lo) >> 26u)) >> 26u);
 
-            float acc = 0.0f;
+            ulong acc_q52 = 0ul;
             chosen_id = c_id[keep - 1u];
             chosen_q  = c_val[keep - 1u];
             for (uint i = 0u; i < keep; ++i) {
-                acc += c_val[i];
-                if (u <= acc) {
+                const ulong w52 = prob_to_q52(c_val[i]);
+                if (w52 == 0ul) continue;
+                acc_q52 += w52;
+                if (thresh < acc_q52) {
                     chosen_id = c_id[i];
                     chosen_q  = c_val[i];
                     break;

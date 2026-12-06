@@ -39,6 +39,7 @@ set(MOMETAL_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4
     ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen38
     ${CMAKE_CURRENT_SOURCE_DIR}/src/models/inkling2
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/spec
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders
 )
 

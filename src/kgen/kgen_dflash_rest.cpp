@@ -122,13 +122,23 @@ struct DFlashSelectorParams { uint P; uint K; uint R; uint V; int anchor_token; 
                               float repeat_penalty; float presence_penalty; uint seen_mask_len; uint seed_lo; uint seed_hi; };
 inline half2 dfr_clamp_h2(float2 x) { return half2(clamp(x, float2(-65504.0f), float2(65504.0f))); }
 inline ushort2 dfr_ld_bf16x2(const device uchar* base, ulong i) { return as_type<ushort2>(uchar4(*(const device packed_uchar4*)(base + (i << 1)))); }
-inline float dfr_splitmix64_f32(thread ulong& state) {
+inline ulong dfr_splitmix64_u52(thread ulong& state) {
     state += 0x9E3779B97F4A7C15ul;
     ulong z = state;
     z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ul;
     z = (z ^ (z >> 27u)) * 0x94D049BB133111EBul;
     z = z ^ (z >> 31u);
-    return float(uint(z >> 40u)) * (1.0f / 16777216.0f);
+    return z >> 12u;
+}
+inline ulong dfr_prob_to_q52(float p) {
+    if (!(p > 0.0f) || (as_type<uint>(p) & 0x7F800000u) == 0x7F800000u) return 0ul;
+    if (p >= 1.0f) return (1ul << 52u);
+    uint bits = as_type<uint>(p);
+    int exp2 = int((bits >> 23u) & 0xFFu) - 127;
+    if (exp2 < -52) return 0ul;
+    ulong mant = ulong((bits & 0x007FFFFFu) | 0x00800000u);
+    int sh = exp2 + 29;
+    return (sh >= 0) ? (mant << uint(sh)) : (mant >> uint(-sh));
 }
 // 10-stage bitonic sort that leaves lanes 0..15 descending (K <= 16, lanes 16..31 invalid).
 inline void dfr_warp_bitonic_sort16_desc(thread float& v, thread uint& id, uint lane) {
@@ -737,9 +747,9 @@ $
                     out_token_ids[dst_idx] = int(wid);
                     if (write_draft_dists) {
                         device DFlashDraftDist& dd = out_draft_dists[pos];
-                        dd.count = 1u; dd.sampled_id = wid; dd.sampled_q = q1; dd.q_top1 = q1;
+                        dd.count = 1u; dd.sampled_id = wid; dd.sampled_q = 1.0f; dd.q_top1 = q1;
                         dd.alt_id[0] = 0u; dd.alt_id[1] = 0u; dd.alt_id[2] = 0u; dd.alt_count = 0u;
-                        dd.cands[0] = DFlashLogitCand{q1, wid};
+                        dd.cands[0] = DFlashLogitCand{1.0f, wid};
                     }
                 }
             } else {
@@ -773,11 +783,24 @@ $
                         }
                     }
                 }
-                float u = (lane == 0u) ? dfr_splitmix64_f32(rng_state) : 0.0f;
-                u = simd_broadcast(u, 0u);
-                const float acc_p = simd_prefix_inclusive_sum(prob);
-                const uint last_pos = simd_max((lane < keep && prob > 0.0f) ? lane : 0u);
-                const uint hit_i = simd_min((lane < keep && prob > 0.0f && u <= acc_p) ? lane : 32u);
+                // Exact 52-bit unsigned fixed-point CDF draw (immune to FP32 mantissa truncation; uint2 for Metal 3.0 simd ops).
+                ulong u52_raw = (lane == 0u) ? dfr_splitmix64_u52(rng_state) : 0ul;
+                const uint2 u52_b = simd_broadcast(uint2(uint(u52_raw & 0xFFFFFFFFul), uint(u52_raw >> 32u)), 0u);
+                const ulong u52 = (ulong(u52_b.y) << 32u) | ulong(u52_b.x);
+                const ulong my_w52 = (lane < keep) ? dfr_prob_to_q52(prob) : 0ul;
+                ulong acc_q52 = my_w52;
+                for (ushort off = 1u; off < 32u; off <<= 1u) {
+                    const uint2 cur2 = uint2(uint(acc_q52 & 0xFFFFFFFFul), uint(acc_q52 >> 32u));
+                    const uint2 sh2 = simd_shuffle_up(cur2, off);
+                    if (lane >= off) acc_q52 += (ulong(sh2.y) << 32u) | ulong(sh2.x);
+                }
+                const uint2 tot2 = simd_broadcast(uint2(uint(acc_q52 & 0xFFFFFFFFul), uint(acc_q52 >> 32u)), 31u);
+                const ulong total_q52 = (ulong(tot2.y) << 32u) | ulong(tot2.x);
+                const ulong u_hi = u52 >> 26u, u_lo = u52 & 0x3FFFFFFul;
+                const ulong t_hi = total_q52 >> 26u, t_lo = total_q52 & 0x3FFFFFFul;
+                const ulong thresh = u_hi * t_hi + ((u_hi * t_lo + u_lo * t_hi + ((u_lo * t_lo) >> 26u)) >> 26u);
+                const uint last_pos = simd_max((lane < keep && my_w52 > 0ul) ? lane : 0u);
+                const uint hit_i = simd_min((lane < keep && my_w52 > 0ul && thresh < acc_q52) ? lane : 32u);
                 const uint chosen_i = (hit_i < keep) ? hit_i : last_pos;
                 const uint chosen_id = simd_broadcast(sorted_id, ushort(chosen_i));
                 const float chosen_q = simd_broadcast(prob, ushort(chosen_i));

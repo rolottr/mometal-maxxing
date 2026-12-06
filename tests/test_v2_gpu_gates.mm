@@ -11,8 +11,13 @@
 #include "compute_pass.hpp"
 #include "metal_arena.hpp"
 #include "metal_ctx.hpp"
+#include "mometal_abi.h"
+#include "mometal_fc.h"
+#include "sampler.hpp"
+#include "spec_engine.hpp"
 #include "vm_stats.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -179,6 +184,122 @@ kernel void v2_cp_muladd(device const float* x [[buffer(0)]],
     check(ok, "compute_pass_imp_dispatch_exact");
 }
 
+void test_v2_penalty_compaction_and_z_fixed(const std::string& shader_dir) {
+    mi::MetalContext ctx;
+    ctx.load_shader_file("common", shader_dir + "/common.metal");
+
+    auto make_compact_pso = [&](bool has_pen) -> id<MTLComputePipelineState> {
+        return (id<MTLComputePipelineState>)ctx.pipeline_u32_constants(
+            "common", "v2_logit_compact_scan", has_pen ? "pen1" : "pen0",
+            {}, {{mi::fc::FC_HAS_PENALTIES, has_pen}});
+    };
+
+    id<MTLComputePipelineState> pso_nopen = make_compact_pso(false);
+    id<MTLComputePipelineState> pso_pen   = make_compact_pso(true);
+    check(pso_nopen != nil && pso_nopen.maxTotalThreadsPerThreadgroup >= 256u, "v2_compact_nopen_occupancy_256");
+    check(pso_pen != nil && pso_pen.maxTotalThreadsPerThreadgroup >= 256u, "v2_compact_pen_occupancy_256");
+    if (!pso_nopen || !pso_pen) return;
+
+    constexpr uint32_t V = 16384u;
+    constexpr uint32_t MAX_CANDS = 512u;
+    std::vector<float> logits(V, -30.0f);
+    logits[10]   = 12.0f;  // top token (will be seen & penalized)
+    logits[42]   = 11.2f;  // unseen high token
+    logits[1000] = 10.5f;  // seen & penalized
+    logits[8192] = 9.0f;   // unseen medium token
+    logits[9999] = 4.0f;   // seen & pushed well below cut
+
+    const float rm = 12.0f;
+    const float margin = 4.0f;
+    const float rp = 1.25f;
+    const float pp = 1.5f;
+    const float inv_temp = 1.0f / 0.8f;
+
+    mi::SamplerConfig sc{};
+    sc.temperature = 0.8f;
+    sc.top_k = 40;
+    sc.top_p = 0.95f;
+    sc.presence_penalty = pp;
+    sc.repeat_penalty = rp;
+    mi::Sampler sampler(sc);
+    sampler.observe(10);
+    sampler.observe(1000);
+    sampler.observe(9999);
+
+    const size_t seen_words = mi::spec::SeenBitsetMirror::word_count_for(V);
+    id<MTLBuffer> b_logits = (id<MTLBuffer>)ctx.alloc_shared_copy(logits.data(), V * sizeof(float));
+    id<MTLBuffer> b_rm     = (id<MTLBuffer>)ctx.alloc_shared_copy(&rm, sizeof(float));
+    id<MTLBuffer> b_cands  = (id<MTLBuffer>)ctx.alloc_shared(MAX_CANDS * sizeof(mi::LogitCand));
+    id<MTLBuffer> b_cnt    = (id<MTLBuffer>)ctx.alloc_shared(sizeof(uint32_t));
+    id<MTLBuffer> b_seen   = (id<MTLBuffer>)ctx.alloc_shared(seen_words * sizeof(uint32_t));
+    id<MTLBuffer> b_zlo    = (id<MTLBuffer>)ctx.alloc_shared(sizeof(uint32_t));
+    id<MTLBuffer> b_zhi    = (id<MTLBuffer>)ctx.alloc_shared(sizeof(uint32_t));
+    std::memset([b_seen contents], 0, seen_words * sizeof(uint32_t));
+    mi::spec::SeenBitsetMirror mirror;
+    mirror.sync(&sampler, static_cast<uint32_t*>([b_seen contents]), V);
+
+    *static_cast<uint32_t*>([b_cnt contents]) = 0u;
+    *static_cast<uint32_t*>([b_zlo contents]) = 0u;
+    *static_cast<uint32_t*>([b_zhi contents]) = 0u;
+
+    mi::PenaltyCompactParams p{V, 1u, MAX_CANDS, margin, rp, pp, inv_temp, static_cast<uint32_t>(seen_words)};
+    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso_pen];
+    [enc setBuffer:b_logits offset:0 atIndex:0];
+    [enc setBuffer:b_rm     offset:0 atIndex:1];
+    [enc setBuffer:b_cands  offset:0 atIndex:2];
+    [enc setBuffer:b_cnt    offset:0 atIndex:3];
+    [enc setBytes:&p length:sizeof(p) atIndex:4];
+    [enc setBuffer:b_seen   offset:0 atIndex:5];
+    [enc setBuffer:b_zlo    offset:0 atIndex:6];
+    [enc setBuffer:b_zhi    offset:0 atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    mi::MetalContext::check_command_buffer(cb, "v2_logit_compact_scan");
+
+    const uint32_t cnt = *static_cast<const uint32_t*>([b_cnt contents]);
+    const auto* cands = static_cast<const mi::LogitCand*>([b_cands contents]);
+    // Verify penalized token 9999 (eff = (4-1.5)/1.25 = 2.0 < cut = 12/1.25 - 1.5 - 4 = 4.1) was filtered out,
+    // while tokens 10, 42, 1000, 8192 survived.
+    check(cnt == 4u, "v2_compact_pen_exact_count_4");
+
+    // Verify exact target distribution parity between full logits and GPU-compacted candidates.
+    std::vector<int> ids_full, ids_gpu;
+    std::vector<double> p_full, p_gpu;
+    sampler.extract_target_distribution(nullptr, 0u, 0u, logits.data(), static_cast<int>(V), ids_full, p_full);
+    sampler.extract_target_distribution(cands, cnt, MAX_CANDS, nullptr, static_cast<int>(V), ids_gpu, p_gpu);
+    double l1 = 0.0;
+    if (ids_full.size() == ids_gpu.size()) {
+        for (size_t i = 0; i < ids_full.size(); ++i) {
+            if (ids_full[i] != ids_gpu[i]) l1 += 1.0;
+            l1 += std::fabs(p_full[i] - p_gpu[i]);
+        }
+    } else {
+        l1 = 1.0;
+    }
+    check(l1 < 1e-12, "v2_compact_pen_sampler_parity_l1_1e12");
+
+    // Verify 64-bit unsigned fixed-point Z_global matches CPU FP64 reference.
+    const uint64_t z_q32 = (static_cast<uint64_t>(*static_cast<const uint32_t*>([b_zhi contents])) << 32u) |
+                           static_cast<uint64_t>(*static_cast<const uint32_t*>([b_zlo contents]));
+    const double z_gpu = static_cast<double>(z_q32) / 4294967296.0;
+    double z_ref = 0.0;
+    const float cut = (rm / rp) - pp - margin;
+    for (uint32_t i = 0; i < V; ++i) {
+        float ev = logits[i];
+        if (i == 10u || i == 1000u || i == 9999u) {
+            ev -= pp;
+            ev = (ev > 0.0f) ? (ev / rp) : (ev * rp);
+        }
+        if (ev >= cut) z_ref += std::exp(static_cast<double>(ev - rm) * static_cast<double>(inv_temp));
+    }
+    const double rel_err = std::fabs(z_gpu - z_ref) / std::max(z_ref, 1e-12);
+    check(rel_err < 1e-4, "v2_compact_z_fixed_q32_matches_fp64");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -188,6 +309,7 @@ int main(int argc, char** argv) {
             : std::string(MOMETAL_SHADER_DIR);
         test_shader_occupancy_and_archives(shader_dir);
         test_placement_arena_and_compute_pass();
+        test_v2_penalty_compaction_and_z_fixed(shader_dir);
         test_ane_share_sip_fallback();
         test_zero_swap_transient_alloc();
     }
