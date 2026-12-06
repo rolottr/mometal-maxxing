@@ -14,6 +14,7 @@
 #include "ane_builder.hpp"
 #include "json.hpp"
 #include "prefix_cache.hpp"
+#include "state_bank.hpp"
 #include "sampler.hpp"
 #include "tokenizer.hpp"
 
@@ -1991,9 +1992,19 @@ void Qwen38Model::fill_model_info(const std::string& model_dir, size_t kv_bytes)
     info_.mapped_weight_bytes = store_.total_mapped_bytes() + mtp_store_.total_mapped_bytes() + embed_store_.total_mapped_bytes()
                               + (dflash_loaded_ ? dflash_->gpu_weight_bytes() : 0ull);
     info_.kv_cache_bytes = kv_bytes;
+    mem_shedder_id_ = MemoryGovernor::instance().register_shedder([this](MemoryPressureLevel lvl) -> size_t {
+        const uint8_t v = static_cast<uint8_t>(lvl);
+        uint8_t prev = pending_pressure_shed_.load(std::memory_order_relaxed);
+        while (v > prev && !pending_pressure_shed_.compare_exchange_weak(prev, v, std::memory_order_release)) {}
+        return 0u;
+    });
 }
 
 Qwen38Model::~Qwen38Model() {
+    if (mem_shedder_id_ != 0) {
+        MemoryGovernor::instance().unregister_shedder(mem_shedder_id_);
+        mem_shedder_id_ = 0;
+    }
     wait_pending_save();
     // Wait for GPU work still in flight (keep_warm pings, snapshot blits) before any no-copy buffer is unmapped.
     @autoreleasepool {
@@ -2008,6 +2019,7 @@ Qwen38Model::~Qwen38Model() {
     }
     for (auto& s : ram_snapshots_) {
         s.save_cb = nil;
+        mi::state_bank::discard_and_release_buffer(s.gdn_buf);
         kv_pool_.release_pages(s.page_slots);
     }
     // Release every Metal buffer reference before the backing memory is unmapped. That includes
@@ -2288,6 +2300,11 @@ bool Qwen38Model::evict_lru_ram_snapshot_for_kv() {
         }
     }
     if (victim == ram_snapshots_.size()) return false;
+    if (ram_snapshots_[victim].save_cb != nil) {
+        [(id<MTLCommandBuffer>)ram_snapshots_[victim].save_cb waitUntilCompleted];
+        ram_snapshots_[victim].save_cb = nil;
+    }
+    mi::state_bank::discard_and_release_buffer(ram_snapshots_[victim].gdn_buf);
     kv_pool_.release_pages(ram_snapshots_[victim].page_slots);
     ram_snapshots_[victim].kv_valid = false;
     return true;
@@ -12213,6 +12230,38 @@ bool Qwen38Model::save_state_to_file(const std::string& path, const std::vector<
     }
 }
 
+void Qwen38Model::service_snapshot_pressure_and_volatility() {
+    for (auto& s : ram_snapshots_) {
+        if (!s.kv_valid || s.gdn_buf == nil) continue;
+        if (s.save_cb != nil) {
+            id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)s.save_cb;
+            if (scb.status < MTLCommandBufferStatusCompleted) continue;
+            const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
+            s.save_cb = nil;
+            if (!ok) {
+                mi::state_bank::discard_and_release_buffer(s.gdn_buf);
+                kv_pool_.release_pages(s.page_slots);
+                s.kv_valid = false;
+                continue;
+            }
+        }
+        mi::state_bank::mark_buffer_volatile(s.gdn_buf);
+    }
+    const uint8_t lvl = pending_pressure_shed_.exchange(0u, std::memory_order_acq_rel);
+    if (lvl >= static_cast<uint8_t>(MemoryPressureLevel::CRITICAL)) {
+        for (auto& s : ram_snapshots_) {
+            if (!s.kv_valid || s.pin_priority >= 2) continue;
+            if (s.save_cb != nil) {
+                [(id<MTLCommandBuffer>)s.save_cb waitUntilCompleted];
+                s.save_cb = nil;
+            }
+            mi::state_bank::discard_and_release_buffer(s.gdn_buf);
+            kv_pool_.release_pages(s.page_slots);
+            s.kv_valid = false;
+        }
+    }
+}
+
 void Qwen38Model::invalidate_ram_snapshots_from(int /*write_start_pos*/, int mtp_write_start_pos) {
     // Full-attention layers use reference-counted copy-on-write KV pages, so a target KV write does not
     // overwrite a snapshot's pages. Only the flat MTP KV cache needs invalidation by position.
@@ -12220,8 +12269,12 @@ void Qwen38Model::invalidate_ram_snapshots_from(int /*write_start_pos*/, int mtp
     for (auto& s : ram_snapshots_) {
         if (!s.kv_valid) continue;
         if (mtp_write_start_pos < s.mtp_pos) {
+            if (s.save_cb != nil) {
+                [(id<MTLCommandBuffer>)s.save_cb waitUntilCompleted];
+                s.save_cb = nil;
+            }
+            mi::state_bank::discard_and_release_buffer(s.gdn_buf);
             kv_pool_.release_pages(s.page_slots);
-            s.save_cb = nil;
             s.kv_valid = false;
         }
     }
@@ -12429,9 +12482,18 @@ bool Qwen38Model::save_ram_snapshot(const std::vector<int>& tokens,
     }
 
     RamSnapshot& slot = ram_snapshots_[target_idx];
-    slot.save_cb = nil;
+    service_snapshot_pressure_and_volatility();
+    if (slot.save_cb != nil) {
+        [(id<MTLCommandBuffer>)slot.save_cb waitUntilCompleted];
+        slot.save_cb = nil;
+    }
     if (slot_bytes > 0) {
-        if (slot.gdn_buf == nil || [(id<MTLBuffer>)slot.gdn_buf length] < slot_bytes) {
+        if (slot.gdn_buf != nil &&
+            ([(id<MTLBuffer>)slot.gdn_buf length] < slot_bytes ||
+             !mi::state_bank::pin_buffer_nonvolatile(slot.gdn_buf))) {
+            mi::state_bank::discard_and_release_buffer(slot.gdn_buf);
+        }
+        if (slot.gdn_buf == nil) {
             slot.gdn_buf = ctx_.alloc_private(slot_bytes);
         }
         @autoreleasepool {
@@ -12495,6 +12557,7 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
                                            const std::vector<uint64_t>& target_image_hashes,
                                            std::vector<uint64_t>* out_image_hashes) {
     if (target_tokens.size() <= 1 || ram_snapshots_.empty()) return 0;
+    service_snapshot_pressure_and_volatility();
 
     int best_idx = -1;
     for (size_t i = 0; i < ram_snapshots_.size(); ++i) {
@@ -12585,6 +12648,13 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
                                      (df_ring_bytes > 0) &&
                                      ([(id<MTLBuffer>)best.gdn_buf length] >= df_ring_off + df_ring_bytes);
 
+    if (best.gdn_buf != nil && !mi::state_bank::pin_buffer_nonvolatile(best.gdn_buf)) {
+        mi::state_bank::discard_and_release_buffer(best.gdn_buf);
+        kv_pool_.release_pages(best.page_slots);
+        best.kv_valid = false;
+        return 0;
+    }
+
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
@@ -12630,6 +12700,7 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
             return 0;
         }
     }
+    mi::state_bank::mark_buffer_volatile(best.gdn_buf);
 
     // Keep the Quest min/max bounds of prefix pages that are shared with the current state and unchanged.
     int preserved_quest_pages = 0;
@@ -12788,7 +12859,11 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
 
 void Qwen38Model::clear_ram_snapshots() {
     for (auto& s : ram_snapshots_) {
-        s.save_cb = nil;
+        if (s.save_cb != nil) {
+            [(id<MTLCommandBuffer>)s.save_cb waitUntilCompleted];
+            s.save_cb = nil;
+        }
+        mi::state_bank::discard_and_release_buffer(s.gdn_buf);
         kv_pool_.release_pages(s.page_slots);
     }
     ram_snapshots_.clear();

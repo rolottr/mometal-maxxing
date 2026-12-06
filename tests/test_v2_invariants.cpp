@@ -5,11 +5,13 @@
 //      reversible penalty symmetry, and NaN/Inf sanitization)
 //  3. Mach VM telemetry sanity check (phys_footprint, available_ram, total_ram)
 
+#include "ane_policy.hpp"
 #include "memory_governor.hpp"
 #include "mometal_abi.h"
 #include "mometal_fc.h"
 #include "prefix_cache.hpp"
 #include "sampler.hpp"
+#include "state_bank.hpp"
 #include "vm_stats.hpp"
 
 #include <array>
@@ -358,6 +360,27 @@ void test_streaming_micache_hasher_and_governor() {
     check(shed_called && reclaimed >= 4096u, "memory_governor_shedder_callback");
 }
 
+void test_state_bank_and_ane_policy() {
+    // 1. 32-slab 1M-token RadixKvPool schedule invariants
+    mi::RadixKvPool pool;
+    for (uint32_t s = 0; s < mi::RadixKvPool::MAX_SLABS; ++s) {
+        pool.register_slab(s, mi::RadixKvPool::SLAB_SCHEDULE[s]);
+    }
+    check(pool.num_slabs() == 32u, "radix_kv_32_slabs");
+    check(pool.total_token_capacity() == 1048576u, "radix_kv_1M_capacity");
+    check(pool.trim_trailing_empty_slabs(1u) == 1u, "radix_kv_trim_to_1_slab");
+
+    // 2. AneHostPolicy MOMETAL_SIMULATE_SIP=1 negotiation
+    const char* prev_sip = std::getenv("MOMETAL_SIMULATE_SIP");
+    std::string saved_sip = prev_sip ? std::string(prev_sip) : std::string();
+    ::setenv("MOMETAL_SIMULATE_SIP", "1", 1);
+    const auto pol_sip = mi::probe_ane_host_policy();
+    check(pol_sip.simulate_sip && pol_sip.sip_fs_enabled && !pol_sip.allow_ane_share,
+          "ane_policy_simulate_sip_blocks_share");
+    if (prev_sip) ::setenv("MOMETAL_SIMULATE_SIP", saved_sip.c_str(), 1);
+    else ::unsetenv("MOMETAL_SIMULATE_SIP");
+}
+
 } // namespace
 
 int main() {
@@ -367,6 +390,7 @@ int main() {
     test_kh_and_reversible_penalties();
     test_mach_vm_telemetry();
     test_streaming_micache_hasher_and_governor();
+    test_state_bank_and_ane_policy();
     std::printf("test_v2_invariants: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

@@ -79,9 +79,9 @@ struct UnifiedAttnParams { uint Q_batch; uint kv_len; uint q_start_pos; uint num
                            uint head_dim; uint flags; uint pad0; };
 struct TreeParams { uint is_tree; uint n_nodes; uint mask_base_pos; uint pad0; uint mask[16]; uint depth[16]; int parent[16];
                     int gdn_load[16]; int gdn_save[16]; };
-struct KvSlabTableRW { device uchar* k_slab[16]; device uchar* v_slab[16]; device half2* ks_slab[16]; device half2* vs_slab[16]; };
-struct KvSlabTableRO { const device uchar* k_slab[16]; const device uchar* v_slab[16]; const device half2* ks_slab[16];
-                       const device half2* vs_slab[16]; };
+struct KvSlabTableRW { device uchar* k_slab[32]; device uchar* v_slab[32]; device half2* ks_slab[32]; device half2* vs_slab[32]; };
+struct KvSlabTableRO { const device uchar* k_slab[32]; const device uchar* v_slab[32]; const device half2* ks_slab[32];
+                       const device half2* vs_slab[32]; };
 inline half2 clamp_h2(float2 x) { return half2(clamp(x, float2(-65504.0f), float2(65504.0f))); }
 // NeoX RoPE on v[0..7] (32 lanes x 8 = 256 dims) when rotary_dim is a multiple of 64.
 inline void rope_regs(thread float (&v)[8], uint rotary_dim, float rope_theta, int pos_val, uint lane) {

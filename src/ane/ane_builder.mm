@@ -1,5 +1,6 @@
 #include "ane_builder.hpp"
 #include "ane_mlp.hpp"
+#include "../core/memory_governor.hpp"
 #include "json.hpp"
 #include "safetensors.hpp"
 
@@ -89,6 +90,7 @@ public:
         std::memcpy(buf_.data() + 4, &ver, 4);
         int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) return false;
+        mi::set_fd_nocache(fd);
         const uint8_t* p = buf_.data();
         size_t rem = buf_.size();
         while (rem > 0) {
@@ -126,6 +128,7 @@ private:
 bool write_bytes_fd(const std::string& path, const void* data, size_t nbytes) {
     int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return false;
+    mi::set_fd_nocache(fd);
     const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
     size_t rem = nbytes;
     while (rem > 0) {

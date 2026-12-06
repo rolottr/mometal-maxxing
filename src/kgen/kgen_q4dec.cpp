@@ -11,10 +11,10 @@ struct Q4AttnPrepRt {
     uint M, pos, rotary_dim, proj_stride, k_off, ring_mask, do_q, pad;
     float rope_theta, eps;
 };
-struct Q4KvSlabTableRW { device uchar* k_slab[16]; device uchar* v_slab[16]; device half2* ks_slab[16];
-                         device half2* vs_slab[16]; device uchar* bk_slab[16]; };
-struct Q4KvSlabTableRO { const device uchar* k_slab[16]; const device uchar* v_slab[16]; const device half2* ks_slab[16];
-                         const device half2* vs_slab[16]; const device uchar* bk_slab[16]; };
+struct Q4KvSlabTableRW { device uchar* k_slab[32]; device uchar* v_slab[32]; device half2* ks_slab[32];
+                         device half2* vs_slab[32]; device uchar* bk_slab[32]; };
+struct Q4KvSlabTableRO { const device uchar* k_slab[32]; const device uchar* v_slab[32]; const device half2* ks_slab[32];
+                         const device half2* vs_slab[32]; const device uchar* bk_slab[32]; };
 struct Q4KvCopyPageParams { uint src_entry; uint dst_entry; uint num_tokens; uint copy_bkeys; };
 struct Q4KvPagedTransferParams { uint start_tok; uint num_tokens; uint dir; uint has_bkeys; };
 )K";

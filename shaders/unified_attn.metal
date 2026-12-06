@@ -37,10 +37,10 @@ enum UnifiedAttnFlags : uint {
 //   ks_slab[s], vs_slab[s]: [pages_in_slab, Hkv, 32, D/64]     half2(scale, min) for KV8/KV4
 // phys_page_table[logical_pg] = (slab_idx << 16) | page_in_slab
 struct KvSlabTableRO {
-    const device uchar* k_slab[16];
-    const device uchar* v_slab[16];
-    const device half2* ks_slab[16];
-    const device half2* vs_slab[16];
+    const device uchar* k_slab[32];
+    const device uchar* v_slab[32];
+    const device half2* ks_slab[32];
+    const device half2* vs_slab[32];
 };
 
 // UnifiedAttnParams is defined in mometal_abi.h

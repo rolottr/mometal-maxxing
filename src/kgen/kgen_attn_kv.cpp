@@ -79,7 +79,7 @@ std::string attn_kv_helpers(uint32_t bits) {
     check(bits == 16 || bits == 8 || bits == 4, "attn_kv_helpers (bits 16, 8, or 4)");
     const std::string common = R"K(#ifndef KGEN_ATTN_KV_COMMON
 #define KGEN_ATTN_KV_COMMON
-struct KvSlabTableRW { device uchar* k_slab[16]; device uchar* v_slab[16]; device half2* ks_slab[16]; device half2* vs_slab[16]; };
+struct KvSlabTableRW { device uchar* k_slab[32]; device uchar* v_slab[32]; device half2* ks_slab[32]; device half2* vs_slab[32]; };
 struct TreeParams { uint is_tree; uint n_nodes; uint mask_base_pos; uint pad0; uint mask[16]; uint depth[16]; int parent[16];
                     int gdn_load[16]; int gdn_save[16]; };
 struct WideTreeRoPEParams { uint depth_base_pos; uint pad0; uint pad1; uint pad2; ushort depth[192]; };

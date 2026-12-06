@@ -62,17 +62,17 @@ struct TreeParams {
 };
 
 struct KvSlabTableRO {
-    const device uchar* k_slab[16];
-    const device uchar* v_slab[16];
-    const device half2* ks_slab[16];
-    const device half2* vs_slab[16];
+    const device uchar* k_slab[32];
+    const device uchar* v_slab[32];
+    const device half2* ks_slab[32];
+    const device half2* vs_slab[32];
 };
 
 struct KvSlabTableRW {
-    device uchar* k_slab[16];
-    device uchar* v_slab[16];
-    device half2* ks_slab[16];
-    device half2* vs_slab[16];
+    device uchar* k_slab[32];
+    device uchar* v_slab[32];
+    device half2* ks_slab[32];
+    device half2* vs_slab[32];
 };
 
 // 400 bytes, under the 4 KiB setBytes: limit. depth[192] has the type and length of WideDag::depth.

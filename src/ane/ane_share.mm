@@ -2,6 +2,8 @@
 #import <Metal/Metal.h>
 
 #include "ane_share.hpp"
+#include "ane_policy.hpp"
+#include "../core/memory_governor.hpp"
 
 #include <algorithm>
 #include <array>
@@ -513,9 +515,227 @@ bool parse_tensor_2d_shape(std::string_view line, uint32_t& d0, uint32_t& d1) {
     return true;
 }
 
+struct AneShareMetaDiskHeader {
+    char     magic[8];          // "ANEMETA1"
+    uint64_t mil_size;
+    int64_t  mil_mtime_sec;
+    int64_t  mil_mtime_nsec;
+    uint64_t wb_size;
+    int64_t  wb_mtime_sec;
+    int64_t  wb_mtime_nsec;
+    uint32_t expected_hid;
+    uint32_t expected_inter;
+    uint32_t hidden_size;
+    uint32_t intermediate_size;
+    uint32_t sub_size;
+    uint32_t dk_size;
+    uint32_t n_subblocks;
+    uint32_t n_linears;
+    uint32_t flags;             // bit0: is_asym, bit1: is_lut4, bit2: is_nonuniform_lut
+    uint32_t scales_count;
+    uint32_t offs_count;
+    uint32_t reserved;
+};
+
+struct SrcLinearDisk {
+    uint32_t O;
+    uint32_t K;
+    uint64_t w_off;
+    uint64_t o_off;
+    uint64_t s_off;
+    uint64_t lut_off;
+    uint32_t flags; // bit0: has_offset, bit1: is_lut4, bit2: is_nonuniform_lut
+    uint32_t pad;
+    uint16_t lut_f16[16];
+    uint8_t  fp0_g8[32];
+    uint8_t  fp0_g32[32];
+};
+
+inline uint64_t ane_meta_fnv1a(const void* data, size_t n, uint64_t h = 14695981039346656037ull) noexcept {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+bool try_load_ane_share_meta(const std::string& mlmodelc_dir,
+                             const struct stat& st_mil,
+                             const struct stat& st_wb,
+                             uint32_t expected_hid,
+                             uint32_t expected_inter,
+                             ParsedMlpSource& out) {
+    const std::string meta_path = mlmodelc_dir + "/.ane_share_meta";
+    ScopedFd fd(::open(meta_path.c_str(), O_RDONLY | O_NOFOLLOW));
+    if (!fd) return false;
+    struct stat st_meta{};
+    if (::fstat(fd.get(), &st_meta) != 0 || !S_ISREG(st_meta.st_mode)) return false;
+    const size_t min_sz = sizeof(AneShareMetaDiskHeader) + 16u * sizeof(SrcLinearDisk) + sizeof(uint64_t);
+    if (st_meta.st_size < static_cast<off_t>(min_sz) || st_meta.st_size > 16 * 1024 * 1024) return false;
+
+    std::vector<uint8_t> buf(static_cast<size_t>(st_meta.st_size));
+    if (!pread_exact(fd.get(), buf.data(), buf.size(), 0ull)) return false;
+
+    uint64_t stored_hash = 0;
+    std::memcpy(&stored_hash, buf.data() + buf.size() - sizeof(uint64_t), sizeof(uint64_t));
+    if (ane_meta_fnv1a(buf.data(), buf.size() - sizeof(uint64_t)) != stored_hash) return false;
+
+    AneShareMetaDiskHeader hdr{};
+    std::memcpy(&hdr, buf.data(), sizeof(hdr));
+    if (std::memcmp(hdr.magic, "ANEMETA1", 8) != 0) return false;
+    if (hdr.mil_size != static_cast<uint64_t>(st_mil.st_size) ||
+        hdr.mil_mtime_sec != static_cast<int64_t>(st_mil.st_mtimespec.tv_sec) ||
+        hdr.mil_mtime_nsec != static_cast<int64_t>(st_mil.st_mtimespec.tv_nsec) ||
+        hdr.wb_size != static_cast<uint64_t>(st_wb.st_size) ||
+        hdr.wb_mtime_sec != static_cast<int64_t>(st_wb.st_mtimespec.tv_sec) ||
+        hdr.wb_mtime_nsec != static_cast<int64_t>(st_wb.st_mtimespec.tv_nsec) ||
+        hdr.expected_hid != expected_hid ||
+        hdr.expected_inter != expected_inter ||
+        hdr.n_linears > 16u) {
+        return false;
+    }
+
+    const size_t expected_sz = sizeof(AneShareMetaDiskHeader) + 16u * sizeof(SrcLinearDisk) +
+                               (static_cast<size_t>(hdr.scales_count) + hdr.offs_count) * sizeof(float) +
+                               sizeof(uint64_t);
+    if (buf.size() != expected_sz) return false;
+
+    out = ParsedMlpSource{};
+    out.hidden_size       = hdr.hidden_size;
+    out.intermediate_size = hdr.intermediate_size;
+    out.sub_size          = hdr.sub_size;
+    out.dk_size           = hdr.dk_size;
+    out.n_subblocks       = hdr.n_subblocks;
+    out.n_linears         = hdr.n_linears;
+    out.is_asym           = (hdr.flags & 1u) != 0u;
+    out.is_lut4           = (hdr.flags & 2u) != 0u;
+    out.is_nonuniform_lut = (hdr.flags & 4u) != 0u;
+
+    size_t off = sizeof(AneShareMetaDiskHeader);
+    for (uint32_t i = 0; i < 16u; ++i) {
+        SrcLinearDisk ld{};
+        std::memcpy(&ld, buf.data() + off, sizeof(ld));
+        off += sizeof(ld);
+        SrcLinear& sl = out.lins[i];
+        sl.O = ld.O;
+        sl.K = ld.K;
+        sl.w_off = ld.w_off;
+        sl.o_off = ld.o_off;
+        sl.s_off = ld.s_off;
+        sl.lut_off = ld.lut_off;
+        sl.has_offset = (ld.flags & 1u) != 0u;
+        sl.is_lut4 = (ld.flags & 2u) != 0u;
+        sl.is_nonuniform_lut = (ld.flags & 4u) != 0u;
+        std::memcpy(sl.lut_f16.data(), ld.lut_f16, sizeof(ld.lut_f16));
+        std::memcpy(sl.fp0_g8.data(), ld.fp0_g8, sizeof(ld.fp0_g8));
+        std::memcpy(sl.fp0_g32.data(), ld.fp0_g32, sizeof(ld.fp0_g32));
+    }
+    out.scales.resize(hdr.scales_count);
+    if (hdr.scales_count > 0u) {
+        std::memcpy(out.scales.data(), buf.data() + off, hdr.scales_count * sizeof(float));
+        off += hdr.scales_count * sizeof(float);
+    }
+    out.offs.resize(hdr.offs_count);
+    if (hdr.offs_count > 0u) {
+        std::memcpy(out.offs.data(), buf.data() + off, hdr.offs_count * sizeof(float));
+    }
+    return true;
+}
+
+void save_ane_share_meta_best_effort(const std::string& mlmodelc_dir,
+                                     const struct stat& st_mil,
+                                     const struct stat& st_wb,
+                                     uint32_t expected_hid,
+                                     uint32_t expected_inter,
+                                     const ParsedMlpSource& src) {
+    AneShareMetaDiskHeader hdr{};
+    std::memcpy(hdr.magic, "ANEMETA1", 8);
+    hdr.mil_size          = static_cast<uint64_t>(st_mil.st_size);
+    hdr.mil_mtime_sec     = static_cast<int64_t>(st_mil.st_mtimespec.tv_sec);
+    hdr.mil_mtime_nsec    = static_cast<int64_t>(st_mil.st_mtimespec.tv_nsec);
+    hdr.wb_size           = static_cast<uint64_t>(st_wb.st_size);
+    hdr.wb_mtime_sec      = static_cast<int64_t>(st_wb.st_mtimespec.tv_sec);
+    hdr.wb_mtime_nsec     = static_cast<int64_t>(st_wb.st_mtimespec.tv_nsec);
+    hdr.expected_hid      = expected_hid;
+    hdr.expected_inter    = expected_inter;
+    hdr.hidden_size       = src.hidden_size;
+    hdr.intermediate_size = src.intermediate_size;
+    hdr.sub_size          = src.sub_size;
+    hdr.dk_size           = src.dk_size;
+    hdr.n_subblocks       = src.n_subblocks;
+    hdr.n_linears         = src.n_linears;
+    hdr.flags             = (src.is_asym ? 1u : 0u) | (src.is_lut4 ? 2u : 0u) | (src.is_nonuniform_lut ? 4u : 0u);
+    hdr.scales_count      = static_cast<uint32_t>(src.scales.size());
+    hdr.offs_count        = static_cast<uint32_t>(src.offs.size());
+
+    const size_t total_sz = sizeof(hdr) + 16u * sizeof(SrcLinearDisk) +
+                            (src.scales.size() + src.offs.size()) * sizeof(float) + sizeof(uint64_t);
+    std::vector<uint8_t> buf(total_sz, 0u);
+    size_t off = 0;
+    std::memcpy(buf.data() + off, &hdr, sizeof(hdr));
+    off += sizeof(hdr);
+    for (uint32_t i = 0; i < 16u; ++i) {
+        const SrcLinear& sl = src.lins[i];
+        SrcLinearDisk ld{};
+        ld.O = sl.O;
+        ld.K = sl.K;
+        ld.w_off = sl.w_off;
+        ld.o_off = sl.o_off;
+        ld.s_off = sl.s_off;
+        ld.lut_off = sl.lut_off;
+        ld.flags = (sl.has_offset ? 1u : 0u) | (sl.is_lut4 ? 2u : 0u) | (sl.is_nonuniform_lut ? 4u : 0u);
+        std::memcpy(ld.lut_f16, sl.lut_f16.data(), sizeof(ld.lut_f16));
+        std::memcpy(ld.fp0_g8, sl.fp0_g8.data(), sizeof(ld.fp0_g8));
+        std::memcpy(ld.fp0_g32, sl.fp0_g32.data(), sizeof(ld.fp0_g32));
+        std::memcpy(buf.data() + off, &ld, sizeof(ld));
+        off += sizeof(ld);
+    }
+    if (!src.scales.empty()) {
+        std::memcpy(buf.data() + off, src.scales.data(), src.scales.size() * sizeof(float));
+        off += src.scales.size() * sizeof(float);
+    }
+    if (!src.offs.empty()) {
+        std::memcpy(buf.data() + off, src.offs.data(), src.offs.size() * sizeof(float));
+        off += src.offs.size() * sizeof(float);
+    }
+    const uint64_t h = ane_meta_fnv1a(buf.data(), off);
+    std::memcpy(buf.data() + off, &h, sizeof(h));
+
+    const std::string meta_path = mlmodelc_dir + "/.ane_share_meta";
+    const std::string tmp_path = meta_path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+    ScopedFd fd(::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644));
+    if (!fd) return;
+    mi::set_fd_nocache(fd.get());
+    const uint8_t* p = buf.data();
+    size_t rem = buf.size();
+    while (rem > 0) {
+        ssize_t n = ::write(fd.get(), p, rem);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::unlink(tmp_path.c_str());
+            return;
+        }
+        p += static_cast<size_t>(n);
+        rem -= static_cast<size_t>(n);
+    }
+    fd.reset();
+    if (::rename(tmp_path.c_str(), meta_path.c_str()) != 0) {
+        ::unlink(tmp_path.c_str());
+    }
+}
+
 bool parse_source_4bit(const std::string& mlmodelc_dir,
                        uint32_t expected_hid, uint32_t expected_inter,
                        ParsedMlpSource& out) {
+    struct stat st_mil{}, st_wb{};
+    const bool have_stats =
+        (::stat((mlmodelc_dir + "/model.mil").c_str(), &st_mil) == 0 && S_ISREG(st_mil.st_mode) &&
+         ::stat((mlmodelc_dir + "/weights/weight.bin").c_str(), &st_wb) == 0 && S_ISREG(st_wb.st_mode));
+    if (have_stats && try_load_ane_share_meta(mlmodelc_dir, st_mil, st_wb, expected_hid, expected_inter, out)) {
+        return true;
+    }
+
     std::ifstream mfs(mlmodelc_dir + "/model.mil", std::ios::binary | std::ios::ate);
     if (!mfs) return false;
     auto msz = mfs.tellg();
@@ -704,7 +924,11 @@ bool parse_source_4bit(const std::string& mlmodelc_dir,
             }
         }
     }
-    return wf.good();
+    if (!wf.good()) return false;
+    if (have_stats) {
+        save_ane_share_meta_best_effort(mlmodelc_dir, st_mil, st_wb, expected_hid, expected_inter, out);
+    }
+    return true;
 }
 
 uint64_t expected_chunk_bytes_hpr(uint32_t O, uint32_t K, uint32_t hdr_per_row) {
@@ -1003,6 +1227,12 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
     auto t0 = std::chrono::steady_clock::now();
     if (num_layers <= 0) return;
     layers_.resize(static_cast<size_t>(num_layers));
+
+    const AneHostPolicy host_pol = probe_ane_host_policy();
+    if (host_pol.simulate_sip) {
+        std::fprintf(stderr, "[ane-share] MOMETAL_SIMULATE_SIP=1 active: skipping ANE weight sharing (GPU fallback)\n");
+        return;
+    }
 
     // Parse the L0 source MIL first to get the sub-block dimensions and the format (hf4, lut4 or nf4-lut4).
     ParsedMlpSource l0_probe;

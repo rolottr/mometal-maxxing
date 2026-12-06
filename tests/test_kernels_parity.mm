@@ -2359,10 +2359,10 @@ bool test_metal4_matmul2d_q4_parity(
 // ============================================================================
 bool test_reg4d_parity(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_uattn) {
     struct KvSlabTableTest {
-        uint64_t k_slab[16]  = {};
-        uint64_t v_slab[16]  = {};
-        uint64_t ks_slab[16] = {};
-        uint64_t vs_slab[16] = {};
+        uint64_t k_slab[32]  = {};
+        uint64_t v_slab[32]  = {};
+        uint64_t ks_slab[32] = {};
+        uint64_t vs_slab[32] = {};
     };
 
     // Part A: mometal_unified_attn_p1_reg4d for KV16/KV8/KV4, M in {1, 2, 4, 5, 6, 8}, causal/DAG/Quest, overflow guard

@@ -389,6 +389,9 @@ private:
     };
     std::vector<RamSnapshot> ram_snapshots_;
     uint64_t ram_snap_seq_ = 0;
+    uint64_t mem_shedder_id_ = 0;
+    std::atomic<uint8_t> pending_pressure_shed_{0};
+    void service_snapshot_pressure_and_volatility();
     uint64_t df_ring_epoch_ = 1;
     int df_ring_max_written_ = 0;
 

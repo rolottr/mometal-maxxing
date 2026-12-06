@@ -24,10 +24,10 @@ std::string qsa_structs() {
     return R"K(struct QsaParams { uint M; uint pos; uint row0; uint n_blocks; uint stride; uint ring_mask; uint topk; uint sel_stride;
                    uint num_splits; uint proj_stride; uint k_off; uint do_q; uint rotary_dim; float rope_theta; float eps;
                    float score_div; float scale_log2; uint slice; uint cand_stride; uint pad2; };
-struct Q4KvSlabTableRW { device uchar* k_slab[16]; device uchar* v_slab[16]; device half2* ks_slab[16];
-                         device half2* vs_slab[16]; device uchar* bk_slab[16]; };
-struct Q4KvSlabTableRO { const device uchar* k_slab[16]; const device uchar* v_slab[16]; const device half2* ks_slab[16];
-                         const device half2* vs_slab[16]; const device uchar* bk_slab[16]; };
+struct Q4KvSlabTableRW { device uchar* k_slab[32]; device uchar* v_slab[32]; device half2* ks_slab[32];
+                         device half2* vs_slab[32]; device uchar* bk_slab[32]; };
+struct Q4KvSlabTableRO { const device uchar* k_slab[32]; const device uchar* v_slab[32]; const device half2* ks_slab[32];
+                         const device half2* vs_slab[32]; const device uchar* bk_slab[32]; };
 // Radix key of a score: scores are sums of relu values, so the float bits of a positive score order like the values;
 // zero, -0 and NaN map to 0.
 inline uint qsa_key(float s) { return s > 0.0f ? as_type<uint>(s) : 0u; }

@@ -32,6 +32,7 @@
 #include "kgen_rows.hpp"
 #include "metal_bind.hpp"
 #include "prefix_cache.hpp"
+#include "state_bank.hpp"
 #include "qwen4_ane.hpp"
 #include "radix_kv.hpp"
 #include "sampler.hpp"
@@ -1700,14 +1701,26 @@ void Branches::encode_copy_f32(id<MTLComputeCommandEncoder> enc, id src, size_t 
 namespace mi {
 
 struct Qwen4Model::Impl {
-    explicit Impl(MetalContext& c) : ctx(c) {}
+    explicit Impl(MetalContext& c) : ctx(c) {
+        mem_shedder_id = MemoryGovernor::instance().register_shedder([this](MemoryPressureLevel lvl) -> size_t {
+            const uint8_t v = static_cast<uint8_t>(lvl);
+            uint8_t prev = pending_pressure_shed.load(std::memory_order_relaxed);
+            while (v > prev && !pending_pressure_shed.compare_exchange_weak(prev, v, std::memory_order_release)) {}
+            return 0u;
+        });
+    }
     ~Impl() {
+        if (mem_shedder_id != 0) {
+            MemoryGovernor::instance().unregister_shedder(mem_shedder_id);
+            mem_shedder_id = 0;
+        }
         wait_pending_save();
         for (auto& s : ram_snapshots) {
             if (s.save_cb != nil) {
                 [(id<MTLCommandBuffer>)s.save_cb waitUntilCompleted];
                 s.save_cb = nil;
             }
+            mi::state_bank::discard_and_release_buffer(s.state_buf);
             kv_pool.release_pages(s.page_slots);
             mtp_pool.release_pages(s.mtp_page_slots);
         }
@@ -1814,6 +1827,42 @@ struct Qwen4Model::Impl {
     };
     std::vector<RamSnapshot> ram_snapshots;
     uint64_t ram_snap_seq = 0;
+    uint64_t mem_shedder_id = 0;
+    std::atomic<uint8_t> pending_pressure_shed{0};
+
+    void service_snapshot_pressure_and_volatility() {
+        for (auto& s : ram_snapshots) {
+            if (!s.valid || s.state_buf == nil) continue;
+            if (s.save_cb != nil) {
+                id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)s.save_cb;
+                if (scb.status < MTLCommandBufferStatusCompleted) continue;
+                const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
+                s.save_cb = nil;
+                if (!ok) {
+                    mi::state_bank::discard_and_release_buffer(s.state_buf);
+                    kv_pool.release_pages(s.page_slots);
+                    mtp_pool.release_pages(s.mtp_page_slots);
+                    s.valid = false;
+                    continue;
+                }
+            }
+            mi::state_bank::mark_buffer_volatile(s.state_buf);
+        }
+        const uint8_t lvl = pending_pressure_shed.exchange(0u, std::memory_order_acq_rel);
+        if (lvl >= static_cast<uint8_t>(MemoryPressureLevel::CRITICAL)) {
+            for (auto& s : ram_snapshots) {
+                if (!s.valid || s.pin_priority >= 2) continue;
+                if (s.save_cb != nil) {
+                    [(id<MTLCommandBuffer>)s.save_cb waitUntilCompleted];
+                    s.save_cb = nil;
+                }
+                mi::state_bank::discard_and_release_buffer(s.state_buf);
+                kv_pool.release_pages(s.page_slots);
+                mtp_pool.release_pages(s.mtp_page_slots);
+                s.valid = false;
+            }
+        }
+    }
 
     // Async MICACHE3 disk writer state.
     std::thread save_thread;
@@ -3714,6 +3763,7 @@ bool Qwen4Model::Impl::evict_lru_ram_snapshot_for_kv(bool is_mtp) {
         [(id<MTLCommandBuffer>)ram_snapshots[victim].save_cb waitUntilCompleted];
         ram_snapshots[victim].save_cb = nil;
     }
+    mi::state_bank::discard_and_release_buffer(ram_snapshots[victim].state_buf);
     kv_pool.release_pages(ram_snapshots[victim].page_slots);
     mtp_pool.release_pages(ram_snapshots[victim].mtp_page_slots);
     ram_snapshots[victim].valid = false;
@@ -6882,12 +6932,18 @@ bool Qwen4Model::save_ram_snapshot(const std::vector<int>& tokens, const std::ve
     }
 
     Impl::RamSnapshot& slot = I.ram_snapshots[target_idx];
+    I.service_snapshot_pressure_and_volatility();
     if (slot.save_cb != nil) {
         [(id<MTLCommandBuffer>)slot.save_cb waitUntilCompleted];
         slot.save_cb = nil;
     }
     if (slot_bytes > 0) {
-        if (slot.state_buf == nil || [(id<MTLBuffer>)slot.state_buf length] < slot_bytes)
+        if (slot.state_buf != nil &&
+            ([(id<MTLBuffer>)slot.state_buf length] < slot_bytes ||
+             !mi::state_bank::pin_buffer_nonvolatile(slot.state_buf))) {
+            mi::state_bank::discard_and_release_buffer(slot.state_buf);
+        }
+        if (slot.state_buf == nil)
             slot.state_buf = I.ctx.alloc_private(slot_bytes);
         @autoreleasepool {
             id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_command_buffer();
@@ -6966,6 +7022,7 @@ int Qwen4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
     Impl& I = *impl_;
     if (out_image_hashes) out_image_hashes->clear();
     if (!target_image_hashes.empty() || target_tokens.size() <= 1u || I.ram_snapshots.empty()) return 0;
+    I.service_snapshot_pressure_and_volatility();
 
     int best_idx = -1;
     for (size_t i = 0; i < I.ram_snapshots.size(); ++i) {
@@ -7017,6 +7074,13 @@ int Qwen4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
     const size_t mtp_h_bytes = I.mtp.on ? (size_t(I.dims.HC) * I.dims.D * sizeof(float)) : 0ull;
     const size_t df_ring_bytes = (I.df.on && best.df_on && !I.df.k_cache.empty()) ? [(id<MTLBuffer>)I.df.k_cache[0] length] : 0ull;
     if (best.state_buf != nil) {
+        if (!mi::state_bank::pin_buffer_nonvolatile(best.state_buf)) {
+            mi::state_bank::discard_and_release_buffer(best.state_buf);
+            I.kv_pool.release_pages(best.page_slots);
+            I.mtp_pool.release_pages(best.mtp_page_slots);
+            best.valid = false;
+            return 0;
+        }
         @autoreleasepool {
             id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_command_buffer();
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
@@ -7054,6 +7118,7 @@ int Qwen4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
                 return 0;
             }
         }
+        mi::state_bank::mark_buffer_volatile(best.state_buf);
     }
 
     for (size_t j = 0; j < I.ples.size(); ++j)

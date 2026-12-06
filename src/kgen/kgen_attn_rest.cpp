@@ -12,8 +12,8 @@ struct UnifiedAttnParams { uint Q_batch; uint kv_len; uint q_start_pos; uint num
                            uint sink_tokens; uint ring_capacity; uint mask_mode; uint mask_base_pos; uint min_q_pos; uint max_q_pos;
                            uint use_page_table; uint num_active_pages; uint page_table_stride; uint num_q_heads; uint num_kv_heads;
                            uint head_dim; uint flags; uint pad0; };
-struct KvSlabTableRO { const device uchar* k_slab[16]; const device uchar* v_slab[16]; const device half2* ks_slab[16];
-                       const device half2* vs_slab[16]; };
+struct KvSlabTableRO { const device uchar* k_slab[32]; const device uchar* v_slab[32]; const device half2* ks_slab[32];
+                       const device half2* vs_slab[32]; };
 // NeoX RoPE on v[0..7] (32 lanes x 8 = 256 dims) when rotary_dim is a multiple of 64.
 inline void ar_rope_regs(thread float (&v)[8], uint rotary_dim, float rope_theta, int pos_val, uint lane) {
     const uint rot = min(rotary_dim, 256u) & ~1u;

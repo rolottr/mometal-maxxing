@@ -79,11 +79,11 @@ struct GdnVerify {
 };
 // GPU pointer table for one paged attention layer (binary-compatible prefix with KvSlabTableRW/RO, plus bk_slab).
 struct Q4KvSlabTableHost {
-    uint64_t k_slab[16] = {};
-    uint64_t v_slab[16] = {};
-    uint64_t ks_slab[16] = {};
-    uint64_t vs_slab[16] = {};
-    uint64_t bk_slab[16] = {};
+    uint64_t k_slab[32] = {};
+    uint64_t v_slab[32] = {};
+    uint64_t ks_slab[32] = {};
+    uint64_t vs_slab[32] = {};
+    uint64_t bk_slab[32] = {};
 };
 // KV cache of one attention layer: flat half [cap, Hkv, Dh] (paged_kv == false) or paged RadixKvPool slabs (paged_kv == true).
 struct KvCache {
@@ -94,11 +94,11 @@ struct KvCache {
     // Paged mode (RadixKvPool):
     id buf_slab_table = nil;
     Q4KvSlabTableHost slab_table{};
-    id k_slabs[16] = {};
-    id v_slabs[16] = {};
-    id ks_slabs[16] = {};
-    id vs_slabs[16] = {};
-    id bk_slabs[16] = {};
+    id k_slabs[32] = {};
+    id v_slabs[32] = {};
+    id ks_slabs[32] = {};
+    id vs_slabs[32] = {};
+    id bk_slabs[32] = {};
 };
 
 // Kernels and scratch of the recurrent and attention branches, the Q4 linear layers and the LM head, generated from the
