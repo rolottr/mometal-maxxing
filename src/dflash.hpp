@@ -173,7 +173,8 @@ public:
                           id yq_f32_buf, size_t yq_off,
                           id yk_f32_buf, size_t yk_off,
                           id yv_f32_buf, size_t yv_off,
-                          uint32_t M) const;
+                          uint32_t M,
+                          bool trailing_barrier = true) const;
 
     // Fused o_proj, stage-1 attn_conv finish and residual add into h, then RMSNorm of rows norm_row_start..M-1
     //   into y. part_sq_buf needs part_sq_bytes(M, H) bytes and may be buf_df_o_.

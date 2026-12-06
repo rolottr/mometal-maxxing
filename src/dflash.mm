@@ -2305,7 +2305,8 @@ void DFlashEngine::encode_qkv_fused(id enc_id,
                                     id yq_f32_buf, size_t yq_off,
                                     id yk_f32_buf, size_t yk_off,
                                     id yv_f32_buf, size_t yv_off,
-                                    uint32_t M) const {
+                                    uint32_t M,
+                                    bool trailing_barrier) const {
     if (!enc_id || !pso_qkv_fused ||
         !k_proj.w.buffer || !k_proj.s.buffer || !k_proj.b.buffer ||
         !v_proj.w.buffer || !v_proj.s.buffer || !v_proj.b.buffer ||
@@ -2350,18 +2351,16 @@ void DFlashEngine::encode_qkv_fused(id enc_id,
         DFlashQkvFusedParamsHost qp{
             mb, K_in, N_q, N_k, N_v, tiles_q, tiles_k, tiles_v, aligned_mask, 0u
         };
-        [enc setBuffer:(id<MTLBuffer>)x_f16_buf
-                offset:x_f16_off + static_cast<size_t>(m0) * K_in * sizeof(uint16_t) atIndex:9];
-        [enc setBuffer:yq_bind_buf
-                offset:q_proj ? (yq_off + static_cast<size_t>(m0) * N_q * sizeof(float)) : 0u atIndex:10];
-        [enc setBuffer:(id<MTLBuffer>)yk_f32_buf
-                offset:yk_off + static_cast<size_t>(m0) * N_k * sizeof(float) atIndex:11];
-        [enc setBuffer:(id<MTLBuffer>)yv_f32_buf
-                offset:yv_off + static_cast<size_t>(m0) * N_v * sizeof(float) atIndex:12];
+        bind_buffers(enc, {
+            {x_f16_buf, x_f16_off + static_cast<size_t>(m0) * K_in * sizeof(uint16_t)},
+            {yq_bind_buf, q_proj ? (yq_off + static_cast<size_t>(m0) * N_q * sizeof(float)) : 0u},
+            {yk_f32_buf, yk_off + static_cast<size_t>(m0) * N_k * sizeof(float)},
+            {yv_f32_buf, yv_off + static_cast<size_t>(m0) * N_v * sizeof(float)},
+        }, 9);
         [enc setBytes:&qp length:sizeof(qp) atIndex:13];
         [enc dispatchThreadgroups:MTLSizeMake(total_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (trailing_barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 void DFlashEngine::encode_o_proj_conv_fin_norm(id enc_id,

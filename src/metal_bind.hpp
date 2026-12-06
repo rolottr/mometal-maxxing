@@ -25,8 +25,23 @@ struct BufferBinding {
 // Binds the buffers to consecutive buffer indices of a compute encoder, starting at first_index.
 inline void bind_buffers(id<MTLComputeCommandEncoder> enc, std::initializer_list<BufferBinding> bindings,
                          NSUInteger first_index = 0) {
-    NSUInteger index = first_index;
-    for (const BufferBinding& b : bindings) {
-        [enc setBuffer:(id<MTLBuffer>)b.buffer offset:b.offset atIndex:index++];
+    const size_t n = bindings.size();
+    if (n == 0u) return;
+    const BufferBinding* p = bindings.begin();
+    if (n == 1u) {
+        [enc setBuffer:(id<MTLBuffer>)p[0].buffer offset:p[0].offset atIndex:first_index];
+        return;
+    }
+    size_t done = 0u;
+    while (done < n) {
+        const size_t chunk = (n - done <= 24u) ? (n - done) : 24u;
+        __unsafe_unretained id<MTLBuffer> bufs[24];
+        NSUInteger offs[24];
+        for (size_t i = 0u; i < chunk; ++i) {
+            bufs[i] = (id<MTLBuffer>)p[done + i].buffer;
+            offs[i] = p[done + i].offset;
+        }
+        [enc setBuffers:bufs offsets:offs withRange:NSMakeRange(first_index + done, chunk)];
+        done += chunk;
     }
 }

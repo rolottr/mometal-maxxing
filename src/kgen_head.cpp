@@ -391,7 +391,7 @@ std::string bs_quant_x(const std::string& name, uint32_t D) {
 
 std::string bs_score(const std::string& name, uint32_t D, uint32_t NB) {
     check_bs(D, "bs_score");
-    check(NB >= 1 && NB <= 3, "bs_score NB");
+    check(NB >= 1 && NB <= 8, "bs_score NB");
     const uint32_t KW = D / 32, NSG = (KW + 31) / 32;
     const bool tail = (KW % 32 != 0);   // lanes past KW read 0
     const std::string ldx = tail ? "const bool ok = idx < KW;\n            x0[b][k] = ok ? xb[idx] : 0u; x1[b][k] = ok ? xb[KW + idx] : 0u; x2[b][k] = ok ? xb[2u * KW + idx] : 0u;"
