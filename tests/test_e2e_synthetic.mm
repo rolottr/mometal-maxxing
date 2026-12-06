@@ -8,6 +8,7 @@
 #include "metal_ctx.hpp"
 #include "ane_builder.hpp"
 #include "qwen38.hpp"
+#include "qwen4.hpp"
 #include "prefix_cache.hpp"
 #include "sampler.hpp"
 #include "server.hpp"
@@ -109,6 +110,23 @@ public:
         append_tensor(prefix + ".weight", "U32",  {out_dim, in_dim / 8},  w.data(), w.size() * sizeof(uint32_t));
         append_tensor(prefix + ".scales", "BF16", {out_dim, in_dim / 64}, s.data(), s.size() * sizeof(uint16_t));
         append_tensor(prefix + ".biases", "BF16", {out_dim, in_dim / 64}, b.data(), b.size() * sizeof(uint16_t));
+    }
+
+    void add_q4_switch(const std::string& prefix, int experts, int out_dim, int in_dim, uint64_t& rng, float scale_mag = 0.015f) {
+        const size_t n_words = static_cast<size_t>(experts) * static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim / 8);
+        const size_t n_grps  = static_cast<size_t>(experts) * static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim / 64);
+        std::vector<uint32_t> w(n_words);
+        for (size_t i = 0; i < n_words; ++i) w[i] = static_cast<uint32_t>(splitmix64(rng));
+        std::vector<uint16_t> s(n_grps), b(n_grps);
+        for (size_t i = 0; i < n_grps; ++i) {
+            const float u = static_cast<float>((splitmix64(rng) & 0xFFFFu)) / 65535.0f;
+            const float sc = scale_mag * (0.5f + u);
+            s[i] = f32_to_bf16(sc);
+            b[i] = f32_to_bf16(-7.5f * sc);
+        }
+        append_tensor(prefix + ".weight", "U32",  {experts, out_dim, in_dim / 8},  w.data(), w.size() * sizeof(uint32_t));
+        append_tensor(prefix + ".scales", "BF16", {experts, out_dim, in_dim / 64}, s.data(), s.size() * sizeof(uint16_t));
+        append_tensor(prefix + ".biases", "BF16", {experts, out_dim, in_dim / 64}, b.data(), b.size() * sizeof(uint16_t));
     }
 
     void write_to(const std::string& path) const {
@@ -970,6 +988,448 @@ static bool test_http_server_protocol_and_sse(MetalContext& ctx, const std::stri
     return true;
 }
 
+// ============================================================================
+// Test 9: Synthetic Qwen4 + DFlash 2 end-to-end (PLD parity, seen-mask penalty
+// forwarding, and verify_linear_block)
+// ============================================================================
+
+struct TinyQ4Cfg {
+    static constexpr int D      = 2048;
+    static constexpr int HC     = 4;
+    static constexpr int R      = 256;
+    static constexpr int E      = 64;
+    static constexpr int K      = 4;
+    static constexpr int INTER  = 512;
+    static constexpr int SI     = 512;
+    static constexpr int LAYERS = 4;     // 3 GDN (0,1,2) + 1 Attn (3)
+    static constexpr int HK     = 4;
+    static constexpr int HV     = 8;
+    static constexpr int DK     = 128;
+    static constexpr int DV     = 128;
+    static constexpr int CONV_C = 2 * HK * DK + HV * DV; // 2048
+    static constexpr int HQ     = 4;
+    static constexpr int HKV    = 1;
+    static constexpr int DH     = 256;
+    static constexpr int IH     = 4;
+    static constexpr int ID     = 128;
+    static constexpr int VOCAB  = 2048;
+    static constexpr int EOS    = 2044;
+    // Tiny DFlash 2
+    static constexpr int DF_LAYERS = 2;
+    static constexpr int DF_BLOCK  = 8;
+    static constexpr int DF_WIN    = 256;
+    static constexpr int DF_HQ     = 16;
+    static constexpr int DF_HKV    = 2;
+    static constexpr int DF_DH     = 128;
+    static constexpr int DF_GS     = 64;
+    static constexpr int DF_RANK   = 64;
+    static constexpr int DF_TOPK   = 16;
+    static constexpr int DF_MASK   = 2045;
+};
+
+static void build_synthetic_qwen4_and_dflash2(const std::string& q4_dir, const std::string& df_dir) {
+    fs::create_directories(q4_dir);
+    fs::create_directories(df_dir);
+    uint64_t rng = 0x51774D0DE1D5F1A5ull;
+    auto rand_bf16 = [&](size_t n, float mag) {
+        std::vector<uint16_t> out(n);
+        for (size_t i = 0; i < n; ++i) {
+            const float u = static_cast<float>((splitmix64(rng) & 0xFFFFu)) / 32767.5f - 1.0f;
+            out[i] = f32_to_bf16(u * mag);
+        }
+        return out;
+    };
+    auto ones_bf16 = [&](size_t n, float val = 1.0f) {
+        return std::vector<uint16_t>(n, f32_to_bf16(val));
+    };
+
+    // 1. Target Qwen4 config + weights
+    {
+        std::ofstream cf(q4_dir + "/config.json", std::ios::trunc);
+        cf << "{\n"
+           << "  \"model_type\": \"qwen4\",\n"
+           << "  \"hidden_size\": " << TinyQ4Cfg::D << ",\n"
+           << "  \"hc_count\": " << TinyQ4Cfg::HC << ",\n"
+           << "  \"hc_lowrank\": " << TinyQ4Cfg::R << ",\n"
+           << "  \"num_experts\": " << TinyQ4Cfg::E << ",\n"
+           << "  \"num_experts_per_tok\": " << TinyQ4Cfg::K << ",\n"
+           << "  \"moe_intermediate_size\": " << TinyQ4Cfg::INTER << ",\n"
+           << "  \"shared_expert_intermediate_size\": " << TinyQ4Cfg::SI << ",\n"
+           << "  \"num_hidden_layers\": " << TinyQ4Cfg::LAYERS << ",\n"
+           << "  \"full_attention_interval\": 4,\n"
+           << "  \"linear_num_key_heads\": " << TinyQ4Cfg::HK << ",\n"
+           << "  \"linear_num_value_heads\": " << TinyQ4Cfg::HV << ",\n"
+           << "  \"linear_key_head_dim\": " << TinyQ4Cfg::DK << ",\n"
+           << "  \"linear_value_head_dim\": " << TinyQ4Cfg::DV << ",\n"
+           << "  \"linear_conv_kernel_dim\": 4,\n"
+           << "  \"num_attention_heads\": " << TinyQ4Cfg::HQ << ",\n"
+           << "  \"num_key_value_heads\": " << TinyQ4Cfg::HKV << ",\n"
+           << "  \"head_dim\": " << TinyQ4Cfg::DH << ",\n"
+           << "  \"partial_rotary_factor\": 0.25,\n"
+           << "  \"rope_theta\": 10000000.0,\n"
+           << "  \"rms_norm_eps\": 1e-6,\n"
+           << "  \"output_gate_type\": \"sigmoid\",\n"
+           << "  \"indexer_n_heads\": " << TinyQ4Cfg::IH << ",\n"
+           << "  \"indexer_kv_heads\": 1,\n"
+           << "  \"indexer_head_dim\": " << TinyQ4Cfg::ID << ",\n"
+           << "  \"indexer_compress_ratio\": 4,\n"
+           << "  \"indexer_budget\": 2048,\n"
+           << "  \"vocab_size\": " << TinyQ4Cfg::VOCAB << ",\n"
+           << "  \"max_position_embeddings\": 4096,\n"
+           << "  \"eos_token_id\": [" << TinyQ4Cfg::EOS << "],\n"
+           << "  \"tie_word_embeddings\": false,\n"
+           << "  \"quantization\": {\"bits\": 4, \"group_size\": 64, \"mode\": \"affine\"}\n"
+           << "}\n";
+    }
+    {
+        SyntheticSafetensorsWriter w;
+        const int K_HC = TinyQ4Cfg::HC * TinyQ4Cfg::D;
+        w.add_q4_linear("model.embed_tokens", TinyQ4Cfg::VOCAB, TinyQ4Cfg::D, rng, 0.05f);
+        w.add_q4_linear("lm_head", TinyQ4Cfg::VOCAB, TinyQ4Cfg::D, rng, 0.05f);
+        w.add_bf16("model.hyper_connection_mixer.hc_norm.weight", {K_HC}, ones_bf16(K_HC));
+        w.add_q4_linear("model.hyper_connection_mixer.input_mix_weight_down", TinyQ4Cfg::R, K_HC, rng, 0.01f);
+        w.add_q4_linear("model.hyper_connection_mixer.input_mix_weight_up", K_HC, TinyQ4Cfg::R, rng, 0.01f);
+
+        for (int i = 0; i < TinyQ4Cfg::LAYERS; ++i) {
+            const std::string p = "model.layers." + std::to_string(i);
+            for (const char* sub : {".attn_hyper_connection", ".mlp_hyper_connection"}) {
+                const std::string hp = p + sub;
+                w.add_bf16(hp + ".hc_norm.weight", {K_HC}, ones_bf16(K_HC));
+                w.add_q4_linear(hp + ".input_mix_weight_down", TinyQ4Cfg::R + TinyQ4Cfg::HC, K_HC, rng, 0.01f);
+                w.add_q4_linear(hp + ".input_mix_weight_up", K_HC, TinyQ4Cfg::R, rng, 0.01f);
+            }
+            const std::string mp = p + ".mlp";
+            w.add_bf16(mp + ".gate.weight", {TinyQ4Cfg::E, TinyQ4Cfg::D}, rand_bf16(TinyQ4Cfg::E * TinyQ4Cfg::D, 0.05f));
+            w.add_q4_switch(mp + ".switch_mlp.gate_proj", TinyQ4Cfg::E, TinyQ4Cfg::INTER, TinyQ4Cfg::D, rng, 0.003f);
+            w.add_q4_switch(mp + ".switch_mlp.up_proj",   TinyQ4Cfg::E, TinyQ4Cfg::INTER, TinyQ4Cfg::D, rng, 0.003f);
+            w.add_q4_switch(mp + ".switch_mlp.down_proj", TinyQ4Cfg::E, TinyQ4Cfg::D, TinyQ4Cfg::INTER, rng, 0.003f);
+            w.add_q4_linear(mp + ".shared_expert.gate_proj", TinyQ4Cfg::SI, TinyQ4Cfg::D, rng, 0.012f);
+            w.add_q4_linear(mp + ".shared_expert.up_proj",   TinyQ4Cfg::SI, TinyQ4Cfg::D, rng, 0.012f);
+            w.add_q4_linear(mp + ".shared_expert.down_proj", TinyQ4Cfg::D, TinyQ4Cfg::SI, rng, 0.012f);
+            w.add_q4_linear(mp + ".shared_expert_gate", 1, TinyQ4Cfg::D, rng, 0.02f);
+
+            if (i < TinyQ4Cfg::LAYERS - 1) {
+                const std::string gp = p + ".linear_attn";
+                w.add_q4_linear(gp + ".in_proj_qkv", TinyQ4Cfg::CONV_C, TinyQ4Cfg::D, rng, 0.012f);
+                w.add_q4_linear(gp + ".in_proj_z",   TinyQ4Cfg::HV * TinyQ4Cfg::DV, TinyQ4Cfg::D, rng, 0.012f);
+                w.add_q4_linear(gp + ".in_proj_a",   TinyQ4Cfg::HV, TinyQ4Cfg::D, rng, 0.012f);
+                w.add_q4_linear(gp + ".in_proj_b",   TinyQ4Cfg::HV, TinyQ4Cfg::D, rng, 0.012f);
+                w.add_q4_linear(gp + ".out_proj",    TinyQ4Cfg::D, TinyQ4Cfg::HV * TinyQ4Cfg::DV, rng, 0.012f);
+                w.add_bf16(gp + ".conv1d.weight", {TinyQ4Cfg::CONV_C, 4, 1}, rand_bf16(TinyQ4Cfg::CONV_C * 4, 0.1f));
+                w.add_bf16(gp + ".A_log",         {TinyQ4Cfg::HV}, ones_bf16(TinyQ4Cfg::HV, -1.0f));
+                w.add_bf16(gp + ".dt_bias",       {TinyQ4Cfg::HV}, ones_bf16(TinyQ4Cfg::HV, -1.0f));
+                w.add_bf16(gp + ".norm.weight",   {TinyQ4Cfg::DV}, ones_bf16(TinyQ4Cfg::DV));
+            } else {
+                const std::string ap = p + ".self_attn";
+                w.add_q4_linear(ap + ".q_proj", 2 * TinyQ4Cfg::HQ * TinyQ4Cfg::DH, TinyQ4Cfg::D, rng, 0.012f);
+                w.add_q4_linear(ap + ".k_proj", TinyQ4Cfg::HKV * TinyQ4Cfg::DH, TinyQ4Cfg::D, rng, 0.012f);
+                w.add_q4_linear(ap + ".v_proj", TinyQ4Cfg::HKV * TinyQ4Cfg::DH, TinyQ4Cfg::D, rng, 0.012f);
+                w.add_q4_linear(ap + ".o_proj", TinyQ4Cfg::D, TinyQ4Cfg::HQ * TinyQ4Cfg::DH, rng, 0.012f);
+                w.add_bf16(ap + ".q_norm.weight", {TinyQ4Cfg::DH}, ones_bf16(TinyQ4Cfg::DH));
+                w.add_bf16(ap + ".k_norm.weight", {TinyQ4Cfg::DH}, ones_bf16(TinyQ4Cfg::DH));
+                w.add_q4_linear(ap + ".indexer.index_qk_proj", (TinyQ4Cfg::IH + 1) * TinyQ4Cfg::ID, TinyQ4Cfg::D, rng, 0.012f);
+                w.add_bf16(ap + ".indexer.q_layernorm.weight", {TinyQ4Cfg::ID}, ones_bf16(TinyQ4Cfg::ID));
+                w.add_bf16(ap + ".indexer.k_layernorm.weight", {TinyQ4Cfg::ID}, ones_bf16(TinyQ4Cfg::ID));
+            }
+        }
+        w.write_to(q4_dir + "/model.safetensors");
+    }
+
+    // 2. Tiny native-Q4 DFlash 2 config + weights
+    {
+        std::ofstream cf(df_dir + "/config.json", std::ios::trunc);
+        cf << "{\n"
+           << "  \"num_hidden_layers\": " << TinyQ4Cfg::DF_LAYERS << ",\n"
+           << "  \"hidden_size\": " << TinyQ4Cfg::D << ",\n"
+           << "  \"intermediate_size\": " << TinyQ4Cfg::D << ",\n"
+           << "  \"num_attention_heads\": " << TinyQ4Cfg::DF_HQ << ",\n"
+           << "  \"num_key_value_heads\": " << TinyQ4Cfg::DF_HKV << ",\n"
+           << "  \"head_dim\": " << TinyQ4Cfg::DF_DH << ",\n"
+           << "  \"vocab_size\": " << TinyQ4Cfg::VOCAB << ",\n"
+           << "  \"sliding_window\": " << TinyQ4Cfg::DF_WIN << ",\n"
+           << "  \"rope_theta\": 10000000.0,\n"
+           << "  \"rms_norm_eps\": 1e-6,\n"
+           << "  \"block_size\": " << TinyQ4Cfg::DF_BLOCK << ",\n"
+           << "  \"dflash_config\": {\n"
+           << "    \"target_layer_ids\": [1, 2],\n"
+           << "    \"mask_token_id\": " << TinyQ4Cfg::DF_MASK << ",\n"
+           << "    \"is_causal\": true,\n"
+           << "    \"conv_kernel_size\": 2,\n"
+           << "    \"conv_group_size\": " << TinyQ4Cfg::DF_GS << ",\n"
+           << "    \"selector_rank\": " << TinyQ4Cfg::DF_RANK << ",\n"
+           << "    \"selector_top_k\": " << TinyQ4Cfg::DF_TOPK << "\n"
+           << "  },\n"
+           << "  \"quantization\": {\"bits\": 4, \"group_size\": 64, \"mode\": \"affine\"}\n"
+           << "}\n";
+    }
+    {
+        SyntheticSafetensorsWriter w;
+        const int g_dyn = 2 * 2 * (TinyQ4Cfg::D / TinyQ4Cfg::DF_GS); // 64
+        w.add_bf16("candidate_selector.predecessor_codebook", {TinyQ4Cfg::VOCAB, TinyQ4Cfg::DF_RANK},
+                   rand_bf16(TinyQ4Cfg::VOCAB * TinyQ4Cfg::DF_RANK, 0.05f));
+        w.add_bf16("candidate_selector.successor_codebook", {TinyQ4Cfg::VOCAB, TinyQ4Cfg::DF_RANK},
+                   rand_bf16(TinyQ4Cfg::VOCAB * TinyQ4Cfg::DF_RANK, 0.05f));
+        w.add_bf16("candidate_selector.hidden_projection.weight", {TinyQ4Cfg::DF_RANK, TinyQ4Cfg::D},
+                   rand_bf16(TinyQ4Cfg::DF_RANK * TinyQ4Cfg::D, 0.05f));
+        w.add_bf16("hidden_norm.weight", {TinyQ4Cfg::D}, ones_bf16(TinyQ4Cfg::D));
+        w.add_bf16("norm.weight",        {TinyQ4Cfg::D}, ones_bf16(TinyQ4Cfg::D));
+        w.add_q4_linear("fc", TinyQ4Cfg::D, 2 * TinyQ4Cfg::D, rng, 0.012f);
+        for (int l = 0; l < TinyQ4Cfg::DF_LAYERS; ++l) {
+            const std::string lp = "layers." + std::to_string(l) + ".";
+            w.add_bf16(lp + "input_layernorm.weight",          {TinyQ4Cfg::D}, ones_bf16(TinyQ4Cfg::D));
+            w.add_bf16(lp + "post_attention_layernorm.weight", {TinyQ4Cfg::D}, ones_bf16(TinyQ4Cfg::D));
+            w.add_bf16(lp + "self_attn.q_norm.weight",         {TinyQ4Cfg::DF_DH}, ones_bf16(TinyQ4Cfg::DF_DH));
+            w.add_bf16(lp + "self_attn.k_norm.weight",         {TinyQ4Cfg::DF_DH}, ones_bf16(TinyQ4Cfg::DF_DH));
+            w.add_bf16(lp + "attention_conv.base_kernel",      {2, 2, TinyQ4Cfg::D}, ones_bf16(4 * TinyQ4Cfg::D, 0.25f));
+            w.add_bf16(lp + "mlp_conv.base_kernel",            {2, 2, TinyQ4Cfg::D}, ones_bf16(4 * TinyQ4Cfg::D, 0.25f));
+            w.add_q4_linear(lp + "attention_conv.kernel_projection", g_dyn, TinyQ4Cfg::D, rng, 0.012f);
+            w.add_q4_linear(lp + "mlp_conv.kernel_projection",       g_dyn, TinyQ4Cfg::D, rng, 0.012f);
+            w.add_q4_linear(lp + "self_attn.q_proj", TinyQ4Cfg::DF_HQ * TinyQ4Cfg::DF_DH, TinyQ4Cfg::D, rng, 0.012f);
+            w.add_q4_linear(lp + "self_attn.k_proj", TinyQ4Cfg::DF_HKV * TinyQ4Cfg::DF_DH, TinyQ4Cfg::D, rng, 0.012f);
+            w.add_q4_linear(lp + "self_attn.v_proj", TinyQ4Cfg::DF_HKV * TinyQ4Cfg::DF_DH, TinyQ4Cfg::D, rng, 0.012f);
+            w.add_q4_linear(lp + "self_attn.o_proj", TinyQ4Cfg::D, TinyQ4Cfg::DF_HQ * TinyQ4Cfg::DF_DH, rng, 0.012f);
+            w.add_q4_linear(lp + "mlp.gate_proj",    TinyQ4Cfg::D, TinyQ4Cfg::D, rng, 0.012f);
+            w.add_q4_linear(lp + "mlp.up_proj",      TinyQ4Cfg::D, TinyQ4Cfg::D, rng, 0.012f);
+            w.add_q4_linear(lp + "mlp.down_proj",    TinyQ4Cfg::D, TinyQ4Cfg::D, rng, 0.012f);
+        }
+        w.write_to(df_dir + "/model.safetensors");
+    }
+}
+
+static bool test_qwen4_dflash2_pld_and_penalties(MetalContext& ctx, const std::string& tmp_root) {
+    // 0. Sampler seen-token tracking & ABA-free instance_id / seen_epoch checks.
+    {
+        SamplerConfig sc{};
+        sc.temperature = 0.0f;
+        sc.presence_penalty = 1.5f;
+        Sampler s1(sc), s2(sc);
+        CHECK(s1.instance_id() != s2.instance_id(), "Sampler instance_id must be unique across instances");
+        const uint64_t ep0 = s1.seen_epoch();
+        s1.observe(10);
+        s1.observe(20);
+        s1.observe(10); // duplicate
+        CHECK(s1.seen_tokens().size() == 2 && s1.seen_epoch() == ep0, "observe() should append unique tokens without bumping epoch");
+        const bool added = s1.observe_reversible(30);
+        CHECK(added && s1.seen_tokens().size() == 3 && s1.seen_epoch() == ep0, "observe_reversible() should append cleanly");
+        s1.unobserve_reversible(30, added);
+        CHECK(s1.seen_tokens().size() == 2 && s1.seen_epoch() == ep0 + 1, "unobserve_reversible() must bump seen_epoch");
+        s1.reset(42);
+        CHECK(s1.seen_tokens().empty() && s1.seen_epoch() == ep0 + 2, "reset() must clear seen_tokens and bump seen_epoch");
+    }
+
+    const std::string q4_dir = tmp_root + "/tiny_qwen4";
+    const std::string df_dir = tmp_root + "/tiny_qwen4_df2";
+    build_synthetic_qwen4_and_dflash2(q4_dir, df_dir);
+
+    const std::vector<int> prompt = {17, 42, 105, 311, 509, 777, 888, 999, 123, 456, 789, 1011, 202, 303, 404, 505};
+    constexpr int N_GEN = 44;
+
+    // 1. Plain single-step greedy reference (no speculation).
+    std::vector<int> ref_greedy;
+    {
+        Qwen4Model m_ref(ctx, q4_dir, 512, Qwen4AneConfig{}, /*mtp_dir=*/"off", 0, /*enable_pld=*/false, 8, /*dflash_dir=*/"off");
+        int next = -1;
+        m_ref.forward(prompt.data(), static_cast<int>(prompt.size()), &next);
+        ref_greedy.push_back(next);
+        for (int i = 1; i < N_GEN; ++i) {
+            next = m_ref.forward_greedy(next);
+            ref_greedy.push_back(next);
+        }
+    }
+
+    // Build a suffix-cache corpus with two matching spans separated by a deliberate mismatch at index 18
+    // so greedy decode triggers PLD (including k=7 -> k=15 streak escalation), drops back to DFlash 2, and
+    // resumes PLD again (testing deferred DFlash KV commit in run_chunk across PLD <-> DFlash transitions).
+    std::vector<int> greedy_corpus;
+    greedy_corpus.insert(greedy_corpus.end(), prompt.end() - 8, prompt.end());
+    for (int i = 0; i < 24; ++i) greedy_corpus.push_back((i == 18) ? ((ref_greedy[i] + 7) % 1900) : ref_greedy[i]);
+    std::vector<int> greedy_corpus2;
+    greedy_corpus2.insert(greedy_corpus2.end(), ref_greedy.begin() + 22, ref_greedy.begin() + 42);
+
+    // 2. Greedy DFlash 2 (--no-pld vs PLD on): both must match ref_greedy bit-for-bit.
+    auto run_greedy_spec = [&](bool enable_pld, int& out_pld_hits) -> std::vector<int> {
+        Qwen4Model m(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, enable_pld, 8, df_dir);
+        if (!m.has_mtp() || !m.supports_mtp_sampled()) {
+            throw std::runtime_error("Qwen4 DFlash 2 must be active");
+        }
+        if (enable_pld) {
+            m.add_suffix_corpus(greedy_corpus.data(), static_cast<int>(greedy_corpus.size()));
+            m.add_suffix_corpus(greedy_corpus2.data(), static_cast<int>(greedy_corpus2.size()));
+        }
+        std::vector<int> out;
+        int next = -1;
+        m.forward(prompt.data(), static_cast<int>(prompt.size()), &next);
+        out.push_back(next);
+        out_pld_hits = 0;
+        std::vector<int> batch;
+        while (static_cast<int>(out.size()) < N_GEN) {
+            const int rem = N_GEN - static_cast<int>(out.size());
+            if (rem < 2) {
+                next = m.forward_greedy(next);
+                out.push_back(next);
+                break;
+            }
+            m.set_max_spec_tokens(rem);
+            batch.clear();
+            StepStats st{};
+            m.forward_mtp_greedy(next, batch, &st);
+            out_pld_hits += st.pld_hits;
+            for (int tok : batch) out.push_back(tok);
+            next = batch.back();
+        }
+        return out;
+    };
+    int pld_off_hits = -1, pld_on_hits = -1;
+    const std::vector<int> df_greedy_nopld = run_greedy_spec(false, pld_off_hits);
+    const std::vector<int> df_greedy_pld   = run_greedy_spec(true, pld_on_hits);
+    CHECK(df_greedy_nopld == ref_greedy, "Qwen4 DFlash2 greedy (--no-pld) diverged from plain reference");
+    CHECK(df_greedy_pld == ref_greedy, "Qwen4 DFlash2+PLD greedy diverged from plain reference");
+    CHECK(pld_off_hits == 0 && pld_on_hits >= 2, "Expected pld_off=0 and pld_on>=2, got off=%d on=%d",
+          pld_off_hits, pld_on_hits);
+
+    // 3. Deterministic penalized reference (temp=0, presence_penalty=1.5, repeat_penalty=1.15):
+    // verifies seen_mask sync, GPU selector penalty forwarding, verify_linear_block, and PLD+penalties bit-exactly.
+    SamplerConfig pen_cfg{};
+    pen_cfg.temperature = 0.0f;
+    pen_cfg.presence_penalty = 1.5f;
+    pen_cfg.repeat_penalty = 1.15f;
+    pen_cfg.seed = 123;
+    std::vector<int> ref_pen;
+    {
+        Qwen4Model m_ref(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, false, 8, "off");
+        Sampler s(pen_cfg);
+        for (int id : prompt) s.observe(id);
+        const float* lg = m_ref.forward(prompt.data(), static_cast<int>(prompt.size()));
+        int next = s.sample(lg, TinyQ4Cfg::VOCAB);
+        ref_pen.push_back(next);
+        for (int i = 1; i < N_GEN; ++i) {
+            s.observe(next);
+            lg = m_ref.forward(&next, 1);
+            next = s.sample(lg, TinyQ4Cfg::VOCAB);
+            ref_pen.push_back(next);
+        }
+    }
+    std::vector<int> pen_corpus;
+    pen_corpus.insert(pen_corpus.end(), prompt.end() - 8, prompt.end());
+    pen_corpus.insert(pen_corpus.end(), ref_pen.begin(), ref_pen.begin() + 20);
+
+    {
+        // Pure DFlash 2 (PLD off) penalized bit-exact parity: exercises sync_df_seen_mask + GPU DFR_CAND_SELECT
+        // + verify_linear_block with reversible observe/unobserve on every round.
+        Qwen4Model m_pen_nopld(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, false, 8, df_dir);
+        Sampler s(pen_cfg);
+        for (int id : prompt) s.observe(id);
+        const float* lg = m_pen_nopld.forward(prompt.data(), static_cast<int>(prompt.size()));
+        int next = s.sample(lg, TinyQ4Cfg::VOCAB);
+        std::vector<int> out = {next};
+        std::vector<int> batch;
+        int nopld_hits = 0;
+        while (static_cast<int>(out.size()) < N_GEN) {
+            s.observe(next);
+            const int rem = N_GEN - static_cast<int>(out.size());
+            if (rem < 2) {
+                lg = m_pen_nopld.forward(&next, 1);
+                next = s.sample(lg, TinyQ4Cfg::VOCAB);
+                out.push_back(next);
+                break;
+            }
+            m_pen_nopld.set_max_spec_tokens(rem);
+            batch.clear();
+            StepStats st{};
+            m_pen_nopld.forward_mtp_sampled(next, s, batch, &st);
+            nopld_hits += st.pld_hits;
+            for (int tok : batch) out.push_back(tok);
+            next = batch.back();
+        }
+        CHECK(out == ref_pen && nopld_hits == 0,
+              "Qwen4 DFlash2 (--no-pld) penalized (temp=0, pp=1.5, rp=1.15) diverged (pld=%d)", nopld_hits);
+    }
+
+    {
+        Qwen4Model m(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, true, 8, df_dir);
+        m.add_suffix_corpus(pen_corpus.data(), static_cast<int>(pen_corpus.size()));
+        auto run_pen_turn = [&](int& out_pld) -> std::vector<int> {
+            m.reset();
+            Sampler s(pen_cfg);
+            for (int id : prompt) s.observe(id);
+            const float* lg = m.forward(prompt.data(), static_cast<int>(prompt.size()));
+            int next = s.sample(lg, TinyQ4Cfg::VOCAB);
+            std::vector<int> out = {next};
+            std::vector<int> batch;
+            out_pld = 0;
+            while (static_cast<int>(out.size()) < N_GEN) {
+                s.observe(next);
+                const int rem = N_GEN - static_cast<int>(out.size());
+                if (rem < 2) {
+                    lg = m.forward(&next, 1);
+                    next = s.sample(lg, TinyQ4Cfg::VOCAB);
+                    out.push_back(next);
+                    break;
+                }
+                m.set_max_spec_tokens(rem);
+                batch.clear();
+                StepStats st{};
+                m.forward_mtp_sampled(next, s, batch, &st);
+                out_pld += st.pld_hits;
+                for (int tok : batch) out.push_back(tok);
+                next = batch.back();
+            }
+            return out;
+        };
+        int p1 = 0, p2 = 0;
+        const std::vector<int> run1 = run_pen_turn(p1);
+        const std::vector<int> run2 = run_pen_turn(p2); // tests fresh Sampler instance + seen_mask reset
+        CHECK(run1 == ref_pen, "Qwen4 DFlash2+PLD penalized (temp=0, pp=1.5, rp=1.15) diverged from plain reference");
+        CHECK(run2 == ref_pen, "Qwen4 DFlash2+PLD penalized second run (fresh Sampler) diverged");
+        CHECK(p1 >= 1 && p2 >= 1, "Expected PLD hits on penalized runs, got p1=%d p2=%d", p1, p2);
+
+        // 4. Stochastic Qwen4 presets: instruct (pp=1.5) and thinking (pp=0.0) repeatability + validity.
+        for (float pp : {1.5f, 0.0f}) {
+            SamplerConfig stoch{};
+            stoch.temperature = 0.7f;
+            stoch.top_p = (pp > 0.0f) ? 0.8f : 0.95f;
+            stoch.top_k = 20;
+            stoch.presence_penalty = pp;
+            stoch.seed = 777;
+            auto run_stoch = [&]() -> std::vector<int> {
+                m.reset();
+                Sampler s(stoch);
+                for (int id : prompt) s.observe(id);
+                const float* lg = m.forward(prompt.data(), static_cast<int>(prompt.size()));
+                int next = s.sample(lg, TinyQ4Cfg::VOCAB);
+                std::vector<int> out = {next};
+                std::vector<int> batch;
+                while (static_cast<int>(out.size()) < 32) {
+                    s.observe(next);
+                    const int rem = 32 - static_cast<int>(out.size());
+                    if (rem < 2) {
+                        lg = m.forward(&next, 1);
+                        next = s.sample(lg, TinyQ4Cfg::VOCAB);
+                        out.push_back(next);
+                        break;
+                    }
+                    m.set_max_spec_tokens(rem);
+                    batch.clear();
+                    StepStats st{};
+                    m.forward_mtp_sampled(next, s, batch, &st);
+                    for (int tok : batch) {
+                        if (tok < 0 || tok >= TinyQ4Cfg::VOCAB) return {};
+                        out.push_back(tok);
+                    }
+                    next = batch.back();
+                }
+                return out;
+            };
+            const std::vector<int> a = run_stoch();
+            const std::vector<int> b = run_stoch();
+            CHECK(a.size() == 32 && a == b, "Stochastic Qwen4 DFlash2+PLD (pp=%.1f) not deterministic/valid", pp);
+        }
+    }
+    std::printf("  [OK] Qwen4 DFlash2+PLD: greedy bit-exact (pld=%d), penalized bit-exact (pp=1.5,rp=1.15), stochastic presets deterministic\n",
+                pld_on_hits);
+    return true;
+}
+
 int main() {
     std::printf("=== End-to-End Synthetic Qwen3.8 Engine Suite ===\n");
     TempDirGuard tmp;
@@ -1030,6 +1490,9 @@ int main() {
         });
         run_test("8. HTTP server protocol, chunked framing, Anthropic usage, and AsyncSseWriter SSE", [&]() {
             return test_http_server_protocol_and_sse(ctx, model_dir);
+        });
+        run_test("9. Qwen4 DFlash 2 + PLD parity, seen-mask penalty forwarding, and verify_linear_block", [&]() {
+            return test_qwen4_dflash2_pld_and_penalties(ctx, tmp.path);
         });
     }
 

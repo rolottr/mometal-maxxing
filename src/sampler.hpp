@@ -424,6 +424,9 @@ public:
     void unobserve_reversible(int token, bool was_new);
 
     const SamplerConfig& config() const { return cfg_; }
+    const std::vector<int>& seen_tokens() const noexcept { return seen_tokens_; }
+    uint64_t seen_epoch() const noexcept { return seen_epoch_; }
+    uint64_t instance_id() const noexcept { return instance_id_; }
     uint64_t next_seed() { return rng_(); }
     uint64_t gumbel_seed() const { return gumbel_seed_; }
     void set_gumbel_seed(uint64_t seed) { gumbel_seed_ = seed; }
@@ -438,6 +441,8 @@ private:
     SamplerConfig cfg_;
     std::mt19937_64 rng_;
     uint64_t gumbel_seed_ = 42;
+    uint64_t instance_id_ = 0;
+    uint64_t seen_epoch_ = 0;
     std::vector<uint64_t> seen_bits_;
     std::vector<int> seen_tokens_;
     std::vector<std::pair<float, int>> cands_;

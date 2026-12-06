@@ -1490,6 +1490,7 @@ struct Qwen4Model::Impl {
     int32_t suffix_cursor = -1;
     bool suffix_from_sess = true;
     int suffix_streak = 0;
+    int suffix_stale_steps = 0;
     uint64_t suffix_compact_epoch = 0;
     void push_history(const int* toks, size_t n, bool reset_cursor) {
         if (toks == nullptr || n == 0) return;
@@ -1499,6 +1500,10 @@ struct Qwen4Model::Impl {
             suffix_cursor = -1;
             suffix_from_sess = true;
             suffix_streak = 0;
+            suffix_stale_steps = 0;
+            df.suffix_pos = 0;
+            df.suffix_len = 0;
+            df.suffix_expect_anchor = -1;
         }
         if (suffix.compact_epoch() != suffix_compact_epoch) {
             suffix_compact_epoch = suffix.compact_epoch();
@@ -1641,6 +1646,12 @@ struct Qwen4Model::Impl {
         id buf_q = nil, buf_k = nil, buf_v = nil, buf_q_h = nil, buf_kn = nil, buf_vn = nil, buf_attn_out = nil;
         id buf_split_o = nil, buf_split_lse = nil, buf_mlp_mid = nil, buf_sk_part = nil;
         id buf_topk_part = nil, buf_topk_out = nil, buf_sel_h = nil, buf_draft_ids = nil, buf_draft_dists = nil, buf_dummy = nil;
+        id buf_seen_mask = nil;
+        std::vector<int> seen_mask_set;
+        uint64_t seen_mask_sampler_id = 0, seen_mask_epoch = 0;
+        size_t seen_mask_synced_n = 0;
+        int suffix_buf[SuffixBranch::MAX_CONT] = {};
+        int suffix_pos = 0, suffix_len = 0, suffix_expect_anchor = -1;
         uint32_t small_vocab = 0u, small_rows = 0u, normal_vocab = 0u;
         uint64_t n_seen = 0, n_high = 0;
         id buf_row_map = nil;
@@ -1671,6 +1682,7 @@ struct Qwen4Model::Impl {
     void encode_df_context_commit(id<MTLComputeCommandEncoder> enc, uint32_t cap_row_off, uint32_t n_rows,
                                   uint32_t pos_start) const;
     void flush_df_pending_commit();
+    void sync_df_seen_mask(const Sampler* sampler);
     void encode_df_draft_step(id<MTLComputeCommandEncoder> enc, int start_pos, int anchor_token, Sampler* sampler);
 
     // verify: a speculative verify call (see run_chunk). before_commit: called after the first command buffer is
@@ -2009,6 +2021,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     bd.bkeys_f16 = (std::getenv("MOMETAL_QWEN4_BKEYS_F32") == nullptr);
     // QSA indexer (one key head: indexer_kv_heads 1). Paged KV slabs grow lazily via RadixKvPool up to 1M tokens.
     q4m::QsaDims& qd = bd.qsa_dims;
+    qd.D = dm.D;
     qd.IH = static_cast<uint32_t>(cfg_int(tc, "indexer_n_heads", 4));
     qd.ID = static_cast<uint32_t>(cfg_int(tc, "indexer_head_dim", 128));
     qd.compress = static_cast<uint32_t>(cfg_int(tc, "indexer_compress_ratio", 4));
@@ -2437,7 +2450,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                            I.df.buf_q, I.df.buf_k, I.df.buf_v, I.df.buf_q_h, I.df.buf_kn, I.df.buf_vn, I.df.buf_attn_out,
                            I.df.buf_split_o, I.df.buf_split_lse, I.df.buf_mlp_mid, I.df.buf_sk_part,
                            I.df.buf_topk_part, I.df.buf_topk_out, I.df.buf_sel_h, I.df.buf_draft_ids, I.df.buf_draft_dists,
-                           I.df.buf_dummy, I.df.buf_row_map, I.mtp.vlogits, I.mtp.vargmax});
+                           I.df.buf_dummy, I.df.buf_seen_mask, I.df.buf_row_map, I.mtp.vlogits, I.mtp.vargmax});
                 for (const q4m::GdnVerify& gv : I.mtp.gv) push_list({gv.qkv[0], gv.qkv[1], gv.tape[0], gv.tape[1]});
             }
             if (!I.res_allocs.empty()) ctx.add_resident_allocations(I.res_allocs, /*commit_now=*/true);
@@ -2578,6 +2591,7 @@ void Qwen4Model::Impl::reset_state() {
     suffix_cursor = -1;
     suffix_from_sess = true;
     suffix_streak = 0;
+    suffix_stale_steps = 0;
     mtp.pend = 0;
     mtp.commit = false;
     mtp.n_seen = mtp.n_high = 0;
@@ -2586,6 +2600,17 @@ void Qwen4Model::Impl::reset_state() {
     df.pending_commit = 0;
     df.pending_pos = 0;
     df.n_seen = df.n_high = 0;
+    df.suffix_pos = 0;
+    df.suffix_len = 0;
+    df.suffix_expect_anchor = -1;
+    if (df.buf_seen_mask != nil && !df.seen_mask_set.empty()) {
+        uint8_t* mask = static_cast<uint8_t*>([(id<MTLBuffer>)df.buf_seen_mask contents]);
+        for (int tok : df.seen_mask_set) mask[tok] = 0u;
+    }
+    df.seen_mask_set.clear();
+    df.seen_mask_sampler_id = 0;
+    df.seen_mask_epoch = 0;
+    df.seen_mask_synced_n = 0;
     dump.seq = 0;
     update_kv_cache_bytes();
 }
@@ -2711,6 +2736,15 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
             q4m::barrier(enc);
             cut(kProfCommit);
         }
+    }
+    // Commit deferred DFlash context rows before layer capture can overwrite df.buf_capture (e.g. on PLD rounds
+    // that bypassed encode_df_draft_step).
+    if (df.on && df.pending_commit > 0) {
+        encode_df_context_commit(enc, 0u, static_cast<uint32_t>(df.pending_commit), static_cast<uint32_t>(df.pending_pos));
+        df.kv_len = df.pending_pos + df.pending_commit;
+        df.pending_commit = 0;
+        q4m::barrier(enc);
+        cut(kProfCommit);
     }
     // DFlash 2 hidden-state capture window for this chunk: all M rows during verify, or the overlap with the
     // sliding window [df.prefill_keep_from, pos + M) during prefill / 1-token forward.
@@ -3256,7 +3290,11 @@ void Qwen4Model::Impl::rebuild_suffix_from_history() {
     suffix_cursor = -1;
     suffix_from_sess = true;
     suffix_streak = 0;
+    suffix_stale_steps = 0;
     suffix_compact_epoch = suffix.compact_epoch();
+    df.suffix_pos = 0;
+    df.suffix_len = 0;
+    df.suffix_expect_anchor = -1;
 }
 
 // Debug dump buffers for M rows: argmax (sized for two chunks when the ANE is loaded), the kept logits rows and the layer
@@ -4063,6 +4101,8 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     df.buf_draft_ids   = buf(size_t(B) * sizeof(int), true);
     df.buf_draft_dists = buf(size_t(P) * sizeof(DraftDist), true);
     df.buf_dummy       = buf(std::max<size_t>(256u, sizeof(DraftDist)), false);
+    df.buf_seen_mask   = buf(static_cast<size_t>(vocab), true);
+    std::memset([(id<MTLBuffer>)df.buf_seen_mask contents], 0, static_cast<size_t>(vocab));
 
     // Adaptive draft vocabulary (mirroring MTP BitScreen): screen the first 98,304 rows plus special/EOS tokens
     // while <= 1/64 of seen tokens fall past small_vocab; otherwise use full vocab. Target verify always uses full vocab.
@@ -4226,6 +4266,38 @@ void Qwen4Model::Impl::flush_df_pending_commit() {
     df.pending_commit = 0;
 }
 
+void Qwen4Model::Impl::sync_df_seen_mask(const Sampler* sampler) {
+    if (sampler == nullptr || df.buf_seen_mask == nil) return;
+    const int V = info.vocab_size;
+    const auto& st = sampler->seen_tokens();
+    const uint64_t sid = sampler->instance_id();
+    const uint64_t sep = sampler->seen_epoch();
+    uint8_t* mask = static_cast<uint8_t*>([(id<MTLBuffer>)df.buf_seen_mask contents]);
+    if (df.seen_mask_sampler_id == sid && df.seen_mask_epoch == sep && st.size() >= df.seen_mask_synced_n) {
+        for (size_t i = df.seen_mask_synced_n; i < st.size(); ++i) {
+            const int tok = st[i];
+            if (tok >= 0 && tok < V) {
+                mask[tok] = 1u;
+                df.seen_mask_set.push_back(tok);
+            }
+        }
+        df.seen_mask_synced_n = st.size();
+        return;
+    }
+    for (int tok : df.seen_mask_set) mask[tok] = 0u;
+    df.seen_mask_set.clear();
+    df.seen_mask_set.reserve(st.size());
+    for (int tok : st) {
+        if (tok >= 0 && tok < V) {
+            mask[tok] = 1u;
+            df.seen_mask_set.push_back(tok);
+        }
+    }
+    df.seen_mask_sampler_id = sid;
+    df.seen_mask_epoch = sep;
+    df.seen_mask_synced_n = st.size();
+}
+
 void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, int start_pos, int anchor_token, Sampler* sampler) {
     const DFlashConfig& c = df.engine->config();
     const uint32_t B = static_cast<uint32_t>(c.block_size);
@@ -4377,11 +4449,18 @@ void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, in
         sa.cand_k              = df.sel_top_k;
         if (sampler != nullptr) {
             const SamplerConfig& sc = sampler->config();
-            sa.sampled     = !sampler->is_greedy();
-            sa.temperature = sc.temperature;
-            sa.top_k       = sc.top_k;
-            sa.top_p       = sc.top_p;
-            sa.seed        = sampler->next_seed();
+            sa.sampled          = !sampler->is_greedy();
+            sa.temperature      = sc.temperature;
+            sa.top_k            = sc.top_k;
+            sa.top_p            = sc.top_p;
+            sa.repeat_penalty   = sc.repeat_penalty;
+            sa.presence_penalty = sc.presence_penalty;
+            sa.seed             = sampler->next_seed();
+            if (sampler->has_penalties() && df.buf_seen_mask != nil) {
+                sync_df_seen_mask(sampler);
+                sa.seen_mask_buf = df.buf_seen_mask;
+                sa.seen_mask_len = static_cast<uint32_t>(info.vocab_size);
+            }
         }
         df.engine->encode_candidate_select(enc, df.pso_dfr[kgen::DFR_CAND_SELECT], sa);
     }
@@ -5010,71 +5089,165 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     if (anchor_token < 0 || anchor_token >= V)
         throw std::invalid_argument("qwen4: token id " + std::to_string(anchor_token) + " outside the vocabulary");
     const int B = c.block_size, P = B - 1;
-    int max_k = std::min(P, I.ctx_limit - I.pos - 1);
-    if (I.mtp.max_spec > 0) max_k = std::min(max_k, I.mtp.max_spec - 1);
-    if (max_k <= 0) {
+    int spec_cap_k = std::min(static_cast<int>(q4m::Branches::kVerifyRows) - 1, I.ctx_limit - I.pos - 1);
+    if (I.mtp.max_spec > 0) spec_cap_k = std::min(spec_cap_k, I.mtp.max_spec - 1);
+    const int df_max_k = std::min(P, spec_cap_k);
+    if (df_max_k <= 0) {
         one_step(stats);
         return;
     }
     OnUnwind on_fail([&]() { I.fail_reset(); });
     const int old_pos = I.pos;
+    const bool is_greedy = (sampler == nullptr || sampler->is_greedy());
     double ms = 0.0;
     static const bool trace = std::getenv("MOMETAL_QWEN4_MTP_TRACE") != nullptr;
     const auto w0 = std::chrono::steady_clock::now();
 
-    // 1. Gather [anchor, MASK, ..., MASK] on CPU and run the DFlash 2 draft + candidate selection in one CB.
-    int df_in[32];
-    df_in[0] = anchor_token;
-    for (int j = 1; j < B; ++j) df_in[j] = c.mask_token_id;
-    I.embed.gather_f32(df_in, B, static_cast<float*>([(id<MTLBuffer>)D.buf_h contents]));
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_unretained_command_buffer();
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        I.encode_df_draft_step(enc, old_pos, anchor_token, sampler);
-        [enc endEncoding];
-        [cb commit];
-        while (cb.status < MTLCommandBufferStatusCompleted) {}
-        MetalContext::check_command_buffer(cb, "qwen4 DFlash draft");
-        ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    // 1. Suffix-cache fast path: when an unambiguous prompt/session/repo continuation matches, verify it
+    // directly and skip the DFlash 2 draft CB (run_chunk flushes df.pending_commit before capturing new hiddens).
+    bool used_pld = false;
+    bool from_suffix_stream = false;
+    std::vector<int> vt;
+    vt.reserve(static_cast<size_t>(spec_cap_k + 1));
+    vt.push_back(anchor_token);
+
+    if (I.pld_enabled && spec_cap_k >= 2 && I.token_history.size() >= 2u) {
+        const int pld_cap = is_greedy
+                                ? (I.suffix_streak >= 2 ? 31 : (I.suffix_streak >= 1 ? 15 : 7))
+                                : 7;
+        const int pld_max_k = std::min(spec_cap_k, pld_cap);
+        if (D.suffix_pos < D.suffix_len && anchor_token == D.suffix_expect_anchor &&
+            (D.suffix_len - D.suffix_pos) >= 2) {
+            const int take = std::min(pld_max_k, D.suffix_len - D.suffix_pos);
+            for (int j = 0; j < take; ++j) {
+                const int tok = D.suffix_buf[D.suffix_pos + j];
+                if (tok < 0 || tok >= V) break;
+                vt.push_back(tok);
+            }
+            if (vt.size() >= 3u) {
+                used_pld = true;
+                from_suffix_stream = true;
+            } else {
+                vt.resize(1);
+                D.suffix_pos = D.suffix_len = 0;
+                D.suffix_expect_anchor = -1;
+            }
+        } else {
+            D.suffix_pos = D.suffix_len = 0;
+            D.suffix_expect_anchor = -1;
+            if (I.suffix.compact_epoch() != I.suffix_compact_epoch) {
+                I.suffix_compact_epoch = I.suffix.compact_epoch();
+                if (I.suffix_from_sess) I.suffix_cursor = -1;
+            }
+            const SuffixResult sr0 = I.suffix.lookup(
+                I.token_history, anchor_token, /*mtp_d1=*/-1, SuffixBranch::MAX_CONT,
+                I.suffix_cursor, I.suffix_from_sess);
+            if (sr0.n_branches >= 1) {
+                const SuffixBranch& top = sr0.b[0];
+                const bool cur_near = (I.suffix_cursor >= 0 && top.from_session == I.suffix_from_sess &&
+                                       top.best_pos >= I.suffix_cursor - 8 && top.best_pos <= I.suffix_cursor + 96);
+                const bool unambiguous = (sr0.n_branches == 1) || cur_near ||
+                                         (top.match_len >= 6 && top.match_len >= sr0.b[1].match_len + 2);
+                const int min_match = top.from_session ? 4 : 8;
+                const int min_cont  = (top.match_len >= 6) ? 3 : 4;
+                if (unambiguous && top.match_len >= min_match && top.cont_len >= min_cont) {
+                    D.suffix_len = std::min(top.cont_len, SuffixBranch::MAX_CONT);
+                    std::memcpy(D.suffix_buf, top.cont, static_cast<size_t>(D.suffix_len) * sizeof(int));
+                    D.suffix_pos = 0;
+                    D.suffix_expect_anchor = anchor_token;
+                    I.suffix_cursor = top.best_pos - 1;
+                    I.suffix_from_sess = top.from_session;
+                    I.suffix_stale_steps = 0;
+                    const int take = std::min(pld_max_k, D.suffix_len);
+                    for (int j = 0; j < take; ++j) {
+                        const int tok = D.suffix_buf[j];
+                        if (tok < 0 || tok >= V) break;
+                        vt.push_back(tok);
+                    }
+                    if (vt.size() >= 3u) {
+                        used_pld = true;
+                        from_suffix_stream = true;
+                    } else {
+                        vt.resize(1);
+                        D.suffix_pos = D.suffix_len = 0;
+                        D.suffix_expect_anchor = -1;
+                    }
+                }
+            }
+        }
+    } else {
+        D.suffix_pos = D.suffix_len = 0;
+        D.suffix_expect_anchor = -1;
+    }
+
+    if (!used_pld) {
+        // 1b. Gather [anchor, MASK, ..., MASK] on CPU and run the DFlash 2 draft + candidate selection in one CB.
+        int df_in[32];
+        df_in[0] = anchor_token;
+        for (int j = 1; j < B; ++j) df_in[j] = c.mask_token_id;
+        I.embed.gather_f32(df_in, B, static_cast<float*>([(id<MTLBuffer>)D.buf_h contents]));
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_unretained_command_buffer();
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            I.encode_df_draft_step(enc, old_pos, anchor_token, sampler);
+            [enc endEncoding];
+            [cb commit];
+            while (cb.status < MTLCommandBufferStatusCompleted) {}
+            MetalContext::check_command_buffer(cb, "qwen4 DFlash draft");
+            ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        }
+
+        vt.resize(static_cast<size_t>(df_max_k + 1));
+        if (D.engine->has_gpu_codebooks() && D.pso_dfr[kgen::DFR_CAND_SELECT] != nil) {
+            const int* dids = static_cast<const int*>([(id<MTLBuffer>)D.buf_draft_ids contents]);
+            for (int j = 1; j <= df_max_k; ++j) {
+                const int tok = dids[j];
+                vt[static_cast<size_t>(j)] = (tok >= 0 && tok < V) ? tok : 0;
+            }
+        } else {
+            std::vector<int> cpu_ids(static_cast<size_t>(P), 0);
+            const auto* cands = static_cast<const LogitCand*>([(id<MTLBuffer>)D.buf_topk_out contents]);
+            const auto* sel_h = static_cast<const uint16_t*>([(id<MTLBuffer>)D.buf_sel_h contents]);
+            const uint8_t* seen_ptr = nullptr;
+            size_t seen_len = 0;
+            float rp = 1.0f, pp = 0.0f;
+            if (sampler != nullptr) {
+                const SamplerConfig& sc = sampler->config();
+                rp = sc.repeat_penalty;
+                pp = sc.presence_penalty;
+                if (sampler->has_penalties() && D.buf_seen_mask != nil) {
+                    I.sync_df_seen_mask(sampler);
+                    seen_ptr = static_cast<const uint8_t*>([(id<MTLBuffer>)D.buf_seen_mask contents]);
+                    seen_len = static_cast<size_t>(V);
+                }
+            }
+            if (is_greedy) {
+                D.engine->select_greedy(anchor_token, cands, sel_h, cpu_ids.data(), rp, pp, seen_ptr, seen_len,
+                                        static_cast<int>(D.sel_top_k));
+            } else {
+                const SamplerConfig& sc = sampler->config();
+                auto* dds = static_cast<DraftDist*>([(id<MTLBuffer>)D.buf_draft_dists contents]);
+                D.engine->select_sampled(anchor_token, cands, sel_h, sc.temperature, sampler->next_seed(), cpu_ids.data(), dds,
+                                         sc.top_k, sc.top_p, rp, pp, seen_ptr, seen_len, static_cast<int>(D.sel_top_k));
+            }
+            for (int j = 1; j <= df_max_k; ++j) {
+                const int tok = cpu_ids[static_cast<size_t>(j - 1)];
+                vt[static_cast<size_t>(j)] = (tok >= 0 && tok < V) ? tok : 0;
+            }
+        }
     }
     const double draft_gpu = ms;
     const auto w1 = std::chrono::steady_clock::now();
 
-    std::vector<int> vt(static_cast<size_t>(max_k + 1));
-    vt[0] = anchor_token;
-    if (D.engine->has_gpu_codebooks() && D.pso_dfr[kgen::DFR_CAND_SELECT] != nil) {
-        const int* dids = static_cast<const int*>([(id<MTLBuffer>)D.buf_draft_ids contents]);
-        for (int j = 1; j <= max_k; ++j) {
-            const int tok = dids[j];
-            vt[static_cast<size_t>(j)] = (tok >= 0 && tok < V) ? tok : 0;
-        }
-    } else {
-        std::vector<int> cpu_ids(static_cast<size_t>(P), 0);
-        const auto* cands = static_cast<const LogitCand*>([(id<MTLBuffer>)D.buf_topk_out contents]);
-        const auto* sel_h = static_cast<const uint16_t*>([(id<MTLBuffer>)D.buf_sel_h contents]);
-        if (sampler == nullptr || sampler->is_greedy()) {
-            D.engine->select_greedy(anchor_token, cands, sel_h, cpu_ids.data(), 1.0f, 0.0f, nullptr, 0, static_cast<int>(D.sel_top_k));
-        } else {
-            const SamplerConfig& sc = sampler->config();
-            auto* dds = static_cast<DraftDist*>([(id<MTLBuffer>)D.buf_draft_dists contents]);
-            D.engine->select_sampled(anchor_token, cands, sel_h, sc.temperature, sampler->next_seed(), cpu_ids.data(), dds,
-                                     sc.top_k, sc.top_p, 1.0f, 0.0f, nullptr, 0, static_cast<int>(D.sel_top_k));
-        }
-        for (int j = 1; j <= max_k; ++j) {
-            const int tok = cpu_ids[static_cast<size_t>(j - 1)];
-            vt[static_cast<size_t>(j)] = (tok >= 0 && tok < V) ? tok : 0;
-        }
-    }
-
-    // 2. Verify M = max_k + 1 tokens in one target forward (fuses previous GDN tape flush and captures target hiddens).
-    const int k = max_k;
+    // 2. Verify M = k + 1 tokens in one target forward (fuses previous GDN tape flush and captures target hiddens).
+    const int k = static_cast<int>(vt.size()) - 1;
     const uint32_t M = static_cast<uint32_t>(k + 1);
     I.prepare_kv_write(old_pos, static_cast<int>(M), /*is_mtp=*/false);
     const char* prof_env = std::getenv("MOMETAL_QWEN4_PROFILE");
     I.prof_on = prof_env != nullptr;
     I.prof_verify = prof_env != nullptr && std::string(prof_env) == "2";
     if (I.prof_verify) std::fill(std::begin(I.prof_ms), std::end(I.prof_ms), 0.0);
-    I.run_chunk(vt.data(), M, true, &ms, /*verify=*/true, nullptr, /*write_vlogits=*/(sampler != nullptr));
+    I.run_chunk(vt.data(), M, true, &ms, /*verify=*/true, nullptr, /*write_vlogits=*/!is_greedy);
     if (I.prof_verify) {
         static const char* names[Impl::kProfCount] = {"commit", "tile", "ple", "hc mix", "gdn", "attn", "hc inject", "moe", "head", "mtp"};
         double sum = 0.0;
@@ -5083,10 +5256,12 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         std::fprintf(stderr, " | sum %.2f\n", sum);
     }
 
-    // 3. Exact lossless acceptance (greedy or Leviathan rejection sampling with DraftDist).
+    // 3. Exact lossless acceptance (greedy, optimal linear block verify with DraftDist, or deterministic PLD verify).
     int n = 0;
+    bool hit_eos_stop = false;
     const std::vector<int>& eos = I.info.eos_token_ids;
-    if (sampler == nullptr) {
+    auto is_eos = [&](int tok) { return std::find(eos.begin(), eos.end(), tok) != eos.end(); };
+    if (is_greedy) {
         const uint32_t* a = static_cast<const uint32_t*>([(id<MTLBuffer>)I.mtp.vargmax contents]);
         bool stopped = false;
         for (int j = 0; j < k; ++j) {
@@ -5096,35 +5271,103 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
                 stopped = true;
                 break;
             }
-            if (std::find(eos.begin(), eos.end(), tok) != eos.end()) {
+            if (is_eos(tok)) {
+                hit_eos_stop = true;
                 stopped = true;
                 break;
             }
             ++n;
         }
-        if (!stopped) out_tokens.push_back(static_cast<int>(a[k]));
-    } else {
+        if (!stopped) {
+            const int bonus = static_cast<int>(a[k]);
+            out_tokens.push_back(bonus);
+            if (is_eos(bonus)) hit_eos_stop = true;
+        }
+    } else if (!used_pld) {
+        // Linear block verification (Sun et al. 2024, Algorithm 2).
         const float* lg = static_cast<const float*>([(id<MTLBuffer>)I.mtp.vlogits contents]);
         const DraftDist* dds = static_cast<const DraftDist*>([(id<MTLBuffer>)D.buf_draft_dists contents]);
-        const bool use_dd = !sampler->is_greedy();
+        const float* lg_rows[q4m::Branches::kVerifyRows]{};
+        for (int j = 0; j <= k; ++j) lg_rows[j] = lg + static_cast<size_t>(j) * V;
+        int eos_for_call = eos.empty() ? -1 : eos[0];
+        for (int j = 0; j < k; ++j) {
+            if (is_eos(vt[static_cast<size_t>(j + 1)])) {
+                eos_for_call = vt[static_cast<size_t>(j + 1)];
+                break;
+            }
+        }
+        const LinearBlockVerifyResult lbr = sampler->verify_linear_block(
+            k, vt.data() + 1, dds, lg_rows, V,
+            /*gpu_cands_rows=*/nullptr, /*gpu_cand_counts=*/nullptr, /*max_cands=*/0u,
+            /*observe_tokens=*/true, eos_for_call);
+        n = lbr.accepted_count;
+        for (int j = 0; j < n; ++j) out_tokens.push_back(vt[static_cast<size_t>(j + 1)]);
+        out_tokens.push_back(lbr.bonus_token);
+        hit_eos_stop = lbr.stopped_at_eos || is_eos(lbr.bonus_token);
+    } else {
+        const float* lg = static_cast<const float*>([(id<MTLBuffer>)I.mtp.vlogits contents]);
         bool stopped = false;
         for (; n < k; ++n) {
             const int d = vt[static_cast<size_t>(n + 1)];
             bool ok = false;
-            const int t = sampler->sample_or_accept_draft_dist(nullptr, 0, 0, lg + size_t(n) * V, V, d,
-                                                               use_dd ? &dds[n] : nullptr, ok);
+            const int t = sampler->sample_or_accept_draft_dist(nullptr, 0, 0, lg + size_t(n) * V, V, d, nullptr, ok);
             out_tokens.push_back(t);
-            if (!ok) { stopped = true; break; }
-            if (std::find(eos.begin(), eos.end(), d) != eos.end()) { stopped = true; break; }
+            if (!ok) {
+                if (is_eos(t)) hit_eos_stop = true;
+                stopped = true;
+                break;
+            }
+            if (is_eos(d)) {
+                hit_eos_stop = true;
+                stopped = true;
+                break;
+            }
             sampler->observe(d);
         }
-        if (!stopped) out_tokens.push_back(sampler->sample(lg + size_t(k) * V, V));
+        if (!stopped) {
+            const int bonus = sampler->sample(lg + size_t(k) * V, V);
+            out_tokens.push_back(bonus);
+            if (is_eos(bonus)) hit_eos_stop = true;
+        }
+    }
+
+    const int bonus_tok = out_tokens.back();
+    if (from_suffix_stream && n == k && !hit_eos_stop && !is_eos(bonus_tok) &&
+        (D.suffix_pos + k) < D.suffix_len && bonus_tok == D.suffix_buf[D.suffix_pos + k]) {
+        D.suffix_pos += k + 1;
+        D.suffix_expect_anchor = bonus_tok;
+    } else {
+        D.suffix_pos = 0;
+        D.suffix_len = 0;
+        D.suffix_expect_anchor = -1;
+    }
+
+    if (used_pld) {
+        if (n > 0) {
+            if (I.suffix_cursor >= 0) {
+                I.suffix_cursor += static_cast<int32_t>(n + 1);
+                I.suffix_stale_steps = 0;
+            }
+            if (n == k) I.suffix_streak = std::min(I.suffix_streak + 1, 4);
+            else if (n >= 4) I.suffix_streak = std::max(1, I.suffix_streak);
+            else I.suffix_streak = 0;
+        } else {
+            I.suffix_cursor = -1;
+            I.suffix_streak = 0;
+            I.suffix_stale_steps = 0;
+        }
+    } else {
+        I.suffix_streak = 0;
+        if (I.suffix_cursor >= 0 && ++I.suffix_stale_steps >= 4) {
+            I.suffix_cursor = -1;
+            I.suffix_stale_steps = 0;
+        }
     }
 
     if (trace) {
         const auto w2 = std::chrono::steady_clock::now();
-        std::fprintf(stderr, "[dflash] pos %d k %d accepted %d | draft wall %.3f gpu %.3f | verify wall %.3f gpu %.3f enc %.3f ms\n",
-                     old_pos, k, n, std::chrono::duration<double, std::milli>(w1 - w0).count(), draft_gpu,
+        std::fprintf(stderr, "[dflash] pos %d k %d accepted %d%s | draft wall %.3f gpu %.3f | verify wall %.3f gpu %.3f enc %.3f ms\n",
+                     old_pos, k, n, used_pld ? " [pld]" : "", std::chrono::duration<double, std::milli>(w1 - w0).count(), draft_gpu,
                      std::chrono::duration<double, std::milli>(w2 - w1).count(), ms - draft_gpu, I.enc_ms);
     }
 
@@ -5145,6 +5388,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         stats->tokens_processed += n + 1;
         stats->mtp_drafted += k;
         stats->mtp_accepted += n;
+        if (used_pld) stats->pld_hits += 1;
     }
 }
 

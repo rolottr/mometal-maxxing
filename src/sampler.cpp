@@ -1,6 +1,7 @@
 #include "sampler.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -15,6 +16,8 @@ Sampler::Sampler(SamplerConfig cfg)
     : cfg_(cfg),
       rng_(cfg.seed),
       gumbel_seed_(cfg.seed) {
+    static std::atomic<uint64_t> next_sampler_id{1};
+    instance_id_ = next_sampler_id.fetch_add(1, std::memory_order_relaxed);
     if (!std::isfinite(cfg_.repeat_penalty) || cfg_.repeat_penalty <= 0.0f) cfg_.repeat_penalty = 1.0f;
     if (!std::isfinite(cfg_.presence_penalty)) cfg_.presence_penalty = 0.0f;
     if (!std::isfinite(cfg_.temperature) || cfg_.temperature < 0.0f) cfg_.temperature = 0.0f;
@@ -33,6 +36,7 @@ void Sampler::reset(uint64_t seed) {
         }
     }
     seen_tokens_.clear();
+    ++seen_epoch_;
 }
 
 void Sampler::observe(int token) {
@@ -1920,6 +1924,7 @@ bool Sampler::observe_reversible(int token) {
 
 void Sampler::unobserve_reversible(int token, bool was_new) {
     if (!was_new || token < 0) return;
+    ++seen_epoch_;
     const size_t word = static_cast<size_t>(token) >> 6u;
     if (word < seen_bits_.size()) {
         seen_bits_[word] &= ~(1ull << (static_cast<unsigned>(token) & 63u));
