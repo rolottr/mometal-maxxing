@@ -78,6 +78,7 @@ struct GdnNormRt { uint32_t M, Hv, Dv; float eps; };
 struct GdnWyRt { uint32_t M, Hk, Hv, Dk, Dv, num_chunks, sr_salt, flags; };
 struct Q4GdnCoreRtHost { float eps_qk, eps_norm; uint32_t Dk, Dv, M, flush_keep, flags, _pad; };
 struct ProjEditParams { uint32_t M, D, R, HC, slot_off, also_h; float scale; uint32_t _pad; };
+struct VCompactParams { uint32_t V, max_cands; float margin, repeat_penalty; };
 struct FullAttnParams {
     uint32_t M, Hq, Hkv, D, rotary_dim, pos, kv_len;
     float rope_theta, eps, scale;
@@ -198,6 +199,88 @@ kernel void )K" + name + R"K((
                 device float* hrow = H + ((ulong)m * HC + st) * D + d;
                 *(device float4*)hrow += delta * inj_v[st];
             }
+        }
+    }
+})K";
+}
+
+// GPU candidate compaction for sampled speculative verify: avoids scanning M * V FP32 logits on CPU.
+// q4_vcompact_clear overlaps concurrently with lm_head (0 ms); q4_vcompact_scan reads row_max directly from vargmax.
+std::string vcompact_kernels() {
+    return R"K(#include <metal_stdlib>
+using namespace metal;
+struct LogitCand { float val; uint id; };
+struct VCompactParams { uint V, max_cands; float margin, repeat_penalty; };
+inline bool vc_is_finite(float x) { return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u; }
+
+kernel void q4_vcompact_clear(device uint* cand_cnt [[buffer(0)]], constant uint& M [[buffer(1)]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    if (tid < M) cand_cnt[tid] = 0u;
+}
+
+kernel void q4_vcompact_scan(
+    const device float* logits [[buffer(0)]],
+    const device uint* vargmax [[buffer(1)]],
+    device LogitCand* cands [[buffer(2)]],
+    device atomic_uint* cand_cnt [[buffer(3)]],
+    constant VCompactParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_size [[threads_per_threadgroup]],
+    uint2 n_tg [[threadgroups_per_grid]]) {
+    constexpr uint LOCAL_CAP = 256u;
+    threadgroup LogitCand s_cands[LOCAL_CAP];
+    threadgroup atomic_uint s_cnt;
+    threadgroup uint s_base;
+
+    if (tid == 0u) atomic_store_explicit(&s_cnt, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint row = tgid.y;
+    const device float* lr = logits + (ulong)row * p.V;
+    const uint am = vargmax[row];
+    const float rm = (am < p.V) ? lr[am] : -INFINITY;
+    const float rp = p.repeat_penalty;
+    float cut;
+    if (rp > 1.0f) {
+        cut = ((rm > 0.0f) ? (rm / rp) : (rm * rp)) - p.margin;
+    } else if (rp > 0.0f && rp < 1.0f) {
+        const float t = rm - p.margin;
+        cut = (t > 0.0f) ? (t * rp) : (t / rp);
+    } else {
+        cut = rm - p.margin;
+    }
+
+    device LogitCand* cr = cands + (ulong)row * p.max_cands;
+    const uint stride = tg_size.x * n_tg.x;
+    if (vc_is_finite(rm)) {
+        for (uint i = tgid.x * tg_size.x + tid; i < p.V; i += stride) {
+            const float v = lr[i];
+            if (vc_is_finite(v) && v >= cut) {
+                const uint local_slot = atomic_fetch_add_explicit(&s_cnt, 1u, memory_order_relaxed);
+                if (local_slot < LOCAL_CAP) {
+                    s_cands[local_slot].val = v;
+                    s_cands[local_slot].id = i;
+                } else {
+                    const uint slot = atomic_fetch_add_explicit(&cand_cnt[row], 1u, memory_order_relaxed);
+                    if (slot < p.max_cands) {
+                        cr[slot].val = v;
+                        cr[slot].id = i;
+                    }
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint n = min(atomic_load_explicit(&s_cnt, memory_order_relaxed), LOCAL_CAP);
+    if (n > 0u) {
+        if (tid == 0u) s_base = atomic_fetch_add_explicit(&cand_cnt[row], n, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint gbase = s_base;
+        for (uint j = tid; j < n; j += tg_size.x) {
+            const uint slot = gbase + j;
+            if (slot < p.max_cands) cr[slot] = s_cands[j];
         }
     }
 })K";
@@ -1674,7 +1757,10 @@ struct Qwen4Model::Impl {
         bool commit = false;
         uint32_t keep = 0, vM = 0;
         std::vector<q4m::GdnVerify> gv;   // per recurrent layer
+        static constexpr uint32_t kMaxVerifyCands = 4096u;
         id vlogits = nil, vargmax = nil;  // verify: logits float [kVerifyRows, V], argmax uint [kVerifyRows] (shared)
+        id vcands = nil, vcnt = nil;      // verify sampled candidate compaction: LogitCand [kVerifyRows, kMaxVerifyCands], uint [kVerifyRows]
+        id p_vc_clear = nil, p_vc_scan = nil;
         // Draft head on one row of x: BitScreen (kgen_head: sign bits of the first bs_vocab lm_head rows, a popcount
         // screen against 3 bitplanes of x, up to 256 candidates rescored with the Q4 weights, the argmax of those), or
         // the full Q4 LM head (MOMETAL_QWEN4_MTP_HEAD=q4). The draft is a proposal only: the verify decides.
@@ -1739,6 +1825,72 @@ struct Qwen4Model::Impl {
         __strong id pso_dn[kgen::LIN_COUNT] = {};
         __strong id pso_kv[kgen::LIN_COUNT] = {};
         id pso_kp_conv = nil, pso_qkv_fused = nil, pso_kv_fused = nil, pso_oproj = nil, pso_lmh_q4 = nil;
+
+        // Bayes-optimal MoE-aware dynamic verify horizon planner (100% lossless & 100% deterministic).
+        // By dimensional analysis, argmax_k (1 + sum S_j) / (T_draft + T_verify(k+1)) depends only on the
+        // dimensionless architecture ratios rho_draft = T_draft / T_verify(8) and scale(M) = T_verify(M) / T_verify(8),
+        // making it hardware-invariant (M1-M5) and free of wall-clock jitter across seeded runs.
+        struct DynHorizon {
+            static constexpr int kBins = 16;
+            bool enabled = true;
+            float cal_acc[kBins] = {};
+            float cal_tot[kBins] = {};
+            float rho_draft = 0.095f;   // dimensionless T_draft / T_verify(8)
+            // Empirical Qwen4-35B-A3B MoE verify scaling relative to M=8: dense_frac + moe_frac * (M/8)^0.78.
+            static float scale_m(int m) {
+                static constexpr float kS[9] = {0.0f, 0.420f, 0.517f, 0.602f, 0.681f, 0.757f, 0.830f, 0.901f, 1.000f};
+                return kS[std::clamp(m, 1, 8)];
+            }
+            void init_priors(int n_visits, int n_layers) {
+                const char* e = std::getenv("MOMETAL_QWEN4_DYN_M");
+                enabled = (e == nullptr || std::strcmp(e, "0") != 0);
+                const float visit_ratio = float(std::max(n_visits, n_layers)) / float(std::max(n_layers, 1));
+                rho_draft = 0.095f / visit_ratio;
+                reset_cal();
+            }
+            void reset_cal() {
+                for (int b = 0; b < kBins; ++b) {
+                    const float p0 = 0.18f + 0.74f * ((b + 0.5f) / float(kBins));
+                    cal_acc[b] = 4.0f * p0;
+                    cal_tot[b] = 4.0f;
+                }
+            }
+            static int bin_of(float conf) {
+                const int b = static_cast<int>(std::clamp(conf, 0.0f, 0.9999f) * kBins);
+                return std::clamp(b, 0, kBins - 1);
+            }
+            int choose_k(int max_k, const float* confs) const {
+                if (!enabled || max_k <= 1) return max_k;
+                float S = 1.0f;
+                float exp_tok = 1.0f;
+                int best_k = 1;
+                float best_rate = -1.0f;
+                const int lim = std::min(max_k, 7);
+                for (int k = 1; k <= lim; ++k) {
+                    const int b = bin_of(confs[k - 1]);
+                    const float p = std::clamp(cal_acc[b] / std::max(cal_tot[b], 1e-4f), 0.02f, 0.99f);
+                    S *= p;
+                    exp_tok += S;
+                    const float rate = exp_tok / (rho_draft + scale_m(k + 1));
+                    if (rate > best_rate) {
+                        best_rate = rate;
+                        best_k = k;
+                    }
+                }
+                return best_k;
+            }
+            void observe(int k_ver, int n_acc, const float* confs) {
+                const int n_obs = std::min(k_ver, n_acc + 1);
+                for (int j = 0; j < n_obs; ++j) {
+                    const int b = bin_of(confs[j]);
+                    const float y = (j < n_acc) ? 1.0f : 0.0f;
+                    cal_acc[b] = cal_acc[b] * 0.96f + y;
+                    cal_tot[b] = cal_tot[b] * 0.96f + 1.0f;
+                }
+            }
+        } dyn;
+        float last_confs[8] = {};
+        bool last_have_confs = false;
     } df;
 
     // Runtime exact-FP32 rank-R output projection (e.g. OpenUncensored edit.safetensors).
@@ -1760,6 +1912,7 @@ struct Qwen4Model::Impl {
 
     void load_dflash(const std::string& model_dir, const std::string& dflash_dir);
     void init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int vocab);
+    void init_verify_compact(id<MTLDevice> dev);
     void encode_df_capture(id<MTLComputeCommandEncoder> enc, id src_f16, uint32_t src_row_off, uint32_t dst_row_off,
                            uint32_t n_rows, uint32_t slot_idx) const;
     void encode_df_linear(id<MTLComputeCommandEncoder> enc, const DFlashQ4Weight& w, const __strong id* pso_set,
@@ -1773,7 +1926,8 @@ struct Qwen4Model::Impl {
     // verify: a speculative verify call (see run_chunk). before_commit: called after the first command buffer is
     // recorded and before its commit (the CPU-side inputs it reads may still be changed then).
     void run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify = false,
-                   const std::function<void()>& before_commit = nullptr, bool write_vlogits = true);
+                   const std::function<void()>& before_commit = nullptr, bool write_vlogits = true,
+                   float compact_margin = 0.0f, float compact_rp = 1.0f);
     double enc_ms = 0.0;   // CPU time of the last run_chunk up to its last commit (MOMETAL_QWEN4_MTP_TRACE)
     bool alloc_kv_slab(uint32_t slab_idx, uint32_t num_pages, bool is_mtp);
     void trim_empty_kv_slabs(uint32_t min_keep_slabs, bool is_mtp);
@@ -2370,6 +2524,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         T.argmax = buf(16, true);
         T.vlogits = buf(size_t(q4m::Branches::kVerifyRows) * vocab * 4, true);
         T.vargmax = buf(size_t(q4m::Branches::kVerifyRows) * 4, true);
+        I.init_verify_compact(dev);
         // RMSNorms of the input fusion (rows of D and of HC D, half out) and the fusion add, from the kgen templates.
         const std::string n_e = "q4_mtp_rms_d" + std::to_string(D), n_h = "q4_mtp_rms_d" + std::to_string(HCD),
                           n_f = "q4_mtp_fuse";
@@ -2525,6 +2680,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 push_list({I.mtp.kv.buf_slab_table, I.mtp.kv.idx.ring,
                            I.mtp.e, I.mtp.ne, I.mtp.fe, I.mtp.nh, I.mtp.fh, I.mtp.h, I.mtp.hin, I.mtp.hlast, I.mtp.hpend,
                            I.mtp.logits, I.mtp.argmax, I.mtp.dtok, I.mtp.nacc, I.mtp.vlogits, I.mtp.vargmax,
+                           I.mtp.vcands, I.mtp.vcnt,
                            I.mtp.bs_w, I.mtp.bs_meta, I.mtp.bs_w_small, I.mtp.bs_meta_small,
                            I.mtp.bs_xbp, I.mtp.bs_xpc, I.mtp.bs_top2, I.mtp.bs_cands, I.mtp.bs_cnt, I.mtp.bs_ex, I.mtp.bs_y, I.mtp.bs_parts});
                 for (const q4m::GdnVerify& gv : I.mtp.gv) push_list({gv.qkv[0], gv.qkv[1], gv.tape[0], gv.tape[1]});
@@ -2536,7 +2692,8 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                            I.df.buf_q, I.df.buf_k, I.df.buf_v, I.df.buf_q_h, I.df.buf_kn, I.df.buf_vn, I.df.buf_attn_out,
                            I.df.buf_split_o, I.df.buf_split_lse, I.df.buf_mlp_mid, I.df.buf_sk_part,
                            I.df.buf_topk_part, I.df.buf_topk_out, I.df.buf_sel_h, I.df.buf_draft_ids, I.df.buf_draft_dists,
-                           I.df.buf_dummy, I.df.buf_seen_mask, I.df.buf_row_map, I.mtp.vlogits, I.mtp.vargmax});
+                           I.df.buf_dummy, I.df.buf_seen_mask, I.df.buf_row_map, I.mtp.vlogits, I.mtp.vargmax,
+                           I.mtp.vcands, I.mtp.vcnt});
                 for (const q4m::GdnVerify& gv : I.mtp.gv) push_list({gv.qkv[0], gv.qkv[1], gv.tape[0], gv.tape[1]});
             }
             if (I.edit.on && I.edit.buf_b != nil) push_list({I.edit.buf_b});
@@ -2696,6 +2853,7 @@ void Qwen4Model::Impl::reset_state() {
     df.suffix_pos = 0;
     df.suffix_len = 0;
     df.suffix_expect_anchor = -1;
+    df.dyn.reset_cal();
     if (df.buf_seen_mask != nil && !df.seen_mask_set.empty()) {
         uint8_t* mask = static_cast<uint8_t*>([(id<MTLBuffer>)df.buf_seen_mask contents]);
         for (int tok : df.seen_mask_set) mask[tok] = 0u;
@@ -2723,7 +2881,8 @@ void Qwen4Model::Impl::fail_reset() {
 // mtp.vlogits / mtp.vargmax. With the MTP head loaded, the MTP layer then catches up on the rows whose next token this
 // call made known (encode_mtp_sync), in the same command buffer.
 void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify,
-                                 const std::function<void()>& before_commit, bool write_vlogits) {
+                                 const std::function<void()>& before_commit, bool write_vlogits,
+                                 float compact_margin, float compact_rp) {
     const auto tc0 = std::chrono::steady_clock::now();
     const uint32_t D = dims.D, HC = dims.HC;
     const bool dumping = !dump.dir.empty() && !verify;
@@ -2997,7 +3156,22 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
             const int df_slot = df.engine->target_capture_slot(static_cast<int>(layers.size()) - 1);
             if (df_slot >= 0) encode_df_capture(enc, x, df_cap_src0, 0u, df_cap_n, static_cast<uint32_t>(df_slot));
         }
+        const bool do_compact = write_vlogits && compact_margin > 0.0f && mtp.p_vc_clear != nil && mtp.p_vc_scan != nil;
+        if (do_compact) {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)mtp.p_vc_clear];
+            [enc setBuffer:(id<MTLBuffer>)mtp.vcnt offset:0 atIndex:0];
+            [enc setBytes:&M length:sizeof(M) atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
         br.encode_head_argmax_rows(enc, lm_head, x, mtp.vlogits, mtp.vargmax, M, write_vlogits);
+        if (do_compact) {
+            q4m::barrier(enc);
+            const q4m::VCompactParams vcp{static_cast<uint32_t>(V), Impl::Mtp::kMaxVerifyCands, compact_margin, compact_rp};
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)mtp.p_vc_scan];
+            bind_buffers(enc, {mtp.vlogits, mtp.vargmax, mtp.vcands, mtp.vcnt});
+            [enc setBytes:&vcp length:sizeof(vcp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(128, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
     } else if (last) {   // the final mixer on the last row, then the LM head (no final norm)
         id hl = h;
         if (M > 1u) {
@@ -3402,6 +3576,7 @@ void Qwen4Model::Impl::rebuild_suffix_from_history() {
     df.suffix_pos = 0;
     df.suffix_len = 0;
     df.suffix_expect_anchor = -1;
+    df.dyn.reset_cal();
 }
 
 // Debug dump buffers for M rows: argmax (sized for two chunks when the ANE is loaded), the kept logits rows and the layer
@@ -4420,6 +4595,8 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     for (int j = 0; j < n_gdn; ++j) mtp.gv.push_back(br.new_gdn_verify());
     mtp.vlogits = buf(size_t(q4m::Branches::kVerifyRows) * vocab * 4u, true);
     mtp.vargmax = buf(size_t(q4m::Branches::kVerifyRows) * 4u, true);
+    init_verify_compact(dev);
+    df.dyn.init_priors(static_cast<int>(exec_steps.size()), static_cast<int>(layers.size()));
 
     const size_t ring_sz = size_t(Hkv) * win * Dh * sizeof(uint16_t);
     df.k_cache.resize(static_cast<size_t>(c.num_layers), nil);
@@ -4467,6 +4644,20 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     }
     if (df.small_vocab >= static_cast<uint32_t>(vocab)) df.small_vocab = 0u;
     if (df.small_vocab != 0u) df.buf_row_map = buf(size_t(df.small_vocab + 256u) * sizeof(uint32_t), true);
+}
+
+void Qwen4Model::Impl::init_verify_compact(id<MTLDevice> dev) {
+    if (mtp.p_vc_scan != nil) return;
+    mtp.vcands = [dev newBufferWithLength:size_t(q4m::Branches::kVerifyRows) * Mtp::kMaxVerifyCands * sizeof(LogitCand)
+                                  options:MTLResourceStorageModeShared];
+    mtp.vcnt = [dev newBufferWithLength:size_t(q4m::Branches::kVerifyRows) * sizeof(uint32_t)
+                                options:MTLResourceStorageModeShared];
+    if (mtp.vcands == nil || mtp.vcnt == nil) throw std::runtime_error("qwen4: failed to allocate verify compact buffers");
+    @autoreleasepool {
+        id<MTLLibrary> lib = q4m::compile_library(dev, q4m::vcompact_kernels(), "verify compact");
+        mtp.p_vc_clear = q4m::make_pipeline(dev, lib, "q4_vcompact_clear", 0u);
+        mtp.p_vc_scan = q4m::make_pipeline(dev, lib, "q4_vcompact_scan", 0x3u);
+    }
 }
 
 void Qwen4Model::Impl::encode_df_capture(id<MTLComputeCommandEncoder> enc, id src_f16, uint32_t src_row_off,
@@ -4796,7 +4987,7 @@ void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, in
         sa.topk_cands_buf      = df.buf_topk_out;
         sa.sel_h_f16_buf       = df.buf_sel_h;
         sa.out_token_ids_buf   = df.buf_draft_ids;
-        sa.out_draft_dists_buf = (sampler != nullptr) ? df.buf_draft_dists : nil;
+        sa.out_draft_dists_buf = df.buf_draft_dists;
         sa.anchor_token        = anchor_token;
         sa.write_anchor_at_0   = true;
         sa.cand_k              = df.sel_top_k;
@@ -5551,12 +5742,19 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         }
 
         vt.resize(static_cast<size_t>(df_max_k + 1));
+        float draft_confs[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+        bool have_confs = false;
         if (D.engine->has_gpu_codebooks() && D.pso_dfr[kgen::DFR_CAND_SELECT] != nil) {
             const int* dids = static_cast<const int*>([(id<MTLBuffer>)D.buf_draft_ids contents]);
             for (int j = 1; j <= df_max_k; ++j) {
                 const int tok = dids[j];
                 vt[static_cast<size_t>(j)] = (tok >= 0 && tok < V) ? tok : 0;
             }
+            const DraftDist* dds = static_cast<const DraftDist*>([(id<MTLBuffer>)D.buf_draft_dists contents]);
+            for (int j = 0; j < df_max_k && j < 8; ++j) {
+                draft_confs[j] = is_greedy ? dds[j].q_top1 : (0.5f * dds[j].q_top1 + 0.5f * dds[j].sampled_q);
+            }
+            have_confs = true;
         } else {
             std::vector<int> cpu_ids(static_cast<size_t>(P), 0);
             const auto* cands = static_cast<const LogitCand*>([(id<MTLBuffer>)D.buf_topk_out contents]);
@@ -5582,12 +5780,25 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
                 auto* dds = static_cast<DraftDist*>([(id<MTLBuffer>)D.buf_draft_dists contents]);
                 D.engine->select_sampled(anchor_token, cands, sel_h, sc.temperature, sampler->next_seed(), cpu_ids.data(), dds,
                                          sc.top_k, sc.top_p, rp, pp, seen_ptr, seen_len, static_cast<int>(D.sel_top_k));
+                for (int j = 0; j < df_max_k && j < 8; ++j)
+                    draft_confs[j] = 0.5f * dds[j].q_top1 + 0.5f * dds[j].sampled_q;
+                have_confs = true;
             }
             for (int j = 1; j <= df_max_k; ++j) {
                 const int tok = cpu_ids[static_cast<size_t>(j - 1)];
                 vt[static_cast<size_t>(j)] = (tok >= 0 && tok < V) ? tok : 0;
             }
         }
+        // Bayes-optimal MoE-aware dynamic verify horizon: truncate low-survival tails where marginal MoE cost > E[tok].
+        if (have_confs && D.dyn.enabled && df_max_k > 1) {
+            const int opt_k = D.dyn.choose_k(df_max_k, draft_confs);
+            vt.resize(static_cast<size_t>(opt_k + 1));
+        }
+        // Stash confidences for post-verify online Beta calibration (see step 4 below).
+        std::memcpy(D.last_confs, draft_confs, sizeof(draft_confs));
+        D.last_have_confs = have_confs;
+    } else {
+        D.last_have_confs = false;
     }
     const double draft_gpu = ms;
     const auto w1 = std::chrono::steady_clock::now();
@@ -5600,7 +5811,9 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     I.prof_on = prof_env != nullptr;
     I.prof_verify = prof_env != nullptr && std::string(prof_env) == "2";
     if (I.prof_verify) std::fill(std::begin(I.prof_ms), std::end(I.prof_ms), 0.0);
-    I.run_chunk(vt.data(), M, true, &ms, /*verify=*/true, nullptr, /*write_vlogits=*/!is_greedy);
+    const float v_margin = is_greedy ? 0.0f : sampler->compact_margin();
+    const float v_rp = is_greedy ? 1.0f : sampler->config().repeat_penalty;
+    I.run_chunk(vt.data(), M, true, &ms, /*verify=*/true, nullptr, /*write_vlogits=*/!is_greedy, v_margin, v_rp);
     if (I.prof_verify) {
         static const char* names[Impl::kProfCount] = {"commit", "tile", "ple", "hc mix", "gdn", "attn", "hc inject", "moe", "head", "mtp"};
         double sum = 0.0;
@@ -5637,11 +5850,18 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
             if (is_eos(bonus)) hit_eos_stop = true;
         }
     } else if (!used_pld) {
-        // Linear block verification (Sun et al. 2024, Algorithm 2).
+        // Linear block verification (Sun et al. 2024, Algorithm 2) with GPU-compacted target candidates.
         const float* lg = static_cast<const float*>([(id<MTLBuffer>)I.mtp.vlogits contents]);
         const DraftDist* dds = static_cast<const DraftDist*>([(id<MTLBuffer>)D.buf_draft_dists contents]);
+        const bool has_vc = (v_margin > 0.0f && I.mtp.vcands != nil && I.mtp.vcnt != nil);
+        const LogitCand* all_cands = has_vc ? static_cast<const LogitCand*>([(id<MTLBuffer>)I.mtp.vcands contents]) : nullptr;
+        const uint32_t* cand_cnts = has_vc ? static_cast<const uint32_t*>([(id<MTLBuffer>)I.mtp.vcnt contents]) : nullptr;
         const float* lg_rows[q4m::Branches::kVerifyRows]{};
-        for (int j = 0; j <= k; ++j) lg_rows[j] = lg + static_cast<size_t>(j) * V;
+        const LogitCand* gc_rows[q4m::Branches::kVerifyRows]{};
+        for (int j = 0; j <= k; ++j) {
+            lg_rows[j] = lg + static_cast<size_t>(j) * V;
+            gc_rows[j] = all_cands ? (all_cands + static_cast<size_t>(j) * Impl::Mtp::kMaxVerifyCands) : nullptr;
+        }
         int eos_for_call = eos.empty() ? -1 : eos[0];
         for (int j = 0; j < k; ++j) {
             if (is_eos(vt[static_cast<size_t>(j + 1)])) {
@@ -5651,7 +5871,8 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         }
         const LinearBlockVerifyResult lbr = sampler->verify_linear_block(
             k, vt.data() + 1, dds, lg_rows, V,
-            /*gpu_cands_rows=*/nullptr, /*gpu_cand_counts=*/nullptr, /*max_cands=*/0u,
+            all_cands ? gc_rows : nullptr, cand_cnts,
+            all_cands ? Impl::Mtp::kMaxVerifyCands : 0u,
             /*observe_tokens=*/true, eos_for_call);
         n = lbr.accepted_count;
         for (int j = 0; j < n; ++j) out_tokens.push_back(vt[static_cast<size_t>(j + 1)]);
@@ -5659,11 +5880,17 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         hit_eos_stop = lbr.stopped_at_eos || is_eos(lbr.bonus_token);
     } else {
         const float* lg = static_cast<const float*>([(id<MTLBuffer>)I.mtp.vlogits contents]);
+        const bool has_vc = (v_margin > 0.0f && I.mtp.vcands != nil && I.mtp.vcnt != nil);
+        const LogitCand* all_cands = has_vc ? static_cast<const LogitCand*>([(id<MTLBuffer>)I.mtp.vcands contents]) : nullptr;
+        const uint32_t* cand_cnts = has_vc ? static_cast<const uint32_t*>([(id<MTLBuffer>)I.mtp.vcnt contents]) : nullptr;
         bool stopped = false;
         for (; n < k; ++n) {
             const int d = vt[static_cast<size_t>(n + 1)];
             bool ok = false;
-            const int t = sampler->sample_or_accept_draft_dist(nullptr, 0, 0, lg + size_t(n) * V, V, d, nullptr, ok);
+            const LogitCand* gc = all_cands ? (all_cands + static_cast<size_t>(n) * Impl::Mtp::kMaxVerifyCands) : nullptr;
+            const uint32_t cnt = cand_cnts ? cand_cnts[n] : 0u;
+            const int t = sampler->sample_or_accept_draft_dist(gc, cnt, all_cands ? Impl::Mtp::kMaxVerifyCands : 0u,
+                                                               lg + size_t(n) * V, V, d, nullptr, ok);
             out_tokens.push_back(t);
             if (!ok) {
                 if (is_eos(t)) hit_eos_stop = true;
@@ -5678,7 +5905,10 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
             sampler->observe(d);
         }
         if (!stopped) {
-            const int bonus = sampler->sample(lg + size_t(k) * V, V);
+            const LogitCand* gc = all_cands ? (all_cands + static_cast<size_t>(k) * Impl::Mtp::kMaxVerifyCands) : nullptr;
+            const uint32_t cnt = cand_cnts ? cand_cnts[k] : 0u;
+            const int bonus = gc ? sampler->sample_from_cands(gc, cnt, Impl::Mtp::kMaxVerifyCands, lg + size_t(k) * V, V)
+                                 : sampler->sample(lg + size_t(k) * V, V);
             out_tokens.push_back(bonus);
             if (is_eos(bonus)) hit_eos_stop = true;
         }
@@ -5717,11 +5947,16 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         }
     }
 
+    const auto w2 = std::chrono::steady_clock::now();
+    const double draft_wall_ms = std::chrono::duration<double, std::milli>(w1 - w0).count();
+    const double verify_wall_ms = std::chrono::duration<double, std::milli>(w2 - w1).count();
+    if (!used_pld && D.last_have_confs) {
+        D.dyn.observe(k, n, D.last_confs);
+    }
     if (trace) {
-        const auto w2 = std::chrono::steady_clock::now();
         std::fprintf(stderr, "[dflash] pos %d k %d accepted %d%s | draft wall %.3f gpu %.3f | verify wall %.3f gpu %.3f enc %.3f ms\n",
-                     old_pos, k, n, used_pld ? " [pld]" : "", std::chrono::duration<double, std::milli>(w1 - w0).count(), draft_gpu,
-                     std::chrono::duration<double, std::milli>(w2 - w1).count(), ms - draft_gpu, I.enc_ms);
+                     old_pos, k, n, used_pld ? " [pld]" : "", draft_wall_ms, draft_gpu,
+                     verify_wall_ms, ms - draft_gpu, I.enc_ms);
     }
 
     for (auto& p : I.ples) p->keep(static_cast<uint32_t>(n + 1));

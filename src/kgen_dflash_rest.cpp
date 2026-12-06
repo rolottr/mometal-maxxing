@@ -727,15 +727,19 @@ $
             } else if (!sampled) {
                 const float wv = simd_max(ok_lane ? my_v : -FLT_MAX);
                 const uint wid = simd_min((ok_lane && my_v == wv) ? my_id : 0xFFFFFFFFu);
+                float ex = ok_lane ? exp(my_v - wv) : 0.0f;
+                if (!is_finite(ex)) ex = 0.0f;
+                const float sum_ex = simd_sum(ex);
+                const float q1 = (sum_ex > 0.0f && is_finite(sum_ex)) ? (1.0f / sum_ex) : 1.0f;
                 if (lane == 0u) {
                     s_pred = int(wid);
                     s_chosen[pos] = wid;
                     out_token_ids[dst_idx] = int(wid);
                     if (write_draft_dists) {
                         device DFlashDraftDist& dd = out_draft_dists[pos];
-                        dd.count = 1u; dd.sampled_id = wid; dd.sampled_q = 1.0f; dd.q_top1 = 1.0f;
+                        dd.count = 1u; dd.sampled_id = wid; dd.sampled_q = q1; dd.q_top1 = q1;
                         dd.alt_id[0] = 0u; dd.alt_id[1] = 0u; dd.alt_id[2] = 0u; dd.alt_count = 0u;
-                        dd.cands[0] = DFlashLogitCand{1.0f, wid};
+                        dd.cands[0] = DFlashLogitCand{q1, wid};
                     }
                 }
             } else {
