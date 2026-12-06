@@ -34,19 +34,33 @@
 
 using namespace mi;
 
+static void print_version() {
+#ifndef MOMETAL_VERSION
+#define MOMETAL_VERSION "0.1.0"
+#endif
+#ifndef MOMETAL_GIT_HASH
+#define MOMETAL_GIT_HASH "unknown"
+#endif
+    std::fprintf(stdout, "mometal %s (%s)\n", MOMETAL_VERSION, MOMETAL_GIT_HASH);
+}
+
 static void print_usage() {
     std::fprintf(stderr,
         "mometal - C++20/Metal/ANE inference engine for Apple Silicon\n\n"
         "Usage:\n"
-        "  mometal run       --model <dir> --prompt <text> [options]\n"
-        "  mometal chat      --model <dir> [options]\n"
-        "  mometal bench     --model <dir> [--prompt-tokens N] [--gen-tokens N] [--prompt <text> | --synthetic] [options]\n"
-        "  mometal verify    --model <dir> --tokens 1,2,3 [--top 10]\n"
-        "  mometal eval-ppl  --model <dir> --tokens-file <path> [--prefix-len 256] [--save-ref <file> | --eval-ref <file>]\n"
-        "  mometal serve     --model <dir> [--host 127.0.0.1] [--port 8089] [options]\n"
-        "  mometal build-ane --model <dir> [--out <dir>] [--format auto|hf4|lut4|nf4] [--ane-rows N] [--ane-layout conv4d|linear2d] [--layers all|0-63] [--workers N]\n"
-        "                    (Qwen4: --format auto|f16|i8, the input-projection packs; auto = f16)\n\n"
+        "  mometal serve     [<model>] [--model <dir|org/repo|alias>] [--host 127.0.0.1] [--port 8089] [options]\n"
+        "  mometal run       [<model>] [--model <dir|org/repo|alias>] --prompt <text> [options]\n"
+        "  mometal chat      [<model>] [--model <dir|org/repo|alias>] [options]\n"
+        "  mometal bench     [<model>] [--model <dir|org/repo|alias>] [--prompt-tokens N] [--gen-tokens N] [options]\n"
+        "  mometal verify    [<model>] [--model <dir|org/repo|alias>] --tokens 1,2,3 [--top 10]\n"
+        "  mometal eval-ppl  [<model>] [--model <dir|org/repo|alias>] --tokens-file <path> [--prefix-len 256] [--save-ref <file> | --eval-ref <file>]\n"
+        "  mometal build-ane [<model>] [--model <dir|org/repo|alias>] [--out <dir>] [--format auto|hf4|lut4|nf4] [--ane-rows N] [options]\n"
+        "                    (Qwen4: --format auto|f16|i8, the input-projection packs; auto = f16)\n"
+        "  mometal --version | --help\n\n"
+        "Model specs:\n"
+        "  Local directory, HuggingFace repo ID cached locally (org/repo), or alias (qwen4, qwen3.8).\n\n"
         "Options:\n"
+        "  -m, --model SPEC       Model directory, cached HuggingFace org/repo, or alias (also accepted positionally)\n"
         "  --max-tokens N         Max tokens to generate (default: 256)\n"
         "  --max-seq N            KV cache capacity for full-attention layers (default: 8192; Qwen4: 1048576, allocated as the context grows)\n"
         "  --kv-bits N            Full-attention KV cache precision: 16|8|4 (default: 8)\n"
@@ -92,11 +106,111 @@ static void print_usage() {
     );
 }
 
+static std::string expand_tilde(const std::string& p) {
+    if (p.size() >= 2 && p[0] == '~' && p[1] == '/') {
+        const char* home = std::getenv("HOME");
+        if (home != nullptr && home[0] != '\0') return std::string(home) + p.substr(1);
+    }
+    return p;
+}
+
+static std::string expand_model_alias(const std::string& spec) {
+    if (spec == "qwen4") return "mlx-community/Qwen4-35B-A3B-4bit";
+    if (spec == "qwen3.8" || spec == "qwen38") return "mlx-community/Qwen3.8-27B-4bit";
+    return spec;
+}
+
+// Resolves a local path, HuggingFace org/repo cached locally, or built-in alias (qwen4, qwen3.8) to a local directory.
+static std::string resolve_model_spec(const std::string& raw_spec, bool require_config = true) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const std::string expanded = expand_tilde(raw_spec);
+    if (fs::is_directory(expanded, ec) && !ec) return expanded;
+
+    const std::string spec = expand_model_alias(expanded);
+    if (fs::is_directory(spec, ec) && !ec) return spec;
+
+    // Recognize HuggingFace repo IDs ("org/repo", single slash, not starting with '.' or '/').
+    const size_t slash = spec.find('/');
+    const bool is_hf_repo = (slash != std::string::npos && slash > 0 && slash + 1 < spec.size() &&
+                             spec.find('/', slash + 1) == std::string::npos &&
+                             spec[0] != '/' && spec[0] != '.');
+    if (!is_hf_repo) return expanded;
+
+    const std::string org = spec.substr(0, slash);
+    const std::string repo = spec.substr(slash + 1);
+    const std::string cache_name = "models--" + org + "--" + repo;
+
+    auto is_usable = [&](const fs::path& d) {
+        std::error_code dec;
+        if (!fs::is_directory(d, dec) || dec) return false;
+        if (!require_config) return true;
+        return fs::is_regular_file(d / "config.json", dec) && !dec;
+    };
+
+    std::vector<fs::path> hub_roots;
+    if (const char* hc = std::getenv("HF_HUB_CACHE"); hc != nullptr && hc[0] != '\0') {
+        hub_roots.emplace_back(expand_tilde(hc));
+    }
+    if (const char* hh = std::getenv("HF_HOME"); hh != nullptr && hh[0] != '\0') {
+        hub_roots.push_back(fs::path(expand_tilde(hh)) / "hub");
+    }
+    const char* home = std::getenv("HOME");
+    if (home != nullptr && home[0] != '\0') {
+        hub_roots.push_back(fs::path(home) / ".cache" / "huggingface" / "hub");
+    }
+
+    for (const fs::path& hub : hub_roots) {
+        const fs::path repo_root = hub / cache_name;
+        const fs::path snaps = repo_root / "snapshots";
+        if (!fs::is_directory(snaps, ec) || ec) continue;
+
+        // Prefer refs/main when present and valid.
+        std::ifstream rf(repo_root / "refs" / "main");
+        if (rf.good()) {
+            std::string rev;
+            std::getline(rf, rev);
+            while (!rev.empty() && (rev.back() == '\r' || rev.back() == '\n' || rev.back() == ' ')) rev.pop_back();
+            if (!rev.empty() && is_usable(snaps / rev)) return (snaps / rev).string();
+        }
+
+        // Fall back to the newest usable snapshot directory.
+        std::vector<std::pair<fs::file_time_type, fs::path>> cands;
+        for (const auto& entry : fs::directory_iterator(snaps, ec)) {
+            if (ec) break;
+            if (is_usable(entry.path())) {
+                std::error_code tec;
+                auto mt = fs::last_write_time(entry.path(), tec);
+                cands.emplace_back(tec ? fs::file_time_type::min() : mt, entry.path());
+            }
+        }
+        if (!cands.empty()) {
+            std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            return cands.front().second.string();
+        }
+    }
+
+    if (home != nullptr && home[0] != '\0') {
+        const fs::path local_m = fs::path(home) / "models" / repo;
+        if (is_usable(local_m)) return local_m.string();
+    }
+
+    throw std::runtime_error("Model '" + spec + "' not found locally. Download with:\n  hf download " + spec);
+}
+
 static std::string default_model_id(const std::string& model_dir) {
     namespace fs = std::filesystem;
     std::string cleaned = model_dir;
     while (cleaned.size() > 1 && cleaned.back() == '/') cleaned.pop_back();
     fs::path p(cleaned);
+    // HuggingFace hub snapshot: .../models--<org>--<repo>/snapshots/<revision> -> "<repo>"
+    if (p.has_parent_path() && p.parent_path().filename() == "snapshots") {
+        const std::string hub_dir = p.parent_path().parent_path().filename().string();
+        const size_t sep = hub_dir.rfind("--");
+        if (hub_dir.rfind("models--", 0) == 0 && sep != std::string::npos && sep + 2 < hub_dir.size()) {
+            return hub_dir.substr(sep + 2);
+        }
+    }
     std::string base = p.filename().string();
     if (base.empty() || base == "." || base == "..") {
         std::error_code ec;
@@ -444,6 +558,9 @@ bool Cli::parse_args(int argc, char** argv) {
             else if (a == "--suffix-dir") suffix_dirs.push_back(next());
             else if (a == "--raw") raw_prompt = true;
             else if (a == "--no-nvfp4-act") exact_nvfp4_act = false;
+            else if (model_dir.empty() && !a.empty() && a[0] != '-') {
+                model_dir = a;
+            }
             else {
                 std::fprintf(stderr, "Unknown argument: %s\n", a.c_str());
                 return false;
@@ -459,7 +576,21 @@ bool Cli::parse_args(int argc, char** argv) {
     }
 
     if (model_dir.empty()) {
-        std::fprintf(stderr, "Error: --model <dir> is required.\n");
+        std::fprintf(stderr, "Error: model path, HuggingFace repo ID, or alias is required (e.g. `mometal serve qwen4` or `--model <dir>`).\n");
+        return false;
+    }
+    try {
+        model_dir = resolve_model_spec(model_dir, /*require_config=*/true);
+        if (dflash_dir != "auto" && dflash_dir != "off" && dflash_dir != "none" && !dflash_dir.empty()) {
+            dflash_dir = resolve_model_spec(dflash_dir, /*require_config=*/true);
+        }
+        if (loop_opt.dir != "auto" && loop_opt.dir != "off" && loop_opt.dir != "none" && !loop_opt.dir.empty()) {
+            loop_opt.dir = resolve_model_spec(loop_opt.dir, /*require_config=*/false);
+        }
+        if (!edit_opt.path.empty()) edit_opt.path = expand_tilde(edit_opt.path);
+        if (!cache_dir.empty()) cache_dir = expand_tilde(cache_dir);
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "Error: %s\n", ex.what());
         return false;
     }
     if (max_seq <= 0) {
@@ -1505,6 +1636,7 @@ int Cli::serve() {
     srv_cfg.enable_keep_warm = enable_keep_warm;
     srv_cfg.cors_origin = cors_origin;
     srv_cfg.api_key = api_key;
+    srv_cfg.default_effort = effort;
     run_http_server(*model, tok, srv_cfg);
     return 0;
 }
@@ -1920,9 +2052,19 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::string cmd = argv[1];
-    if (cmd == "-h" || cmd == "--help") {
+    if (cmd == "-h" || cmd == "--help" || cmd == "help") {
         print_usage();
         return 0;
+    }
+    if (cmd == "-V" || cmd == "--version" || cmd == "version") {
+        print_version();
+        return 0;
+    }
+    for (int i = 2; i < argc; ++i) {
+        if (std::string(argv[i]) == "-h" || std::string(argv[i]) == "--help") {
+            print_usage();
+            return 0;
+        }
     }
 
     try {

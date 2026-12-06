@@ -6,7 +6,18 @@ if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS deployment version" FORCE)
 endif()
 
-project(mometal LANGUAGES C CXX OBJCXX)
+project(mometal VERSION 0.1.0 LANGUAGES C CXX OBJCXX)
+
+execute_process(
+    COMMAND git rev-parse --short HEAD
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    OUTPUT_VARIABLE MOMETAL_GIT_HASH
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+)
+if(NOT MOMETAL_GIT_HASH)
+    set(MOMETAL_GIT_HASH "unknown")
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -81,6 +92,8 @@ target_include_directories(mometal_core PUBLIC ${MOMETAL_INCLUDE_DIRS})
 target_compile_definitions(mometal_core PUBLIC
     MOMETAL_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
     MOMETAL_METALLIB_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+    MOMETAL_VERSION="${PROJECT_VERSION}"
+    MOMETAL_GIT_HASH="${MOMETAL_GIT_HASH}"
 )
 
 option(MOMETAL_ENABLE_LTO "Enable ThinLTO in Release builds (AppleClang)" ON)

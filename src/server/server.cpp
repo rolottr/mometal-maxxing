@@ -1767,13 +1767,14 @@ bool parse_openai_chat_payload(
     bool& system_before_tools,
     bool& suppress_tools,
     std::string& err_msg,
-    bool allow_empty_messages = false
+    bool allow_empty_messages = false,
+    const std::string& default_effort = "none"
 ) {
     msgs.clear();
     pending_images.clear();
     tools_json.clear();
     tool_breakpoint_indices.clear();
-    effort = "none";
+    effort = normalize_effort_string(default_effort);
     system_before_tools = false;
     suppress_tools = false;
     if (req.contains("system_before_tools") && req["system_before_tools"].is_bool()) {
@@ -2377,7 +2378,8 @@ void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bo
         }
     } else {
         if (!parse_openai_chat_payload(req, msgs, pending_images, tools_json, tool_breakpoint_indices,
-                                       effort, system_before_tools, suppress_tools, parse_err, /*allow_empty_messages=*/true)) {
+                                       effort, system_before_tools, suppress_tools, parse_err,
+                                       /*allow_empty_messages=*/true, st.cfg.default_effort)) {
             send_err(400, "Bad Request", "invalid_request_error", parse_err);
             return;
         }
@@ -2925,7 +2927,8 @@ bool GenerationRequest::parse(std::string& body) {
     } else if (is_chat) {
         std::string parse_err;
         if (!parse_openai_chat_payload(req, msgs, pending_images, tools_json, tool_breakpoint_indices,
-                                       effort, system_before_tools, suppress_tools, parse_err)) {
+                                       effort, system_before_tools, suppress_tools, parse_err,
+                                       /*allow_empty_messages=*/false, st.cfg.default_effort)) {
             send_api_error(400, "Bad Request", "invalid_request_error", parse_err);
             return false;
         }

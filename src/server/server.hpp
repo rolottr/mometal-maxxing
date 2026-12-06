@@ -20,6 +20,8 @@ struct ServerConfig {
     std::string cors_origin;
     // When set, every request must carry it as "Authorization: Bearer KEY" or "x-api-key: KEY".
     std::string api_key;
+    // Default reasoning effort for OpenAI requests that omit reasoning_effort / enable_thinking (default: "none").
+    std::string default_effort = "none";
 };
 
 void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg);
