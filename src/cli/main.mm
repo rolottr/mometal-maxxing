@@ -4,6 +4,7 @@
 #include "inkling2.hpp"
 #include "json.hpp"
 #include "metal_ctx.hpp"
+#include "model_spec.hpp"
 #include "prefix_cache.hpp"
 #include "qwen38.hpp"
 #include "qwen4.hpp"
@@ -106,127 +107,8 @@ static void print_usage() {
     );
 }
 
-static std::string expand_tilde(const std::string& p) {
-    if (p.size() >= 2 && p[0] == '~' && p[1] == '/') {
-        const char* home = std::getenv("HOME");
-        if (home != nullptr && home[0] != '\0') return std::string(home) + p.substr(1);
-    }
-    return p;
-}
-
-static std::string expand_model_alias(const std::string& spec) {
-    if (spec == "qwen4") return "mlx-community/Qwen4-35B-A3B-4bit";
-    if (spec == "qwen3.8" || spec == "qwen38") return "mlx-community/Qwen3.8-27B-4bit";
-    return spec;
-}
-
-// Resolves a local path, HuggingFace org/repo cached locally, or built-in alias (qwen4, qwen3.8) to a local directory.
-static std::string resolve_model_spec(const std::string& raw_spec, bool require_config = true) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const std::string expanded = expand_tilde(raw_spec);
-    if (fs::is_directory(expanded, ec) && !ec) return expanded;
-
-    const std::string spec = expand_model_alias(expanded);
-    if (fs::is_directory(spec, ec) && !ec) return spec;
-
-    // Recognize HuggingFace repo IDs ("org/repo", single slash, not starting with '.' or '/').
-    const size_t slash = spec.find('/');
-    const bool is_hf_repo = (slash != std::string::npos && slash > 0 && slash + 1 < spec.size() &&
-                             spec.find('/', slash + 1) == std::string::npos &&
-                             spec[0] != '/' && spec[0] != '.');
-    if (!is_hf_repo) return expanded;
-
-    const std::string org = spec.substr(0, slash);
-    const std::string repo = spec.substr(slash + 1);
-    const std::string cache_name = "models--" + org + "--" + repo;
-
-    auto is_usable = [&](const fs::path& d) {
-        std::error_code dec;
-        if (!fs::is_directory(d, dec) || dec) return false;
-        if (!require_config) return true;
-        return fs::is_regular_file(d / "config.json", dec) && !dec;
-    };
-
-    std::vector<fs::path> hub_roots;
-    if (const char* hc = std::getenv("HF_HUB_CACHE"); hc != nullptr && hc[0] != '\0') {
-        hub_roots.emplace_back(expand_tilde(hc));
-    }
-    if (const char* hh = std::getenv("HF_HOME"); hh != nullptr && hh[0] != '\0') {
-        hub_roots.push_back(fs::path(expand_tilde(hh)) / "hub");
-    }
-    const char* home = std::getenv("HOME");
-    if (home != nullptr && home[0] != '\0') {
-        hub_roots.push_back(fs::path(home) / ".cache" / "huggingface" / "hub");
-    }
-
-    for (const fs::path& hub : hub_roots) {
-        const fs::path repo_root = hub / cache_name;
-        const fs::path snaps = repo_root / "snapshots";
-        if (!fs::is_directory(snaps, ec) || ec) continue;
-
-        // Prefer refs/main when present and valid.
-        std::ifstream rf(repo_root / "refs" / "main");
-        if (rf.good()) {
-            std::string rev;
-            std::getline(rf, rev);
-            while (!rev.empty() && (rev.back() == '\r' || rev.back() == '\n' || rev.back() == ' ')) rev.pop_back();
-            if (!rev.empty() && is_usable(snaps / rev)) return (snaps / rev).string();
-        }
-
-        // Fall back to the newest usable snapshot directory.
-        std::vector<std::pair<fs::file_time_type, fs::path>> cands;
-        for (const auto& entry : fs::directory_iterator(snaps, ec)) {
-            if (ec) break;
-            if (is_usable(entry.path())) {
-                std::error_code tec;
-                auto mt = fs::last_write_time(entry.path(), tec);
-                cands.emplace_back(tec ? fs::file_time_type::min() : mt, entry.path());
-            }
-        }
-        if (!cands.empty()) {
-            std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            return cands.front().second.string();
-        }
-    }
-
-    if (home != nullptr && home[0] != '\0') {
-        const fs::path local_m = fs::path(home) / "models" / repo;
-        if (is_usable(local_m)) return local_m.string();
-    }
-
-    throw std::runtime_error("Model '" + spec + "' not found locally. Download with:\n  hf download " + spec);
-}
-
-static std::string default_model_id(const std::string& model_dir) {
-    namespace fs = std::filesystem;
-    std::string cleaned = model_dir;
-    while (cleaned.size() > 1 && cleaned.back() == '/') cleaned.pop_back();
-    fs::path p(cleaned);
-    // HuggingFace hub snapshot: .../models--<org>--<repo>/snapshots/<revision> -> "<repo>"
-    if (p.has_parent_path() && p.parent_path().filename() == "snapshots") {
-        const std::string hub_dir = p.parent_path().parent_path().filename().string();
-        const size_t sep = hub_dir.rfind("--");
-        if (hub_dir.rfind("models--", 0) == 0 && sep != std::string::npos && sep + 2 < hub_dir.size()) {
-            return hub_dir.substr(sep + 2);
-        }
-    }
-    std::string base = p.filename().string();
-    if (base.empty() || base == "." || base == "..") {
-        std::error_code ec;
-        fs::path canon = fs::weakly_canonical(p, ec);
-        if (!ec) {
-            std::string cbase = canon.filename().string();
-            if (!cbase.empty()) base = cbase;
-        }
-    }
-    return base.empty() ? cleaned : base;
-}
-
-static bool g_max_seq_explicit = false;   // --max-seq given (Qwen4 otherwise uses its own default limit)
-
 static std::unique_ptr<Model> load_model(
-    MetalContext& ctx, const std::string& dir, int max_seq, bool exact_nvfp4_act,
+    MetalContext& ctx, const std::string& dir, int max_seq, bool max_seq_explicit, bool exact_nvfp4_act,
     const std::string& mtp_dir, int mtp_depth, bool enable_pld,
     const std::string& ane_models_dir, const std::string& ane_tag, int kv_bits, bool kv_bits_explicit,
     int ane_share_layers, bool ane_share_explicit, int sparse_kv_budget = 0,
@@ -280,8 +162,14 @@ static std::unique_ptr<Model> load_model(
                 if (sysctlbyname("hw.memsize", &ram, &len, nullptr, 0) != 0) ram = 0;
                 if (weights == 0) {
                     std::error_code ec;
-                    for (const auto& f : std::filesystem::directory_iterator(dir, ec))
-                        if (f.path().extension() == ".safetensors") weights += f.file_size(ec);
+                    for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
+                        if (ec) break;
+                        std::error_code fec;
+                        if (f.path().extension() == ".safetensors" && f.is_regular_file(fec) && !fec) {
+                            const auto sz = f.file_size(fec);
+                            if (!fec) weights += sz;
+                        }
+                    }
                 }
                 const uint64_t packs = qwen4_ane_linear_pack_bytes(dir, lo.format);
                 want = ram > 0 && weights + packs + (4ull << 30) <= ram / 100 * 85;
@@ -311,7 +199,7 @@ static std::unique_ptr<Model> load_model(
             }
         }
         // Without --max-seq, Qwen4 takes its own default limit (its paged KV slabs grow lazily with the context).
-        return std::make_unique<Qwen4Model>(ctx, dir, g_max_seq_explicit ? max_seq : Qwen4Model::kDefaultMaxContext, acfg, mtp_dir,
+        return std::make_unique<Qwen4Model>(ctx, dir, max_seq_explicit ? max_seq : Qwen4Model::kDefaultMaxContext, acfg, mtp_dir,
                                             mtp_depth, enable_pld, q4_kv_bits, dflash_dir, loop_opt, edit_opt);
     }
     if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
@@ -417,6 +305,8 @@ struct Cli {
     int port = 8089;
     int max_tokens = 256;
     int max_seq = 8192;
+    bool max_seq_explicit = false;
+    bool show_help = false;
     int kv_bits = 8;
     bool kv_bits_explicit = false;
     int ane_share_layers = 64;
@@ -431,7 +321,7 @@ struct Cli {
     bool raw_prompt = false;
     bool exact_nvfp4_act = true;
     bool enable_pld = true;
-    SamplerConfig sc;
+    SamplerConfig sc{0.0f, 20, 0.95f, 0.0f, 1.0f, 42};
     // Byte cap of the disk prefix cache, from --max-disk-cache-gb.
     uint64_t cache_max_bytes = 0;
 
@@ -480,11 +370,16 @@ bool Cli::parse_args(int argc, char** argv) {
                 if (i + 1 >= argc) throw std::runtime_error("Missing value for " + a);
                 return argv[++i];
             };
-            if (a == "--model" || a == "-m") model_dir = next();
+            if (a == "-h" || a == "--help") {
+                show_help = true;
+                print_usage();
+                return true;
+            }
+            else if (a == "--model" || a == "-m") model_dir = next();
             else if (a == "--prompt" || a == "-p") prompt = next();
             else if (a == "--system") system_prompt = next();
             else if (a == "--max-tokens" || a == "-n") max_tokens = parse_strict_int(next(), a);
-            else if (a == "--max-seq") { max_seq = parse_strict_int(next(), a); g_max_seq_explicit = true; }
+            else if (a == "--max-seq") { max_seq = parse_strict_int(next(), a); max_seq_explicit = true; }
             else if (a == "--kv-bits") { kv_bits = parse_strict_int(next(), a); kv_bits_explicit = true; }
             else if (a == "--temp") sc.temperature = parse_strict_float(next(), a);
             else if (a == "--top-k") sc.top_k = parse_strict_int(next(), a);
@@ -589,6 +484,17 @@ bool Cli::parse_args(int argc, char** argv) {
         }
         if (!edit_opt.path.empty()) edit_opt.path = expand_tilde(edit_opt.path);
         if (!cache_dir.empty()) cache_dir = expand_tilde(cache_dir);
+        if (!mtp_dir.empty() && mtp_dir != "auto" && mtp_dir != "off" && mtp_dir != "none") {
+            mtp_dir = expand_tilde(mtp_dir);
+        }
+        if (!ane_models_dir.empty() && ane_models_dir != "auto" && ane_models_dir != "off" && ane_models_dir != "none") {
+            ane_models_dir = expand_tilde(ane_models_dir);
+        }
+        if (!ane_out_dir.empty()) ane_out_dir = expand_tilde(ane_out_dir);
+        if (!tokens_file.empty()) tokens_file = expand_tilde(tokens_file);
+        if (!save_ref_path.empty()) save_ref_path = expand_tilde(save_ref_path);
+        if (!eval_ref_path.empty()) eval_ref_path = expand_tilde(eval_ref_path);
+        for (auto& sd : suffix_dirs) sd = expand_tilde(sd);
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "Error: %s\n", ex.what());
         return false;
@@ -664,7 +570,7 @@ bool Cli::parse_args(int argc, char** argv) {
     if (api_key.empty()) {
         if (const char* env_key = std::getenv("MOMETAL_API_KEY")) api_key = env_key;
     }
-    if (cmd == "serve" && api_key.empty() && host != "127.0.0.1" && host != "localhost" && host != "::1") {
+    if (cmd == "serve" && api_key.empty() && host != "127.0.0.1" && host != "localhost" && host != "::1" && host != "[::1]") {
         std::fprintf(stderr, "[mometal] Warning: listening on %s without --api-key; any machine that can reach this "
                              "address can use the model.\n", host.c_str());
     }
@@ -672,8 +578,8 @@ bool Cli::parse_args(int argc, char** argv) {
     for (char& c : effort) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (effort == "off") effort = "none";
     if (effort != "none" && effort != "minimal" && effort != "low" &&
-        effort != "medium" && effort != "high" && effort != "xhigh") {
-        std::fprintf(stderr, "Error: invalid --effort \"%s\" (expected none|minimal|low|medium|high|xhigh).\n",
+        effort != "medium" && effort != "high" && effort != "xhigh" && effort != "max") {
+        std::fprintf(stderr, "Error: invalid --effort \"%s\" (expected none|minimal|low|medium|high|xhigh|max).\n",
                      effort.c_str());
         return false;
     }
@@ -691,7 +597,7 @@ int Cli::build_ane() {
                 lo.model_dir = model_dir;
                 lo.out_dir = ane_out_dir;
                 lo.format = (ane_format == "auto" || ane_format.empty()) ? "f16" : ane_format;
-                lo.rows = ane_rows_explicit ? ane_rows : 512;
+                lo.rows = ane_rows_explicit ? ane_rows : 256;
                 lo.workers = ane_workers;
                 lo.packs = std::move(lp);
                 AneBuildResult r = build_ane_linear_packs(lo);
@@ -855,7 +761,7 @@ int Cli::run_command() {
     // Model initialization has its own @autoreleasepool, so its temporary Obj-C objects are freed before serving.
     @autoreleasepool {
         ctx_ptr = std::make_unique<MetalContext>();
-        model = load_model(*ctx_ptr, model_dir, max_seq, exact_nvfp4_act, mtp_dir, mtp_depth, enable_pld,
+        model = load_model(*ctx_ptr, model_dir, max_seq, max_seq_explicit, exact_nvfp4_act, mtp_dir, mtp_depth, enable_pld,
                            ane_models_dir, ane_tag, kv_bits, kv_bits_explicit, ane_share_layers, ane_share_explicit,
                            sparse_kv_budget, dflash_dir, dflash_explicit, ane_rows, ane_conv4d, ane_rows_explicit,
                            loop_opt, edit_opt);
@@ -955,7 +861,7 @@ void Cli::index_suffix_dirs() {
             if (n_toks >= kMaxSuffixTokens) break;
             std::error_code ec;
             struct stat dir_st{};
-            if (::lstat(dir.c_str(), &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) continue;
+            if (::stat(dir.c_str(), &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) continue;
             for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
                  it != fs::recursive_directory_iterator(); it.increment(ec)) {
                 if (ec) { ec.clear(); continue; }
@@ -1273,6 +1179,7 @@ int Cli::bench() {
                              ex.what());
             }
         }
+        if (!suffix_dirs.empty() && tok_ok) index_suffix_dirs();
 
         // Finds the tokens the chat template puts before and after the user text, when !raw_prompt.
         auto compute_chat_frame = [&](std::vector<int>& prefix_frame, std::vector<int>& suffix_frame) -> bool {
@@ -1732,6 +1639,7 @@ int Cli::run() {
                     keep = emit_tok(batch[j]);
                     if (!keep) break;
                 }
+                if (batch.empty()) break;
                 next_tok = batch.back();
             } else if (allow_spec && !sampler.is_greedy() && model->supports_mtp_sampled()) {
                 model->set_max_spec_tokens(rem_toks);
@@ -1746,6 +1654,7 @@ int Cli::run() {
                     keep = emit_tok(batch[j]);
                     if (!keep) break;
                 }
+                if (batch.empty()) break;
                 next_tok = batch.back();
             } else if (sampler.is_greedy()) {
                 next_tok = model->forward_greedy(next_tok);
@@ -1947,6 +1856,7 @@ int Cli::chat() {
                         if (emitted_j && j + 1 < batch.size()) cached_ids.push_back(batch[j]);
                         if (!keep) break;
                     }
+                    if (batch.empty()) break;
                     next_tok = batch.back();
                 } else if (allow_spec && !sampler.is_greedy() && model->supports_mtp_sampled()) {
                     model->set_max_spec_tokens(rem_toks);
@@ -1962,6 +1872,7 @@ int Cli::chat() {
                         if (emitted_j && j + 1 < batch.size()) cached_ids.push_back(batch[j]);
                         if (!keep) break;
                     }
+                    if (batch.empty()) break;
                     next_tok = batch.back();
                 } else if (sampler.is_greedy()) {
                     cached_ids.push_back(next_tok);
@@ -1979,6 +1890,7 @@ int Cli::chat() {
             model->set_max_spec_tokens(0);
             if (static_cast<int>(cached_ids.size()) != model->position()) {
                 cached_ids.clear();
+                sampler.reset(sc.seed);
             } else if (cached_ids.size() >= 32) {
                 model->save_ram_snapshot(cached_ids, {}, /*pin_priority=*/1);
             }
@@ -2060,17 +1972,12 @@ int main(int argc, char** argv) {
         print_version();
         return 0;
     }
-    for (int i = 2; i < argc; ++i) {
-        if (std::string(argv[i]) == "-h" || std::string(argv[i]) == "--help") {
-            print_usage();
-            return 0;
-        }
-    }
 
     try {
         Cli cli;
         cli.cmd = cmd;
         if (!cli.parse_args(argc, argv)) return 1;
+        if (cli.show_help) return 0;
         if (cli.cmd == "build-ane") return cli.build_ane();
         return cli.run_command();
     } catch (const std::exception& ex) {

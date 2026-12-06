@@ -9,15 +9,18 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -76,7 +79,7 @@ ssize_t recv_some_interruptible(int fd, char* buf, size_t cap,
             if (errno == EINTR) continue;
             return -1;
         }
-        ssize_t n = recv(fd, buf, cap, 0);
+        ssize_t n = recv(fd, buf, cap, MSG_DONTWAIT);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
@@ -377,14 +380,59 @@ struct RequestHeaders {
     std::string cors_request_headers;
 };
 
-// Lowercased host of "host[:port]"; an IPv6 literal keeps its brackets.
-std::string authority_host(std::string_view authority) {
-    size_t end = authority.find(':');
-    if (!authority.empty() && authority.front() == '[') {
-        const size_t rb = authority.find(']');
-        end = (rb == std::string_view::npos) ? authority.size() : rb + 1;
+// Parses an HTTP authority ("host[:port]" or "[ipv6][:port]") strictly, rejecting userinfo, path,
+// query/fragment delimiters, whitespace/control chars, malformed IPv6 brackets, or invalid ports.
+// On success, host_out is lowercased (an IPv6 literal keeps its brackets).
+bool parse_authority_host(std::string_view authority, std::string& host_out) {
+    host_out.clear();
+    if (authority.empty()) return false;
+    for (unsigned char c : authority) {
+        if (c <= 0x20u || c == 0x7Fu || c == '@' || c == '/' || c == '?' || c == '#' || c == '\\') {
+            return false;
+        }
     }
-    return to_lower_ascii(std::string(authority.substr(0, end)));
+    auto parse_port = [](std::string_view port_sv) -> bool {
+        if (port_sv.empty() || port_sv.size() > 5) return false;
+        unsigned int port = 0;
+        for (unsigned char c : port_sv) {
+            if (c < '0' || c > '9') return false;
+            port = port * 10u + static_cast<unsigned int>(c - '0');
+        }
+        return port <= 65535u;
+    };
+
+    if (authority.front() == '[') {
+        const size_t rb = authority.find(']');
+        if (rb == std::string_view::npos || rb < 2) return false;
+        const std::string inner(authority.substr(1, rb - 1));
+        in6_addr a6{};
+        if (inet_pton(AF_INET6, inner.c_str(), &a6) != 1) return false;
+        const std::string_view rest = authority.substr(rb + 1);
+        if (!rest.empty()) {
+            if (rest.front() != ':' || !parse_port(rest.substr(1))) return false;
+        }
+        host_out = to_lower_ascii(std::string(authority.substr(0, rb + 1)));
+        return true;
+    }
+
+    if (authority.find('[') != std::string_view::npos || authority.find(']') != std::string_view::npos) {
+        return false;
+    }
+    const size_t colon = authority.find(':');
+    std::string_view host_sv = authority;
+    if (colon != std::string_view::npos) {
+        if (authority.find(':', colon + 1) != std::string_view::npos) return false;
+        if (!parse_port(authority.substr(colon + 1))) return false;
+        host_sv = authority.substr(0, colon);
+    }
+    if (host_sv.empty()) return false;
+    for (unsigned char c : host_sv) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+        if (!ok) return false;
+    }
+    host_out = to_lower_ascii(std::string(host_sv));
+    return true;
 }
 
 bool has_suffix(const std::string& s, std::string_view suffix) {
@@ -412,7 +460,8 @@ bool is_local_web_origin(std::string_view origin) {
     if (sep == std::string_view::npos) return false;
     const std::string_view scheme = origin.substr(0, sep);
     if (scheme != "http" && scheme != "https") return false;
-    const std::string host = authority_host(origin.substr(sep + 3));
+    std::string host;
+    if (!parse_authority_host(origin.substr(sep + 3), host)) return false;
     return host == "localhost" || has_suffix(host, ".localhost") || classify_host(host) == HostKind::LOOPBACK_IP;
 }
 
@@ -424,14 +473,48 @@ std::string allowed_cors_origin(const ServerConfig& cfg, const std::string& orig
     return {};
 }
 
+// Sanitizes Access-Control-Request-Headers to a comma-separated list of valid HTTP header token names.
+std::string sanitize_cors_request_headers(const std::string& raw) {
+    if (raw.empty()) return {};
+    std::string out;
+    size_t start = 0;
+    while (start <= raw.size()) {
+        const size_t comma = raw.find(',', start);
+        const std::string_view part = (comma == std::string::npos)
+            ? std::string_view(raw).substr(start)
+            : std::string_view(raw).substr(start, comma - start);
+        std::string tok = trim_ows(part);
+        if (!tok.empty()) {
+            bool ok = true;
+            for (unsigned char c : tok) {
+                if (!is_valid_http_token_char(c)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                if (!out.empty()) out += ", ";
+                out += tok;
+            }
+        }
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return out;
+}
+
 // DNS rebinding makes a browser send a foreign page's requests to 127.0.0.1 with that page's name in Host.
 // A server bound to loopback therefore accepts only IP literals and names that cannot be registered publicly.
 bool is_allowed_host_header(const ServerConfig& cfg, const std::string& host_header) {
-    const std::string bind_host = authority_host(cfg.host.find(':') != std::string::npos && cfg.host.front() != '['
-                                                     ? "[" + cfg.host + "]" : cfg.host);
+    std::string bind_host;
+    const std::string bind_raw = (!cfg.host.empty() && cfg.host.find(':') != std::string::npos && cfg.host.front() != '[')
+        ? ("[" + cfg.host + "]") : cfg.host;
+    if (!parse_authority_host(bind_raw, bind_host)) return true;
     if (bind_host != "localhost" && classify_host(bind_host) != HostKind::LOOPBACK_IP) return true;
-    const std::string host = authority_host(host_header);
-    if (host.empty() || host == "localhost" || classify_host(host) != HostKind::NAME) return true;
+    if (host_header.empty()) return true; // HTTP/1.1 missing Host is already rejected with 400 in read_http_headers.
+    std::string host;
+    if (!parse_authority_host(host_header, host)) return false;
+    if (host == "localhost" || classify_host(host) != HostKind::NAME) return true;
     return has_suffix(host, ".localhost") || has_suffix(host, ".local") || has_suffix(host, ".internal");
 }
 
@@ -454,18 +537,27 @@ bool has_valid_api_key(const ServerConfig& cfg, const RequestHeaders& hdr) {
     return constant_time_equal(trim_ows(std::string_view(hdr.authorization).substr(bearer.size())), cfg.api_key);
 }
 
-bool read_http_request(int fd, std::string& method, std::string& path, std::string& body, RequestHeaders& req_hdr,
-                       int& err_status, std::string& err_msg, bool& client_keep_alive) {
+struct HttpBodyState {
+    std::string initial_bytes;
+    size_t content_len = 0;
+    bool chunked = false;
+    bool expect_100 = false;
+    bool is_http11 = false;
+    SteadyClock::time_point body_deadline{};
+};
+
+bool read_http_headers(int fd, std::string& method, std::string& path, RequestHeaders& req_hdr,
+                       HttpBodyState& body_st, int& err_status, std::string& err_msg, bool& client_keep_alive) {
     req_hdr = RequestHeaders{};
+    body_st = HttpBodyState{};
     err_status = 0;
     err_msg.clear();
     method.clear();
     path.clear();
-    body.clear();
     client_keep_alive = false;
 
     const auto hdr_deadline = SteadyClock::now() + std::chrono::seconds(15);
-    const auto body_deadline = SteadyClock::now() + std::chrono::seconds(120);
+    body_st.body_deadline = SteadyClock::now() + std::chrono::seconds(120);
     bool timed_out = false;
 
     std::string buf;
@@ -557,6 +649,8 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
 
     bool has_content_len = false;
     bool has_transfer_enc = false;
+    bool has_host = false;
+    bool has_origin = false;
     size_t content_len = 0;
     bool chunked = false;
     bool expect_100 = false;
@@ -592,6 +686,13 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
             }
             std::string name = to_lower_ascii(std::string(raw_name));
             std::string val  = trim_ows(line.substr(colon + 1));
+            for (unsigned char c : val) {
+                if ((c < 0x20u && c != '\t') || c == 0x7Fu) {
+                    err_status = 400;
+                    err_msg = "Invalid control character in HTTP header value";
+                    return false;
+                }
+            }
             if (name == "content-length") {
                 size_t parsed_cl = 0;
                 if (!parse_strict_u64_dec(val, parsed_cl)) {
@@ -647,8 +748,20 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
                     tok_start = comma + 1;
                 }
             } else if (name == "origin") {
+                if (has_origin) {
+                    err_status = 400;
+                    err_msg = "Duplicate Origin header";
+                    return false;
+                }
+                has_origin = true;
                 req_hdr.origin = val;
             } else if (name == "host") {
+                if (has_host) {
+                    err_status = 400;
+                    err_msg = "Duplicate Host header";
+                    return false;
+                }
+                has_host = true;
                 req_hdr.host = val;
             } else if (name == "authorization") {
                 req_hdr.authorization = val;
@@ -666,21 +779,50 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
             return false;
         }
     }
+    if (is_http11 && (!has_host || req_hdr.host.empty())) {
+        err_status = 400;
+        err_msg = "Missing Host header in HTTP/1.1 request";
+        return false;
+    }
+    if (has_host && !req_hdr.host.empty()) {
+        std::string parsed_host;
+        if (!parse_authority_host(req_hdr.host, parsed_host)) {
+            err_status = 400;
+            err_msg = "Invalid Host header";
+            return false;
+        }
+    }
     client_keep_alive = is_http11 ? !saw_conn_close : (saw_conn_keep_alive && !saw_conn_close);
 
     const size_t body_start = hdr_end + 4;
-    const size_t initial_body = buf.size() - body_start;
-    if (expect_100 && is_http11) {
-        const bool need_more = chunked ? (initial_body == 0) : (initial_body < content_len);
+    body_st.initial_bytes.assign(buf.data() + body_start, buf.size() - body_start);
+    body_st.content_len = content_len;
+    body_st.chunked = chunked;
+    body_st.expect_100 = expect_100;
+    body_st.is_http11 = is_http11;
+    return true;
+}
+
+bool read_http_body(int fd, HttpBodyState& body_st, std::string& body, int& err_status, std::string& err_msg) {
+    body.clear();
+    err_status = 0;
+    err_msg.clear();
+
+    const size_t initial_body = body_st.initial_bytes.size();
+    if (body_st.expect_100 && body_st.is_http11) {
+        const bool need_more = body_st.chunked ? (initial_body == 0) : (initial_body < body_st.content_len);
         if (need_more && !send_str(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return false;
     }
 
-    if (chunked) {
-        std::string raw(buf.data() + body_start, initial_body);
-        buf.clear();
-        buf.shrink_to_fit();
-        body.clear();
+    bool timed_out = false;
+    std::vector<char> tmp(65536);
+
+    if (body_st.chunked) {
+        constexpr size_t MAX_CHUNK_FRAMING_BYTES = 2ull * 1024ull * 1024ull;
+        std::string raw = std::move(body_st.initial_bytes);
+        body_st.initial_bytes.clear();
         size_t pos = 0;
+        size_t framing_bytes = 0;
         while (true) {
             size_t line_end = std::string::npos;
             while ((line_end = raw.find("\r\n", pos)) == std::string::npos) {
@@ -689,12 +831,23 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
                     err_msg = "Malformed chunk header";
                     return false;
                 }
-                ssize_t n = recv_some_interruptible(fd, tmp.data(), tmp.size(), body_deadline, timed_out);
+                ssize_t n = recv_some_interruptible(fd, tmp.data(), tmp.size(), body_st.body_deadline, timed_out);
                 if (n <= 0) {
                     if (timed_out) { err_status = 408; err_msg = "Request body timeout"; }
                     return false;
                 }
                 raw.append(tmp.data(), static_cast<size_t>(n));
+            }
+            if (line_end - pos > 4096) {
+                err_status = 400;
+                err_msg = "Malformed chunk header";
+                return false;
+            }
+            framing_bytes += (line_end - pos) + 2;
+            if (framing_bytes > MAX_CHUNK_FRAMING_BYTES) {
+                err_status = 413;
+                err_msg = "Chunked framing overhead too large";
+                return false;
             }
             size_t chunk_sz = 0;
             if (!parse_strict_chunk_hex(std::string_view(raw.data() + pos, line_end - pos), chunk_sz)) {
@@ -714,7 +867,7 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
                             err_msg = "Chunked trailer too large";
                             return false;
                         }
-                        ssize_t n = recv_some_interruptible(fd, tmp.data(), tmp.size(), body_deadline, timed_out);
+                        ssize_t n = recv_some_interruptible(fd, tmp.data(), tmp.size(), body_st.body_deadline, timed_out);
                         if (n <= 0) {
                             if (timed_out) { err_status = 408; err_msg = "Request body timeout"; }
                             return false;
@@ -774,7 +927,7 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
                 pos = 0;
                 while (rem_data > 0) {
                     const size_t want = std::min(tmp.size(), rem_data);
-                    ssize_t n = recv_some_interruptible(fd, tmp.data(), want, body_deadline, timed_out);
+                    ssize_t n = recv_some_interruptible(fd, tmp.data(), want, body_st.body_deadline, timed_out);
                     if (n <= 0) {
                         if (timed_out) { err_status = 408; err_msg = "Request body timeout"; }
                         return false;
@@ -784,7 +937,7 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
                 }
             }
             while (raw.size() - pos < 2) {
-                ssize_t n = recv_some_interruptible(fd, tmp.data(), tmp.size(), body_deadline, timed_out);
+                ssize_t n = recv_some_interruptible(fd, tmp.data(), tmp.size(), body_st.body_deadline, timed_out);
                 if (n <= 0) {
                     if (timed_out) { err_status = 408; err_msg = "Request body timeout"; }
                     return false;
@@ -797,6 +950,12 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
                 return false;
             }
             pos += 2;
+            framing_bytes += 2;
+            if (framing_bytes > MAX_CHUNK_FRAMING_BYTES) {
+                err_status = 413;
+                err_msg = "Chunked framing overhead too large";
+                return false;
+            }
             if (pos >= 65536) {
                 raw.erase(0, pos);
                 pos = 0;
@@ -804,29 +963,29 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
         }
     }
 
-    if (content_len > MAX_BODY_BYTES) {
+    if (body_st.content_len > MAX_BODY_BYTES) {
         err_status = 413;
         err_msg = "Request body too large";
         return false;
     }
-    if (content_len > 0) {
+    if (body_st.content_len > 0) {
         // Reserve at most 256 KiB before the bytes arrive, so a Content-Length header alone cannot claim 64 MiB.
-        body.reserve(std::min<size_t>(content_len, 262144u));
-        const size_t copy_n = std::min(initial_body, content_len);
-        body.assign(buf.data() + body_start, copy_n);
+        body.reserve(std::min<size_t>(body_st.content_len, 262144u));
+        const size_t copy_n = std::min(initial_body, body_st.content_len);
+        body.assign(body_st.initial_bytes.data(), copy_n);
     }
-    buf.clear();
-    buf.shrink_to_fit();
-    while (body.size() < content_len) {
-        const size_t want = std::min(tmp.size(), content_len - body.size());
-        ssize_t n = recv_some_interruptible(fd, tmp.data(), want, body_deadline, timed_out);
+    body_st.initial_bytes.clear();
+    body_st.initial_bytes.shrink_to_fit();
+    while (body.size() < body_st.content_len) {
+        const size_t want = std::min(tmp.size(), body_st.content_len - body.size());
+        ssize_t n = recv_some_interruptible(fd, tmp.data(), want, body_st.body_deadline, timed_out);
         if (n <= 0) {
             if (timed_out) { err_status = 408; err_msg = "Request body timeout"; }
             return false;
         }
         body.append(tmp.data(), static_cast<size_t>(n));
     }
-    if (body.size() > content_len) body.resize(content_len);
+    if (body.size() > body_st.content_len) body.resize(body_st.content_len);
     return true;
 }
 
@@ -1205,7 +1364,6 @@ struct ServerState {
     std::atomic<int> active_conns{0};
     std::atomic<int> urgent_requests{0};
     std::atomic<int> cached_position{0};
-    std::atomic<int64_t> last_req_ns{0};
     std::atomic<int64_t> last_req_end_ns{0};
     std::atomic<uint64_t> req_seq{0};
     uint64_t server_epoch = 0;
@@ -1213,7 +1371,6 @@ struct ServerState {
     ServerState(Model& m, const Tokenizer& t, const ServerConfig& c, std::string mid)
         : model(m), tok(t), cfg(c), model_id(std::move(mid)), disk_cache(c.cache_dir, c.cache_max_bytes) {
         int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
-        last_req_ns.store(now_ns, std::memory_order_relaxed);
         last_req_end_ns.store(now_ns, std::memory_order_relaxed);
         server_epoch = static_cast<uint64_t>(now_ns) & 0xFFFFFu;
     }
@@ -1308,6 +1465,44 @@ std::string normalize_effort_string(std::string s) {
     s = to_lower_ascii(trim_ows(s));
     if (s.empty() || s == "off") return "none";
     return s;
+}
+
+bool parse_effort_string(const std::string& raw, std::string& out, std::string& err_msg) {
+    std::string s = to_lower_ascii(trim_ows(raw));
+    if (s.empty() || s == "off" || s == "none") {
+        out = "none";
+        return true;
+    }
+    if (s == "minimal" || s == "low" || s == "medium" || s == "high" || s == "xhigh" || s == "max") {
+        out = std::move(s);
+        return true;
+    }
+    // Inkling2 accepts a continuous effort fraction in [0, 1].
+    bool valid_dec = true;
+    bool has_digit = false;
+    bool has_dot = false;
+    for (unsigned char c : s) {
+        if (c >= '0' && c <= '9') {
+            has_digit = true;
+        } else if (c == '.' && !has_dot) {
+            has_dot = true;
+        } else {
+            valid_dec = false;
+            break;
+        }
+    }
+    if (valid_dec && has_digit) {
+        errno = 0;
+        char* ep = nullptr;
+        double v = std::strtod(s.c_str(), &ep);
+        if (errno == 0 && ep == s.c_str() + s.size() && std::isfinite(v) && v >= 0.0 && v <= 1.0) {
+            out = (v == 0.0) ? "none" : std::move(s);
+            return true;
+        }
+    }
+    err_msg = "Invalid reasoning effort '" + raw +
+              "'; expected one of none, off, minimal, low, medium, high, xhigh, max, or a number in [0, 1]";
+    return false;
 }
 
 std::vector<int> encode_chat_cached(
@@ -1446,12 +1641,19 @@ bool parse_anthropic_messages_payload(
         if (thinking_enabled_or_adaptive &&
             req.contains("output_config") && req["output_config"].is_object() &&
             req["output_config"].contains("effort") && req["output_config"]["effort"].is_string()) {
-            std::string oc_eff = normalize_effort_string(req["output_config"]["effort"].as_string());
-            if (oc_eff != "none") effort = oc_eff;
+            std::string oc_eff;
+            if (!parse_effort_string(req["output_config"]["effort"].as_string(), oc_eff, err_msg)) {
+                return false;
+            }
+            if (oc_eff != "none") effort = std::move(oc_eff);
         } else if (req.contains("effort") && req["effort"].is_string()) {
-            effort = normalize_effort_string(req["effort"].as_string());
+            if (!parse_effort_string(req["effort"].as_string(), effort, err_msg)) {
+                return false;
+            }
         } else if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
-            effort = normalize_effort_string(req["reasoning_effort"].as_string());
+            if (!parse_effort_string(req["reasoning_effort"].as_string(), effort, err_msg)) {
+                return false;
+            }
         }
     }
     effort = normalize_effort_string(effort);
@@ -1781,12 +1983,18 @@ bool parse_openai_chat_payload(
         system_before_tools = req["system_before_tools"].as_bool();
     }
 
-    // Reasoning effort from reasoning_effort, reasoning.effort, enable_thinking and chat_template_kwargs
+    // Reasoning effort from reasoning_effort, reasoning.effort, enable_thinking and chat_template_kwargs.
+    // Precedence is consistent top-level and inside chat_template_kwargs: effort string first, then
+    // enable_thinking (false disables, true promotes "none" to "medium").
     if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
-        effort = normalize_effort_string(req["reasoning_effort"].as_string());
+        if (!parse_effort_string(req["reasoning_effort"].as_string(), effort, err_msg)) {
+            return false;
+        }
     } else if (req.contains("reasoning") && req["reasoning"].is_object() &&
                req["reasoning"].contains("effort") && req["reasoning"]["effort"].is_string()) {
-        effort = normalize_effort_string(req["reasoning"]["effort"].as_string());
+        if (!parse_effort_string(req["reasoning"]["effort"].as_string(), effort, err_msg)) {
+            return false;
+        }
     }
     if (req.contains("enable_thinking") && req["enable_thinking"].is_bool()) {
         bool et = req["enable_thinking"].as_bool();
@@ -1795,12 +2003,14 @@ bool parse_openai_chat_payload(
     }
     if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
         const auto& ctk = req["chat_template_kwargs"];
+        if (ctk.contains("reasoning_effort") && ctk["reasoning_effort"].is_string()) {
+            if (!parse_effort_string(ctk["reasoning_effort"].as_string(), effort, err_msg)) {
+                return false;
+            }
+        }
         if (ctk.contains("enable_thinking") && ctk["enable_thinking"].is_bool()) {
             if (!ctk["enable_thinking"].as_bool()) effort = "none";
             else if (effort == "none") effort = "medium";
-        }
-        if (ctk.contains("reasoning_effort") && ctk["reasoning_effort"].is_string()) {
-            effort = normalize_effort_string(ctk["reasoning_effort"].as_string());
         }
     }
     effort = normalize_effort_string(effort);
@@ -3049,8 +3259,16 @@ bool GenerationRequest::run_locked() {
                                      std::memory_order_relaxed);
         }
     } req_end_guard{st};
-    if (is_client_disconnected(fd, detect_fin) || g_shutdown_requested.load(std::memory_order_relaxed)) {
+    if (is_client_disconnected(fd, detect_fin)) {
         return false;
+    }
+    if (g_shutdown_requested.load(std::memory_order_relaxed)) {
+        has_deferred_error = true;
+        deferred_err_status = 503;
+        deferred_err_status_text = "Service Unavailable";
+        deferred_err_anth_type = "overloaded_error";
+        deferred_err_msg = "Server shutting down";
+        return true;
     }
     bool model_dirty = false;
 
@@ -4025,6 +4243,7 @@ bool GenerationRequest::run_locked() {
                                 }
                                 defer_sse_flush = false;
                                 if (!flush_sse()) keep_going = false;
+                                if (mtp_batch.empty()) break;
                                 next_tok = mtp_batch.back();
                             } else if (allow_spec && !sampler.is_greedy() && st.model.supports_mtp_sampled()) {
                                 st.model.set_max_spec_tokens(rem_toks);
@@ -4046,6 +4265,7 @@ bool GenerationRequest::run_locked() {
                                 }
                                 defer_sse_flush = false;
                                 if (!flush_sse()) keep_going = false;
+                                if (mtp_batch.empty()) break;
                                 next_tok = mtp_batch.back();
                             } else if (sampler.is_greedy()) {
                                 st.state_tokens.push_back(next_tok);
@@ -4141,6 +4361,13 @@ bool GenerationRequest::run_locked() {
                             anth_open_out = anth_open;
                             anth_block_idx_out = anth_block_idx;
                         }
+                    } else if (g_shutdown_requested.load(std::memory_order_relaxed) &&
+                               !is_client_disconnected(fd, detect_fin)) {
+                        has_deferred_error = true;
+                        deferred_err_status = 503;
+                        deferred_err_status_text = "Service Unavailable";
+                        deferred_err_anth_type = "overloaded_error";
+                        deferred_err_msg = "Server shutting down";
                     }
                 }
             }
@@ -4427,20 +4654,25 @@ void handle_connection(ServerState& st, int fd) {
     int err_status = 0;
     bool client_keep_alive = false;
     RequestHeaders req_hdr;
-    if (!read_http_request(fd, method, path, body, req_hdr, err_status, err_msg, client_keep_alive)) {
+    HttpBodyState body_st;
+    auto send_read_err = [&](const std::string& cors_hdr = {}) {
         if (err_status != 0) {
             const char* stxt = (err_status == 413) ? "Payload Too Large"
                              : (err_status == 431) ? "Request Header Fields Too Large"
                              : (err_status == 417) ? "Expectation Failed"
                              : (err_status == 408) ? "Request Timeout"
                              : "Bad Request";
-            send_json_response(fd, err_status, stxt, make_openai_error_json(err_msg));
+            send_json_response(fd, err_status, stxt, make_openai_error_json(err_msg), cors_hdr);
             drain_and_halfclose_on_error(fd);
         }
+    };
+
+    if (!read_http_headers(fd, method, path, req_hdr, body_st, err_status, err_msg, client_keep_alive)) {
+        send_read_err();
         return;
     }
 
-    // Refuse web pages that are not allowed to call the server before any route runs.
+    // Refuse web pages and unauthenticated callers before reading any request body or sending 100 Continue.
     const std::string cors = allowed_cors_origin(st.cfg, req_hdr.origin);
     if (!is_allowed_host_header(st.cfg, req_hdr.host)) {
         send_json_response(fd, 403, "Forbidden", make_openai_error_json(
@@ -4461,9 +4693,6 @@ void handle_connection(ServerState& st, int fd) {
         return;
     }
 
-    st.last_req_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
-                         std::memory_order_relaxed);
-
     // Strip optional ?query string from route path
     std::string route = path;
     size_t qm = route.find('?');
@@ -4473,10 +4702,11 @@ void handle_connection(ServerState& st, int fd) {
         std::string resp = "HTTP/1.1 204 No Content\r\n";
         if (!cors.empty()) {
             // Allow the headers the client says it will send: SDKs add their own (x-stainless-*, anthropic-*).
+            const std::string allow_hdrs = sanitize_cors_request_headers(req_hdr.cors_request_headers);
             resp += cors_header_lines(cors);
             resp += "Access-Control-Allow-Headers: " +
-                    (req_hdr.cors_request_headers.empty() ? std::string("Content-Type, Authorization, X-API-Key")
-                                                          : req_hdr.cors_request_headers) + "\r\n";
+                    (allow_hdrs.empty() ? std::string("Content-Type, Authorization, X-API-Key")
+                                        : allow_hdrs) + "\r\n";
             resp += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
             resp += "Access-Control-Max-Age: 600\r\n";
         }
@@ -4495,19 +4725,29 @@ void handle_connection(ServerState& st, int fd) {
         return;
     }
 
-    if (method == "POST" && route == "/v1/messages/count_tokens") {
+    const bool is_count_tokens = (method == "POST" && route == "/v1/messages/count_tokens");
+    const bool is_prewarm = (method == "POST" && (route == "/v1/messages/prewarm" || route == "/v1/prewarm"));
+    const bool is_gen = (method == "POST" &&
+                         (route == "/v1/chat/completions" || route == "/v1/completions" || route == "/v1/messages"));
+    if (!is_count_tokens && !is_prewarm && !is_gen) {
+        send_json_response(fd, 404, "Not Found", make_openai_error_json("not found", "invalid_request_error"), cors);
+        drain_and_halfclose_on_error(fd);
+        return;
+    }
+
+    if (!read_http_body(fd, body_st, body, err_status, err_msg)) {
+        send_read_err(cors);
+        return;
+    }
+
+    if (is_count_tokens) {
         handle_count_tokens(st, fd, body, cors);
         return;
     }
 
     // Prewarm endpoints (Anthropic and OpenAI request schemas)
-    if (method == "POST" && (route == "/v1/messages/prewarm" || route == "/v1/prewarm")) {
+    if (is_prewarm) {
         handle_prewarm_request(st, fd, body, route == "/v1/messages/prewarm", client_keep_alive, cors);
-        return;
-    }
-
-    if (method != "POST" || (route != "/v1/chat/completions" && route != "/v1/completions" && route != "/v1/messages")) {
-        send_json_response(fd, 404, "Not Found", make_openai_error_json("not found", "invalid_request_error"), cors);
         return;
     }
 
@@ -4541,11 +4781,20 @@ void handle_connection(ServerState& st, int fd) {
     }
 }
 
+void validate_cors_origin_config(const std::string& cors_origin) {
+    for (unsigned char c : cors_origin) {
+        if (c == '\r' || c == '\n' || c == '\0') {
+            throw std::runtime_error("cors_origin must not contain CR, LF, or NUL characters");
+        }
+    }
+}
+
 } // namespace
 
 void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg) {
-    if (cfg.cors_origin.find('\r') != std::string::npos || cfg.cors_origin.find('\n') != std::string::npos) {
-        throw std::runtime_error("cors_origin must not contain CR or LF characters");
+    validate_cors_origin_config(cfg.cors_origin);
+    if (cfg.port < 0 || cfg.port > 65535) {
+        throw std::runtime_error("Invalid port: " + std::to_string(cfg.port));
     }
     signal(SIGPIPE, SIG_IGN);
     g_shutdown_requested.store(false, std::memory_order_relaxed);
@@ -4556,40 +4805,77 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
 
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) throw std::runtime_error("socket() failed");
-
-    int opt = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(cfg.port));
-    if (inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr) <= 0) {
-        close(srv);
-        throw std::runtime_error("Invalid host IP: " + cfg.host);
+    std::string bind_host_str = cfg.host;
+    if (bind_host_str.size() >= 2 && bind_host_str.front() == '[' && bind_host_str.back() == ']') {
+        bind_host_str = bind_host_str.substr(1, bind_host_str.size() - 2);
     }
-    if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        close(srv);
-        throw std::runtime_error("bind() failed on " + cfg.host + ":" + std::to_string(cfg.port));
+
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    const std::string port_str = std::to_string(cfg.port);
+    addrinfo* res = nullptr;
+    int gai_rc = getaddrinfo(bind_host_str.empty() ? nullptr : bind_host_str.c_str(),
+                             port_str.c_str(), &hints, &res);
+    if (gai_rc != 0 || res == nullptr) {
+        throw std::runtime_error("Invalid host '" + cfg.host + "': " + gai_strerror(gai_rc));
     }
+    struct AddrInfoGuard {
+        addrinfo* p = nullptr;
+        ~AddrInfoGuard() { if (p != nullptr) freeaddrinfo(p); }
+    } ai_guard{res};
+
+    int srv = -1;
+    int last_err = 0;
+    for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+        int s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (s < 0) {
+            last_err = errno;
+            continue;
+        }
+        int opt = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        if (fcntl(s, F_SETFD, FD_CLOEXEC) != 0) {
+            // Best effort
+        }
+        int fl = fcntl(s, F_GETFL, 0);
+        if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
+        if (bind(s, rp->ai_addr, rp->ai_addrlen) == 0) {
+            srv = s;
+            break;
+        }
+        last_err = errno;
+        close(s);
+    }
+    if (srv < 0) {
+        throw std::runtime_error("bind() failed on " + cfg.host + ":" + port_str +
+                                 " (" + std::strerror(last_err) + ")");
+    }
+    struct SrvFdGuard {
+        int& fd;
+        ~SrvFdGuard() { if (fd >= 0) { close(fd); fd = -1; } }
+    } srv_guard{srv};
+
     if (listen(srv, 64) < 0) {
-        close(srv);
-        throw std::runtime_error("listen() failed");
+        throw std::runtime_error("listen() failed (" + std::string(std::strerror(errno)) + ")");
     }
 
     // One token at startup, so the mmapped weights are paged in before the first request.
     {
         auto tw0 = std::chrono::steady_clock::now();
-        model.forward_greedy(100);
+        const int warm_tok = (model.info().vocab_size > 100) ? 100 : 0;
+        model.forward_greedy(warm_tok);
         model.reset();
         double w_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
         std::fprintf(stderr, "[mometal] GPU warmup complete in %.1f ms\n", w_ms);
     }
 
     std::string model_id = cfg.model_id.empty() ? model.info().model_dir : cfg.model_id;
-    std::fprintf(stderr, "[mometal] Serving %s (%s) on http://%s:%d\n",
-                 model_id.c_str(), model.info().arch.c_str(), cfg.host.c_str(), cfg.port);
+    const bool is_ipv6_lit = (bind_host_str.find(':') != std::string::npos);
+    std::fprintf(stderr, "[mometal] Serving %s (%s) on http://%s%s%s:%d\n",
+                 model_id.c_str(), model.info().arch.c_str(),
+                 is_ipv6_lit ? "[" : "", bind_host_str.c_str(), is_ipv6_lit ? "]" : "", cfg.port);
 
     struct WorkerGate {
         std::mutex mtx;
@@ -4696,7 +4982,7 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
         if (g_shutdown_requested.load(std::memory_order_relaxed)) break;
         if (pr <= 0) continue;
 
-        sockaddr_in cli{};
+        sockaddr_storage cli{};
         socklen_t cli_len = sizeof(cli);
         int fd = accept(srv, reinterpret_cast<sockaddr*>(&cli), &cli_len);
         if (fd < 0) {
@@ -4706,6 +4992,7 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
             }
             continue;
         }
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
 
         int nodelay = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
@@ -4789,6 +5076,11 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
 
 void serve_single_http_connection(Model& model, const Tokenizer& tok, const ServerConfig& cfg, int client_fd) {
     if (client_fd < 0) return;
+    struct FdGuard {
+        int fd = -1;
+        ~FdGuard() { if (fd >= 0) close(fd); }
+    } fd_guard{client_fd};
+    validate_cors_origin_config(cfg.cors_origin);
 #ifdef SO_NOSIGPIPE
     int nosig = 1;
     setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
@@ -4796,6 +5088,7 @@ void serve_single_http_connection(Model& model, const Tokenizer& tok, const Serv
     std::string model_id = cfg.model_id.empty() ? "mometal" : cfg.model_id;
     ServerState st(model, tok, cfg, model_id);
     st.active_conns.fetch_add(1, std::memory_order_acq_rel);
+    fd_guard.fd = -1; // handle_connection's ConnGuard owns client_fd from here on
     handle_connection(st, client_fd);
     model.wait_pending_save();
 }
