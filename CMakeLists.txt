@@ -42,18 +42,18 @@ set(MOMETAL_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders
 )
 
-add_library(mometal_core STATIC
-    # Core runtime, tokenizer, sampler, vision, safetensors
-    src/core/safetensors.mm
-    src/core/metal_ctx.mm
-    src/core/vision.mm
-    src/core/tokenizer.mm
+# ------------------------------------------------------------------------------
+# Strict 4-target library DAG:
+#   1. mometal_host    (100% pure C++20: sampler, server, kgen; zero ObjC++/Metal)
+#   2. mometal_runtime (ObjC++ Apple framework bridge: Metal HAL, safetensors, tokenizer, vision, ANE)
+#   3. mometal_models  (model backends & DFlash 2 drafter)
+#   4. mometal         (CLI executable)
+# Plus an INTERFACE `mometal_core` alias so existing tests/tools linking `mometal_core` remain seamless.
+# ------------------------------------------------------------------------------
+add_library(mometal_host STATIC
     src/core/sampler.cpp
-    # Apple Neural Engine prefill & single-copy ANE-Share
-    src/ane/ane_mlp.mm
-    src/ane/ane_share.mm
-    src/ane/ane_builder.mm
-    # Load-time Metal kernel generators
+    src/server/server.cpp
+    # Load-time Metal kernel generators (pure C++20, slated for Phase 4 TFC retirement)
     src/kgen/kgen.cpp
     src/kgen/kgen_attn.cpp
     src/kgen/kgen_attn_kv.cpp
@@ -73,7 +73,19 @@ add_library(mometal_core STATIC
     src/kgen/kgen_ane.cpp
     src/kgen/kgen_rows.cpp
     src/kgen/kgen_head.cpp
-    # Model backends & DFlash 2 drafter
+)
+
+add_library(mometal_runtime STATIC
+    src/core/safetensors.mm
+    src/core/metal_ctx.mm
+    src/core/vision.mm
+    src/core/tokenizer.mm
+    src/ane/ane_mlp.mm
+    src/ane/ane_share.mm
+    src/ane/ane_builder.mm
+)
+
+add_library(mometal_models STATIC
     src/models/dflash.mm
     src/models/qwen4/qwen4.mm
     src/models/qwen4/qwen4_hc.mm
@@ -84,13 +96,13 @@ add_library(mometal_core STATIC
     src/models/qwen4/qwen4_ane.mm
     src/models/qwen38/qwen38.mm
     src/models/inkling2/inkling2.mm
-    # HTTP server (OpenAI & Anthropic APIs)
-    src/server/server.cpp
 )
 
-target_include_directories(mometal_core PUBLIC ${MOMETAL_INCLUDE_DIRS})
+target_include_directories(mometal_host PUBLIC ${MOMETAL_INCLUDE_DIRS})
+target_include_directories(mometal_runtime PUBLIC ${MOMETAL_INCLUDE_DIRS})
+target_include_directories(mometal_models PUBLIC ${MOMETAL_INCLUDE_DIRS})
 
-target_compile_definitions(mometal_core PUBLIC
+target_compile_definitions(mometal_runtime PUBLIC
     MOMETAL_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
     MOMETAL_METALLIB_DIR="${CMAKE_CURRENT_BINARY_DIR}"
 )
@@ -115,9 +127,12 @@ function(mometal_target_defaults TARGET)
     endif()
 endfunction()
 
-mometal_target_defaults(mometal_core)
+mometal_target_defaults(mometal_host)
+mometal_target_defaults(mometal_runtime)
+mometal_target_defaults(mometal_models)
 
-target_link_libraries(mometal_core PUBLIC
+target_link_libraries(mometal_runtime PUBLIC
+    mometal_host
     "-framework Foundation"
     "-framework Metal"
     "-framework CoreFoundation"
@@ -127,6 +142,10 @@ target_link_libraries(mometal_core PUBLIC
     "-framework CoreVideo"
     "-framework IOSurface"
 )
+target_link_libraries(mometal_models PUBLIC mometal_runtime)
+
+add_library(mometal_core INTERFACE)
+target_link_libraries(mometal_core INTERFACE mometal_models)
 
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/version.cpp.in"
@@ -242,6 +261,31 @@ if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
     mometal_add_metallib("vision"       "vision.metal"       "metal3.0" "m30")
     mometal_add_metallib("vision"       "vision.metal"       "metal3.1" "m31")
 
+    # Probe offline Metal 4.0 support (Xcode 26+ SDK) to precompile m4_matmul_m40.metallib when available.
+    set(_MOMETAL_M4_PROBE_SRC "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/_mometal_m4_probe.metal")
+    set(_MOMETAL_M4_PROBE_AIR "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/_mometal_m4_probe.air")
+    file(WRITE "${_MOMETAL_M4_PROBE_SRC}" "#include <metal_stdlib>\nusing namespace metal;\nkernel void _m4probe(device float* x [[buffer(0)]]) { x[0] += 1.0f; }\n")
+    execute_process(
+        COMMAND xcrun -sdk macosx metal -c -std=metal4.0 -mmacosx-version-min=26.0 "${_MOMETAL_M4_PROBE_SRC}" -o "${_MOMETAL_M4_PROBE_AIR}"
+        RESULT_VARIABLE _MOMETAL_HAS_M4_RC
+        OUTPUT_QUIET ERROR_QUIET
+    )
+    file(REMOVE "${_MOMETAL_M4_PROBE_SRC}" "${_MOMETAL_M4_PROBE_AIR}")
+    if(_MOMETAL_HAS_M4_RC EQUAL 0 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/m4_matmul.metal")
+        set(_M4_AIR "${CMAKE_CURRENT_BINARY_DIR}/m4_matmul_m40.air")
+        set(_M4_LIB "${CMAKE_CURRENT_BINARY_DIR}/m4_matmul_m40.metallib")
+        add_custom_command(
+            OUTPUT "${_M4_LIB}"
+            BYPRODUCTS "${_M4_AIR}"
+            COMMAND xcrun -sdk macosx metal -c -std=metal4.0 -mmacosx-version-min=26.0 -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" ${_MOMETAL_OPT_FLAG} ${_MOMETAL_MATH_FLAGS} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/m4_matmul.metal" -o "${_M4_AIR}"
+            COMMAND xcrun -sdk macosx metallib "${_M4_AIR}" -o "${_M4_LIB}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/m4_matmul.metal" ${MOMETAL_SHADER_HEADERS}
+            COMMENT "Precompiling Metal 4.0 NAX shader m4_matmul.metal -> m4_matmul_m40.metallib"
+            VERBATIM
+        )
+        list(APPEND MOMETAL_METALLIBS "${_M4_LIB}")
+    endif()
+
     add_custom_target(mometal_shaders ALL DEPENDS ${MOMETAL_METALLIBS})
     add_dependencies(mometal mometal_shaders)
 else()
@@ -266,9 +310,9 @@ if(BUILD_TESTING)
         add_test(NAME ${_test} COMMAND ${_test})
     endforeach()
 
-    # Phase 0 v2 pure-C++20 invariants: ABI/FC registry, analytical L1<1e-12 OT checks, Mach VM telemetry.
-    add_executable(test_v2_invariants tests/test_v2_invariants.cpp src/core/sampler.cpp)
-    target_include_directories(test_v2_invariants PRIVATE ${MOMETAL_INCLUDE_DIRS})
+    # Phase 0 v2 pure-C++20 invariants: links ONLY mometal_host (zero ObjC++ / zero Metal).
+    add_executable(test_v2_invariants tests/test_v2_invariants.cpp)
+    target_link_libraries(test_v2_invariants PRIVATE mometal_host)
     mometal_target_defaults(test_v2_invariants)
     target_compile_options(test_v2_invariants PRIVATE -Werror)
     add_test(NAME test_v2_invariants COMMAND test_v2_invariants)

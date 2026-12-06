@@ -8,6 +8,8 @@
 #import <Metal/Metal.h>
 
 #include "ane_share.hpp"
+#include "compute_pass.hpp"
+#include "metal_arena.hpp"
 #include "metal_ctx.hpp"
 #include "vm_stats.hpp"
 
@@ -119,6 +121,64 @@ void test_zero_swap_transient_alloc() {
     check(swap_delta <= (16ull << 20), "gpu_transient_zero_swap_guard");
 }
 
+void test_placement_arena_and_compute_pass() {
+    mi::MetalContext ctx;
+    id<MTLDevice> dev = (id<MTLDevice>)ctx.device();
+
+    // 3 scratch buffers: A (phase 0), B (phase 1 -> aliases A!), C (phase 0|1 -> must not alias A or B!)
+    mi::PlacementArena arena;
+    const uint32_t hA = arena.declare("A", 1u << 20, 0x1ull);
+    const uint32_t hB = arena.declare("B", 1u << 20, 0x2ull);
+    const uint32_t hC = arena.declare("C", 1u << 20, 0x3ull);
+    arena.finalize(dev, /*untracked=*/false);
+
+    check(arena.offset(hA) == arena.offset(hB), "placement_arena_aliases_disjoint_phases");
+    check(arena.offset(hC) != arena.offset(hA), "placement_arena_separates_overlapping_phases");
+    check(arena.heap_bytes() < arena.naive_bytes(), "placement_arena_reduces_heap_footprint");
+
+    // Verify ComputePass IMP-cached dispatch & barrier on GPU
+    const std::string src = R"(
+#include <metal_stdlib>
+using namespace metal;
+kernel void v2_cp_muladd(device const float* x [[buffer(0)]],
+                         device float* y [[buffer(1)]],
+                         constant float& k [[buffer(2)]],
+                         uint tid [[thread_position_in_grid]]) {
+    y[tid] = x[tid] * 2.0f + k;
+}
+)";
+    id lib = mi::MetalContext::compile_source_cached(dev, "v2_cp_test", src);
+    id<MTLComputePipelineState> pso = (id<MTLComputePipelineState>)mi::MetalContext::pipeline_cached(
+        dev, "v2_cp_test", lib, "v2_cp_muladd", mi::PipelineHints::immutable_buffers(0x1u, true));
+
+    constexpr uint32_t N = 256u;
+    std::vector<float> host_in(N, 3.0f);
+    id<MTLBuffer> bx = (id<MTLBuffer>)ctx.alloc_shared_copy(host_in.data(), N * sizeof(float));
+    id<MTLBuffer> by = (id<MTLBuffer>)ctx.alloc_shared(N * sizeof(float));
+
+    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer(/*retained_references=*/false);
+    id<MTLComputeCommandEncoder> raw_enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    mi::ComputePass pass(raw_enc, /*concurrent=*/true);
+    pass.set_pipeline(pso);
+    pass.set_pipeline(pso); // redundant bind elided
+    pass.bind_buffers({{bx, 0}, {by, 0}});
+    const float k = 5.0f;
+    pass.set_bytes(k, 2);
+    pass.dispatch(MTLSizeMake(N / 32u, 1, 1), MTLSizeMake(32, 1, 1));
+    pass.barrier();
+    [raw_enc endEncoding];
+    [cb commit];
+    mi::CompletionSync::wait(cb, /*low_latency_spin=*/false);
+    mi::MetalContext::check_command_buffer(cb, "v2_cp_test");
+
+    const float* out = static_cast<const float*>([by contents]);
+    bool ok = true;
+    for (uint32_t i = 0; i < N; ++i) {
+        if (out[i] != 11.0f) { ok = false; break; }
+    }
+    check(ok, "compute_pass_imp_dispatch_exact");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -127,6 +187,7 @@ int main(int argc, char** argv) {
             ? std::string(argv[1])
             : std::string(MOMETAL_SHADER_DIR);
         test_shader_occupancy_and_archives(shader_dir);
+        test_placement_arena_and_compute_pass();
         test_ane_share_sip_fallback();
         test_zero_swap_transient_alloc();
     }
