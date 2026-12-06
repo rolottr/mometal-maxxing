@@ -146,8 +146,7 @@ static std::unique_ptr<Model> load_model(
         // --ane-models <dir> uses the packs in <dir> as they are. With --ane-models auto (the default) it is on when the
         // weights, the packs and a 4 GB reserve fit in 85% of the RAM.
         Qwen4AneConfig acfg;
-        const bool loop_wanted = !loop_opt.dir.empty() && loop_opt.dir != "off" && loop_opt.dir != "none" && loop_opt.depth != 1;
-        const bool models_off = (ane_models_dir == "off" || ane_models_dir == "none" || loop_wanted);
+        const bool models_off = (ane_models_dir == "off" || ane_models_dir == "none");
         if (ane_share_explicit && ane_share_layers > 0)
             std::fprintf(stderr, "[mometal] Note: Qwen4 has no single-copy --ane-share; it uses the separate-copy CoreML path "
                                  "(its own copy of the input projections, works with SIP on)%s\n",

@@ -397,12 +397,12 @@ int main() {
             id<MTLBuffer> b_out_m = [dev newBufferWithLength:anc.size() * 4 options:MTLResourceStorageModeShared];
             id<MTLBuffer> b_out_s = [dev newBufferWithLength:anc.size() * 4 options:MTLResourceStorageModeShared];
 
-            auto run_all = [&](const q4m::LoopAdapter& la, id<MTLBuffer> dst) -> double {
+            auto run_all = [&](const q4m::LoopAdapter& la, id<MTLBuffer> dst, bool fused) -> double {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 for (int p = 1; p < la.config().num_passes; ++p) {
-                    la.encode_workspace_entry(enc, p, b_anc, b_sp, dst, M);
-                    for (int lid : la.config().mixer_layers) la.encode_mixer(enc, p, lid, dst, b_sp, M);
+                    la.encode_workspace_entry(enc, p, b_anc, b_sp, dst, M, fused, 0u);
+                    for (int lid : la.config().mixer_layers) la.encode_mixer(enc, p, lid, dst, b_sp, M, fused, 0u);
                 }
                 la.encode_loop_cd(enc, dst, b_anc, dst, M);
                 [enc endEncoding];
@@ -410,20 +410,52 @@ int main() {
                 [cb waitUntilCompleted];
                 return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
             };
-            (void)run_all(la_mlx, b_out_m);   // warmup
-            const double ms = run_all(la_mlx, b_out_m);
-            std::printf("[INFO] real mlx/default_t3 full T=3 adapter overhead (2x entry + 8x mixer + LoopCD, M=%u): %.3f ms\n", M, ms);
+            (void)run_all(la_mlx, b_out_m, false);   // warmup
+            const double ms_unfused = run_all(la_mlx, b_out_m, false);
+            id<MTLBuffer> b_out_f = [dev newBufferWithLength:anc.size() * 4 options:MTLResourceStorageModeShared];
+            (void)run_all(la_mlx, b_out_f, true);
+            const double ms_fused = run_all(la_mlx, b_out_f, true);
+            const float d_fuse = max_abs_diff(static_cast<const float*>([b_out_m contents]),
+                                              static_cast<const float*>([b_out_f contents]), anc.size());
+            const bool fuse_ok = (d_fuse < 1e-4f);
+            if (!fuse_ok) ++fails;
+            std::printf("[INFO] real mlx/default_t3 full T=3 (M=%u): unfused %.3f ms | fused-4mix %.3f ms\n", M, ms_unfused, ms_fused);
+            std::printf("[%s] real mlx/default_t3 fused-4mix vs unfused max_abs_diff=%.2e\n", fuse_ok ? "PASS" : "FAIL", d_fuse);
 
             if (std::filesystem::is_directory(sushi_dir, ec) && !ec) {
                 q4m::LoopOptions os; os.dir = sushi_dir.string(); os.cd_omega = 0.15f;
                 q4m::LoopAdapter la_sushi;
                 la_sushi.init(dev, os, dims, 40, "");
-                (void)run_all(la_sushi, b_out_s);
-                const float dms = max_abs_diff(static_cast<const float*>([b_out_m contents]),
+                (void)run_all(la_sushi, b_out_s, true);
+                const float dms = max_abs_diff(static_cast<const float*>([b_out_f contents]),
                                                static_cast<const float*>([b_out_s contents]), anc.size());
                 const bool ok = (dms == 0.0f);
                 if (!ok) ++fails;
-                std::printf("[%s] real mlx/default_t3 vs sushi/default_t3 max_abs_diff=%.2e\n", ok ? "PASS" : "FAIL", dms);
+                std::printf("[%s] real mlx/default_t3 vs sushi/default_t3 (fused) max_abs_diff=%.2e\n", ok ? "PASS" : "FAIL", dms);
+            }
+            // Prefill M=512 benchmark (simulating 1/8th of a 4k prefill)
+            {
+                const uint32_t MP = 512u;
+                const auto ancp = rand_f32(size_t(MP) * S2, 1.0f);
+                const auto spp  = rand_f32(size_t(MP) * S2, 1.0f);
+                id<MTLBuffer> b_ancp = [dev newBufferWithBytes:ancp.data() length:ancp.size() * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> b_spp  = [dev newBufferWithBytes:spp.data() length:spp.size() * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> b_outp = [dev newBufferWithLength:ancp.size() * 4 options:MTLResourceStorageModeShared];
+                auto run_p = [&](bool fused) -> double {
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    for (int p = 1; p < la_mlx.config().num_passes; ++p) {
+                        la_mlx.encode_workspace_entry(enc, p, b_ancp, b_spp, b_outp, MP, fused, 0u);
+                        for (int lid : la_mlx.config().mixer_layers) la_mlx.encode_mixer(enc, p, lid, b_outp, b_spp, MP, fused, 0u);
+                    }
+                    la_mlx.encode_loop_cd(enc, b_outp, b_ancp, b_outp, MP);
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                };
+                (void)run_p(true);
+                const double mp_ms = run_p(true);
+                std::printf("[INFO] real mlx/default_t3 full T=3 prefill (M=%u, fused-4mix MMA): %.3f ms (4k equiv: %.1f ms)\n",
+                            MP, mp_ms, mp_ms * 8.0);
             }
             auto time_op = [&](const char* label, auto fn) {
                 id<MTLCommandBuffer> cb = [q commandBuffer];

@@ -22,13 +22,32 @@ namespace q4m {
 
 namespace {
 
-constexpr uint32_t kLoopChunkRows = 256u;
+constexpr uint32_t kLoopChunkRows = 512u;
+constexpr uint32_t kLoopMaxSlots  = 3u;
 
 struct LoopPrepParamsHost { uint32_t M; float eps; uint32_t mode; uint32_t pad; };
-struct LoopProjAParamsHost { uint32_t M; uint32_t K; uint32_t R; uint32_t split_k; };
-struct LoopProjBParamsHost { uint32_t M; uint32_t R; uint32_t S; uint32_t pad; };
+struct LoopGemmParamsHost { uint32_t M; uint32_t K; uint32_t N; uint32_t split_k; uint32_t out_bf16; uint32_t pad; };
+struct LoopProjARedParamsHost { uint32_t M; uint32_t R; uint32_t split_k; uint32_t pad; };
+struct LoopEntryMixRedParamsHost {
+    uint32_t M; uint32_t R; uint32_t sk_ns; uint32_t sk_na; uint32_t n_mix; uint32_t z_mix_stride; uint32_t m0_dst; uint32_t pad;
+};
 struct LoopApplyParamsHost { uint32_t M; float eps; uint32_t delta_rms_match; uint32_t pad; };
 struct LoopCdParamsHost { uint32_t M; float omega; float eps; uint32_t flags; };
+
+inline float bf16_to_f32(uint16_t b) {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline uint16_t f32_to_bf16(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
 
 id<MTLLibrary> loop_compile(id<MTLDevice> dev, const std::string& src) {
     MTLCompileOptions* opts = [MTLCompileOptions new];
@@ -39,6 +58,11 @@ id<MTLLibrary> loop_compile(id<MTLDevice> dev, const std::string& src) {
         opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
     }
     opts.languageVersion = MTLLanguageVersion3_0;
+    if (@available(macOS 14.0, *)) {
+        if ([dev supportsFamily:MTLGPUFamilyApple9]) {
+            opts.languageVersion = MTLLanguageVersion3_1;
+        }
+    }
     NSError* err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opts error:&err];
     if (lib == nil)
@@ -73,7 +97,7 @@ bool is_loop_bundle(const std::filesystem::path& dir) {
            std::filesystem::is_regular_file(dir / "loop_adapter_mlx.safetensors", ec) && !ec;
 }
 
-// Holds either a zero-copy TensorView slice or an owned FP32 Metal buffer (e.g., when folding tanh on load).
+// Holds either a zero-copy TensorView slice or an owned Metal buffer (e.g., when folding tanh or mixer norms on load).
 struct BufSlice {
     id buf = nil;
     size_t off = 0;
@@ -114,8 +138,8 @@ struct LoopAdapter::Impl {
     mi::SafetensorsStore store;
     std::vector<id> owned_bufs;
 
-    // WorkspaceEntry weights
-    BufSlice entry_a_t, entry_b_t, entry_norm_a, entry_norm_s;
+    // WorkspaceEntry weights: entry_a_t [2*S, R] split zero-copy into entry_a_s [S, R] + entry_a_a [S, R]
+    BufSlice entry_a_s, entry_a_a, entry_b_t, entry_norm_a, entry_norm_s;
     struct EntryPass { BufSlice gs_tanh, gm_eff; };
     std::vector<EntryPass> entry_passes;   // indexed by pass_idx - 1
 
@@ -130,40 +154,68 @@ struct LoopAdapter::Impl {
     std::vector<MixerSlot> mixers;
     std::unordered_map<int, size_t> mixer_by_layer;
 
+    // Fused [entry_a_s, diag((1+w_mix_0)/(1+w_ns))@mix_a_0, ...] [S, (1 + N_mix) * R] BF16 for single-GEMM 4-mixer precompute.
+    bool can_fuse_mixers = false;
+    uint32_t max_z_rows = 0;
+    BufSlice entry_and_mix_a_t;
+
     // Pipelines & scratch buffers
     id<MTLComputePipelineState> pso[kgen::LOOP_COUNT] = {};
-    id<MTLBuffer> buf_cat = nil;     // [kLoopChunkRows, 2 * HC * D] bf16 (8 MB)
+    id<MTLBuffer> buf_cat = nil;     // [kLoopChunkRows, S] ns_bf16 + [kLoopChunkRows, S] na_bf16; aliases delta F32 [kLoopChunkRows, S]
+    size_t na_byte_off = 0;          // kLoopChunkRows * S * 2
     id<MTLBuffer> buf_z = nil;       // [kLoopChunkRows, max_rank] bf16
-    id<MTLBuffer> buf_part = nil;    // [32, 32, max_rank] f32
+    id<MTLBuffer> buf_z_mix = nil;   // [kLoopMaxSlots, N_mix, max_z_rows, R] bf16
+    id<MTLBuffer> buf_part = nil;    // FP32 partials for ns / standalone proj_a
+    id<MTLBuffer> buf_part_na = nil; // FP32 partials for na @ entry_a_a (runs concurrently with ns @ entry_and_mix_a_t)
     id<MTLBuffer> buf_stats = nil;   // [kLoopChunkRows, HC] float4
 
-    void encode_proj_a(id<MTLComputeCommandEncoder> enc, id x_buf, size_t x_off, const BufSlice& a_t,
-                       uint32_t M, uint32_t K, uint32_t R) const {
-        const uint32_t split_k = (M <= 8u) ? 64u : ((M <= 32u) ? 16u : 1u);
-        const LoopProjAParamsHost p{M, K, R, split_k};
-        [enc setComputePipelineState:pso[kgen::LOOP_PROJ_A]];
-        bind_buffers(enc, {{x_buf, x_off}, {a_t.buf, a_t.off}, buf_z, buf_part});
+    static uint32_t pick_split_k(uint32_t M, uint32_t K, uint32_t N, size_t part_cap_floats) {
+        uint32_t sk = 1u;
+        if (M <= 8u) {
+            sk = (N >= 512u) ? 16u : 32u;
+        } else if (M <= 64u) {
+            sk = (N >= 512u) ? 8u : 16u;
+        } else {
+            sk = (N >= 512u) ? 4u : 8u;
+        }
+        const uint32_t max_by_k = std::max(1u, K / 128u);
+        const uint32_t max_by_buf = static_cast<uint32_t>(std::max<size_t>(1u, part_cap_floats / (size_t(M) * N)));
+        return std::max(1u, std::min({sk, max_by_k, max_by_buf}));
+    }
+
+    void encode_gemm(id<MTLComputeCommandEncoder> enc, id x_buf, size_t x_off, const BufSlice& w_t,
+                     id y_buf, size_t y_off, id part_buf, uint32_t M, uint32_t K, uint32_t N,
+                     uint32_t split_k, bool out_bf16) const {
+        const LoopGemmParamsHost p{M, K, N, split_k, out_bf16 ? 1u : 0u, 0u};
+        const bool m8 = (M <= 8u);
+        [enc setComputePipelineState:pso[m8 ? kgen::LOOP_GEMM_M8 : kgen::LOOP_GEMM_T64]];
+        bind_buffers(enc, {{x_buf, x_off}, {w_t.buf, w_t.off}, {y_buf, y_off}, part_buf});
         [enc setBytes:&p length:sizeof(p) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u(R, 128u), ceil_div_u(M, 8u), split_k)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        const MTLSize grid = m8
+            ? MTLSizeMake(ceil_div_u(N, 32u), 1u, split_k)
+            : MTLSizeMake(ceil_div_u(N, 64u), ceil_div_u(M, 64u), split_k);
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    void encode_proj_a_single(id<MTLComputeCommandEncoder> enc, id x_buf, size_t x_off, const BufSlice& a_t,
+                              uint32_t M, uint32_t K, uint32_t R) const {
+        const size_t cap = [(id<MTLBuffer>)buf_part length] / sizeof(float);
+        const uint32_t sk = pick_split_k(M, K, R, cap);
+        encode_gemm(enc, x_buf, x_off, a_t, buf_z, 0, buf_part, M, K, R, sk, /*out_bf16=*/true);
         loop_barrier(enc);
-        if (split_k > 1u) {
+        if (sk > 1u) {
+            const LoopProjARedParamsHost rp{M, R, sk, 0u};
             [enc setComputePipelineState:pso[kgen::LOOP_PROJ_A_REDUCE]];
             bind_buffers(enc, {buf_part, buf_z});
-            [enc setBytes:&p length:sizeof(p) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u(R, 128u), M, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u(R, 128u), M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             loop_barrier(enc);
         }
     }
 
-    void encode_proj_b(id<MTLComputeCommandEncoder> enc, const BufSlice& b_t, uint32_t M, uint32_t R, uint32_t S) const {
-        const LoopProjBParamsHost p{M, R, S, 0u};
-        [enc setComputePipelineState:pso[kgen::LOOP_PROJ_B]];
-        bind_buffers(enc, {buf_z, {b_t.buf, b_t.off}, buf_cat});
-        [enc setBytes:&p length:sizeof(p) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u(S, 128u), ceil_div_u(M, 8u), 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    void encode_proj_b(id<MTLComputeCommandEncoder> enc, id z_buf, size_t z_off, const BufSlice& b_t,
+                       uint32_t M, uint32_t R, uint32_t S) const {
+        encode_gemm(enc, z_buf, z_off, b_t, buf_cat, 0, buf_part, M, R, S, /*split_k=*/1u, /*out_bf16=*/false);
         loop_barrier(enc);
     }
 };
@@ -321,7 +373,7 @@ bool LoopAdapter::init(id dev_id, const LoopOptions& opt, const Dims& dims, int 
         return s;
     };
 
-    // WorkspaceEntry weights
+    // WorkspaceEntry weights (entry_a_t [2*S, R] split zero-copy into [S, R] for ns and [S, R] for na)
     const mi::TensorView ea = I.store.get("workspace_entry.entry_a_t");
     const mi::TensorView eb = I.store.get("workspace_entry.entry_b_t");
     const mi::TensorView na = I.store.get("workspace_entry.norm_a.weight");
@@ -333,7 +385,8 @@ bool LoopAdapter::init(id dev_id, const LoopOptions& opt, const Dims& dims, int 
         static_cast<size_t>(na.numel()) != S || static_cast<size_t>(ns.numel()) != S)
         throw std::runtime_error("qwen4 loop: workspace_entry tensor shape mismatch");
     c.entry_rank = static_cast<uint32_t>(ea.shape[1]);
-    I.entry_a_t = slice_from_tv(ea);
+    I.entry_a_s = BufSlice{ea.buffer, ea.offset, false};
+    I.entry_a_a = BufSlice{ea.buffer, ea.offset + S * size_t(c.entry_rank) * sizeof(uint16_t), false};
     I.entry_b_t = slice_from_tv(eb);
     I.entry_norm_a = slice_from_tv(na);
     I.entry_norm_s = slice_from_tv(ns);
@@ -356,6 +409,7 @@ bool LoopAdapter::init(id dev_id, const LoopOptions& opt, const Dims& dims, int 
     uint32_t max_rank = c.entry_rank;
     I.mixers.clear();
     I.mixer_by_layer.clear();
+    std::vector<mi::TensorView> mix_a_tvs, mix_n_tvs;
     for (int lid : c.mixer_layers) {
         const std::string mpfx = "mixer." + std::to_string(lid) + ".";
         const mi::TensorView ma = I.store.get(mpfx + "mix_a_t");
@@ -387,6 +441,51 @@ bool LoopAdapter::init(id dev_id, const LoopOptions& opt, const Dims& dims, int 
         }
         I.mixer_by_layer[lid] = I.mixers.size();
         I.mixers.push_back(std::move(slot));
+        mix_a_tvs.push_back(ma);
+        mix_n_tvs.push_back(mn);
+    }
+
+    // Load-time 5-way fusion: pack [entry_a_s, diag((1 + w_mix_j)/(1 + w_ns)) @ mix_a_j] into [S, (1 + N_mix) * R] BF16.
+    // Eliminates all per-mixer mixer_prep and proj_a passes across the looped core when precompute_mixers is enabled.
+    I.can_fuse_mixers = false;
+    if (I.mixers.size() >= 2u && ea.host_ptr != nullptr && ns.host_ptr != nullptr) {
+        bool ok = true;
+        for (const auto& ms : I.mixers)
+            if (ms.rank != c.entry_rank) ok = false;
+        const float* w_ns_ptr = reinterpret_cast<const float*>(ns.host_ptr);
+        for (size_t k = 0; ok && k < S; ++k)
+            if (std::fabs(1.0f + w_ns_ptr[k]) < 0.25f) ok = false;
+        for (size_t j = 0; ok && j < I.mixers.size(); ++j)
+            if (mix_a_tvs[j].host_ptr == nullptr || mix_n_tvs[j].host_ptr == nullptr) ok = false;
+        if (ok) {
+            const uint32_t R = c.entry_rank;
+            const uint32_t n_mix = static_cast<uint32_t>(I.mixers.size());
+            const uint32_t N_all = (1u + n_mix) * R;
+            const size_t bytes = S * size_t(N_all) * sizeof(uint16_t);
+            id<MTLBuffer> fused = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            if (fused == nil) throw std::runtime_error("qwen4 loop: failed to allocate fused entry+mixer A buffer");
+            uint16_t* dst = static_cast<uint16_t*>([fused contents]);
+            const uint16_t* eas = reinterpret_cast<const uint16_t*>(ea.host_ptr);
+            std::vector<const uint16_t*> ma_ptrs(n_mix);
+            std::vector<const float*> mn_ptrs(n_mix);
+            for (uint32_t j = 0; j < n_mix; ++j) {
+                ma_ptrs[j] = reinterpret_cast<const uint16_t*>(mix_a_tvs[j].host_ptr);
+                mn_ptrs[j] = reinterpret_cast<const float*>(mix_n_tvs[j].host_ptr);
+            }
+            for (size_t k = 0; k < S; ++k) {
+                const float inv_ns = 1.0f / (1.0f + w_ns_ptr[k]);
+                uint16_t* drow = dst + k * N_all;
+                std::memcpy(drow, eas + k * R, size_t(R) * sizeof(uint16_t));
+                for (uint32_t j = 0; j < n_mix; ++j) {
+                    const float ratio = (1.0f + mn_ptrs[j][k]) * inv_ns;
+                    const uint16_t* srow = ma_ptrs[j] + k * R;
+                    uint16_t* mrow = drow + size_t(1u + j) * R;
+                    for (uint32_t r = 0; r < R; ++r) mrow[r] = f32_to_bf16(bf16_to_f32(srow[r]) * ratio);
+                }
+            }
+            I.entry_and_mix_a_t = reg_owned(BufSlice{fused, 0, true});
+            I.can_fuse_mixers = true;
+        }
     }
 
     // Compile Metal kernels
@@ -396,27 +495,44 @@ bool LoopAdapter::init(id dev_id, const LoopOptions& opt, const Dims& dims, int 
     if (gen.source.empty()) throw std::runtime_error("qwen4 loop kgen unsupported: " + why);
     @autoreleasepool {
         id<MTLLibrary> lib = loop_compile(dev, gen.source);
-        const uint32_t imm[kgen::LOOP_COUNT] = {0xFu, 0x3u, 0x3u, 0x1u, 0x3u, 0x7Fu, 0x7u, 0x3u};
+        const uint32_t imm[kgen::LOOP_COUNT] = {0xFu, 0x3u, 0x3u, 0x3u, 0x1u, 0x3u, 0x7Fu, 0x7u, 0x3u};
         for (int r = 0; r < kgen::LOOP_COUNT; ++r)
             I.pso[r] = loop_pipeline(dev, lib, kgen::loop_name(r, ls), imm[r]);
     }
 
-    // Scratch buffers (tiled in chunks of kLoopChunkRows = 256 -> ~8.6 MB total; buf_cat doubles as f32 delta [256, S])
+    // Scratch buffers
     auto alloc_priv = [&](size_t bytes) {
         id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(bytes, 16u) options:MTLResourceStorageModePrivate];
         if (b == nil) throw std::runtime_error("qwen4 loop: scratch allocation failed");
         I.owned_bufs.push_back(b);
         return b;
     };
-    I.buf_cat   = alloc_priv(size_t(kLoopChunkRows) * 2u * S * sizeof(uint16_t));
-    I.buf_z     = alloc_priv(size_t(kLoopChunkRows) * max_rank * sizeof(uint16_t));
-    I.buf_part  = alloc_priv(size_t(64u) * 8u * max_rank * sizeof(float));
-    I.buf_stats = alloc_priv(size_t(kLoopChunkRows) * c.hc_count * 4u * sizeof(float));
+    const uint32_t n_mix = static_cast<uint32_t>(I.mixers.size());
+    const uint32_t max_n_all = I.can_fuse_mixers ? (1u + n_mix) * c.entry_rank : max_rank;
+    I.na_byte_off = size_t(kLoopChunkRows) * S * sizeof(uint16_t);
+    I.buf_cat     = alloc_priv(size_t(kLoopChunkRows) * 2u * S * sizeof(uint16_t));
+    I.buf_z       = alloc_priv(size_t(kLoopChunkRows) * max_rank * sizeof(uint16_t));
+    // Partials sized for worst case: (M <= 64 ? M*sk : M*sk) up to kLoopChunkRows * 4 * max_n_all or 64 * 16 * max_n_all
+    const size_t part_floats = std::max<size_t>({size_t(kLoopChunkRows) * 4u * max_n_all,
+                                                 size_t(64u) * 16u * max_n_all,
+                                                 size_t(8u) * 32u * max_n_all});
+    const size_t part_na_floats = std::max<size_t>({size_t(kLoopChunkRows) * 8u * c.entry_rank,
+                                                    size_t(64u) * 16u * c.entry_rank,
+                                                    size_t(8u) * 32u * c.entry_rank});
+    I.buf_part    = alloc_priv(part_floats * sizeof(float));
+    I.buf_part_na = alloc_priv(part_na_floats * sizeof(float));
+    I.buf_stats   = alloc_priv(size_t(kLoopChunkRows) * c.hc_count * 4u * sizeof(float));
+
+    if (I.can_fuse_mixers) {
+        I.max_z_rows = std::max<uint32_t>(dims.max_rows, kLoopChunkRows);
+        I.buf_z_mix  = alloc_priv(size_t(kLoopMaxSlots) * n_mix * I.max_z_rows * c.entry_rank * sizeof(uint16_t));
+    }
 
     I.on = true;
     std::fprintf(stderr,
-                 "[qwen4] Loop adapter loaded from %s: T=%d (core L%d..%d, %zu mixers, rank=%u, delta_rms_match=%d, s_hat=%s, cd_omega=%.2f)\n",
+                 "[qwen4] Loop adapter loaded from %s: T=%d (core L%d..%d, %zu mixers%s, rank=%u, delta_rms_match=%d, s_hat=%s, cd_omega=%.2f)\n",
                  bundle.c_str(), c.num_passes, c.core_start, c.core_end - 1, c.mixer_layers.size(),
+                 I.can_fuse_mixers ? " [fused-A MMA]" : " [MMA]",
                  c.entry_rank, c.delta_rms_match ? 1 : 0, c.s_hat_mode.c_str(), c.loop_cd_omega);
     return true;
 }
@@ -436,7 +552,8 @@ std::vector<id> LoopAdapter::resident_buffers() const {
     return out;
 }
 
-void LoopAdapter::encode_workspace_entry(id enc_id, int pass_idx, id anchor, id s_prev, id h_out, uint32_t M) const {
+void LoopAdapter::encode_workspace_entry(id enc_id, int pass_idx, id anchor, id s_prev, id h_out, uint32_t M,
+                                         bool precompute_mixers, uint32_t slot) const {
     const Impl& I = *impl_;
     if (!I.on || M == 0u) return;
     if (pass_idx < 1 || pass_idx >= I.cfg.num_passes)
@@ -445,8 +562,15 @@ void LoopAdapter::encode_workspace_entry(id enc_id, int pass_idx, id anchor, id 
     const LoopConfig& c = I.cfg;
     const Impl::EntryPass& ep = I.entry_passes[static_cast<size_t>(pass_idx - 1)];
     const uint32_t S = c.hc_count * c.hidden_size;
+    const uint32_t R = c.entry_rank;
     const size_t row_bytes = size_t(S) * sizeof(float);
     const uint32_t s_hat_mul = (c.s_hat_mode == "mul_ref_rms") ? 1u : 0u;
+    const bool do_fuse = precompute_mixers && I.can_fuse_mixers && slot < kLoopMaxSlots && M <= I.max_z_rows;
+    const uint32_t n_mix = do_fuse ? static_cast<uint32_t>(I.mixers.size()) : 0u;
+    const uint32_t N_ns = (1u + n_mix) * R;
+    const size_t z_mix_slot_off = do_fuse ? (size_t(slot) * n_mix * I.max_z_rows * R * sizeof(uint16_t)) : 0u;
+    const size_t cap_ns = [(id<MTLBuffer>)I.buf_part length] / sizeof(float);
+    const size_t cap_na = [(id<MTLBuffer>)I.buf_part_na length] / sizeof(float);
 
     for (uint32_t m0 = 0; m0 < M; m0 += kLoopChunkRows) {
         const uint32_t sub = std::min(kLoopChunkRows, M - m0);
@@ -455,26 +579,47 @@ void LoopAdapter::encode_workspace_entry(id enc_id, int pass_idx, id anchor, id 
         const LoopPrepParamsHost pp{sub, c.eps, s_hat_mul, 0u};
         [enc setComputePipelineState:I.pso[kgen::LOOP_ENTRY_PREP]];
         bind_buffers(enc, {{anchor, off}, {s_prev, off}, {I.entry_norm_s.buf, I.entry_norm_s.off},
-                               {I.entry_norm_a.buf, I.entry_norm_a.off}, I.buf_cat, I.buf_stats});
-        [enc setBytes:&pp length:sizeof(pp) atIndex:6];
+                           {I.entry_norm_a.buf, I.entry_norm_a.off},
+                           I.buf_cat, {I.buf_cat, I.na_byte_off}, I.buf_stats});
+        [enc setBytes:&pp length:sizeof(pp) atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(c.hc_count, sub, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         loop_barrier(enc);
 
-        I.encode_proj_a(enc, I.buf_cat, 0, I.entry_a_t, sub, 2u * S, c.entry_rank);
-        I.encode_proj_b(enc, I.entry_b_t, sub, c.entry_rank, S);
+        // Concurrent BF16 MMA down-projections:
+        //   part_ns = ns @ [entry_a_s, mix_a'_0..n_mix-1]  and  part_na = na @ entry_a_a
+        // Always split_k >= 2 so both write FP32 partials reduced & added cleanly by LOOP_ENTRY_MIX_REDUCE.
+        const uint32_t sk_ns = std::max(2u, Impl::pick_split_k(sub, S, N_ns, cap_ns));
+        const uint32_t sk_na = std::max(2u, Impl::pick_split_k(sub, S, R, cap_na));
+        I.encode_gemm(enc, I.buf_cat, 0, do_fuse ? I.entry_and_mix_a_t : I.entry_a_s,
+                      I.buf_z, 0, I.buf_part, sub, S, N_ns, sk_ns, /*out_bf16=*/true);
+        I.encode_gemm(enc, I.buf_cat, I.na_byte_off, I.entry_a_a,
+                      I.buf_z, 0, I.buf_part_na, sub, S, R, sk_na, /*out_bf16=*/true);
+        loop_barrier(enc);
+
+        const LoopEntryMixRedParamsHost rp{sub, R, sk_ns, sk_na, n_mix, I.max_z_rows, m0, 0u};
+        [enc setComputePipelineState:I.pso[kgen::LOOP_ENTRY_MIX_REDUCE]];
+        bind_buffers(enc, {I.buf_part, I.buf_part_na, I.buf_z,
+                           {do_fuse ? I.buf_z_mix : I.buf_z, z_mix_slot_off}});
+        [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u(R, 128u), sub, 1u + n_mix)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        loop_barrier(enc);
+
+        I.encode_proj_b(enc, I.buf_z, 0, I.entry_b_t, sub, R, S);
 
         const LoopApplyParamsHost ap{sub, c.eps, c.delta_rms_match ? 1u : 0u, 0u};
         [enc setComputePipelineState:I.pso[kgen::LOOP_ENTRY_APPLY]];
         bind_buffers(enc, {I.buf_cat, {anchor, off}, {s_prev, off},
-                               {I.entry_norm_s.buf, I.entry_norm_s.off}, {ep.gs_tanh.buf, ep.gs_tanh.off},
-                               {ep.gm_eff.buf, ep.gm_eff.off}, I.buf_stats, {h_out, off}});
+                           {I.entry_norm_s.buf, I.entry_norm_s.off}, {ep.gs_tanh.buf, ep.gs_tanh.off},
+                           {ep.gm_eff.buf, ep.gm_eff.off}, I.buf_stats, {h_out, off}});
         [enc setBytes:&ap length:sizeof(ap) atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(c.hc_count, sub, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         loop_barrier(enc);
     }
 }
 
-void LoopAdapter::encode_mixer(id enc_id, int pass_idx, int layer_idx, id h_cur, id m_source, uint32_t M) const {
+void LoopAdapter::encode_mixer(id enc_id, int pass_idx, int layer_idx, id h_cur, id m_source, uint32_t M,
+                               bool z_precomputed, uint32_t slot) const {
     const Impl& I = *impl_;
     if (!I.on || M == 0u) return;
     auto it = I.mixer_by_layer.find(layer_idx);
@@ -483,30 +628,41 @@ void LoopAdapter::encode_mixer(id enc_id, int pass_idx, int layer_idx, id h_cur,
         throw std::out_of_range("qwen4 loop: invalid pass_idx " + std::to_string(pass_idx));
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
     const LoopConfig& c = I.cfg;
-    const Impl::MixerSlot& ms = I.mixers[it->second];
+    const size_t mix_idx = it->second;
+    const Impl::MixerSlot& ms = I.mixers[mix_idx];
     const Impl::MixerPass& mp = ms.passes[static_cast<size_t>(pass_idx - 1)];
     const uint32_t S = c.hc_count * c.hidden_size;
     const size_t row_bytes = size_t(S) * sizeof(float);
+    const bool use_pre = z_precomputed && I.can_fuse_mixers && slot < kLoopMaxSlots && M <= I.max_z_rows;
+    const size_t n_mix = I.mixers.size();
+    const size_t z_base_off = use_pre
+        ? ((size_t(slot) * n_mix + mix_idx) * I.max_z_rows * ms.rank * sizeof(uint16_t))
+        : 0u;
 
     for (uint32_t m0 = 0; m0 < M; m0 += kLoopChunkRows) {
         const uint32_t sub = std::min(kLoopChunkRows, M - m0);
         const size_t off = size_t(m0) * row_bytes;
 
-        const LoopPrepParamsHost pp{sub, c.eps, 0u, 0u};
-        [enc setComputePipelineState:I.pso[kgen::LOOP_MIXER_PREP]];
-        bind_buffers(enc, {{m_source, off}, {ms.norm_w.buf, ms.norm_w.off}, I.buf_cat});
-        [enc setBytes:&pp length:sizeof(pp) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(c.hc_count, sub, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        loop_barrier(enc);
+        if (use_pre) {
+            const size_t z_off = z_base_off + size_t(m0) * ms.rank * sizeof(uint16_t);
+            I.encode_proj_b(enc, I.buf_z_mix, z_off, ms.mix_b_t, sub, ms.rank, S);
+        } else {
+            const LoopPrepParamsHost pp{sub, c.eps, 0u, 0u};
+            [enc setComputePipelineState:I.pso[kgen::LOOP_MIXER_PREP]];
+            bind_buffers(enc, {{m_source, off}, {ms.norm_w.buf, ms.norm_w.off}, I.buf_cat});
+            [enc setBytes:&pp length:sizeof(pp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(c.hc_count, sub, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            loop_barrier(enc);
 
-        I.encode_proj_a(enc, I.buf_cat, 0, ms.mix_a_t, sub, S, ms.rank);
-        I.encode_proj_b(enc, ms.mix_b_t, sub, ms.rank, S);
+            I.encode_proj_a_single(enc, I.buf_cat, 0, ms.mix_a_t, sub, S, ms.rank);
+            I.encode_proj_b(enc, I.buf_z, 0, ms.mix_b_t, sub, ms.rank, S);
+        }
 
         const LoopApplyParamsHost ap{sub, c.eps, c.delta_rms_match ? 1u : 0u, 0u};
         [enc setComputePipelineState:I.pso[kgen::LOOP_MIXER_APPLY]];
         bind_buffers(enc, {I.buf_cat,
-                               {mp.one_plus_dk_eff.buf, mp.one_plus_dk_eff.off},
-                               {mp.gamma_eff.buf, mp.gamma_eff.off}, {h_cur, off}});
+                           {mp.one_plus_dk_eff.buf, mp.one_plus_dk_eff.off},
+                           {mp.gamma_eff.buf, mp.gamma_eff.off}, {h_cur, off}});
         [enc setBytes:&ap length:sizeof(ap) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(c.hc_count, sub, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         loop_barrier(enc);

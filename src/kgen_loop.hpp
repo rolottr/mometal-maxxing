@@ -22,9 +22,10 @@ struct LoopShape {
 enum LoopRole : int {
     LOOP_ENTRY_PREP = 0,
     LOOP_MIXER_PREP,
-    LOOP_PROJ_A,
+    LOOP_GEMM_M8,
+    LOOP_GEMM_T64,
     LOOP_PROJ_A_REDUCE,
-    LOOP_PROJ_B,
+    LOOP_ENTRY_MIX_REDUCE,
     LOOP_ENTRY_APPLY,
     LOOP_MIXER_APPLY,
     LOOP_CD,

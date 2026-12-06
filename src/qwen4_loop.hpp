@@ -65,8 +65,14 @@ public:
     std::vector<id> resident_buffers() const;
 
     // Pass indices are 1-based extra passes: pass_idx in [1, config().num_passes - 1].
-    void encode_workspace_entry(id enc, int pass_idx, id anchor, id s_prev, id h_out, uint32_t M) const;
-    void encode_mixer(id enc, int pass_idx, int layer_idx, id h_cur, id m_source, uint32_t M) const;
+    // When precompute_mixers is true (and the bundle has >=2 equal-rank core_exit mixers), workspace_entry
+    // folds (1 + w_norm_l)/(1 + w_ns) and projects Z for workspace_entry and all cross-pass mixers in one
+    // BF16 MMA pass, stashing mixer latents in chunk slot (0..2) so subsequent encode_mixer(..., z_precomputed=true, slot)
+    // calls skip mixer_prep and proj_a entirely.
+    void encode_workspace_entry(id enc, int pass_idx, id anchor, id s_prev, id h_out, uint32_t M,
+                                bool precompute_mixers = false, uint32_t slot = 0u) const;
+    void encode_mixer(id enc, int pass_idx, int layer_idx, id h_cur, id m_source, uint32_t M,
+                      bool z_precomputed = false, uint32_t slot = 0u) const;
     void encode_loop_cd(id enc, id s_final, id s_ref, id h_out, uint32_t M) const;
 
 private:
