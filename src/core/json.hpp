@@ -75,7 +75,7 @@ struct Json {
     Json(int i) : val(int64_t(i)) {}
     Json(double d) : val(d) {}
     Json(std::string s) : val(std::move(s)) {}
-    Json(const char* s) : val(std::string(s)) {}
+    Json(const char* s) : val(s ? Value(std::string(s)) : Value(nullptr)) {}
     Json(Array a) : val(std::move(a)) {}
     Json(Object o) : val(std::move(o)) {}
 

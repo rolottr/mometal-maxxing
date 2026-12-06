@@ -268,6 +268,10 @@ public:
             }
         }
 
+        // Pre-reserve vectors before disarming alloc_guard so commit cannot throw mid-update.
+        if (cow_first_slot != INVALID_SLOT) out_cow_ops.reserve(out_cow_ops.size() + 1u);
+        if (need_pages > seq_pages.size()) seq_pages.reserve(need_pages);
+
         // Commit phase: apply the COW copy, replacements, tail trim and appends.
         alloc_guard.armed = false;
         if (cow_first_slot != INVALID_SLOT) {
@@ -334,7 +338,8 @@ public:
     // Roll back pending or failed COW ops before the GPU copy completes: restore `src_slot`
     // into `seq_pages[logical_page]` and release the uncopied `dst_slot`.
     void rollback_cow_ops(std::vector<uint32_t>& seq_pages, std::vector<CowCopyOp>& cow_ops) {
-        for (const auto& op : cow_ops) {
+        for (auto it = cow_ops.rbegin(); it != cow_ops.rend(); ++it) {
+            const auto& op = *it;
             if (op.logical_page < seq_pages.size() &&
                 seq_pages[op.logical_page] == op.dst_slot &&
                 op.src_slot != INVALID_SLOT && op.src_slot < pages_.size()) {
@@ -402,9 +407,9 @@ public:
         }
         // Set the filled count of a partial tail page to end_pos % 32.
         const uint32_t tail_off = static_cast<uint32_t>(end_pos_u) & (PAGE_TOK - 1u);
-        if (tail_off > 0u && !seq_pages.empty()) {
+        if (tail_off > 0u && seq_pages.size() == keep_pages && !seq_pages.empty()) {
             PageMeta& tail = pages_[seq_pages.back()];
-            if (!tail.sealed) tail.filled = static_cast<uint8_t>(tail_off);
+            if (!tail.sealed && tail.refcnt == 1u) tail.filled = static_cast<uint8_t>(tail_off);
         }
     }
 

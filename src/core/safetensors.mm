@@ -975,7 +975,16 @@ void SafetensorsStore::strip_key_prefix(const std::string& prefix) {
 TensorView SafetensorsStore::add_owned_tensor(id device_id, const std::string& name, DType dtype,
                                               const std::vector<int64_t>& shape, const void* data, size_t nbytes) {
     id<MTLDevice> device = device_id;
+    if (!device) {
+        throw std::runtime_error("SafetensorsStore::add_owned_tensor: null Metal device for " + name);
+    }
+    if (nbytes > 0 && data == nullptr) {
+        throw std::invalid_argument("SafetensorsStore::add_owned_tensor: null data pointer with nbytes > 0 for " + name);
+    }
     const size_t alloc_len = std::max<size_t>(nbytes, 16u);
+    if (alloc_len > [device maxBufferLength]) {
+        throw std::runtime_error("SafetensorsStore::add_owned_tensor: allocation exceeds maxBufferLength for " + name);
+    }
     id<MTLBuffer> buf =
         [device newBufferWithLength:alloc_len
                             options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)];
@@ -986,11 +995,20 @@ TensorView SafetensorsStore::add_owned_tensor(id device_id, const std::string& n
     if (!dst) {
         throw std::runtime_error("SafetensorsStore::add_owned_tensor: null buffer contents for " + name);
     }
-    if (nbytes > 0 && data != nullptr) {
+    if (nbytes > 0) {
         std::memcpy(dst, data, nbytes);
     }
     if (alloc_len > nbytes) {
         std::memset(dst + nbytes, 0, alloc_len - nbytes);
+    }
+    auto prev = tensors_.find(name);
+    if (prev != tensors_.end() && prev->second.buffer != nil) {
+        auto it = std::find(aligned_copies_.begin(), aligned_copies_.end(), prev->second.buffer);
+        if (it != aligned_copies_.end()) {
+            const size_t prev_len = [(id<MTLBuffer>)(*it) length];
+            total_mapped_bytes_ = (total_mapped_bytes_ >= prev_len) ? (total_mapped_bytes_ - prev_len) : 0u;
+            aligned_copies_.erase(it);
+        }
     }
     aligned_copies_.push_back(buf);
     total_mapped_bytes_ += alloc_len;
@@ -1131,6 +1149,10 @@ bool CpuMmapQ4Weight::open(const std::string& model_dir, const std::string& pref
         for (const auto& cand : cand_files) {
             RawMap rm;
             if (!map_raw_random(cand, rm)) continue;
+            struct RawMapGuard {
+                RawMap& m;
+                ~RawMapGuard() { if (m.ptr && m.ptr != MAP_FAILED) munmap(m.ptr, m.size); }
+            } rm_guard{rm};
             ParsedHeader ph;
             bool ok = parse_header_once(rm, ph);
             if (ok) {
@@ -1139,7 +1161,6 @@ bool CpuMmapQ4Weight::open(const std::string& model_dir, const std::string& pref
                 if (fs_p.empty() && obj.find(ks) != obj.end()) fs_p = cand;
                 if (fb.empty()   && obj.find(kb) != obj.end()) fb = cand;
             }
-            munmap(rm.ptr, rm.size);
             if (!fw.empty() && !fs_p.empty() && !fb.empty()) break;
         }
         if (fw.empty() || fs_p.empty() || fb.empty()) return false;

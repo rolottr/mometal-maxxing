@@ -499,7 +499,8 @@ std::string probe_vision_prefix_on_disk(const std::string& model_dir) {
     }
     for (const auto& entry : fs::directory_iterator(model_dir, ec)) {
         if (ec) break;
-        if (entry.is_regular_file(ec) && !ec && entry.path().extension() == ".safetensors") {
+        std::error_code fec;
+        if (entry.is_regular_file(fec) && !fec && entry.path().extension() == ".safetensors") {
             std::string fname = entry.path().filename().string();
             if (fname == "model.safetensors" || fname.find("mtp") != std::string::npos) continue;
             std::string pfx = probe_safetensors_header_prefix(entry.path().string());
@@ -574,24 +575,28 @@ void QwenVisionTower::parse_vision_config(const std::string& model_dir) {
     Json cfg = parse_json(read_file_to_string(model_dir + "/config.json"));
     if (cfg.contains("vision_config") && cfg["vision_config"].is_object()) {
         const Json& vc = cfg["vision_config"];
-        depth_               = static_cast<int>(vc["depth"].as_int(27));
-        hidden_size_         = static_cast<int>(vc["hidden_size"].as_int(1152));
-        intermediate_size_   = static_cast<int>(vc["intermediate_size"].as_int(4304));
-        num_heads_           = static_cast<int>(vc["num_heads"].as_int(16));
-        head_dim_            = (num_heads_ > 0) ? (hidden_size_ / num_heads_) : 0;
-        out_hidden_size_     = static_cast<int>(vc["out_hidden_size"].as_int(5120));
-        patch_size_          = static_cast<int>(vc["patch_size"].as_int(16));
-        temporal_patch_size_ = static_cast<int>(vc["temporal_patch_size"].as_int(2));
-        spatial_merge_size_  = static_cast<int>(vc["spatial_merge_size"].as_int(2));
-        in_channels_         = static_cast<int>(vc["in_channels"].as_int(3));
-        num_pos_embed_       = static_cast<int>(vc["num_position_embeddings"].as_int(2304));
+        auto read_bounded_int = [&](const char* key, int64_t def, int64_t lo, int64_t hi) -> int {
+            const int64_t v = vc[key].as_int(def);
+            if (v < lo || v > hi) {
+                throw std::runtime_error(std::string("vision_config.") + key + " out of supported range: " + std::to_string(v));
+            }
+            return static_cast<int>(v);
+        };
+        depth_               = read_bounded_int("depth", 27, 1, 256);
+        hidden_size_         = read_bounded_int("hidden_size", 1152, 2, 16384);
+        intermediate_size_   = read_bounded_int("intermediate_size", 4304, 2, 65536);
+        num_heads_           = read_bounded_int("num_heads", 16, 1, 256);
+        head_dim_            = hidden_size_ / num_heads_;
+        out_hidden_size_     = read_bounded_int("out_hidden_size", 5120, 2, 65536);
+        patch_size_          = read_bounded_int("patch_size", 16, 1, 256);
+        temporal_patch_size_ = read_bounded_int("temporal_patch_size", 2, 1, 16);
+        spatial_merge_size_  = read_bounded_int("spatial_merge_size", 2, 1, 16);
+        in_channels_         = read_bounded_int("in_channels", 3, 1, 16);
+        num_pos_embed_       = read_bounded_int("num_position_embeddings", 2304, 1, 1 << 20);
         if (vc.contains("deepstack_visual_indexes") && vc["deepstack_visual_indexes"].is_array() &&
             !vc["deepstack_visual_indexes"].as_array().empty()) {
             std::fprintf(stderr, "[vision] Warning: checkpoint declares %zu deepstack_visual_indexes (not fused in native ViT)\n",
                          vc["deepstack_visual_indexes"].as_array().size());
-        }
-        if (num_pos_embed_ <= 0) {
-            throw std::runtime_error("Invalid vision_config.num_position_embeddings: " + std::to_string(num_pos_embed_));
         }
         int s = static_cast<int>(std::sqrt(static_cast<double>(num_pos_embed_)));
         while (static_cast<int64_t>(s + 1) * (s + 1) <= num_pos_embed_) ++s;
@@ -601,12 +606,14 @@ void QwenVisionTower::parse_vision_config(const std::string& model_dir) {
 }
 
 void QwenVisionTower::validate_vision_config() const {
-    if (depth_ <= 0 || num_heads_ <= 0 || head_dim_ != 72 || hidden_size_ != num_heads_ * head_dim_ ||
-        intermediate_size_ <= 0 || out_hidden_size_ <= 0 ||
+    if (depth_ <= 0 || depth_ > 256 || num_heads_ <= 0 || num_heads_ > 256 || head_dim_ != 72 ||
+        hidden_size_ <= 0 || hidden_size_ > 16384 || hidden_size_ != num_heads_ * head_dim_ ||
+        intermediate_size_ <= 0 || intermediate_size_ > 65536 ||
+        out_hidden_size_ <= 0 || out_hidden_size_ > 65536 ||
         (hidden_size_ % 2) != 0 || (intermediate_size_ % 2) != 0 || (out_hidden_size_ % 2) != 0 ||
         patch_size_ <= 0 || patch_size_ > 256 || in_channels_ != 3 ||
         spatial_merge_size_ != 2 || temporal_patch_size_ != 2 ||
-        num_pos_embed_ <= 0 || num_grid_per_side_ <= 0 ||
+        num_pos_embed_ <= 0 || num_pos_embed_ > (1 << 20) || num_grid_per_side_ <= 0 ||
         static_cast<int64_t>(num_grid_per_side_) * num_grid_per_side_ > num_pos_embed_) {
         throw std::runtime_error(
             "Unsupported vision tower config (depth=" + std::to_string(depth_) +
@@ -703,8 +710,8 @@ void QwenVisionTower::init_pipelines_and_weights(const SafetensorsStore& store, 
         check_bf16_1d(bw.norm1_b, hidden_size_, bp + "norm1.bias");
         check_bf16_1d(bw.norm2_w, hidden_size_, bp + "norm2.weight");
         check_bf16_1d(bw.norm2_b, hidden_size_, bp + "norm2.bias");
-        check_bf16_2d(bw.qkv_w,   3 * hidden_size_, hidden_size_, bp + "attn.qkv.weight");
-        check_bf16_1d(bw.qkv_b,   3 * hidden_size_, bp + "attn.qkv.bias");
+        check_bf16_2d(bw.qkv_w,   3LL * hidden_size_, hidden_size_, bp + "attn.qkv.weight");
+        check_bf16_1d(bw.qkv_b,   3LL * hidden_size_, bp + "attn.qkv.bias");
         check_bf16_2d(bw.proj_w,  hidden_size_, hidden_size_, bp + "attn.proj.weight");
         check_bf16_1d(bw.proj_b,  hidden_size_, bp + "attn.proj.bias");
         check_bf16_2d(bw.fc1_w,   intermediate_size_, hidden_size_, bp + "mlp.linear_fc1.weight");
@@ -1249,7 +1256,7 @@ EncodedImage QwenVisionTower::run_vit(const std::vector<uint16_t>& patches_f16, 
             }
 
             gemm_pso(pso_gemm_, bw.qkv_w, bw.qkv_b, b_norm_, b_qkv_, static_cast<uint32_t>(N),
-                     static_cast<uint32_t>(3 * hidden_size_), static_cast<uint32_t>(hidden_size_), false);
+                     static_cast<uint32_t>(3ULL * static_cast<uint64_t>(hidden_size_)), static_cast<uint32_t>(hidden_size_), false);
             barrier();
 
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qkv_rope_];
@@ -1292,7 +1299,7 @@ EncodedImage QwenVisionTower::run_vit(const std::vector<uint16_t>& patches_f16, 
             [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             barrier();
 
-            uint32_t m_dim = static_cast<uint32_t>(hidden_size_ * ms * ms); // 4608
+            uint32_t m_dim = static_cast<uint32_t>(static_cast<uint64_t>(hidden_size_) * static_cast<uint64_t>(ms) * static_cast<uint64_t>(ms)); // 4608
             gemm_pso(pso_gemm_gelu_exact_, merger_fc1_w_, merger_fc1_b_, b_norm_, b_aout_,
                      static_cast<uint32_t>(N_merged), m_dim, m_dim, false);
             barrier();

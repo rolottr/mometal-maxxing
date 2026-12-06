@@ -2114,13 +2114,16 @@ public:
                     qd.sampled_q, DRAFT_NODE_DIST_STD, 0u);
                 if (K_d >= 2) {
                     int added_sib = 0;
-                    for (uint32_t j = 0; j < qd.count && added_sib < (K_d - 1) && dst.n_nodes < cap; ++j) {
+                    const uint32_t qn = std::min<uint32_t>(qd.count, 256u);
+                    for (uint32_t j = 0; j < qn && added_sib < (K_d - 1) && dst.n_nodes < cap; ++j) {
                         const int atok = static_cast<int>(qd.cands[j].id);
-                        if (atok == sp_tok || dst.find_child(static_cast<int16_t>(spine_dag), atok) >= 0) continue;
+                        const float qv = qd.cands[j].val;
+                        if (atok < 0 || !std::isfinite(qv) || !(qv > 0.0f) ||
+                            atok == sp_tok || dst.find_child(static_cast<int16_t>(spine_dag), atok) >= 0) continue;
                         const uint8_t bid = static_cast<uint8_t>((added_sib + 1) * 16 + d);
                         const int32_t anode = dst.add_node(
                             atok, static_cast<int16_t>(spine_dag), -1, bid,
-                            qd.cands[j].val, DRAFT_NODE_DET, static_cast<uint8_t>(added_sib + 1));
+                            qv, DRAFT_NODE_DET, static_cast<uint8_t>(added_sib + 1));
                         if (anode >= 0) {
                             attach_bigram_cont(d, anode, atok, sib_cont_len[d][added_sib], bid);
                         }

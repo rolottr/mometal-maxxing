@@ -232,11 +232,14 @@ struct StreamCursor {
 struct TokMmapFile {
     void* ptr = MAP_FAILED;
     size_t len = 0;
+    TokMmapFile(const TokMmapFile&) = delete;
+    TokMmapFile& operator=(const TokMmapFile&) = delete;
     explicit TokMmapFile(const std::string& path) {
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("Cannot open tokenizer: " + path);
         struct stat st{};
-        if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        constexpr off_t kMaxTokJsonBytes = 512LL * 1024LL * 1024LL;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > kMaxTokJsonBytes) {
             ::close(fd);
             throw std::runtime_error("Invalid tokenizer file: " + path);
         }
@@ -2685,25 +2688,21 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     if (arch_ != "inkling2") {
         std::string tpl;
         for (const char* rel : {"/chat_template.jinja", "/tokenizer-compat/chat_template.jinja"}) {
-            std::ifstream f(model_dir + rel, std::ios::binary);
-            if (f) {
-                tpl.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            try {
+                tpl = read_file_to_string(model_dir + rel);
                 if (!tpl.empty()) break;
-            }
+            } catch (...) {}
         }
         if (tpl.empty()) {
             for (const char* rel : {"/tokenizer_config.json", "/tokenizer-compat/tokenizer_config.json"}) {
-                std::ifstream f(model_dir + rel, std::ios::binary);
-                if (f) {
-                    std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-                    try {
-                        Json tc = parse_json(raw);
-                        if (tc.is_object() && tc.contains("chat_template") && tc["chat_template"].is_string()) {
-                            tpl = tc["chat_template"].as_string();
-                            if (!tpl.empty()) break;
-                        }
-                    } catch (...) {}
-                }
+                try {
+                    std::string raw = read_file_to_string(model_dir + rel);
+                    Json tc = parse_json(raw);
+                    if (tc.is_object() && tc.contains("chat_template") && tc["chat_template"].is_string()) {
+                        tpl = tc["chat_template"].as_string();
+                        if (!tpl.empty()) break;
+                    }
+                } catch (...) {}
             }
         }
         if (!tpl.empty()) {
@@ -3456,6 +3455,7 @@ void Tokenizer::encode_ordinary_with_scratch(
             (void)stop;
             if (!m) return;
             const NSRange mr = m.range;
+            if (mr.location == NSNotFound) return;
             if (mr.location > cursor) {
                 encode_range(NSMakeRange(cursor, mr.location - cursor), mi);
             }
@@ -3508,6 +3508,7 @@ void Tokenizer::encode_ordinary_with_scratch(
                     (void)stop;
                     if (!m) return;
                     const NSRange mr = m.range;
+                    if (mr.location == NSNotFound) return;
                     if (mr.location > cursor) {
                         encode_ascii_span(static_cast<size_t>(cursor), static_cast<size_t>(mr.location - cursor), mi);
                     }
@@ -4007,7 +4008,11 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
             special("<|im_end|>");
             text += "\n";
             flush();
-            if (in_leading_sys && (m.role == "system" || m.role == "developer")) {
+            bool has_img = false;
+            for (const ContentPart& p : m.parts) {
+                if (p.is_image) { has_img = true; break; }
+            }
+            if (in_leading_sys && !has_img && (m.role == "system" || m.role == "developer")) {
                 sys_prefix_len = out.size();
             } else {
                 in_leading_sys = false;

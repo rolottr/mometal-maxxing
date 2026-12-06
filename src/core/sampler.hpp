@@ -253,6 +253,7 @@ struct OnlineTempCalibrator {
                 grad += qb[i] * (l_raw[i] - mean_l);
             }
         }
+        if (!std::isfinite(grad)) return;
         // Clamp the per-step shift for stability.
         const float step = std::clamp(lr * static_cast<float>(grad), -0.05f, 0.05f);
         beta[depth] = std::clamp(beta[depth] + step, min_beta, max_beta);

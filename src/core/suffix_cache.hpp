@@ -197,7 +197,7 @@ public:
         for (size_t i = push_from; i < n; ++i) {
             push_session_token(toks[i]);
         }
-        if (compact_epoch_ == ep_before || n <= KEEP_SESSION_TOKENS) {
+        if (compact_epoch_ == ep_before) {
             for (size_t b = first_missing; b < n_blocks; ++b) {
                 record_indexed_block(hash_block(toks + b * DEDUP_BLOCK, DEDUP_BLOCK));
             }
@@ -804,7 +804,7 @@ public:
         });
 
         const int K = std::min(n_agg, HpypSuffixDist::MAX_CANDS);
-        const float d_py = std::clamp(discount_d, 0.0f, 0.95f);
+        const float d_py = std::isfinite(discount_d) ? std::clamp(discount_d, 0.0f, 0.95f) : 0.5f;
         float tot_c = 0.0f;
         float tot_disc = 0.0f;
         float base_sum = 0.0f;

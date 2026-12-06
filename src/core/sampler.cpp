@@ -22,6 +22,7 @@ Sampler::Sampler(SamplerConfig cfg)
     if (!std::isfinite(cfg_.presence_penalty)) cfg_.presence_penalty = 0.0f;
     if (!std::isfinite(cfg_.temperature) || cfg_.temperature < 0.0f) cfg_.temperature = 0.0f;
     if (!std::isfinite(cfg_.top_p)) cfg_.top_p = 1.0f;
+    else cfg_.top_p = std::clamp(cfg_.top_p, 0.0f, 1.0f);
 }
 
 void Sampler::reset(uint64_t seed) {
@@ -151,6 +152,7 @@ size_t Sampler::build_distribution(const float* logits, int vocab_size) {
             pre_cut = raw_max - margin;
         }
         float32x4_t vcut = vdupq_n_f32(pre_cut);
+        bool found_best = false;
         i = 0;
         for (; i + 16 <= vocab_size; i += 16) {
             uint32x4_t m0 = vcgeq_f32(vld1q_f32(logits + i), vcut);
@@ -162,7 +164,7 @@ size_t Sampler::build_distribution(const float* logits, int vocab_size) {
                 for (int j = i; j < i + 16; ++j) {
                     if (!std::isnan(logits[j]) && logits[j] >= pre_cut) {
                         float av = adj(logits[j], j);
-                        if (av > max_v) { max_v = av; best_id = j; }
+                        if (!found_best || av > max_v) { max_v = av; best_id = j; found_best = true; }
                         cands_.emplace_back(av, j);
                     }
                 }
@@ -171,7 +173,7 @@ size_t Sampler::build_distribution(const float* logits, int vocab_size) {
         for (; i < vocab_size; ++i) {
             if (!std::isnan(logits[i]) && logits[i] >= pre_cut) {
                 float av = adj(logits[i], i);
-                if (av > max_v) { max_v = av; best_id = i; }
+                if (!found_best || av > max_v) { max_v = av; best_id = i; found_best = true; }
                 cands_.emplace_back(av, i);
             }
         }
@@ -179,7 +181,7 @@ size_t Sampler::build_distribution(const float* logits, int vocab_size) {
             for (int j = 0; j < vocab_size; ++j) {
                 if (std::isnan(logits[j])) continue;
                 float av = adj(logits[j], j);
-                if (av > max_v) { max_v = av; best_id = j; }
+                if (!found_best || av > max_v) { max_v = av; best_id = j; found_best = true; }
             }
             cands_.emplace_back(std::isfinite(max_v) ? max_v : 0.0f, best_id);
         }
@@ -808,9 +810,9 @@ int Sampler::sample_or_accept_draft_dist(
             fallback_tok = cands_[i].second;
         }
         const double diff = pi - lookup_q(cands_[i].second);
-        const double w = (diff > 0.0) ? diff : 0.0;
-        probs_[i] = static_cast<float>(w);
-        rem_sum += w;
+        const float wf = (diff > 0.0) ? static_cast<float>(diff) : 0.0f;
+        probs_[i] = wf;
+        rem_sum += static_cast<double>(wf);
     }
     if (rem_sum <= 1e-12) {
         // The residual cancelled to zero in floating point: return the most probable token other than the draft.
@@ -895,16 +897,29 @@ int Sampler::verify_tree_node_dist(
     double rem_sum = 0.0;
     int fallback_tok = cands_[0].second;
     double fallback_p = -1.0;
+    int nonchild_tok = -1;
+    double nonchild_p = -1.0;
+    auto is_any_child = [&](int tok) -> bool {
+        for (int b = 0; b < num_children; ++b) {
+            if (child_toks[b] == tok) return true;
+        }
+        return false;
+    };
     for (size_t i = 0; i < keep; ++i) {
         const double pi = static_cast<double>(probs_[i]);
-        if (cands_[i].second != c0 && pi > fallback_p) {
+        const int tok = cands_[i].second;
+        if (tok != c0 && pi > fallback_p) {
             fallback_p = pi;
-            fallback_tok = cands_[i].second;
+            fallback_tok = tok;
         }
-        const double diff = pi - lookup_q0(cands_[i].second);
-        const double w = (diff > 0.0) ? diff : 0.0;
-        probs_[i] = static_cast<float>(w);
-        rem_sum += w;
+        if (!is_any_child(tok) && pi > nonchild_p) {
+            nonchild_p = pi;
+            nonchild_tok = tok;
+        }
+        const double diff = pi - lookup_q0(tok);
+        const float wf = (diff > 0.0) ? static_cast<float>(diff) : 0.0f;
+        probs_[i] = wf;
+        rem_sum += static_cast<double>(wf);
     }
     if (rem_sum <= 1e-12) {
         // The residual cancelled to zero in floating point: return the most probable token other than child 0.
@@ -942,12 +957,13 @@ int Sampler::verify_tree_node_dist(
     }
 
     // 3. All children rejected: sample the bonus token from the final residual r(x).
+    const int final_fallback = (nonchild_tok >= 0) ? nonchild_tok : fallback_tok;
     if (rem_sum <= 1e-12) {
-        return fallback_tok;
+        return final_fallback;
     }
     const double r = dist(rng_) * rem_sum;
     double acc = 0.0;
-    int last_tok = fallback_tok;
+    int last_tok = final_fallback;
     for (size_t i = 0; i < keep; ++i) {
         const double w = static_cast<double>(probs_[i]);
         if (w <= 0.0) continue;
@@ -1646,6 +1662,8 @@ LinearBlockVerifyResult Sampler::verify_linear_block(
         return extract_target_distribution(gc, cnt, max_cands, lg, vocab_size, ids, probs);
     };
 
+    if (!draft_toks || K < 0) K = 0;
+
     // Greedy path: compare each draft token with the argmax.
     if (is_greedy()) {
         int acc = 0;
@@ -1756,8 +1774,9 @@ LinearBlockVerifyResult Sampler::verify_linear_block(
                     mq.probs[j] = tmp[j].w * inv;
                 }
                 mq.count = m;
-                if (mq.lookup(xi) > 0.0) {
-                    mq.is_det = false;
+                mq.is_det = false;
+                if (!(mq.lookup(xi) > 0.0)) {
+                    mq.is_det = true;
                 }
             }
         }
@@ -1916,7 +1935,7 @@ double Sampler::uniform01() {
 }
 
 bool Sampler::observe_reversible(int token) {
-    if (token < 0) return false;
+    if (token < 0 || !has_penalties()) return false;
     if (is_seen(token)) return false;
     observe(token);
     return true;

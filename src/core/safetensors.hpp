@@ -134,8 +134,6 @@ private:
     std::vector<MappedShard> shards_;
     std::vector<id> aligned_copies_; // packed copies of tensors whose file offset is misaligned, and of 0-byte tensors
     std::unordered_map<std::string, TensorView> tensors_;
-    mutable std::mutex evict_mtx_;
-    std::vector<std::pair<uintptr_t, uintptr_t>> evicted_ranges_;
     size_t total_mapped_bytes_ = 0;
 };
 

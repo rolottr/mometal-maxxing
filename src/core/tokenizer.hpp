@@ -35,7 +35,10 @@ struct ChatMessage {
 
 class Tokenizer {
 public:
-    Tokenizer() = default;
+    Tokenizer() {
+        for (int i = 0; i < 256; ++i) byte_to_id_[i] = -1;
+        for (int i = 0; i < 512; ++i) cp_to_byte_[i] = -1;
+    }
     ~Tokenizer();
 
     Tokenizer(const Tokenizer&) = delete;

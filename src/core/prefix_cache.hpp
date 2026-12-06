@@ -143,7 +143,9 @@ inline uint64_t compute_safetensors_dir_fingerprint(const std::string& model_dir
     std::error_code ec;
     std::vector<std::string> st_names;
     for (const auto& entry : std::filesystem::directory_iterator(model_dir, ec)) {
-        if (!ec && entry.is_regular_file(ec) && entry.path().extension() == ".safetensors") {
+        if (ec) break;
+        std::error_code fec;
+        if (entry.is_regular_file(fec) && !fec && entry.path().extension() == ".safetensors") {
             st_names.push_back(entry.path().filename().string());
         }
     }
@@ -269,9 +271,12 @@ public:
 
         std::error_code ec;
         for (const auto& entry : std::filesystem::directory_iterator(dir_, ec)) {
-            if (ec || entry.is_symlink(ec) || !entry.is_regular_file(ec) || entry.path().extension() != ".micache") continue;
-            uint64_t fsz = entry.file_size(ec);
-            if (ec || fsz < sizeof(PrefixCacheHeader)) continue;
+            if (ec) break;
+            std::error_code fec;
+            if (entry.is_symlink(fec) || fec) continue;
+            if (!entry.is_regular_file(fec) || fec || entry.path().extension() != ".micache") continue;
+            uint64_t fsz = entry.file_size(fec);
+            if (fec || fsz < sizeof(PrefixCacheHeader)) continue;
 
             // The token count in "<hash>_<len>.micache" rules out a checkpoint that is not shorter than
             // the prompt without opening it, and later orders the rest longest first.
@@ -458,7 +463,9 @@ public:
         model.wait_pending_save();
 
         std::error_code ec;
-        if (std::filesystem::exists(path, ec) && cache_file_matches(path, mhash, tokens, image_hashes)) {
+        if (!std::filesystem::is_symlink(path, ec) && !ec &&
+            std::filesystem::is_regular_file(path, ec) && !ec &&
+            cache_file_matches(path, mhash, tokens, image_hashes)) {
             std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
             record_saved_ckpt(mhash, tokens, image_hashes, path);
             if (max_bytes_ > 0) evict_lru(max_bytes_, 0ull);
@@ -611,6 +618,11 @@ private:
     static bool cache_file_matches(const std::string& path, uint64_t want_hash,
                                    const std::vector<int>& tokens,
                                    const std::vector<uint64_t>& image_hashes) {
+        std::error_code sec;
+        if (std::filesystem::is_symlink(path, sec) || sec ||
+            !std::filesystem::is_regular_file(path, sec) || sec) {
+            return false;
+        }
         std::ifstream ifs(path, std::ios::binary);
         if (!ifs) return false;
         ifs.seekg(0, std::ios::end);
@@ -658,14 +670,14 @@ private:
             MicacheV3Ext ext{};
             ifs.read(reinterpret_cast<char*>(&ext), sizeof(ext));
             cursor += sizeof(ext);
-            if (!ifs) return false;
+            if (!ifs || (ext.flags & MICACHE_V3_FLAG_HAS_CHECKSUM) == 0u) return false;
         }
         if (is_aligned16) {
             cursor = micache_align16(cursor);
             if (cursor > fsz) return false;
         }
 
-        return hdr.state_bytes <= (fsz - cursor);
+        return hdr.state_bytes == (fsz - cursor);
     }
     static uint64_t estimate_checkpoint_bytes(const ModelInfo& info, size_t n_tokens, size_t n_images) {
         // Estimates the size of an incoming .micache, so evict_lru can free room before the write.
