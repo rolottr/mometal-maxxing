@@ -170,8 +170,8 @@ int synthetic(bool two_stage) {
             qp[i] = nd(rng);
             gp[i] = nd(rng);
         }
-        // M = 1 rounds alternate between one split and eight.
-        const uint32_t splits = (M == 1 && (pos & 1u)) ? 8u : 1u;
+        // M <= 8 rounds alternate between one split and eight (exercises both BK=16 split and single-split paths).
+        const uint32_t splits = (M <= 8u && (pos & 1u)) ? 8u : 1u;
         run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
             if (!sparse) {   // the model's dense chunks keep only the key rows: copy them to the key-only layout
                 float* pr = static_cast<float*>([(id<MTLBuffer>)qsa.proj() contents]);

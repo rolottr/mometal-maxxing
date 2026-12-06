@@ -40,6 +40,9 @@ std::string q4d_moe_router(const std::string& name, const MoeShape& s);
 std::string q4d_moe_router1(const std::string& name, const MoeShape& s);
 // Multi-row (M <= MR) router + shared gate + shared-expert gate/up (reads W_G/W_U once across all M rows).
 std::string q4d_moe_router_m(const std::string& name, const MoeShape& s, uint32_t MR);
+// Register-direct MMA fused router (FP32 exact) + shared gate + shared-expert gate/up (SwiGLU) for M = 3..8.
+// Grid (E / 8 + 1 + SI / 8, 1, 1), threads (256, 1, 1).
+std::string q4d_moe_router_nb(const std::string& name, const MoeShape& s);
 // R rows per simdgroup, NSG simdgroups per threadgroup: GU grid (I / (NSG * R), M * K); DN grid (D / (NSG * R), M).
 std::string q4d_moe_gu(const std::string& name, const MoeShape& s, uint32_t R, uint32_t NSG);
 std::string q4d_moe_dn(const std::string& name, const MoeShape& s, uint32_t HC, uint32_t R, uint32_t NSG);

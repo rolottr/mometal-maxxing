@@ -487,13 +487,10 @@ $
     }
     const std::string ld16_init = a16
         ? "    const device uint4* wqb = (const device uint4*)wp;\n"
-        : "    const ulong wpa = reinterpret_cast<ulong>(wp);\n"
-          "    const device uint4* wqb = reinterpret_cast<const device uint4*>(wpa & ~15ul);\n"
-          "    const uint wo = uint(wpa) & 15u, wbs = (wo & 3u) * 8u, wcs = 32u - wbs;\n"
-          "    const bool ww2 = (wo & 8u) != 0u, ww1 = (wo & 4u) != 0u;\n";
+        : "    const device uchar* wqb = wp;\n";
     auto ld16_at = [&](const std::string& off_u4) {
         if (a16) return F("wqb[$]", off_u4);
-        return F("moe_ld16_pre(wqb + ($), wo, ww2, ww1, wbs, wcs)", off_u4);
+        return F("moe_ld16u(wqb + ($) * 16u)", off_u4);
     };
     // Single-buffered tiles (10 KB TG memory -> up to 3 TGs/core instead of 1 TG/core with 20 KB double-buffered),
     // unrolled by 64 K-steps so scale/bias are loaded once per 64-group with hoisted alignment shifts.
@@ -715,13 +712,10 @@ std::string tiled64(const std::string& name, const MoeShape& s, bool gu, bool a1
     };
     const std::string ld8_init = a16
         ? "    const device uint2* wqb = (const device uint2*)wp;\n"
-        : "    const ulong wpa = reinterpret_cast<ulong>(wp);\n"
-          "    const device uint2* wqb = reinterpret_cast<const device uint2*>(wpa & ~7ul);\n"
-          "    const uint wo = uint(wpa) & 7u, wbs = (wo & 3u) * 8u, wcs = 32u - wbs;\n"
-          "    const bool ww1 = (wo & 4u) != 0u;\n";
+        : "    const device uchar* wqb = wp;\n";
     auto ld8_at = [&](const std::string& off_u2) {
         if (a16) return F("wqb[$]", off_u2);
-        return F("moe_ld8_pre(wqb + ($), wo, ww1, wbs, wcs)", off_u2);
+        return F("moe_ld8u(wqb + ($) * 8u)", off_u2);
     };
     o += F(R"K(    const device uchar* wp = W_ + wrow * (KW * 4u) + lc / 2u;
     const device uchar* sp = S_ + wrow * (G * 2u);
@@ -980,6 +974,10 @@ inline uint4 moe_ld16_pre(const device uint4* q, uint o, bool w2, bool w1, uint 
     return uint4((s0 >> bs) | (s1 << cs), (s1 >> bs) | (s2 << cs), (s2 >> bs) | (s3 << cs), (s3 >> bs) | (s4 << cs));
 }
 inline uint2 moe_ld8a(const device uchar* p) { return *(const device uint2*)p; }
+inline uint2 moe_ld8u(const device uchar* p) {
+    return uint2(as_type<uint>(uchar4(*(const device packed_uchar4*)p)),
+                 as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 4))));
+}
 inline uint2 moe_ld8_pre(const device uint2* q, uint o, bool w1, uint bs, uint cs) {
     const uint2 l0 = q[0];
     if (o == 0u) return l0;

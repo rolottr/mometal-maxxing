@@ -110,7 +110,7 @@ QsaWeights load_qsa(const mi::SafetensorsStore& st, const std::string& prefix, c
 struct Qsa::Impl {
     QsaDims d;
     id<MTLDevice> dev = nil;
-    id<MTLComputePipelineState> prep = nil, score2 = nil, score8 = nil, topk = nil, attn = nil, topk_part = nil, topk_merge = nil;
+    id<MTLComputePipelineState> prep = nil, score2 = nil, score8 = nil, topk = nil, attn = nil, attn32 = nil, topk_part = nil, topk_merge = nil;
     id<MTLBuffer> proj = nil, q = nil, sel = nil, cnt = nil, scores = nil, cand_s = nil, cand_i = nil;
     uint32_t sel_stride = 0;
 
@@ -162,13 +162,14 @@ void Qsa::init(id<MTLDevice> dev, const QsaDims& d) {
     if (L.source.empty()) throw std::runtime_error("qwen4 QSA: " + why);
     @autoreleasepool {
         id<MTLLibrary> lib = qsa_compile(dev, L.source);
-        I.prep = qsa_pipeline(dev, lib, L.kernels[0], d.paged ? 0x87u : 0x7u);
-        I.score2 = qsa_pipeline(dev, lib, L.kernels[1], d.paged ? 0x13u : 0x3u);
-        I.score8 = qsa_pipeline(dev, lib, L.kernels[2], d.paged ? 0x13u : 0x3u);
-        I.topk = qsa_pipeline(dev, lib, L.kernels[3], 0x1u);
-        I.attn = qsa_pipeline(dev, lib, L.kernels[4], 0x3Fu);
-        I.topk_part = qsa_pipeline(dev, lib, L.kernels[5], 0x1u);
-        I.topk_merge = qsa_pipeline(dev, lib, L.kernels[6], 0x3u);
+        I.prep = qsa_pipeline(dev, lib, L.kernels[0], d.paged ? 0x86u : 0x6u);
+        I.score2 = qsa_pipeline(dev, lib, L.kernels[1], d.paged ? 0x10u : 0u);
+        I.score8 = qsa_pipeline(dev, lib, L.kernels[2], d.paged ? 0x10u : 0u);
+        I.topk = qsa_pipeline(dev, lib, L.kernels[3], 0u);
+        I.attn = qsa_pipeline(dev, lib, L.kernels[4], 0u);
+        I.topk_part = qsa_pipeline(dev, lib, L.kernels[5], 0u);
+        I.topk_merge = qsa_pipeline(dev, lib, L.kernels[6], 0u);
+        I.attn32 = qsa_pipeline(dev, lib, L.kernels[7], 0u);
     }
     for (id<MTLComputePipelineState> ps : {I.topk, I.topk_part, I.topk_merge})
         if ([ps maxTotalThreadsPerThreadgroup] < 1024u) throw std::runtime_error("qwen4 QSA: the top-k kernels need 1024 threads");
@@ -300,7 +301,7 @@ void Qsa::encode_attn(id<MTLComputeCommandEncoder> enc, id q, id k_cache, id v_c
     const Impl& I = *impl_;
     QsaParams p = I.params(M, pos);
     p.num_splits = std::max(1u, splits);
-    [enc setComputePipelineState:I.attn];
+    [enc setComputePipelineState:(M > 8u && p.num_splits == 1u ? I.attn32 : I.attn)];
     bind_buffers(enc, {q, k_cache, v_cache, I.sel, I.cnt, gate, out, part_lse});
     [enc setBytes:&p length:sizeof(p) atIndex:8];
     [enc dispatchThreadgroups:MTLSizeMake(M, I.d.Hkv, p.num_splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];

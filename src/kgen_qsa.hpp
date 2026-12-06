@@ -44,10 +44,11 @@ std::string qsa_prep(const std::string& name, const QsaShape& s);
 std::string qsa_score(const std::string& name, const QsaShape& s, uint32_t TQ);
 enum class TopkStage { Whole, Part, Merge };
 std::string qsa_topk(const std::string& name, const QsaShape& s, TopkStage stage);
-std::string qsa_attn(const std::string& name, const QsaShape& s);
+std::string qsa_attn(const std::string& name, const QsaShape& s, uint32_t BK = 16);
 
 // prelude, attn_structs, qsa_structs and the kernels, in this order: qsa_prep, qsa_score (TQ 2), qsa_score (TQ 8),
-// qsa_topk (whole), qsa_attn, qsa_topk (part), qsa_topk (merge). Empty source when a shape constraint does not hold.
+// qsa_topk (whole), qsa_attn (BK 16), qsa_topk (part), qsa_topk (merge), qsa_attn (BK 32). Empty source when a shape
+// constraint does not hold.
 Library qsa_library(const QsaShape& s, std::string* why_not = nullptr);
 
 }  // namespace kgen
