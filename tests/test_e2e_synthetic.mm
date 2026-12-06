@@ -89,6 +89,11 @@ public:
         append_tensor(name, "BF16", shape, data.data(), data.size() * sizeof(uint16_t));
     }
 
+    void add_f32(const std::string& name, const std::vector<int64_t>& shape,
+                 const std::vector<float>& data) {
+        append_tensor(name, "F32", shape, data.data(), data.size() * sizeof(float));
+    }
+
     void add_q4_linear(const std::string& prefix, int out_dim, int in_dim, uint64_t& rng, float scale_mag = 0.015f) {
         const size_t n_words = static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim / 8);
         const size_t n_grps  = static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim / 64);
@@ -1425,7 +1430,174 @@ static bool test_qwen4_dflash2_pld_and_penalties(MetalContext& ctx, const std::s
             CHECK(a.size() == 32 && a == b, "Stochastic Qwen4 DFlash2+PLD (pp=%.1f) not deterministic/valid", pp);
         }
     }
-    std::printf("  [OK] Qwen4 DFlash2+PLD: greedy bit-exact (pld=%d), penalized bit-exact (pp=1.5,rp=1.15), stochastic presets deterministic\n",
+    // 5. Runtime exact-FP32 rank-2 output projection (--edit):
+    // verifies: (a) s=0 matches base bit-for-bit, (b) s=1.0 drives ||B^T y||/||y|| < 1e-5 on both branch and MoE
+    // outputs, (c) prefill (M=16, non-fused MoE also_h=0) matches M=1 incremental decode (fused moe.encode_inject
+    // also_h=1), and (d) DFlash 2 + PLD greedy with --edit matches plain M=1 with --edit bit-for-bit.
+    {
+        const std::string edit_path = tmp_root + "/tiny_qwen4_edit.safetensors";
+        uint64_t erng = 0xED17123456789ABCull;
+        constexpr int D = TinyQ4Cfg::D;
+        constexpr int R = 2;
+        std::vector<std::vector<float>> bases(TinyQ4Cfg::LAYERS);
+        {
+            SyntheticSafetensorsWriter ew;
+            const std::vector<float> s_one = {1.5f};
+            for (int li = 1; li < TinyQ4Cfg::LAYERS; ++li) {
+                // Orthonormal [D, 2] basis via Gram-Schmidt.
+                std::vector<float> c0(D), c1(D);
+                double n0 = 0.0;
+                for (int d = 0; d < D; ++d) {
+                    c0[d] = static_cast<float>((splitmix64(erng) & 0xFFFFu)) / 32767.5f - 1.0f;
+                    c1[d] = static_cast<float>((splitmix64(erng) & 0xFFFFu)) / 32767.5f - 1.0f;
+                    n0 += double(c0[d]) * c0[d];
+                }
+                const float inv0 = static_cast<float>(1.0 / std::sqrt(n0));
+                double dot01 = 0.0;
+                for (int d = 0; d < D; ++d) { c0[d] *= inv0; dot01 += double(c0[d]) * c1[d]; }
+                double n1 = 0.0;
+                for (int d = 0; d < D; ++d) { c1[d] -= static_cast<float>(dot01) * c0[d]; n1 += double(c1[d]) * c1[d]; }
+                const float inv1 = static_cast<float>(1.0 / std::sqrt(n1));
+                std::vector<float> B(size_t(D) * R);
+                for (int d = 0; d < D; ++d) {
+                    B[size_t(d) * R + 0] = c0[d];
+                    B[size_t(d) * R + 1] = c1[d] * inv1;
+                }
+                bases[static_cast<size_t>(li)] = B;
+                const std::string lp = "model.language_model.layers." + std::to_string(li);
+                const std::string br = (li < TinyQ4Cfg::LAYERS - 1) ? ".linear_attn.out_proj.weight" : ".self_attn.o_proj.weight";
+                ew.add_f32(lp + br + ".B", {D, R}, B);
+                ew.add_f32(lp + br + ".s", {1}, s_one);
+                ew.add_f32(lp + ".mlp.experts.down_proj.B", {D, R}, B);
+                ew.add_f32(lp + ".mlp.experts.down_proj.s", {1}, s_one);
+                ew.add_f32(lp + ".mlp.shared_expert.down_proj.weight.B", {D, R}, B);
+                ew.add_f32(lp + ".mlp.shared_expert.down_proj.weight.s", {1}, s_one);
+            }
+            ew.write_to(edit_path);
+        }
+
+        // (a) s=0.0 matches base model bit-for-bit.
+        std::vector<float> lg_base, lg_s0;
+        {
+            Qwen4Model m_base(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, false, 8, "off");
+            const float* p = m_base.forward(prompt.data(), static_cast<int>(prompt.size()));
+            lg_base.assign(p, p + TinyQ4Cfg::VOCAB);
+        }
+        {
+            q4m::EditOptions eo{edit_path, 0.0f};
+            Qwen4Model m_s0(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, false, 8, "off", {}, eo);
+            const float* p = m_s0.forward(prompt.data(), static_cast<int>(prompt.size()));
+            lg_s0.assign(p, p + TinyQ4Cfg::VOCAB);
+        }
+        CHECK(lg_base == lg_s0, "Runtime --edit with --edit-scale 0.0 must match base bit-for-bit");
+
+        // (b) s=1.0 orthogonal projection drives ||B^T y|| / ||y|| < 1e-5 on dumped branch & MoE outputs.
+        {
+            const std::string dump_dir = tmp_root + "/q4_edit_dump";
+            fs::create_directories(dump_dir);
+            ::setenv("MOMETAL_QWEN4_DUMP", dump_dir.c_str(), 1);
+            ::setenv("MOMETAL_QWEN4_DUMP_LAYERS", "1,3", 1);
+            try {
+                q4m::EditOptions eo{edit_path, 1.0f};
+                Qwen4Model m_orth(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, false, 8, "off", {}, eo);
+                m_orth.forward(prompt.data(), static_cast<int>(prompt.size()));
+                m_orth.forward(&prompt[0], 1); // also test M=1 fused moe.encode_inject also_h=1 path!
+            } catch (...) {
+                ::unsetenv("MOMETAL_QWEN4_DUMP");
+                ::unsetenv("MOMETAL_QWEN4_DUMP_LAYERS");
+                throw;
+            }
+            ::unsetenv("MOMETAL_QWEN4_DUMP");
+            ::unsetenv("MOMETAL_QWEN4_DUMP_LAYERS");
+
+            auto check_orth = [&](const std::string& file, int li, int expected_rows) -> bool {
+                std::ifstream ifs(file, std::ios::binary | std::ios::ate);
+                CHECK(ifs.good(), "Missing dump file %s", file.c_str());
+                const size_t sz = static_cast<size_t>(ifs.tellg());
+                CHECK(sz == size_t(expected_rows) * D * sizeof(float), "Unexpected dump size for %s", file.c_str());
+                ifs.seekg(0);
+                std::vector<float> y(size_t(expected_rows) * D);
+                ifs.read(reinterpret_cast<char*>(y.data()), static_cast<std::streamsize>(sz));
+                const auto& B = bases[static_cast<size_t>(li)];
+                double max_rel = 0.0;
+                for (int r = 0; r < expected_rows; ++r) {
+                    const float* row = y.data() + size_t(r) * D;
+                    double c0 = 0.0, c1 = 0.0, yn2 = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        const double v = row[d];
+                        yn2 += v * v;
+                        c0 += double(B[size_t(d) * 2 + 0]) * v;
+                        c1 += double(B[size_t(d) * 2 + 1]) * v;
+                    }
+                    const double rel = std::sqrt((c0 * c0 + c1 * c1) / std::max(yn2, 1e-30));
+                    max_rel = std::max(max_rel, rel);
+                }
+                CHECK(max_rel < 1e-5, "s=1.0 projection residual too large in %s: %.3e", file.c_str(), max_rel);
+                return true;
+            };
+            // f0 = M=16 prefill (also_h=0), f1 = M=1 decode (branch + fused moe.encode_inject also_h=1)
+            for (int li : {1, 3}) {
+                if (!check_orth(dump_dir + "/f0_L" + std::to_string(li) + "_br_out.f32", li, static_cast<int>(prompt.size()))) return false;
+                if (!check_orth(dump_dir + "/f0_L" + std::to_string(li) + "_moe_out.f32", li, static_cast<int>(prompt.size()))) return false;
+                if (!check_orth(dump_dir + "/f1_L" + std::to_string(li) + "_br_out.f32", li, 1)) return false;
+                if (!check_orth(dump_dir + "/f1_L" + std::to_string(li) + "_moe_out.f32", li, 1)) return false;
+            }
+        }
+
+        // (c) s=1.5: M=16 prefill (non-fused MoE) vs M=1 incremental (fused MoE also_h=1) parity + DFlash2+PLD parity.
+        q4m::EditOptions eo15{edit_path, std::numeric_limits<float>::quiet_NaN()};
+        std::vector<float> lg_pref, lg_inc;
+        std::vector<int> ref_ed;
+        int am_pref = -1, am_inc = -1;
+        {
+            Qwen4Model m_ed(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, false, 8, "off", {}, eo15);
+            const float* p = m_ed.forward(prompt.data(), static_cast<int>(prompt.size()), &am_pref);
+            lg_pref.assign(p, p + TinyQ4Cfg::VOCAB);
+            ref_ed.push_back(am_pref);
+            int cur = am_pref;
+            for (int i = 1; i < 20; ++i) { cur = m_ed.forward_greedy(cur); ref_ed.push_back(cur); }
+
+            m_ed.reset();
+            const float* q = nullptr;
+            for (size_t i = 0; i < prompt.size(); ++i) q = m_ed.forward(&prompt[i], 1, &am_inc);
+            lg_inc.assign(q, q + TinyQ4Cfg::VOCAB);
+        }
+        float diff_base = 0.0f, diff_pi = 0.0f;
+        for (int v = 0; v < TinyQ4Cfg::VOCAB; ++v) {
+            diff_base = std::max(diff_base, std::fabs(lg_pref[v] - lg_base[v]));
+            diff_pi   = std::max(diff_pi,   std::fabs(lg_pref[v] - lg_inc[v]));
+        }
+        CHECK(diff_base > 0.05f, "Expected runtime edit s=1.5 to measurably shift logits (diff=%.6f)", diff_base);
+        CHECK(am_pref == am_inc && diff_pi < 0.05f,
+              "Runtime edit M=16 prefill vs M=1 fused-MoE decode diverged: am=%d/%d diff=%.5f", am_pref, am_inc, diff_pi);
+
+        // (d) DFlash 2 + PLD greedy with runtime edit matches plain M=1 with runtime edit bit-for-bit.
+        {
+            Qwen4Model m_df_ed(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, true, 8, df_dir, {}, eo15);
+            std::vector<int> ed_corp(prompt.end() - 8, prompt.end());
+            ed_corp.insert(ed_corp.end(), ref_ed.begin(), ref_ed.begin() + 14);
+            m_df_ed.add_suffix_corpus(ed_corp.data(), static_cast<int>(ed_corp.size()));
+            int next = -1;
+            m_df_ed.forward(prompt.data(), static_cast<int>(prompt.size()), &next);
+            std::vector<int> got = {next};
+            std::vector<int> batch;
+            int hits = 0;
+            while (static_cast<int>(got.size()) < 20) {
+                const int rem = 20 - static_cast<int>(got.size());
+                if (rem < 2) { next = m_df_ed.forward_greedy(next); got.push_back(next); break; }
+                m_df_ed.set_max_spec_tokens(rem);
+                batch.clear();
+                StepStats st{};
+                m_df_ed.forward_mtp_greedy(next, batch, &st);
+                hits += st.pld_hits;
+                for (int tok : batch) got.push_back(tok);
+                next = batch.back();
+            }
+            CHECK(got == ref_ed && hits >= 1, "Runtime edit + DFlash2 + PLD greedy diverged (pld=%d)", hits);
+        }
+    }
+
+    std::printf("  [OK] Qwen4 DFlash2+PLD+Edit: greedy/penalized bit-exact (pld=%d), runtime edit s=1.0 orth (<1e-5) & s=1.5 parity OK\n",
                 pld_on_hits);
     return true;
 }

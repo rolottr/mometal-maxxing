@@ -69,6 +69,8 @@ static void print_usage() {
         "  --loop-depth N         Qwen4 loop passes T (default: adapter default, e.g. 3; 1 disables looping)\n"
         "  --loop-cd-omega F      Qwen4 LoopCD-Hidden extrapolation weight (default: adapter default, e.g. 0.15)\n"
         "  --loop-cd-ref MODE     Qwen4 LoopCD reference pass: first|prev (default: adapter default)\n"
+        "  --edit PATH            Qwen4 runtime rank-r output projection (e.g. edit.safetensors, exact FP32)\n"
+        "  --edit-scale F         Override runtime edit projection strength s (default: value in safetensors)\n"
         "  --no-pld               Disable suffix-cache & Wide-DAG prompt-lookup speculative drafting\n"
         "  --suffix-dir DIR       Index source/text directory into suffix cache for speculative drafting (repeatable)\n"
         "  --ane-models DIR       ANE MLP directory: auto|off|<dir> (default: auto; falls back to GPU-only)\n"
@@ -116,7 +118,8 @@ static std::unique_ptr<Model> load_model(
     int ane_share_layers, bool ane_share_explicit, int sparse_kv_budget = 0,
     const std::string& dflash_dir = "", bool dflash_explicit = false, int ane_rows = 256,
     bool ane_conv4d = true, bool ane_rows_explicit = false,
-    const q4m::LoopOptions& loop_opt = {}
+    const q4m::LoopOptions& loop_opt = {},
+    const q4m::EditOptions& edit_opt = {}
 ) {
     Json cfg = parse_json(read_file_to_string(dir + "/config.json"));
     std::string mtype = cfg["model_type"].as_string();
@@ -196,7 +199,7 @@ static std::unique_ptr<Model> load_model(
         }
         // Without --max-seq, Qwen4 takes its own default limit (its paged KV slabs grow lazily with the context).
         return std::make_unique<Qwen4Model>(ctx, dir, g_max_seq_explicit ? max_seq : Qwen4Model::kDefaultMaxContext, acfg, mtp_dir,
-                                            mtp_depth, enable_pld, q4_kv_bits, dflash_dir, loop_opt);
+                                            mtp_depth, enable_pld, q4_kv_bits, dflash_dir, loop_opt, edit_opt);
     }
     if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
         std::vector<std::string> ignored;
@@ -276,6 +279,7 @@ struct Cli {
     bool mtp_explicit = false;
     bool dflash_explicit = false;
     q4m::LoopOptions loop_opt;
+    q4m::EditOptions edit_opt;
     std::string ane_models_dir = "auto";
     std::string ane_tag = "auto";
     std::string ane_out_dir;
@@ -408,6 +412,8 @@ bool Cli::parse_args(int argc, char** argv) {
             else if (a == "--loop-depth") { loop_opt.depth = parse_strict_int(next(), a); }
             else if (a == "--loop-cd-omega") { loop_opt.cd_omega = parse_strict_float(next(), a); }
             else if (a == "--loop-cd-ref") { loop_opt.cd_ref = next(); }
+            else if (a == "--edit") { edit_opt.path = next(); }
+            else if (a == "--edit-scale") { edit_opt.scale = parse_strict_float(next(), a); }
             else if (a == "--no-pld") enable_pld = false;
             else if (a == "--ane-models") ane_models_dir = next();
             else if (a == "--ane-tag") ane_tag = next();
@@ -722,7 +728,7 @@ int Cli::run_command() {
         model = load_model(*ctx_ptr, model_dir, max_seq, exact_nvfp4_act, mtp_dir, mtp_depth, enable_pld,
                            ane_models_dir, ane_tag, kv_bits, kv_bits_explicit, ane_share_layers, ane_share_explicit,
                            sparse_kv_budget, dflash_dir, dflash_explicit, ane_rows, ane_conv4d, ane_rows_explicit,
-                           loop_opt);
+                           loop_opt, edit_opt);
     }
     malloc_zone_pressure_relief(nullptr, 0);
     MetalContext& ctx = *ctx_ptr;

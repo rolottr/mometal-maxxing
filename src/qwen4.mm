@@ -77,6 +77,7 @@ struct GdnRecRt { uint32_t M, Hk, Hv, Dk, Dv, C; };
 struct GdnNormRt { uint32_t M, Hv, Dv; float eps; };
 struct GdnWyRt { uint32_t M, Hk, Hv, Dk, Dv, num_chunks, sr_salt, flags; };
 struct Q4GdnCoreRtHost { float eps_qk, eps_norm; uint32_t Dk, Dv, M, flush_keep, flags, _pad; };
+struct ProjEditParams { uint32_t M, D, R, HC, slot_off, also_h; float scale; uint32_t _pad; };
 struct FullAttnParams {
     uint32_t M, Hq, Hkv, D, rotary_dim, pos, kv_len;
     float rope_theta, eps, scale;
@@ -132,6 +133,73 @@ std::string df_capture_f16_kernel(const std::string& name) {
     const ulong src_off = (ulong)(p.src_row_off + gid.y) * d4 + gid.x;
     const ulong dst_off = ((ulong)(p.dst_row_off + gid.y) * p.num_targets + p.slot_idx) * d4 + gid.x;
     dst[dst_off] = src[src_off];
+})K";
+}
+
+// Exact FP32 rank-R orthogonal/ablation projection on branch or MoE output Y [M, D]:
+//   delta = -scale * B * (B^T * Y[m]),  Y[m] += delta
+// When also_h != 0 (after fused moe.encode_inject), also updates H[m, s] += delta * INJ[m, s].
+// Grid: (M, 1, 1), Threadgroup: (256, 1, 1). B_all stores transposed bases [slot, R, D] in float32.
+std::string proj_edit_kernel(const std::string& name) {
+    return R"K(#include <metal_stdlib>
+using namespace metal;
+struct ProjEditParams { uint M, D, R, HC, slot_off, also_h; float scale; uint _pad; };
+kernel void )K" + name + R"K((
+    device float* Y [[buffer(0)]],
+    const device float* B_all [[buffer(1)]],
+    device float* H [[buffer(2)]],
+    const device float* INJ [[buffer(3)]],
+    constant ProjEditParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint m = tgid;
+    if (m >= p.M) return;
+    const uint D = p.D, R = p.R, HC = p.HC;
+    device float* yrow = Y + (ulong)m * D;
+    const device float* B = B_all + (ulong)p.slot_off;
+
+    threadgroup float s_part[32 * 8];
+    threadgroup float s_c[32];
+
+    for (uint r = 0u; r < R; ++r) {
+        const device float* br = B + (ulong)r * D;
+        float acc = 0.0f;
+        for (uint d = tid * 4u; d < D; d += 1024u) {
+            const float4 yv = *(const device float4*)(yrow + d);
+            const float4 bv = *(const device float4*)(br + d);
+            acc += dot(yv, bv);
+        }
+        const float sg_sum = simd_sum(acc);
+        if (lane == 0u) s_part[r * 8u + sg] = sg_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < R) {
+        float tot = 0.0f;
+        for (uint g = 0u; g < 8u; ++g) tot += s_part[lane * 8u + g];
+        s_c[lane] = -p.scale * tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inj_v[8];
+    if (p.also_h != 0u) {
+        for (uint st = 0u; st < HC; ++st) inj_v[st] = INJ[m * HC + st];
+    }
+    for (uint d = tid * 4u; d < D; d += 1024u) {
+        float4 delta = float4(0.0f);
+        for (uint r = 0u; r < R; ++r) {
+            const float4 bv = *(const device float4*)(B + (ulong)r * D + d);
+            delta = fma(float4(s_c[r]), bv, delta);
+        }
+        *(device float4*)(yrow + d) += delta;
+        if (p.also_h != 0u) {
+            for (uint st = 0u; st < HC; ++st) {
+                device float* hrow = H + ((ulong)m * HC + st) * D + d;
+                *(device float4*)hrow += delta * inj_v[st];
+            }
+        }
+    }
 })K";
 }
 
@@ -1673,6 +1741,23 @@ struct Qwen4Model::Impl {
         id pso_kp_conv = nil, pso_qkv_fused = nil, pso_kv_fused = nil, pso_oproj = nil, pso_lmh_q4 = nil;
     } df;
 
+    // Runtime exact-FP32 rank-R output projection (e.g. OpenUncensored edit.safetensors).
+    struct ProjEdit {
+        bool on = false;
+        uint32_t rank = 0;
+        uint32_t n_slots = 0;
+        uint32_t n_br_layers = 0, n_mlp_layers = 0;
+        uint64_t fingerprint = 0;
+        float min_s = 0.0f, max_s = 0.0f;
+        id buf_b = nil, pso = nil;
+        std::vector<int32_t> br_slot, mlp_slot;
+        std::vector<float> br_s, mlp_s;
+        bool has_branch(size_t li) const { return on && li < br_slot.size() && br_slot[li] >= 0 && br_s[li] != 0.0f; }
+        bool has_moe(size_t li) const { return on && li < mlp_slot.size() && mlp_slot[li] >= 0 && mlp_s[li] != 0.0f; }
+    } edit;
+    void load_edit(id<MTLDevice> dev, const q4m::EditOptions& opt, int n_layers);
+    void encode_edit(id<MTLComputeCommandEncoder> enc, int32_t slot, float scale, id y_buf, id h_buf, id inj_buf, uint32_t M) const;
+
     void load_dflash(const std::string& model_dir, const std::string& dflash_dir);
     void init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int vocab);
     void encode_df_capture(id<MTLComputeCommandEncoder> enc, id src_f16, uint32_t src_row_off, uint32_t dst_row_off,
@@ -1959,7 +2044,7 @@ void normalize_qwen4_vlm_weights(id<MTLDevice> dev, SafetensorsStore& store, int
 
 Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len, const Qwen4AneConfig& ane_cfg,
                        const std::string& mtp_dir, int mtp_depth, bool enable_pld, int kv_bits, const std::string& dflash_dir,
-                       const q4m::LoopOptions& loop_opt)
+                       const q4m::LoopOptions& loop_opt, const q4m::EditOptions& edit_opt)
     : impl_(std::make_unique<Impl>(ctx)) {
     Impl& I = *impl_;
     if (kv_bits != 16 && kv_bits != 8 && kv_bits != 4)
@@ -2055,6 +2140,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     else if (tc["eos_token_id"].is_number()) text_eos = static_cast<int32_t>(tc["eos_token_id"].as_int(text_eos));
 
     I.loop.init(dev, loop_opt, dm, n_layers, model_dir);
+    I.load_edit(dev, edit_opt, n_layers);
 
     // Start ANE pack loading concurrently with weight mmap, Metal kgen compilation, PLE and MTP setup.
     // Looped mode executes on the GPU path directly (skipping ANE pack load overhead).
@@ -2453,6 +2539,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                            I.df.buf_dummy, I.df.buf_seen_mask, I.df.buf_row_map, I.mtp.vlogits, I.mtp.vargmax});
                 for (const q4m::GdnVerify& gv : I.mtp.gv) push_list({gv.qkv[0], gv.qkv[1], gv.tape[0], gv.tape[1]});
             }
+            if (I.edit.on && I.edit.buf_b != nil) push_list({I.edit.buf_b});
             if (!I.res_allocs.empty()) ctx.add_resident_allocations(I.res_allocs, /*commit_now=*/true);
         }
     }
@@ -2472,6 +2559,12 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             std::snprintf(cdb, sizeof(cdb), " cd=%.2f(%s)", lc.loop_cd_omega, lc.loop_cd_ref.c_str());
             info.quant_desc += cdb;
         }
+    }
+    if (I.edit.on) {
+        char edb[96];
+        std::snprintf(edb, sizeof(edb), ", edit r=%u s=%.2f #%08x", I.edit.rank, I.edit.max_s,
+                      static_cast<uint32_t>(I.edit.fingerprint & 0xFFFFFFFFull));
+        info.quant_desc += edb;
     }
     info.vocab_size = vocab;
     info.hidden_size = static_cast<int>(dm.D);
@@ -2813,7 +2906,8 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
             if (df_slot >= 0) encode_df_capture(enc, x, df_cap_src0, 0u, df_cap_n, static_cast<uint32_t>(df_slot));
         }
         if (static_cast<int>(li) == throw_at) throw std::runtime_error("qwen4: test failure at layer " + std::to_string(li));
-        const bool br_inj = (M <= 3u);
+        const bool br_edit = edit.has_branch(li);
+        const bool br_inj = (M <= 3u) && !br_edit;
         if (L.attn) {
             const q4m::KvCache& kc = kv[static_cast<size_t>(st.state)];
             if (!ctx.supports_residency_set()) use_kv_slab_resources(enc, kc, kv_pool.num_slabs(), true);
@@ -2825,9 +2919,13 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
                           verify ? gv_ptr : nullptr, gdn_flush_keep, gdn_flush_keep ? gv_ptr : nullptr);
         }
         q4m::barrier(enc);
+        if (br_edit) {
+            encode_edit(enc, edit.br_slot[li], edit.br_s[li], y, nil, nil, M);
+            q4m::barrier(enc);
+        }
         cut(L.attn ? kProfAttn : kProfGdn);
         if (st.is_final_pass) dump_act(li, 2, y);
-        if (!br_inj) {   // M >= 4: fuse the branch inject into mlp_hc mix's norm pass
+        if (!br_inj) {   // M >= 4 (or runtime branch edit): inject y and run mlp_hc mix
             hc.encode_inject_mix(enc, L.mlp_hc, h, y, x, inject, M);
         } else {
             hc.encode_mix(enc, L.mlp_hc, h, x, inject, M);
@@ -2836,13 +2934,22 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         cut(kProfMix);
         if (st.is_final_pass) dump_act(li, 3, x);
         const bool need_h_now = st.save_s0 || st.save_sprev || st.apply_loop_cd;
+        const bool mlp_edit = edit.has_moe(li);
         if (small && moe.encode_inject(enc, L.moe, x, y, h, inject, M)) {   // the MoE adds its output into h
             q4m::barrier(enc);
+            if (mlp_edit) {
+                encode_edit(enc, edit.mlp_slot[li], edit.mlp_s[li], y, h, inject, M);
+                q4m::barrier(enc);
+            }
             cut(kProfMoe);
             if (st.is_final_pass) dump_act(li, 4, y);
         } else {
             moe.encode(enc, L.moe, x, y, M);
             q4m::barrier(enc);
+            if (mlp_edit) {
+                encode_edit(enc, edit.mlp_slot[li], edit.mlp_s[li], y, nil, nil, M);
+                q4m::barrier(enc);
+            }
             cut(kProfMoe);
             if (st.is_final_pass) dump_act(li, 4, y);
             if (psplit && !need_h_now && (!dumping || dump.slot[li] < 0)) {   // prefill: left to the next layer's mix
@@ -3501,6 +3608,10 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
             encode_branch_core(enc, c, L);
             br.encode_linear(enc, L.attn ? L.at.o : L.gdn.out, br.core_out(), 0, ys[c], 0, Mc[c]);
             q4m::barrier(enc);
+            if (edit.has_branch(li)) {
+                encode_edit(enc, edit.br_slot[li], edit.br_s[li], ys[c], nil, nil, Mc[c]);
+                q4m::barrier(enc);
+            }
             hc.encode_inject_mix(enc, L.mlp_hc, hs[c], ys[c], xs[c], injs[c], Mc[c]);   // h += inject y, then the mixer
             q4m::barrier(enc);
             if (has_sh && Mc[c] >= q4m::Moe::kRoutedMinRows) {
@@ -3516,6 +3627,10 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
                 q4m::barrier(enc);
             } else {
                 moe.encode(enc, L.moe, xs[c], ys[c], Mc[c]);
+                q4m::barrier(enc);
+            }
+            if (edit.has_moe(li)) {
+                encode_edit(enc, edit.mlp_slot[li], edit.mlp_s[li], ys[c], nil, nil, Mc[c]);
                 q4m::barrier(enc);
             }
             if (li + 1 < layers.size()) {
@@ -3772,6 +3887,10 @@ void Qwen4Model::Impl::run_triple(const int* tokens, uint32_t M0, uint32_t M1, u
         id<MTLComputeCommandEncoder> enc = new_enc(cb);
         from_plane(enc, c, q4m::AneProj::OUT_D, 0, D, ys[c]);
         q4m::barrier(enc);
+        if (edit.has_branch(li)) {
+            encode_edit(enc, edit.br_slot[li], edit.br_s[li], ys[c], nil, nil, Mc[c]);
+            q4m::barrier(enc);
+        }
         hc.encode_inject_mix(enc, L.mlp_hc, hs[c], ys[c], xs[c], injs[c], Mc[c]);
         q4m::barrier(enc);
         if (has_sh && Mc[c] >= q4m::Moe::kRoutedMinRows) {
@@ -3789,6 +3908,10 @@ void Qwen4Model::Impl::run_triple(const int* tokens, uint32_t M0, uint32_t M1, u
             q4m::barrier(enc);
         } else {
             moe.encode(enc, L.moe, xs[c], ys[c], Mc[c]);
+            q4m::barrier(enc);
+        }
+        if (edit.has_moe(li)) {
+            encode_edit(enc, edit.mlp_slot[li], edit.mlp_s[li], ys[c], nil, nil, Mc[c]);
             q4m::barrier(enc);
         }
         if (li + 1 < layers.size()) {
@@ -3925,6 +4048,236 @@ void Qwen4Model::Impl::run_triple(const int* tokens, uint32_t M0, uint32_t M1, u
     }
     mtp_after(last, false);
     if (dumping) dump_files(tokens, M0 + M1 + M2);
+}
+
+// ------------------------------------------------------------------------------------------------ runtime rank-r output edit
+void Qwen4Model::Impl::load_edit(id<MTLDevice> dev, const q4m::EditOptions& opt, int n_layers) {
+    namespace fs = std::filesystem;
+    if (opt.path.empty() || opt.path == "off" || opt.path == "none") return;
+    std::string path = opt.path;
+    std::error_code ec;
+    if (fs::is_directory(path, ec)) path = (fs::path(path) / "edit.safetensors").string();
+    if (!fs::is_regular_file(path, ec)) throw std::runtime_error("qwen4: runtime edit file not found: " + path);
+    if ((dims.D & 3u) != 0u || dims.HC > 8u)
+        throw std::runtime_error("qwen4: runtime edit requires hidden_size % 4 == 0 and hc_count <= 8");
+
+    const uint64_t fsize = fs::file_size(path, ec);
+    if (ec || fsize < 16u) throw std::runtime_error("qwen4: invalid runtime edit file: " + path);
+    std::vector<uint8_t> raw(static_cast<size_t>(fsize));
+    {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (f == nullptr) throw std::runtime_error("qwen4: cannot open runtime edit file: " + path);
+        const size_t nread = std::fread(raw.data(), 1, raw.size(), f);
+        std::fclose(f);
+        if (nread != raw.size()) throw std::runtime_error("qwen4: short read on runtime edit file: " + path);
+    }
+    uint64_t hlen = 0;
+    std::memcpy(&hlen, raw.data(), 8);
+    if (hlen > fsize - 8u || hlen > (64ull << 20)) throw std::runtime_error("qwen4: corrupt safetensors header in " + path);
+    const size_t data_base = 8u + static_cast<size_t>(hlen);
+    const Json hdr = parse_json(std::string_view(reinterpret_cast<const char*>(raw.data() + 8), static_cast<size_t>(hlen)));
+    if (!hdr.is_object()) throw std::runtime_error("qwen4: corrupt safetensors JSON in " + path);
+
+    auto read_f32 = [&](const Json& info, const std::string& key, std::vector<int64_t>& shape) -> std::vector<float> {
+        const std::string dt = info["dtype"].as_string();
+        const auto& sh = info["shape"].as_array();
+        const auto& offs = info["data_offsets"].as_array();
+        if (offs.size() != 2) throw std::runtime_error("qwen4 edit: bad data_offsets for " + key);
+        const size_t s0 = static_cast<size_t>(offs[0].as_int()), s1 = static_cast<size_t>(offs[1].as_int());
+        if (s1 < s0 || data_base + s1 > raw.size()) throw std::runtime_error("qwen4 edit: data_offsets out of range for " + key);
+        shape.clear();
+        size_t numel = 1;
+        for (const Json& d : sh) {
+            const int64_t v = d.as_int();
+            if (v < 0) throw std::runtime_error("qwen4 edit: negative shape dim in " + key);
+            shape.push_back(v);
+            numel *= static_cast<size_t>(v);
+        }
+        const uint8_t* p = raw.data() + data_base + s0;
+        std::vector<float> out(numel);
+        if (dt == "F32") {
+            if (s1 - s0 != numel * 4u) throw std::runtime_error("qwen4 edit: size mismatch for " + key);
+            std::memcpy(out.data(), p, numel * 4u);
+        } else if (dt == "BF16") {
+            if (s1 - s0 != numel * 2u) throw std::runtime_error("qwen4 edit: size mismatch for " + key);
+            for (size_t i = 0; i < numel; ++i) {
+                uint16_t b = 0;
+                std::memcpy(&b, p + i * 2u, 2);
+                const uint32_t u = static_cast<uint32_t>(b) << 16;
+                std::memcpy(&out[i], &u, 4);
+            }
+        } else if (dt == "F16") {
+            if (s1 - s0 != numel * 2u) throw std::runtime_error("qwen4 edit: size mismatch for " + key);
+            for (size_t i = 0; i < numel; ++i) {
+                __fp16 h = 0;
+                std::memcpy(&h, p + i * 2u, 2);
+                out[i] = static_cast<float>(h);
+            }
+        } else {
+            throw std::runtime_error("qwen4 edit: unsupported dtype " + dt + " for " + key);
+        }
+        return out;
+    };
+
+    struct ParsedEntry {
+        int layer = -1;
+        bool is_branch = false;
+        uint32_t rank = 0;
+        float scale = 0.0f;
+        std::vector<float> bt;   // [rank, D]
+    };
+    std::vector<ParsedEntry> entries;
+    uint32_t max_r = 0u;
+    const uint32_t D = dims.D;
+    const auto& obj = hdr.as_object();
+    for (const auto& [k, info] : obj) {
+        if (k == "__metadata__" || k.size() < 3u || k.compare(k.size() - 2u, 2u, ".B") != 0) continue;
+        const std::string base = k.substr(0, k.size() - 2u);
+        auto sit = obj.find(base + ".s");
+        if (sit == obj.end()) throw std::runtime_error("qwen4 edit: missing scale tensor " + base + ".s");
+
+        std::string s = base;
+        for (const char* pfx : {"model.language_model.", "language_model.model.", "model."}) {
+            const size_t pl = std::strlen(pfx);
+            if (s.compare(0, pl, pfx) == 0) { s.erase(0, pl); break; }
+        }
+        if (s.compare(0, 7, "layers.") != 0) throw std::runtime_error("qwen4 edit: unsupported tensor key " + base);
+        const size_t dot = s.find('.', 7);
+        if (dot == std::string::npos) throw std::runtime_error("qwen4 edit: malformed layer key " + base);
+        const int li = std::atoi(s.substr(7, dot - 7).c_str());
+        if (li < 0 || li >= n_layers) throw std::runtime_error("qwen4 edit: layer index out of range in " + base);
+        std::string sub = s.substr(dot + 1);
+        if (sub.size() > 7u && sub.compare(sub.size() - 7u, 7u, ".weight") == 0) sub.erase(sub.size() - 7u);
+
+        bool is_branch = false;
+        if (sub == "linear_attn.out_proj" || sub == "self_attn.o_proj") {
+            is_branch = true;
+        } else if (sub == "mlp.experts.down_proj" || sub == "mlp.switch_mlp.down_proj" || sub == "mlp.shared_expert.down_proj") {
+            is_branch = false;
+        } else {
+            throw std::runtime_error("qwen4 edit: unsupported output projection target " + sub + " in " + base);
+        }
+
+        std::vector<int64_t> bsh, ssh;
+        const std::vector<float> bv = read_f32(info, k, bsh);
+        const std::vector<float> sv = read_f32(sit->second, base + ".s", ssh);
+        if (bsh.size() != 2 || static_cast<uint32_t>(bsh[0]) != D || bsh[1] < 1 || bsh[1] > 32)
+            throw std::runtime_error("qwen4 edit: expected B shape [" + std::to_string(D) + ", 1..32] for " + k);
+        if (sv.size() != 1u || !std::isfinite(sv[0])) throw std::runtime_error("qwen4 edit: expected scalar finite s for " + base + ".s");
+        const uint32_t r = static_cast<uint32_t>(bsh[1]);
+        max_r = std::max(max_r, r);
+        ParsedEntry pe;
+        pe.layer = li;
+        pe.is_branch = is_branch;
+        pe.rank = r;
+        pe.scale = std::isfinite(opt.scale) ? opt.scale : sv[0];
+        pe.bt.resize(size_t(r) * D);
+        for (uint32_t d = 0; d < D; ++d)
+            for (uint32_t j = 0; j < r; ++j)
+                pe.bt[size_t(j) * D + d] = bv[size_t(d) * r + j];
+        entries.push_back(std::move(pe));
+    }
+    if (entries.empty()) throw std::runtime_error("qwen4 edit: no *.B / *.s pairs found in " + path);
+
+    edit.br_slot.assign(static_cast<size_t>(n_layers), -1);
+    edit.mlp_slot.assign(static_cast<size_t>(n_layers), -1);
+    edit.br_s.assign(static_cast<size_t>(n_layers), 0.0f);
+    edit.mlp_s.assign(static_cast<size_t>(n_layers), 0.0f);
+
+    std::vector<std::vector<float>> unique_slots;
+    auto intern_slot = [&](const ParsedEntry& pe) -> int32_t {
+        std::vector<float> padded(size_t(max_r) * D, 0.0f);
+        std::memcpy(padded.data(), pe.bt.data(), pe.bt.size() * sizeof(float));
+        for (size_t si = 0; si < unique_slots.size(); ++si) {
+            float max_d = 0.0f;
+            for (size_t i = 0; i < padded.size(); ++i)
+                max_d = std::max(max_d, std::fabs(unique_slots[si][i] - padded[i]));
+            if (max_d <= 1e-6f) return static_cast<int32_t>(si);
+        }
+        unique_slots.push_back(std::move(padded));
+        return static_cast<int32_t>(unique_slots.size() - 1u);
+    };
+
+    for (const ParsedEntry& pe : entries) {
+        const int32_t slot = intern_slot(pe);
+        const size_t li = static_cast<size_t>(pe.layer);
+        int32_t& dst_slot = pe.is_branch ? edit.br_slot[li] : edit.mlp_slot[li];
+        float& dst_s = pe.is_branch ? edit.br_s[li] : edit.mlp_s[li];
+        if (dst_slot >= 0) {
+            if (dst_slot != slot || std::fabs(dst_s - pe.scale) > 1e-5f)
+                throw std::runtime_error("qwen4 edit: layer " + std::to_string(pe.layer) +
+                                         " routed and shared MLP down_proj edits have different (B, s); runtime output projection requires a shared subspace");
+        } else {
+            dst_slot = slot;
+            dst_s = pe.scale;
+        }
+    }
+
+    const size_t slot_floats = size_t(max_r) * D;
+    const size_t total_bytes = unique_slots.size() * slot_floats * sizeof(float);
+    edit.buf_b = [dev newBufferWithLength:std::max<size_t>(total_bytes, 16u) options:MTLResourceStorageModeShared];
+    if (edit.buf_b == nil) throw std::runtime_error("qwen4 edit: failed to allocate Metal buffer");
+    float* dst = static_cast<float*>([(id<MTLBuffer>)edit.buf_b contents]);
+    for (size_t si = 0; si < unique_slots.size(); ++si)
+        std::memcpy(dst + si * slot_floats, unique_slots[si].data(), slot_floats * sizeof(float));
+
+    @autoreleasepool {
+        id<MTLLibrary> lib = q4m::compile_library(dev, q4m::proj_edit_kernel("q4_proj_edit"), "runtime edit");
+        edit.pso = q4m::make_pipeline(dev, lib, "q4_proj_edit", /*imm_mask=*/0x2u);
+    }
+
+    edit.on = true;
+    edit.rank = max_r;
+    edit.n_slots = static_cast<uint32_t>(unique_slots.size());
+    edit.n_br_layers = 0;
+    edit.n_mlp_layers = 0;
+    float mn = std::numeric_limits<float>::infinity(), mx = -std::numeric_limits<float>::infinity();
+    for (int i = 0; i < n_layers; ++i) {
+        if (edit.br_slot[static_cast<size_t>(i)] >= 0) {
+            ++edit.n_br_layers;
+            mn = std::min(mn, edit.br_s[static_cast<size_t>(i)]);
+            mx = std::max(mx, edit.br_s[static_cast<size_t>(i)]);
+        }
+        if (edit.mlp_slot[static_cast<size_t>(i)] >= 0) {
+            ++edit.n_mlp_layers;
+            mn = std::min(mn, edit.mlp_s[static_cast<size_t>(i)]);
+            mx = std::max(mx, edit.mlp_s[static_cast<size_t>(i)]);
+        }
+    }
+    edit.min_s = std::isfinite(mn) ? mn : 0.0f;
+    edit.max_s = std::isfinite(mx) ? mx : 0.0f;
+
+    uint64_t fp = 14695981039346656037ull;
+    auto hash_bytes = [&](const void* ptr, size_t n) {
+        const auto* u = static_cast<const uint8_t*>(ptr);
+        for (size_t i = 0; i < n; ++i) fp = (fp ^ u[i]) * 1099511628211ull;
+    };
+    hash_bytes(dst, total_bytes);
+    hash_bytes(edit.br_slot.data(), edit.br_slot.size() * sizeof(int32_t));
+    hash_bytes(edit.br_s.data(), edit.br_s.size() * sizeof(float));
+    hash_bytes(edit.mlp_slot.data(), edit.mlp_slot.size() * sizeof(int32_t));
+    hash_bytes(edit.mlp_s.data(), edit.mlp_s.size() * sizeof(float));
+    edit.fingerprint = fp;
+
+    std::fprintf(stderr, "[qwen4] Runtime edit loaded from %s: %u branch + %u MLP layers (%u unique rank-%u bases, %.1f KiB, s=%.2f%s)\n",
+                 path.c_str(), edit.n_br_layers, edit.n_mlp_layers, edit.n_slots, edit.rank, total_bytes / 1024.0,
+                 edit.max_s, (std::fabs(edit.max_s - edit.min_s) > 1e-4f) ? " (varied)" : "");
+}
+
+void Qwen4Model::Impl::encode_edit(id<MTLComputeCommandEncoder> enc, int32_t slot, float scale, id y_buf, id h_buf,
+                                   id inj_buf, uint32_t M) const {
+    if (!edit.on || slot < 0 || scale == 0.0f || M == 0u) return;
+    const bool also_h = (h_buf != nil && inj_buf != nil);
+    const q4m::ProjEditParams p{
+        M, dims.D, edit.rank, dims.HC,
+        static_cast<uint32_t>(slot) * edit.rank * dims.D,
+        also_h ? 1u : 0u,
+        scale, 0u
+    };
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)edit.pso];
+    bind_buffers(enc, {y_buf, edit.buf_b, also_h ? h_buf : y_buf, also_h ? inj_buf : y_buf});
+    [enc setBytes:&p length:sizeof(p) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 // ------------------------------------------------------------------------------------------------ DFlash 2 drafter

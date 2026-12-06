@@ -16,6 +16,7 @@
 #include "safetensors.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -198,6 +199,15 @@ private:
     void encode_attn_sparse(id<MTLComputeCommandEncoder> enc, const KvCache& c, uint32_t M, uint32_t pos, id phys_pt = nil);
 };
 
+// Runtime rank-r output projection applied in FP32 to branch and MoE outputs:
+//   y <- y - s * B * (B^T * y)
+// Reads a safetensors file (e.g. OpenUncensored edit.safetensors) containing per-layer (B [D, r], s [1]) pairs
+// and applies exact FP32 projection at runtime without modifying Q4 weights.
+struct EditOptions {
+    std::string path;   // "" / "off" / "none" = disabled; else .safetensors path or directory with edit.safetensors
+    float scale = std::numeric_limits<float>::quiet_NaN();   // NaN = tensor's own `s`; finite = override `s`
+};
+
 }  // namespace q4m
 
 namespace mi {
@@ -226,7 +236,8 @@ public:
     static constexpr int kDefaultMaxContext = 1048576;
     Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = kDefaultMaxContext, const Qwen4AneConfig& ane = {},
                const std::string& mtp_dir = "", int mtp_depth = 0, bool enable_pld = true, int kv_bits = 8,
-               const std::string& dflash_dir = "", const q4m::LoopOptions& loop_opt = {});
+               const std::string& dflash_dir = "", const q4m::LoopOptions& loop_opt = {},
+               const q4m::EditOptions& edit_opt = {});
     ~Qwen4Model() override;
 
     const ModelInfo& info() const override;
