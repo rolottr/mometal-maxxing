@@ -198,11 +198,13 @@ std::string ple_name(int role, const PleShape& s) {
         case PL_KEY2: return F("ple_key_r2_$x$", NK, s.E);
         case PL_KEY3: return F("ple_key_r3_$x$", NK, s.E);
         case PL_KEY4: return F("ple_key_r4_$x$", NK, s.E);
+        case PL_KEY8: return F("ple_key_r8_$x$_$", NK, s.E, s.key_a16 ? "a16" : "u");
         case PL_KEYT: return F("ple_key_t64_$x$_$", NK, s.E, s.key_a16 ? "a16" : "u");
         case PL_VAL1: return F("ple_val_r1_$x$", NV, s.E);
         case PL_VAL2: return F("ple_val_r2_$x$", NV, s.E);
         case PL_VAL3: return F("ple_val_r3_$x$", NV, s.E);
         case PL_VAL4: return F("ple_val_r4_$x$", NV, s.E);
+        case PL_VAL8: return F("ple_val_r8_$x$_$", NV, s.E, s.val_a16 ? "a16" : "u");
         case PL_VALT: return F("ple_val_t64_$x$_$", NV, s.E, s.val_a16 ? "a16" : "u");
         case PL_GATE: return F("ple_gate_$x$", s.HC, s.D);
         case PL_CONV: return F("ple_conv_$x$_k$d$", s.HC, s.D, s.taps, s.dil);
@@ -230,11 +232,21 @@ Library ple_library(const PleShape& s, std::string* why_not) {
     put(PL_KEY2, gemv_mr(ple_name(PL_KEY2, s), NK, K, 2, 2, 1, false, 1, "store"));
     put(PL_KEY3, gemv_mr(ple_name(PL_KEY3, s), NK, K, 3, 2, 1, false, 1, "store"));
     put(PL_KEY4, gemv_mr(ple_name(PL_KEY4, s), NK, K, 4, 2, 1, false, 1, "store"));
+    {
+        GemmNb g;
+        g.name = ple_name(PL_KEY8, s); g.N = NK; g.K = K; g.NW = 1; g.TN = 4; g.NB = 1; g.epi = "store"; g.aligned = s.key_a16;
+        put(PL_KEY8, gemm_q4_nb(g));
+    }
     put(PL_KEYT, tiled_q4(ple_name(PL_KEYT, s), NK, K, 64, 1, "store", s.key_a16));
     put(PL_VAL1, gemv1(ple_name(PL_VAL1, s), NV, K, 1, 1, "store"));
     put(PL_VAL2, gemv_mr(ple_name(PL_VAL2, s), NV, K, 2, 2, 1, false, 1, "store"));
     put(PL_VAL3, gemv_mr(ple_name(PL_VAL3, s), NV, K, 3, 2, 1, false, 1, "store"));
     put(PL_VAL4, gemv_mr(ple_name(PL_VAL4, s), NV, K, 4, 2, 1, false, 1, "store"));
+    {
+        GemmNb g;
+        g.name = ple_name(PL_VAL8, s); g.N = NV; g.K = K; g.NW = 1; g.TN = 2; g.NB = 1; g.epi = "store"; g.aligned = s.val_a16;
+        put(PL_VAL8, gemm_q4_nb(g));
+    }
     put(PL_VALT, tiled_q4(ple_name(PL_VALT, s), NV, K, 64, 1, "store", s.val_a16));
     put(PL_GATE, ple_gate(ple_name(PL_GATE, s), s.D, s.HC));
     put(PL_CONV, ple_conv(ple_name(PL_CONV, s), s.D, s.HC, s.taps, s.dil));

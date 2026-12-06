@@ -1452,6 +1452,102 @@ std::string q4d_gemv_rows_inj(const std::string& name, uint32_t N, uint32_t K, u
              name, N, K, MR, HC, U, U, U, U, U);
 }
 
+std::string q4d_mma_out_inj_m8(const std::string& name, uint32_t N, uint32_t K, uint32_t HC, uint32_t TN) {
+    check(N % (8u * TN) == 0 && K % 64u == 0 && HC >= 1u && TN >= 1u && TN <= 4u,
+          "q4d mma_out_inj_m8: N % (8 * TN) == 0, K % 64 == 0, HC >= 1, 1 <= TN <= 4");
+    return F(R"K(kernel void $(const device uchar* W0 [[buffer(0)]], const device uchar* S0 [[buffer(1)]], const device uchar* B0 [[buffer(2)]],
+    const device half* X [[buffer(3)]], device float* Y [[buffer(4)]], device float* H [[buffer(5)]],
+    const device float* INJ [[buffer(6)]], constant QmmParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint N = $u, K = $u, KW = K >> 3, G = K >> 6, TN = $u, KS = 8u, HC = $u;
+    threadgroup float red[KS][TN][64];
+    const uint n0 = tgid.x * (8u * TN);
+    const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint b = fn >> 1, sb = fm >> 1, se = fm & 1u;
+    float acc[TN][2];
+    $
+    for (uint t = 0u; t < TN; ++t) { acc[t][0] = 0.0f; acc[t][1] = 0.0f; }
+    const bool mok0 = fn < p.M, mok1 = (fn + 1u) < p.M;
+    const device half* xr0 = X + (ulong)(mok0 ? fn : 0u) * K;
+    const device half* xr1 = X + (ulong)(mok1 ? (fn + 1u) : 0u) * K;
+    for (uint g = sg; g < G; g += KS) {
+        uint2 wq[TN];
+        float sc[TN], bi[TN];
+        $
+        for (uint t = 0u; t < TN; ++t) {
+            const uint n = n0 + 8u * t + fm;
+            const device uchar* qp = W0 + ((ulong)n * KW + 8u * g + 2u * b) * 4u;
+            wq[t] = uint2(as_type<uint>(uchar4(*(const device packed_uchar4*)qp)),
+                          as_type<uint>(uchar4(*(const device packed_uchar4*)(qp + 4))));
+            sc[t] = bf16f(as_type<ushort>(uchar2(*(const device packed_uchar2*)(S0 + ((ulong)n * G + g) * 2u))));
+            bi[t] = bf16f(as_type<ushort>(uchar2(*(const device packed_uchar2*)(B0 + ((ulong)n * G + g) * 2u))));
+        }
+        const uint kx = 64u * g + 16u * sb + 4u * se;
+        const half4 a0 = mok0 ? *(const device half4*)(xr0 + kx)      : half4(0.0h);
+        const half4 a1 = mok0 ? *(const device half4*)(xr0 + kx + 8u) : half4(0.0h);
+        const half4 c0 = mok1 ? *(const device half4*)(xr1 + kx)      : half4(0.0h);
+        const half4 c1 = mok1 ? *(const device half4*)(xr1 + kx + 8u) : half4(0.0h);
+        float s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
+                 + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
+        float s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
+                 + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
+        s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
+        s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
+        s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
+        simdgroup_half8x8 Bm[8];
+        Bm[0].thread_elements()[0] = a0.x; Bm[0].thread_elements()[1] = c0.x;
+        Bm[1].thread_elements()[0] = a0.y; Bm[1].thread_elements()[1] = c0.y;
+        Bm[2].thread_elements()[0] = a0.z; Bm[2].thread_elements()[1] = c0.z;
+        Bm[3].thread_elements()[0] = a0.w; Bm[3].thread_elements()[1] = c0.w;
+        Bm[4].thread_elements()[0] = a1.x; Bm[4].thread_elements()[1] = c1.x;
+        Bm[5].thread_elements()[0] = a1.y; Bm[5].thread_elements()[1] = c1.y;
+        Bm[6].thread_elements()[0] = a1.z; Bm[6].thread_elements()[1] = c1.z;
+        Bm[7].thread_elements()[0] = a1.w; Bm[7].thread_elements()[1] = c1.w;
+        $
+        for (uint t = 0u; t < TN; ++t) {
+            const uint2 q = wq[t];
+            const float sv = sc[t], bv = bi[t] - 1024.0f * sv;
+            simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            $
+            for (uint i = 0u; i < 2u; ++i) {
+                const uint wv = (i == 0u) ? q.x : q.y;
+                $
+                for (uint tt = 0u; tt < 4u; ++tt) {
+                    simdgroup_half8x8 A;
+                    const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
+                    simdgroup_multiply_accumulate(C, A, Bm[4u * i + tt], C);
+                }
+            }
+            acc[t][0] = fma(sv, C.thread_elements()[0], fma(bv, s0, acc[t][0]));
+            acc[t][1] = fma(sv, C.thread_elements()[1], fma(bv, s1, acc[t][1]));
+        }
+    }
+    $
+    for (uint t = 0u; t < TN; ++t) {
+        red[sg][t][fm * 8u + fn]      = acc[t][0];
+        red[sg][t][fm * 8u + fn + 1u] = acc[t][1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = lane + 32u * sg; e < TN * 64u; e += 32u * KS) {
+        const uint t = e >> 6, r = (e >> 3) & 7u, m = e & 7u;
+        const uint gn = n0 + 8u * t + r;
+        if (m < p.M) {
+            float v = 0.0f;
+            $
+            for (uint k = 0u; k < KS; ++k) v += red[k][t][r * 8u + m];
+            Y[(ulong)m * N + gn] = v;
+            $
+            for (uint s = 0u; s < HC; ++s) {
+                const ulong ho = ((ulong)m * HC + s) * N + gn;
+                H[ho] = H[ho] + v * INJ[(ulong)m * HC + s];
+            }
+        }
+    }
+})K",
+             name, N, K, TN, HC, U, U, U, U, U, U, U, U);
+}
+
 std::string q4d_gemv(const std::string& name, uint32_t N, uint32_t K, uint32_t R, uint32_t NSG, uint32_t HC) {
     check(N % (R * NSG) == 0 && K % 32 == 0 && R >= 1 && NSG >= 1, "q4d gemv: N % (R * NSG) == 0, K % 32 == 0");
     const bool inj = HC > 0;

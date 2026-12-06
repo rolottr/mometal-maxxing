@@ -697,11 +697,17 @@ void Ple::encode(id<MTLComputeCommandEncoder> enc, id h, uint32_t M) {
 
     auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
     barrier();   // h may have been written just before
-    auto proj = [&](const Q4W& w, int role1, int role_t, id<MTLBuffer> y, uint32_t N) {
+    auto proj = [&](const Q4W& w, int role1, int role8, uint32_t m8_bn, int role_t, id<MTLBuffer> y, uint32_t N) {
         if (M <= 4) {
             [enc setComputePipelineState:I.pso[role1 + static_cast<int>(M) - 1]];
             bind_buffers(enc, {w.w, w.s, w.b, x, y});
             [enc dispatchThreadgroups:MTLSizeMake(N / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (M <= 8) {
+            const QmmParamsHost qp{M, N, w.in, 0u};
+            [enc setComputePipelineState:I.pso[role8]];
+            bind_buffers(enc, {w.w, w.s, w.b, x, y});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(N / m8_bn, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             const QmmParamsHost qp{M, N, w.in, 0u};
             [enc setComputePipelineState:I.pso[role_t]];
@@ -710,8 +716,8 @@ void Ple::encode(id<MTLComputeCommandEncoder> enc, id h, uint32_t M) {
             [enc dispatchThreadgroups:MTLSizeMake(N / 64, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
     };
-    proj(I.key, kgen::PL_KEY1, kgen::PL_KEYT, I.key_buf, I.C);
-    proj(I.val, kgen::PL_VAL1, kgen::PL_VALT, I.val_buf, I.d.D);
+    proj(I.key, kgen::PL_KEY1, kgen::PL_KEY8, 32u, kgen::PL_KEYT, I.key_buf, I.C);
+    proj(I.val, kgen::PL_VAL1, kgen::PL_VAL8, 16u, kgen::PL_VALT, I.val_buf, I.d.D);
     barrier();
 
     [enc setComputePipelineState:I.pso[kgen::PL_GATE]];

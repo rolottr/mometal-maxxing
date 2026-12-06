@@ -77,13 +77,14 @@ std::string ple_gate(const std::string& name, uint32_t D, uint32_t HC);
 // ST_IN (5), ST_OUT (6) float [(taps - 1) * dil, HC * D], PleRt (7).
 std::string ple_conv(const std::string& name, uint32_t D, uint32_t HC, uint32_t taps, uint32_t dil);
 
-// Kernel roles of ple_library, in the order of Library::kernels. The projections take the gemv1 / gemv_mr / tiled_q4
-// bindings: W, S, B (0, 1, 2), X half [M, E] (3), Y float [M, N] (4), and for the tiles QmmParams (5).
+// Kernel roles of ple_library, in the order of Library::kernels. The projections take the gemv1 / gemv_mr / gemm_q4_nb /
+// tiled_q4 bindings: W, S, B (0, 1, 2), X half [M, E] (3), Y float [M, N] (4), and for 5..8 rows / tiles QmmParams (5).
 //   KEY1/VAL1: 1 row, grid N / 8 threadgroups of 128.   KEY2..4/VAL2..4: 2..4 rows, grid N / 8, 128 (TN = 2).
-//   KEYT/VALT: any M, grid (N / 64, ceil(M / 64)), 128.
+//   KEY8/VAL8: 5..8 rows (register MMA), grid (NK / 32, 1) / (NV / 16, 1), 256.
+//   KEYT/VALT: M > 8, grid (N / 64, ceil(M / 64)), 128.
 enum PleRole : int {
-    PL_KEY1 = 0, PL_KEY2, PL_KEY3, PL_KEY4, PL_KEYT,
-    PL_VAL1, PL_VAL2, PL_VAL3, PL_VAL4, PL_VALT,
+    PL_KEY1 = 0, PL_KEY2, PL_KEY3, PL_KEY4, PL_KEY8, PL_KEYT,
+    PL_VAL1, PL_VAL2, PL_VAL3, PL_VAL4, PL_VAL8, PL_VALT,
     PL_GATE, PL_CONV, PL_COUNT
 };
 std::string ple_name(int role, const PleShape& s);
