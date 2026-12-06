@@ -13,6 +13,7 @@
 
 #include "qwen4_parts.hpp"
 #include "kgen_hc.hpp"
+#include "metal_bind.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -109,101 +110,62 @@ struct HyperConn::Impl {
             for (uint32_t m0 = 0; m0 < M; m0 += kgen::HC_MAX_MR) {
                 const uint32_t mr = std::min<uint32_t>(kgen::HC_MAX_MR, M - m0);
                 const int down = (combine ? kgen::HC_DOWNV_C1 : kgen::HC_DOWNV_F1) + static_cast<int>(mr - 1);
-                [enc setBuffer:w.down.w.buffer offset:w.down.w.offset atIndex:0];
-                [enc setBuffer:w.down.s.buffer offset:w.down.s.offset atIndex:1];
-                [enc setBuffer:w.down.b.buffer offset:w.down.b.offset atIndex:2];
-                [enc setBuffer:h offset:static_cast<NSUInteger>(m0) * K * 4u atIndex:3];
-                [enc setBuffer:w.norm.buffer offset:w.norm.offset atIndex:4];
-                [enc setBuffer:a offset:0 atIndex:5];
-                [enc setBuffer:rinv offset:0 atIndex:6];
-                [enc setBuffer:inj offset:combine ? static_cast<NSUInteger>(m0) * d.HC * 4u : 0u atIndex:7];
+                const size_t h_off = static_cast<size_t>(m0) * K * 4u;
+                const size_t i_off = combine ? static_cast<size_t>(m0) * d.HC * 4u : 0u;
+                bind_buffers(enc, {w.down.w, w.down.s, w.down.b, {h, h_off}, w.norm, a, rinv, {inj, i_off}});
                 [enc setBytes:&d.eps length:sizeof(float) atIndex:8];
                 dispatch(enc, down, al_d, mr);
                 barrier(enc);
-                [enc setBuffer:w.up.w.buffer offset:w.up.w.offset atIndex:0];
-                [enc setBuffer:w.up.s.buffer offset:w.up.s.offset atIndex:1];
-                [enc setBuffer:w.up.b.buffer offset:w.up.b.offset atIndex:2];
-                [enc setBuffer:a offset:0 atIndex:3];
-                [enc setBuffer:h offset:static_cast<NSUInteger>(m0) * K * 4u atIndex:4];
-                [enc setBuffer:w.norm.buffer offset:w.norm.offset atIndex:5];
-                [enc setBuffer:rinv offset:0 atIndex:6];
-                [enc setBuffer:x offset:static_cast<NSUInteger>(m0) * d.D * 2u atIndex:7];
+                bind_buffers(enc, {w.up.w, w.up.s, w.up.b, a, {h, h_off}, w.norm, rinv, {x, static_cast<size_t>(m0) * d.D * 2u}});
                 dispatch(enc, kgen::HC_UPV1 + static_cast<int>(mr - 1), al_u, mr);
                 if (m0 + mr < M) barrier(enc);   // the next chunk reuses a and rinv
             }
             return;
         }
         if (M <= 8u) {
-            [enc setBuffer:h offset:0 atIndex:0];
-            [enc setBuffer:w.norm.buffer offset:w.norm.offset atIndex:1];
-            [enc setBuffer:n offset:0 atIndex:2];
+            bind_buffers(enc, {h, w.norm, n});
             [enc setBytes:&d.eps length:sizeof(float) atIndex:3];
-            if (y_inj != nil) {
-                [enc setBuffer:y_inj offset:0 atIndex:4];
-                [enc setBuffer:inj offset:0 atIndex:5];
-            }
+            if (y_inj != nil) bind_buffers(enc, {y_inj, inj}, 4);
             dispatch(enc, y_inj != nil ? kgen::HC_NORM_CI8 : kgen::HC_NORM_M8, false, M);
             barrier(enc);
-            [enc setBuffer:w.down.w.buffer offset:w.down.w.offset atIndex:0];
-            [enc setBuffer:w.down.s.buffer offset:w.down.s.offset atIndex:1];
-            [enc setBuffer:w.down.b.buffer offset:w.down.b.offset atIndex:2];
-            [enc setBuffer:n offset:0 atIndex:3];
-            [enc setBuffer:a offset:0 atIndex:4];
-            [enc setBuffer:inj offset:0 atIndex:5];
+            bind_buffers(enc, {w.down.w, w.down.s, w.down.b, n, a, inj});
             [enc setBytes:&M length:sizeof(uint32_t) atIndex:6];
             dispatch(enc, combine ? kgen::HC_DOWN_C8 : kgen::HC_DOWN_F8, al_d, M);
             barrier(enc);
-            [enc setBuffer:w.up.w.buffer offset:w.up.w.offset atIndex:0];
-            [enc setBuffer:w.up.s.buffer offset:w.up.s.offset atIndex:1];
-            [enc setBuffer:w.up.b.buffer offset:w.up.b.offset atIndex:2];
-            [enc setBuffer:a offset:0 atIndex:3];
-            [enc setBuffer:n offset:0 atIndex:4];
-            [enc setBuffer:x offset:0 atIndex:5];
+            bind_buffers(enc, {w.up.w, w.up.s, w.up.b, a, n, x});
             [enc setBytes:&M length:sizeof(uint32_t) atIndex:6];
             dispatch(enc, kgen::HC_UP_M8, al_u, M);
             return;
         }
         const bool small = kgen::hc_mm_small(tune, M);   // else the 64 x 64 tile kernels DOWN_T and UP_T
         const uint32_t sk = small ? kgen::hc_split_k(shape, tune, M) : kgen::hc_split_k_t(shape, M);
-        [enc setBuffer:h offset:0 atIndex:0];
-        [enc setBuffer:w.norm.buffer offset:w.norm.offset atIndex:1];
-        [enc setBuffer:w.down.w.buffer offset:w.down.w.offset atIndex:2];
-        [enc setBuffer:w.down.s.buffer offset:w.down.s.offset atIndex:3];
-        [enc setBuffer:w.down.b.buffer offset:w.down.b.offset atIndex:4];
-        [enc setBuffer:n offset:0 atIndex:5];
-        [enc setBuffer:rinv offset:0 atIndex:6];
-        [enc setBuffer:inj offset:0 atIndex:7];
+        bind_buffers(enc, {h, w.norm, w.down.w, w.down.s, w.down.b, n, rinv, inj});
         [enc setBytes:&d.eps length:sizeof(float) atIndex:8];
         if (y_inj != nil) [enc setBuffer:y_inj offset:0 atIndex:9];
         dispatch(enc, y_inj != nil ? kgen::HC_NORM_CI : (combine ? kgen::HC_NORM_C : kgen::HC_NORM_F), false, M);
         barrier(enc);
-        [enc setBuffer:w.down.w.buffer offset:w.down.w.offset atIndex:0];
-        [enc setBuffer:w.down.s.buffer offset:w.down.s.offset atIndex:1];
-        [enc setBuffer:w.down.b.buffer offset:w.down.b.offset atIndex:2];
-        [enc setBuffer:n offset:0 atIndex:3];
-        [enc setBuffer:a offset:0 atIndex:4];
+        bind_buffers(enc, {w.down.w, w.down.s, w.down.b, n, a});
         [enc setBytes:&M length:sizeof(uint32_t) atIndex:5];
         [enc setBuffer:part offset:0 atIndex:6];
         dispatch(enc, small ? kgen::HC_DOWN_MM_S : kgen::HC_DOWN_T, al_d, M);
         barrier(enc);
-        if (sk > 1) {
+        if (sk > 1u) {
             const uint32_t msk[2] = {M, sk};
-            [enc setBuffer:part offset:0 atIndex:0];
-            [enc setBuffer:a offset:0 atIndex:1];
+            bind_buffers(enc, {part, a});
             [enc setBytes:msk length:sizeof(msk) atIndex:2];
             dispatch(enc, kgen::HC_REDUCE, false, M);
             barrier(enc);
         }
-        [enc setBuffer:w.up.w.buffer offset:w.up.w.offset atIndex:0];
-        [enc setBuffer:w.up.s.buffer offset:w.up.s.offset atIndex:1];
-        [enc setBuffer:w.up.b.buffer offset:w.up.b.offset atIndex:2];
-        [enc setBuffer:a offset:0 atIndex:3];
-        [enc setBuffer:h offset:0 atIndex:4];
-        [enc setBuffer:w.norm.buffer offset:w.norm.offset atIndex:5];
-        [enc setBuffer:rinv offset:0 atIndex:6];
-        [enc setBuffer:x offset:0 atIndex:7];
-        [enc setBytes:&M length:sizeof(uint32_t) atIndex:8];
-        dispatch(enc, small ? kgen::HC_UP_MM_S : kgen::HC_UP_T, al_u, M);
+        if (small) {
+            bind_buffers(enc, {w.up.w, w.up.s, w.up.b, a, h, w.norm, rinv, x});
+            [enc setBytes:&M length:sizeof(uint32_t) atIndex:8];
+            dispatch(enc, kgen::HC_UP_MM_S, al_u, M);
+        } else {
+            // Large-M UP_T reads already-normalized half N directly (2x less epilogue read bandwidth than H+WN+RINV).
+            bind_buffers(enc, {w.up.w, w.up.s, w.up.b, a, n, x});
+            [enc setBytes:&M length:sizeof(uint32_t) atIndex:6];
+            dispatch(enc, kgen::HC_UP_T, al_u, M);
+        }
     }
 };
 
@@ -223,13 +185,12 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
             const kgen::Library lib = kgen::hc_library(I.shape, al == 1, I.tune);
             id<MTLLibrary> mlib = hc_compile(dev, lib.source);
             for (int r = 0; r < kgen::HC_COUNT; ++r) {
+                // Only static model weight buffers (W, S, B, WN) are MTLMutabilityImmutable; scratch/activation
+                // buffers (H, N, A, Y, INJ, P) change between dispatches within the same command buffer.
                 uint32_t imm = 0x7u;
                 if (r == kgen::HC_TILE || r == kgen::HC_INJECT || r == kgen::HC_REDUCE) imm = 0u;
                 else if (r == kgen::HC_NORM_C || r == kgen::HC_NORM_F || r == kgen::HC_NORM_CI) imm = 0x1Eu;
-                else if (r == kgen::HC_NORM_M8) imm = 0x3u;
-                else if (r == kgen::HC_NORM_CI8) imm = 0x32u;
-                else if (r == kgen::HC_DOWN_C8 || r == kgen::HC_DOWN_F8) imm = 0xFu;
-                else if (r == kgen::HC_UP_M8) imm = 0x1Fu;
+                else if (r == kgen::HC_NORM_M8 || r == kgen::HC_NORM_CI8) imm = 0x2u;
                 I.pso[al][r] = hc_pipeline(dev, mlib, lib.kernels[r], imm);
             }
         }
@@ -257,8 +218,7 @@ void HyperConn::encode_tile(id<MTLComputeCommandEncoder> enc, id e, id h, uint32
     const Impl& I = *impl_;
     if (M == 0) return;
     if (M > I.d.max_rows) throw std::invalid_argument("HyperConn::encode_tile: M above Dims::max_rows");
-    [enc setBuffer:(id<MTLBuffer>)e offset:0 atIndex:0];
-    [enc setBuffer:(id<MTLBuffer>)h offset:0 atIndex:1];
+    bind_buffers(enc, {e, h});
     [enc setBytes:&M length:sizeof(uint32_t) atIndex:2];
     I.dispatch(enc, kgen::HC_TILE, false, M);
 }
@@ -271,9 +231,7 @@ void HyperConn::encode_inject(id<MTLComputeCommandEncoder> enc, id h, id y, id i
     const Impl& I = *impl_;
     if (M == 0) return;
     if (M > I.d.max_rows) throw std::invalid_argument("HyperConn::encode_inject: M above Dims::max_rows");
-    [enc setBuffer:(id<MTLBuffer>)h offset:0 atIndex:0];
-    [enc setBuffer:(id<MTLBuffer>)y offset:0 atIndex:1];
-    [enc setBuffer:(id<MTLBuffer>)inject offset:0 atIndex:2];
+    bind_buffers(enc, {h, y, inject});
     [enc setBytes:&M length:sizeof(uint32_t) atIndex:3];
     I.dispatch(enc, kgen::HC_INJECT, false, M);
 }

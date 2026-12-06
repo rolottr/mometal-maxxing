@@ -808,13 +808,12 @@ $    HC_UNROLL for (uint i = 0u; i < 4u; ++i) {
              name, s.HC, s.R, s.HC * s.D, s.HC * s.D, t64_core("n0 + lr", s.HC * s.D, aligned));
 }
 
-// x = mean over s of sigmoid(a W_up^T)[s] * h_s * rinv_s * w_s as half, on 64 rows x (HC streams x 64 / HC columns)
-// tiles: the tile's weight rows are s * D + d0 + c for c < 64 / HC.
+// x = mean over s of sigmoid(a W_up^T)[s] * N[s] as half, on 64 rows x (HC streams x 64 / HC columns)
+// tiles: reads already-computed half N [M, HC * D] directly (2x less epilogue read bandwidth than H + WN + RINV).
 std::string k_up_t(const std::string& name, const HcShape& s, bool aligned) {
     const uint32_t BD = 64u / s.HC;
     return F(R"K(kernel void $(const device uchar* W [[buffer(0)]], const device uchar* S [[buffer(1)]], const device uchar* B [[buffer(2)]],
-    const device half* A [[buffer(3)]], const device float* H [[buffer(4)]], const device uchar* WN [[buffer(5)]],
-    const device float* RINV [[buffer(6)]], device half* X [[buffer(7)]], constant uint& M [[buffer(8)]],
+    const device half* A [[buffer(3)]], const device half* NO [[buffer(4)]], device half* X [[buffer(5)]], constant uint& M [[buffer(6)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr uint D = $u, HC = $u, BD = $u, KH = HC * D;
@@ -830,8 +829,7 @@ $    threadgroup_barrier(mem_flags::mem_threadgroup);
         float acc_x = 0.0f;
         HC_UNROLL for (uint s = 0u; s < HC; s++) {
             const uint k = s * D + d0 + dd;
-            const float hn = (H[(ulong)gm * KH + k] * RINV[gm * HC + s]) * hc_bf(WN + 2u * k);
-            acc_x += sigmoid(sC[r * 64u + s * BD + dd]) * hn;
+            acc_x += sigmoid(sC[r * 64u + s * BD + dd]) * float(NO[(ulong)gm * KH + k]);
         }
         X[(ulong)gm * D + d0 + dd] = half(acc_x / float(HC));
     }
@@ -915,8 +913,8 @@ $
              inj_in ? "device" : "const device", inj_in ? "device" : "const device", load_body);
 }
 
-// Fast M = 5..8 down projection: register-only simdgroup_half8x8 MMA, 8 output rows per TG, KS = 16 simdgroups (512
-// threads) across K = HC * D with zero split-K and no REDUCE dispatch. Writes A half [M, R] and (combine) INJ f32 [M, HC].
+// Fast M = 3..8 down projection: register-only simdgroup_half8x8 MMA, 8 output rows per TG, KS = 16 simdgroups
+// across K = HC * D (512 threads), computing A [M, R] and (when combine) INJ [M, HC] together in one pass.
 std::string k_down_m8(const std::string& name, const HcShape& s, bool combine) {
     const uint32_t N = s.R + (combine ? s.HC : 0u);
     return F(R"K(kernel void $(const device uchar* W [[buffer(0)]], const device uchar* S [[buffer(1)]], const device uchar* B [[buffer(2)]],
