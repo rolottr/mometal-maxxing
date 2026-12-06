@@ -559,8 +559,8 @@ Inkling2Model::Inkling2Model(
         }
         // Keep mtp_depth_ + 1 <= mtp_block_size_: Markov step s reads row s + 1 of buf_mtp_normed_.
         mtp_depth_ = std::min(mtp_depth_, mtp_block_size_ - 1);
-        if (mtp_inter_ <= 0 || mtp_markov_rank_ <= 0) {
-            throw std::runtime_error("Inkling2Model: mtp intermediate_size and markov_rank must be > 0");
+        if (mtp_inter_ <= 0 || (mtp_inter_ % 32) != 0 || mtp_markov_rank_ <= 0) {
+            throw std::runtime_error("Inkling2Model: mtp intermediate_size must be a positive multiple of 32 and markov_rank > 0");
         }
         for (int c = 0; c < 4; ++c) {
             if (target_capture_ids_[c] < 0 || target_capture_ids_[c] > static_cast<int>(visit_order_.size())) {
@@ -1941,24 +1941,33 @@ bool Inkling2Model::save_state_to_file(const std::string& path, const std::vecto
 
         namespace fs = std::filesystem;
         std::string tmp_path = path + ".tmp." + std::to_string(getpid());
-        // The file holds prompt tokens: create it readable by the owner only, then write through the stream.
+        // The file holds prompt tokens: create it readable by the owner only and write directly to the fd.
         ::unlink(tmp_path.c_str());
         int tmp_fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
         if (tmp_fd < 0) return false;
-        ::close(tmp_fd);
-        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!ofs) return false;
+        auto write_all_fd = [](int fd, const void* buf, size_t n) -> bool {
+            const uint8_t* p = static_cast<const uint8_t*>(buf);
+            size_t off = 0;
+            while (off < n) {
+                const ssize_t w = ::write(fd, p + off, n - off);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) return false;
+                off += static_cast<size_t>(w);
+            }
+            return true;
+        };
         PrefixCacheHeader hdr{};
         std::memcpy(hdr.magic, "MICACHE1", 8);
         hdr.model_hash = compute_model_hash(info_);
         hdr.pos = static_cast<uint32_t>(pos_);
         hdr.reserved = mtp_loaded_ ? (0x80000000u | static_cast<uint32_t>(mtp_pos_)) : 0u;
         hdr.state_bytes = total_state;
-        ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
-        ofs.write(reinterpret_cast<const char*>(tokens.data()), tokens.size() * sizeof(int));
-        ofs.write(reinterpret_cast<const char*>([stage contents]), total_state);
-        ofs.close();
-        if (!ofs.good()) {
+        const bool wrote_ok =
+            write_all_fd(tmp_fd, &hdr, sizeof(hdr)) &&
+            write_all_fd(tmp_fd, tokens.data(), tokens.size() * sizeof(int)) &&
+            write_all_fd(tmp_fd, [stage contents], total_state);
+        const int close_rc = ::close(tmp_fd);
+        if (!wrote_ok || close_rc != 0) {
             std::error_code ec_rm;
             fs::remove(tmp_path, ec_rm);
             return false;

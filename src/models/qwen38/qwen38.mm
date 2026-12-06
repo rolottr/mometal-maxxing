@@ -3166,10 +3166,17 @@ void Qwen38Model::init_kgen_mlp() {
         id<MTLDevice> dev = (id<MTLDevice>)ctx_.device();
         MTLCompileOptions* opts = [MTLCompileOptions new];
         if (std::getenv("MOMETAL_STRICT_MATH") != nullptr) {
-            opts.mathMode = MTLMathModeSafe;
-        } else {
+            if (@available(macOS 15.0, *)) {
+                opts.mathMode = MTLMathModeSafe;
+            }
+        } else if (@available(macOS 15.0, *)) {
             opts.mathMode = MTLMathModeRelaxed;
             opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
         }
         opts.languageVersion = MTLLanguageVersion3_0;
         NSError* err = nil;
@@ -3395,10 +3402,17 @@ void Qwen38Model::prof_finish_round(double cb_ms) {
 static id<MTLLibrary> kgen_compile(id<MTLDevice> dev, const std::string& src, const char* what) {
     MTLCompileOptions* opts = [MTLCompileOptions new];
     if (std::getenv("MOMETAL_STRICT_MATH") != nullptr) {
-        opts.mathMode = MTLMathModeSafe;
-    } else {
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeSafe;
+        }
+    } else if (@available(macOS 15.0, *)) {
         opts.mathMode = MTLMathModeRelaxed;
         opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
     }
     opts.languageVersion = MTLLanguageVersion3_0;
     NSError* err = nil;
@@ -11214,6 +11228,11 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 restore_pre_meta();
                 cb2 = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                 prof_round = prof_on_ && (M8 == 8);
+                struct ProfGuard {
+                    Qwen38Model* self;
+                    bool active;
+                    ~ProfGuard() { if (active) { self->prof_cb_ = nil; self->prof_cur_enc_ = nil; } }
+                } prof_guard{this, prof_round};
                 id<MTLComputeCommandEncoder> enc2 = prof_round
                     ? (id<MTLComputeCommandEncoder>)prof_begin(cb2, "pre")
                     : [cb2 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -11222,7 +11241,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 encode_chunk(enc2, M8, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/false,
                              /*df_cap_src_row=*/0, /*df_cap_n_rows=*/M8, v_rp);
                 cur_tree_ = TreeParams{};
-                if (prof_round) { enc2 = (id<MTLComputeCommandEncoder>)prof_cur_enc_; prof_cb_ = nil; }
+                if (prof_round) { enc2 = (id<MTLComputeCommandEncoder>)prof_cur_enc_; }
                 [enc2 endEncoding];
             }
             [cb2 commit];

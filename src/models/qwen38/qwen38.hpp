@@ -862,7 +862,7 @@ private:
     // 12 split-K down on 8-row tiles (used at 4 rows).
     id pso_gen_gemv_[13] = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
     uint64_t gen_gemv_uses_[5] = {0, 0, 0, 0, 0};
-    // Generated 64-row tiled MLP kernels for prefill: 0 gate+up+SwiGLU,
+    // Generated 64-row tiled MLP kernels for prefill: 0 gate+up+SwiGLU (unused),
     // 1 down with residual add.
     id pso_gen_tiled_[2] = {nil, nil};
     uint64_t gen_tiled_uses_[2] = {0, 0};
@@ -870,11 +870,10 @@ private:
     // 2/3/4 down with residual add for 8/16/24-row tiles.
     id pso_gen_nb_[5] = {nil, nil, nil, nil, nil};
     uint64_t gen_nb_uses_ = 0;
-    // Experiment: generated prefill projections (MOMETAL_GEN_PROJ=<dir with gen_proj.metal + gen_proj.txt>): per
-    // (N, K, residual, aligned) the 64-row tiled and 8/16/24-row kernels, swapped in at the engine's own tile choice.
+    // Generated prefill projections: per (N, K, residual, aligned) the 64-row tiled and 8/16/24-row kernels.
     id pso_gen_ab16_ = nil;
     void init_gen_proj();
-    // Experiment: generated kernels for a 1-row decode step outside the MLP (MOMETAL_GEN_D1=<gen_d1.metal>):
+    // Generated kernels for a 1-row decode step outside the MLP:
     // 0..3 stores for qkv/z/q/kv, 4 a/b, 5 split-K output projection, 6 one-row reduce + norm, 7 vocabulary + max,
     // 8 argmax pass 2, 9 prework, 10 recurrence, 11 gated norm, 12 attention (one 8-row query tile).
     id pso_gen_d1_[13] = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};

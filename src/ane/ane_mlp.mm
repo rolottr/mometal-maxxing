@@ -172,31 +172,33 @@ bool verify_or_copy_output_backing(id<MLFeatureProvider> res,
                   std::to_string(lock_st) + ")";
         return false;
     }
-    uint8_t* dst_base = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(dst_pb));
-    const size_t dst_bpr = CVPixelBufferGetBytesPerRow(dst_pb);
-    const size_t row_bytes = static_cast<size_t>(width) * sizeof(uint16_t);
-    if (!dst_base || dst_bpr < row_bytes) {
-        CVPixelBufferUnlockBaseAddress(dst_pb, 0);
-        err_out = "invalid destination IOSurface base/stride during outputBackings fallback copy";
-        return false;
-    }
-
     __block bool copy_ok = false;
-    const size_t need_src_bytes =
-        (static_cast<size_t>(height - 1) * static_cast<size_t>(src_row_stride) + static_cast<size_t>(width)) *
-        sizeof(uint16_t);
-    [arr getBytesWithHandler:^(const void* bytes, NSInteger size) {
-        if (!bytes || size < 0 || static_cast<size_t>(size) < need_src_bytes) return;
-        const uint8_t* src_base = static_cast<const uint8_t*>(bytes);
-        const size_t src_bpr = static_cast<size_t>(src_row_stride) * sizeof(uint16_t);
-        for (int r = 0; r < height; ++r) {
-            std::memcpy(dst_base + static_cast<size_t>(r) * dst_bpr,
-                        src_base + static_cast<size_t>(r) * src_bpr,
-                        row_bytes);
+    @try {
+        uint8_t* dst_base = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(dst_pb));
+        const size_t dst_bpr = CVPixelBufferGetBytesPerRow(dst_pb);
+        const size_t row_bytes = static_cast<size_t>(width) * sizeof(uint16_t);
+        if (!dst_base || dst_bpr < row_bytes) {
+            err_out = "invalid destination IOSurface base/stride during outputBackings fallback copy";
+            return false;
         }
-        copy_ok = true;
-    }];
-    CVPixelBufferUnlockBaseAddress(dst_pb, 0);
+
+        const size_t need_src_bytes =
+            (static_cast<size_t>(height - 1) * static_cast<size_t>(src_row_stride) + static_cast<size_t>(width)) *
+            sizeof(uint16_t);
+        [arr getBytesWithHandler:^(const void* bytes, NSInteger size) {
+            if (!bytes || size < 0 || static_cast<size_t>(size) < need_src_bytes) return;
+            const uint8_t* src_base = static_cast<const uint8_t*>(bytes);
+            const size_t src_bpr = static_cast<size_t>(src_row_stride) * sizeof(uint16_t);
+            for (int r = 0; r < height; ++r) {
+                std::memcpy(dst_base + static_cast<size_t>(r) * dst_bpr,
+                            src_base + static_cast<size_t>(r) * src_bpr,
+                            row_bytes);
+            }
+            copy_ok = true;
+        }];
+    } @finally {
+        CVPixelBufferUnlockBaseAddress(dst_pb, 0);
+    }
 
     if (!copy_ok) {
         err_out = "CoreML fallback MLMultiArray buffer smaller than expected";
@@ -408,19 +410,23 @@ AneMlpEngine::IoSurfaceBinding AneMlpEngine::create_iosurface_io(int seq_rows, i
     if (st != kCVReturnSuccess || !pb) {
         throw std::runtime_error("CVPixelBufferCreate failed for ANE IOSurface (status=" + std::to_string(st) + ")");
     }
+    struct PbReleaseGuard {
+        CVPixelBufferRef ref = nullptr;
+        ~PbReleaseGuard() { if (ref) CVPixelBufferRelease(ref); }
+    } pb_guard{pb};
     b.pixel_buffer = pb;
 
     // Zero the IOSurface once under the CVPixelBuffer lock and record its base address and row stride.
     CVReturn lock_st = CVPixelBufferLockBaseAddress(pb, 0);
     if (lock_st != kCVReturnSuccess) {
-        CVPixelBufferRelease(pb);
         throw std::runtime_error("CVPixelBufferLockBaseAddress failed (status=" + std::to_string(lock_st) + ")");
     }
     void* pb_base = CVPixelBufferGetBaseAddress(pb);
     const size_t pb_bpr = CVPixelBufferGetBytesPerRow(pb);
+    IOSurfaceRef surf = CVPixelBufferGetIOSurface(pb);
+    void* sf_base = surf ? IOSurfaceGetBaseAddress(surf) : nullptr;
     if (!pb_base || pb_bpr < static_cast<size_t>(width) * sizeof(uint16_t)) {
         CVPixelBufferUnlockBaseAddress(pb, 0);
-        CVPixelBufferRelease(pb);
         throw std::runtime_error("CVPixelBufferGetBaseAddress/BytesPerRow invalid");
     }
     std::memset(pb_base, 0, pb_bpr * static_cast<size_t>(height));
@@ -432,14 +438,11 @@ AneMlpEngine::IoSurfaceBinding AneMlpEngine::create_iosurface_io(int seq_rows, i
         : @[@(seq_rows), @(channels)];
     b.multi_array = [[MLMultiArray alloc] initWithPixelBuffer:pb shape:shape];
     if (!b.multi_array) {
-        CVPixelBufferRelease(pb);
         throw std::runtime_error("MLMultiArray initWithPixelBuffer failed");
     }
 
     // MTLTexture over the same IOSurface, for the paths that do not use the MTLBuffer.
-    IOSurfaceRef surf = CVPixelBufferGetIOSurface(pb);
     if (!surf) {
-        CVPixelBufferRelease(pb);
         throw std::runtime_error("CVPixelBufferGetIOSurface returned null");
     }
     MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
@@ -450,7 +453,6 @@ AneMlpEngine::IoSurfaceBinding AneMlpEngine::create_iosurface_io(int seq_rows, i
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     id<MTLTexture> tex = [(id<MTLDevice>)ctx_.device() newTextureWithDescriptor:td iosurface:surf plane:0];
     if (!tex) {
-        CVPixelBufferRelease(pb);
         throw std::runtime_error("newTextureWithDescriptor:iosurface: failed");
     }
     b.mtl_texture = tex;
@@ -461,7 +463,6 @@ AneMlpEngine::IoSurfaceBinding AneMlpEngine::create_iosurface_io(int seq_rows, i
     const size_t plane_cnt = IOSurfaceGetPlaneCount(surf);
     const size_t sf_bpr    = IOSurfaceGetBytesPerRow(surf);
     const size_t alloc_sz  = IOSurfaceGetAllocSize(surf);
-    void* sf_base          = IOSurfaceGetBaseAddress(surf);
     const size_t page_sz   = static_cast<size_t>(getpagesize());
     const size_t min_bytes = sf_bpr * static_cast<size_t>(height);
     b.bytes_per_row        = sf_bpr;
@@ -490,6 +491,7 @@ AneMlpEngine::IoSurfaceBinding AneMlpEngine::create_iosurface_io(int seq_rows, i
             b.buffer_bytes = aligned_sz;
         }
     }
+    pb_guard.ref = nullptr;
     return b;
 }
 
@@ -776,6 +778,7 @@ void AneMlpEngine::run_warmup_4deep() {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     std::string werr;
     std::mutex wmtx;
+    try {
     std::string* werr_p = &werr;
     std::mutex* wmtx_p = &wmtx;
     const int br = block_rows_;
@@ -828,22 +831,30 @@ void AneMlpEngine::run_warmup_4deep() {
                     [(MLModel*)pc.model predictionFromFeatures:pc.provider options:pc.options
                         completionHandler:^(id<MLFeatureProvider> res, NSError* err) {
                             if (!lp->exchange(true, std::memory_order_acq_rel)) {
-                                if (!res) {
-                                    std::lock_guard<std::mutex> lk(*wmtx_p);
-                                    if (werr_p->empty()) {
-                                        *werr_p = "ANE warmup prediction failed on L" + std::to_string(L) + ": " +
-                                                  ns_err_str(err, "unknown");
-                                    }
-                                } else {
-                                    std::string ob_err;
-                                    if (!verify_or_copy_output_backing(res, out_name, dst_pb, br, hw, c4d, ob_err)) {
+                                @try {
+                                    if (!res) {
                                         std::lock_guard<std::mutex> lk(*wmtx_p);
                                         if (werr_p->empty()) {
-                                            *werr_p = "ANE warmup outputBackings error on L" + std::to_string(L) + ": " + ob_err;
+                                            *werr_p = "ANE warmup prediction failed on L" + std::to_string(L) + ": " +
+                                                      ns_err_str(err, "unknown");
+                                        }
+                                    } else {
+                                        std::string ob_err;
+                                        if (!verify_or_copy_output_backing(res, out_name, dst_pb, br, hw, c4d, ob_err)) {
+                                            std::lock_guard<std::mutex> lk(*wmtx_p);
+                                            if (werr_p->empty()) {
+                                                *werr_p = "ANE warmup outputBackings error on L" + std::to_string(L) + ": " + ob_err;
+                                            }
                                         }
                                     }
+                                } @catch (NSException* cb_ex) {
+                                    std::lock_guard<std::mutex> lk(*wmtx_p);
+                                    if (werr_p->empty()) {
+                                        *werr_p = "ANE warmup callback exception on L" + std::to_string(L) + ": " + ns_ex_str(cb_ex);
+                                    }
+                                } @finally {
+                                    dispatch_group_leave(grp);
                                 }
-                                dispatch_group_leave(grp);
                             }
                         }];
                 } @catch (NSException* ex) {
@@ -862,6 +873,13 @@ void AneMlpEngine::run_warmup_4deep() {
         for (int i = 0; i < n_lanes; ++i) {
             dispatch_group_wait(lane_grp[i], DISPATCH_TIME_FOREVER);
         }
+    }
+    } catch (const std::exception& e) {
+        std::lock_guard<std::mutex> lk(wmtx);
+        if (werr.empty()) werr = std::string("ANE warmup failed: ") + e.what();
+    } catch (...) {
+        std::lock_guard<std::mutex> lk(wmtx);
+        if (werr.empty()) werr = "ANE warmup failed with unknown exception";
     }
     warmup_err_ = std::move(werr);
 }
@@ -1178,29 +1196,38 @@ void AneMlpEngine::submit_wave_impl(int layer, int slot, int sub_begin, int n_su
                         [(MLModel*)pc.model predictionFromFeatures:pc.provider options:pc.options
                             completionHandler:^(id<MLFeatureProvider> res, NSError* err) {
                                 if (!wave->call_left[static_cast<size_t>(call_idx)].exchange(true, std::memory_order_acq_rel)) {
-                                    if (!res) {
-                                        std::lock_guard<std::mutex> lk(self->err_mtx_);
-                                        if (self->slot_err_[s].empty()) {
-                                            self->slot_err_[s] = "L" + std::to_string(L) + " sub" + std::to_string(sub) +
-                                                                 " p" + std::to_string(k) + ": " + ns_err_str(err, "unknown");
-                                        }
-                                    } else {
-                                        std::string ob_err;
-                                        if (!verify_or_copy_output_backing(res, out_name, dst_pb, br, hw, c4d, ob_err)) {
+                                    @try {
+                                        if (!res) {
                                             std::lock_guard<std::mutex> lk(self->err_mtx_);
                                             if (self->slot_err_[s].empty()) {
                                                 self->slot_err_[s] = "L" + std::to_string(L) + " sub" + std::to_string(sub) +
-                                                                     " p" + std::to_string(k) + ": " + ob_err;
+                                                                     " p" + std::to_string(k) + ": " + ns_err_str(err, "unknown");
+                                            }
+                                        } else {
+                                            std::string ob_err;
+                                            if (!verify_or_copy_output_backing(res, out_name, dst_pb, br, hw, c4d, ob_err)) {
+                                                std::lock_guard<std::mutex> lk(self->err_mtx_);
+                                                if (self->slot_err_[s].empty()) {
+                                                    self->slot_err_[s] = "L" + std::to_string(L) + " sub" + std::to_string(sub) +
+                                                                         " p" + std::to_string(k) + ": " + ob_err;
+                                                }
                                             }
                                         }
-                                    }
-                                    if (wave->wave_rem.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                                        if (wave->shared_event != nil && wave->signal_val > 0) {
-                                            self->signal_event_monotonic(wave->shared_event, wave->signal_val);
+                                    } @catch (NSException* cb_ex) {
+                                        std::lock_guard<std::mutex> lk(self->err_mtx_);
+                                        if (self->slot_err_[s].empty()) {
+                                            self->slot_err_[s] = "L" + std::to_string(L) + " sub" + std::to_string(sub) +
+                                                                 " p" + std::to_string(k) + ": " + ns_ex_str(cb_ex);
                                         }
+                                    } @finally {
+                                        if (wave->wave_rem.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                                            if (wave->shared_event != nil && wave->signal_val > 0) {
+                                                self->signal_event_monotonic(wave->shared_event, wave->signal_val);
+                                            }
+                                        }
+                                        self->slot_rem_[s].fetch_sub(1, std::memory_order_acq_rel);
+                                        dispatch_group_leave(grp);
                                     }
-                                    self->slot_rem_[s].fetch_sub(1, std::memory_order_acq_rel);
-                                    dispatch_group_leave(grp);
                                 }
                             }];
                     } @catch (NSException* ex) {

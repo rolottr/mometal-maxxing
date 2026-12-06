@@ -1430,18 +1430,19 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                 if (matched_alt > matched_pri) {
                     shared_count_ = matched_alt;
                     group_rows_ = alt_g;
-                    if (shared_count_ == num_layers) group_locked = true;
+                    if (shared_count_ > 0) group_locked = true;
                 } else if (matched_pri > 0) {
                     layers_ = std::move(saved_layers);
                     matched_hwx_paths = std::move(saved_paths);
                     matched_hwx_sizes = std::move(saved_sizes);
                     shared_count_ = matched_pri;
                     group_rows_ = primary_g;
+                    group_locked = true;
                 }
             } else if (matched_pri > 0) {
                 shared_count_ += matched_pri;
                 group_rows_ = primary_g;
-                if (shared_count_ == num_layers) group_locked = true;
+                group_locked = true;
             }
             (void)hwx_sizes;
         };

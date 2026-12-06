@@ -2190,6 +2190,17 @@ bool build_one_layer(const ShardPool& pool,
     std::string bak_mlc  = mlc_path  + ".bak." + uniq;
     std::string tmp_inv1 = inv1_path + ".tmp." + uniq;
 
+    struct TmpDirGuard {
+        std::string tmp_mlc, tmp_inv1;
+        bool armed = true;
+        ~TmpDirGuard() {
+            if (!armed) return;
+            std::error_code ec_g;
+            if (!tmp_mlc.empty()) fs::remove_all(tmp_mlc, ec_g);
+            if (!tmp_inv1.empty()) fs::remove(tmp_inv1, ec_g);
+        }
+    } tmp_guard{tmp_mlc, tmp_inv1, true};
+
     std::error_code ec;
     fs::remove_all(tmp_mlc, ec);
     fs::remove_all(bak_mlc, ec);
@@ -2247,6 +2258,7 @@ bool build_one_layer(const ShardPool& pool,
         return false;
     }
 
+    tmp_guard.armed = false;
     // Step 4: remove the backup of the replaced bundle.
     if (had_old_mlc) {
         std::error_code ec_rm;
@@ -2832,13 +2844,17 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
         if (all_layers_certified) {
             const std::string tmp_meta = meta_path + ".tmp." + std::to_string(static_cast<long long>(::getpid())) +
                                          "." + std::to_string(g_tmp_seq.fetch_add(1, std::memory_order_relaxed));
-            if (write_bytes_fd(tmp_meta, expected_meta.data(), expected_meta.size())) {
+            bool meta_ok = write_bytes_fd(tmp_meta, expected_meta.data(), expected_meta.size());
+            if (meta_ok) {
                 std::error_code ec_rn;
                 fs::rename(tmp_meta, meta_path, ec_rn);
-                if (ec_rn) {
-                    std::error_code ec_rm;
-                    fs::remove(tmp_meta, ec_rm);
-                }
+                if (ec_rn) meta_ok = false;
+            }
+            if (!meta_ok) {
+                std::error_code ec_rm;
+                fs::remove(tmp_meta, ec_rm);
+                res.error = "Failed to write ANE build metadata: " + meta_path;
+                return res;
             }
         }
 
@@ -2924,7 +2940,7 @@ bool linear_bundle_sum(const std::string& mlc, std::string& out) {
     const int fd = ::open(wpath.c_str(), O_RDONLY);
     if (fd < 0) return false;
     struct stat stw{};
-    if (::fstat(fd, &stw) != 0) {
+    if (::fstat(fd, &stw) != 0 || !S_ISREG(stw.st_mode) || stw.st_size < 0) {
         ::close(fd);
         return false;
     }
@@ -2943,6 +2959,7 @@ bool linear_bundle_sum(const std::string& mlc, std::string& out) {
         size_t got = 0;
         while (got < n) {
             const ssize_t r = ::pread(fd, buf.data() + got, n - got, static_cast<off_t>(at + got));
+            if (r < 0 && errno == EINTR) continue;
             if (r <= 0) break;
             got += static_cast<size_t>(r);
         }
@@ -3045,7 +3062,12 @@ bool encode_linear_blobs(const ShardPool& pool, const std::unordered_map<std::st
                          WorkerScratch& ws, BlobWriter& bw, uint64_t& d_off, uint64_t& s_off, std::string& err,
                          uint32_t k_start = 0u, uint32_t k_len = 0u) {
     if (k_len == 0u) k_len = K;
+    if (k_start > K || k_len > K - k_start) {
+        err = "column slice [" + std::to_string(k_start) + ", +" + std::to_string(k_len) + ") exceeds K=" + std::to_string(K);
+        return false;
+    }
     std::vector<RawWeightRef> refs(tensors.size());
+    uint64_t total_O = 0;
     for (size_t t = 0; t < tensors.size(); ++t) {
         uint32_t o = 0, k = 0;
         if (!weight_shape(pool, wmap, tensors[t], o, k) || k != K ||
@@ -3053,6 +3075,11 @@ bool encode_linear_blobs(const ShardPool& pool, const std::unordered_map<std::st
             err = "cannot read " + tensors[t] + " as a [*, " + std::to_string(K) + "] weight";
             return false;
         }
+        total_O += o;
+    }
+    if (total_O != O) {
+        err = "row count mismatch (got " + std::to_string(total_O) + ", expected " + std::to_string(O) + ")";
+        return false;
     }
     std::vector<uint8_t> data(is_f16 ? size_t(O) * k_len * 2u : size_t(O) * k_len);
     std::vector<uint16_t> scale(is_f16 ? 0u : O);
@@ -3201,6 +3228,15 @@ bool build_one_linear_pack(const ShardPool& pool, const std::unordered_map<std::
     const std::string uniq = std::to_string(static_cast<long long>(::getpid())) + "." +
                              std::to_string(g_tmp_seq.fetch_add(1, std::memory_order_relaxed));
     const std::string tmp = mlc + ".tmp." + uniq, bak = mlc + ".bak." + uniq;
+    struct LinearTmpGuard {
+        std::string tmp_dir;
+        bool armed = true;
+        ~LinearTmpGuard() {
+            if (!armed) return;
+            std::error_code ec_g;
+            fs::remove_all(tmp_dir, ec_g);
+        }
+    } tmp_guard{tmp, true};
     std::error_code ec;
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp + "/weights", ec);
@@ -3210,24 +3246,23 @@ bool build_one_linear_pack(const ShardPool& pool, const std::unordered_map<std::
     if (!write_bytes_fd(tmp + "/coremldata.bin", cmd.data(), cmd.size()) || !write_bytes_fd(tmp + "/model.mil", ms.data(), ms.size()) ||
         !ws.bw.write_to(tmp + "/weights/weight.bin") || !linear_bundle_sum(tmp, sum) ||
         !write_bytes_fd(tmp + "/mometal.sum", sum.data(), sum.size())) {
-        fs::remove_all(tmp, ec);
         err = "cannot write " + tmp;
         return false;
     }
     bool had_old = false;
     if (fs::exists(mlc, ec)) {
         fs::rename(mlc, bak, ec);
-        if (ec) { fs::remove_all(tmp, ec); err = "cannot move " + mlc + " aside"; return false; }
+        if (ec) { err = "cannot move " + mlc + " aside"; return false; }
         had_old = true;
     }
     fs::rename(tmp, mlc, ec);
     if (ec) {
         std::error_code ec2;
         if (had_old) fs::rename(bak, mlc, ec2);
-        fs::remove_all(tmp, ec2);
         err = "cannot install " + mlc;
         return false;
     }
+    tmp_guard.armed = false;
     if (had_old) fs::remove_all(bak, ec);
     return true;
 }
@@ -3275,14 +3310,19 @@ bool resolve_pack_shapes(const std::string& model_dir, std::vector<AneLinearPack
             p.out = do_;
             continue;
         }
-        p.out = 0;
+        uint64_t total_out = 0;
         for (const auto& t : p.tensors) {
             uint32_t o = 0, k = 0;
             if (!weight_shape(pool, wmap, t, o, k)) { err = "missing weight " + t; return false; }
             if (p.in == 0) p.in = k;
             if (k != p.in) { err = "pack " + p.name + ": " + t + " has " + std::to_string(k) + " inputs, expected " + std::to_string(p.in); return false; }
-            p.out += o;
+            total_out += o;
+            if (total_out > std::numeric_limits<uint32_t>::max()) {
+                err = "pack " + p.name + ": stacked output channels overflow uint32";
+                return false;
+            }
         }
+        p.out = static_cast<uint32_t>(total_out);
         if (p.out == 0 || p.in % 64u != 0u) { err = "pack " + p.name + ": unsupported shape"; return false; }
     }
     return true;
@@ -3399,7 +3439,8 @@ uint64_t qwen4_wired_weight_bytes(const std::string& model_dir) {
         for (const auto& entry : fs::directory_iterator(model_dir, ec)) {
             if (ec) break;
             if (entry.path().extension() != ".safetensors") continue;
-            if (!fs::is_regular_file(entry.path(), ec) || ec) continue;
+            std::error_code file_ec;
+            if (!fs::is_regular_file(entry.path(), file_ec) || file_ec) continue;
             std::ifstream sf(entry.path(), std::ios::binary);
             if (!sf) continue;
             uint64_t hlen = 0;
@@ -3456,26 +3497,41 @@ bool verify_ane_linear_packs(const AneLinearBuildOptions& opts, const std::strin
         const size_t np = packs.size();
         const size_t nw = std::max<size_t>(1, std::min<size_t>(8, np));
         std::atomic<size_t> next{0};
-        std::atomic<bool> ok{true};
+        std::atomic<bool> failed{false};
         std::mutex err_mtx;
         std::string first_why;
         std::vector<std::thread> th;
         th.reserve(nw);
-        for (size_t w = 0; w < nw; ++w) {
-            th.emplace_back([&]() {
-                for (size_t i; ok.load(std::memory_order_relaxed) && (i = next.fetch_add(1)) < np;) {
-                    std::string why;
-                    if (!linear_bundle_present(dir, packs[i], opts.format, &why)) {
-                        ok.store(false, std::memory_order_relaxed);
+        {
+            ThreadJoinGuard guard{th, failed, true};
+            for (size_t w = 0; w < nw; ++w) {
+                th.emplace_back([&]() {
+                    try {
+                        for (size_t i; !failed.load(std::memory_order_relaxed) && (i = next.fetch_add(1)) < np;) {
+                            std::string why;
+                            if (!linear_bundle_present(dir, packs[i], opts.format, &why)) {
+                                failed.store(true, std::memory_order_relaxed);
+                                std::lock_guard<std::mutex> lk(err_mtx);
+                                if (first_why.empty()) first_why = std::move(why);
+                                return;
+                            }
+                        }
+                    } catch (const std::exception& e) {
+                        failed.store(true, std::memory_order_relaxed);
                         std::lock_guard<std::mutex> lk(err_mtx);
-                        if (first_why.empty()) first_why = std::move(why);
-                        return;
+                        if (first_why.empty()) first_why = e.what();
+                    } catch (...) {
+                        failed.store(true, std::memory_order_relaxed);
+                        std::lock_guard<std::mutex> lk(err_mtx);
+                        if (first_why.empty()) first_why = "unknown exception verifying ANE linear pack";
                     }
-                }
-            });
+                });
+            }
+            for (auto& t : th) t.join();
+            th.clear();
+            guard.dismiss();
         }
-        for (auto& t : th) t.join();
-        if (!ok.load()) return fail(first_why);
+        if (failed.load()) return fail(first_why);
         return true;
     } catch (const std::exception& e) {
         return fail(e.what());
@@ -3583,6 +3639,10 @@ AneBuildResult build_ane_linear_packs(const AneLinearBuildOptions& opts_in) {
                         failed.store(true);
                         std::lock_guard<std::mutex> lk(err_mtx);
                         if (err_msg.empty()) err_msg = e.what();
+                    } catch (...) {
+                        failed.store(true);
+                        std::lock_guard<std::mutex> lk(err_mtx);
+                        if (err_msg.empty()) err_msg = "unknown exception building ANE linear pack";
                     }
                 });
             }
@@ -3598,9 +3658,17 @@ AneBuildResult build_ane_linear_packs(const AneLinearBuildOptions& opts_in) {
             return res;
         }
         const std::string tmp_meta = meta_path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
-        if (write_bytes_fd(tmp_meta, meta.data(), meta.size())) {
-            fs::rename(tmp_meta, meta_path, ec);
-            if (ec) fs::remove(tmp_meta, ec);
+        bool meta_ok = write_bytes_fd(tmp_meta, meta.data(), meta.size());
+        if (meta_ok) {
+            std::error_code ec_rn;
+            fs::rename(tmp_meta, meta_path, ec_rn);
+            if (ec_rn) meta_ok = false;
+        }
+        if (!meta_ok) {
+            std::error_code ec_rm;
+            fs::remove(tmp_meta, ec_rm);
+            res.error = "Failed to write linear pack metadata: " + meta_path;
+            return res;
         }
         std::fprintf(stderr, "[ane-build] Built %d linear packs (+%d cached) in %.2fs -> %s\n", res.built_layers, res.cached_layers,
                      res.elapsed_sec, out_dir.c_str());
