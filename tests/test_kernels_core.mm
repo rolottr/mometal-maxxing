@@ -4,7 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "kgen.hpp"
+#include "linear_roles.hpp"
 #include "metal_bind.hpp"
 #include "metal_include.hpp"
 #include "mometal_fc.h"
@@ -199,19 +199,25 @@ struct GpuCtx {
     id<MTLLibrary> lib_vision = nil;
     id<MTLLibrary> lib_inkling2 = nil;
     id<MTLLibrary> lib_tfc_gdn = nil;
+    id<MTLLibrary> lib_tfc_linear = nil;
     std::string shader_dir;
 };
 
-// Compiles a generated library the way the engine does: relaxed math with fast functions, Metal 3.0.
-id<MTLLibrary> compile_kgen(id<MTLDevice> dev, const std::string& src) {
-    MTLCompileOptions* opts = [MTLCompileOptions new];
-    opts.mathMode = MTLMathModeRelaxed;
-    opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
-    opts.languageVersion = MTLLanguageVersion3_0;
-    NSError* err = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opts error:&err];
-    if (lib == nil) std::fprintf(stderr, "kgen compile: %s\n", err ? [[err localizedDescription] UTF8String] : "?");
-    return lib;
+MTLFunctionConstantValues* make_tfc_fcv(const mi::TfcLinearArgs& a) {
+    MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+    for (const auto& [idx, val] : a.u32) {
+        uint32_t v = val;
+        [fcv setConstantValue:&v type:MTLDataTypeUInt atIndex:idx];
+    }
+    for (const auto& [idx, val] : a.b) {
+        bool v = val;
+        [fcv setConstantValue:&v type:MTLDataTypeBool atIndex:idx];
+    }
+    return fcv;
+}
+
+id<MTLComputePipelineState> make_tfc_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const mi::TfcLinearArgs& a) {
+    return make_pso(dev, lib, a.fn, make_tfc_fcv(a));
 }
 
 MTLFunctionConstantValues* make_gdn_fcv(uint32_t Hk, uint32_t Hv, uint32_t Dv) {
@@ -297,29 +303,31 @@ bool test_compile_all_shaders(GpuCtx& g) {
         {"dflash.metal",       false},
         {"vision.metal",       false},
         {"vision.metal",       true},
-        {"inkling2.metal",     false},
-        {"tfc/tfc_gdn.metal",  false},
+        {"inkling2.metal",       false},
+        {"tfc/tfc_gdn.metal",    false},
+        {"tfc/tfc_linear.metal", false},
     };
-    id<MTLLibrary> libs[9] = {nil, nil, nil, nil, nil, nil, nil, nil, nil};
-    for (int i = 0; i < 9; ++i) {
+    id<MTLLibrary> libs[10] = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
+    for (int i = 0; i < 10; ++i) {
         const auto& t = targets[i];
         if (t.use_m31 && !has_apple9) continue;
         double ms = 0.0;
         std::string err;
         const std::string full = g.shader_dir + "/" + t.name;
         id<MTLLibrary> lib = compile_metal_file(g.dev, full, t.use_m31, ms, err);
-        std::printf("    compile %-18s (%s, MTLMathModeRelaxed): %s (%.1f ms)\n",
+        std::printf("    compile %-20s (%s, MTLMathModeRelaxed): %s (%.1f ms)\n",
                     t.name, t.use_m31 ? "m3.1" : "m3.0", lib ? "OK" : "FAIL", ms);
         CHECK(lib != nil, "shader %s (%s) failed to compile: %s",
               t.name, t.use_m31 ? "m3.1" : "m3.0", err.c_str());
         libs[i] = lib;
     }
-    g.lib_common   = libs[0];
-    g.lib_qwen38   = libs[3];
-    g.lib_dflash   = libs[4];
-    g.lib_vision   = has_apple9 ? libs[6] : libs[5];
-    g.lib_inkling2 = libs[7];
-    g.lib_tfc_gdn  = libs[8];
+    g.lib_common     = libs[0];
+    g.lib_qwen38     = libs[3];
+    g.lib_dflash     = libs[4];
+    g.lib_vision     = has_apple9 ? libs[6] : libs[5];
+    g.lib_inkling2   = libs[7];
+    g.lib_tfc_gdn    = libs[8];
+    g.lib_tfc_linear = libs[9];
     return true;
 }
 
@@ -388,13 +396,9 @@ bool test_q4_bias_fix_fp64(GpuCtx& g) {
     const uint32_t n_tiles = ceil_div(N, 64u);
     id<MTLBuffer> bParts = mk_buf(nullptr, M * n_tiles * sizeof(ArgmaxOut));
 
-    // SwiGLU and the linear 64-row tiles: the generated kernels for this shape (src/kgen/kgen.cpp), compiled as the engine does.
-    bool mlp_ok = false;
-    std::string why;
-    const kgen::Library sw_lib = kgen::engine_library({{N, K}}, {{N, K, true}}, 0u, 0u, &mlp_ok, &why);
-    id<MTLLibrary> gen_lib = compile_kgen(g.dev, sw_lib.source);
-    id<MTLComputePipelineState> pso_swiglu = make_pso(g.dev, gen_lib, kgen::swiglu_name(kgen::SWT_A16, N, K).c_str());
-    id<MTLComputePipelineState> pso_tiled = make_pso(g.dev, gen_lib, kgen::linear_name(kgen::LINT_ST, N, K, true).c_str());
+    // SwiGLU and linear 64-row tiles specialized from offline TFC tfc_linear.metal via global function constants.
+    id<MTLComputePipelineState> pso_swiglu = make_tfc_pso(g.dev, g.lib_tfc_linear, mi::swiglu_tfc_args(mi::SWT_A16, N, K));
+    id<MTLComputePipelineState> pso_tiled = make_tfc_pso(g.dev, g.lib_tfc_linear, mi::linear_tfc_args(mi::LINT_ST, N, K, true));
     id<MTLComputePipelineState> pso_lmmax = make_pso(g.dev, g.lib_common, "qmm_q4_g64_tiled_lmhead_max_f16x");
     CHECK(pso_tiled && pso_swiglu && pso_lmmax, "failed to create Q4 PSOs");
 
@@ -484,13 +488,13 @@ bool test_q4_bias_fix_fp64(GpuCtx& g) {
 }
 
 // ============================================================================
-// Generated gate/up + SwiGLU (src/kgen/kgen.cpp) at every row count against FP64, for both weight layouts
+// Offline TFC gate/up + SwiGLU (shaders/tfc/tfc_linear.metal) at every row count against FP64, for both weight layouts
 // ============================================================================
 
 // Each row count takes the kernel and geometry the engine's encode_swiglu picks. Rows < M are checked against an FP64
 // reference (scales up to 80, where 1024 * scale overflows FP16); rows >= M must keep the sentinel the output started
 // with. Byte-wise kernels (U) read weights bound at an odd offset (5 bytes), so no load may assume alignment.
-bool test_kgen_swiglu_fp64(GpuCtx& g) {
+bool test_tfc_swiglu_fp64(GpuCtx& g) {
     struct Shape { uint32_t N, K; };
     const Shape shapes[3] = {{128u, 256u}, {96u, 192u}, {512u, 1024u}};
     constexpr uint32_t MMAX = 100u;
@@ -499,7 +503,7 @@ bool test_kgen_swiglu_fp64(GpuCtx& g) {
     const Case cases[] = {{1, false, true}, {2, false, true}, {3, false, true}, {4, false, true}, {2, true, true}, {4, true, false},
                           {5, false, true}, {8, false, false}, {7, false, false}, {12, false, true}, {30, false, false},
                           {20, false, true}, {40, false, false}, {64, false, true}, {100, false, false}};
-    double worst[kgen::SW_COUNT] = {};
+    double worst[mi::SW_COUNT] = {};
     for (const Shape& sh : shapes) {
         const uint32_t N = sh.N, K = sh.K;
         std::mt19937_64 rng(77u + N + K);
@@ -525,7 +529,6 @@ bool test_kgen_swiglu_fp64(GpuCtx& g) {
                 }
                 ref[static_cast<size_t>(m) * N + n] = a / (1.0 + std::exp(-a)) * b;
             }
-        // Each weight array at offset 0 (aligned) and at offset 5 of a second buffer (byte-wise loads).
         auto put = [&](const void* data, size_t bytes, size_t off) {
             id<MTLBuffer> b = [g.dev newBufferWithLength:bytes + 16u options:MTLResourceStorageModeShared];
             std::memset([b contents], 0, bytes + 16u);
@@ -539,33 +542,28 @@ bool test_kgen_swiglu_fp64(GpuCtx& g) {
         const WB ga = weights(Wg, 0), ua = weights(Wu, 0), gu = weights(Wg, 5), uu = weights(Wu, 5);
         id<MTLBuffer> bX = put(X_h.data(), X_h.size() * 2u, 0);
 
-        bool mlp_ok = false;
-        std::string why;
-        const kgen::Library lib_src = kgen::engine_library({{N, K}}, 0u, 0u, &mlp_ok, &why);
-        id<MTLLibrary> lib = compile_kgen(g.dev, lib_src.source);
-        CHECK(lib != nil, "generated SwiGLU library failed to compile for N=%u K=%u", N, K);
-
         for (const Case& c : cases) {
             const uint32_t M = c.M;
             int role;
             MTLSize grid, tg;
-            if (M == 1u) { role = kgen::SW1; grid = MTLSizeMake(ceil_div(N, 8u), 1, 1); tg = MTLSizeMake(32, 4, 1); }
-            else if (M <= 3u && !c.rows8) { role = kgen::SW1 + static_cast<int>(M) - 1; grid = MTLSizeMake(ceil_div(N, 4u), 1, 1); tg = MTLSizeMake(128, 1, 1); }
-            else if (M == 4u && !c.rows8) { role = kgen::SW4; grid = MTLSizeMake(ceil_div(N, 8u), 1, 1); tg = MTLSizeMake(128, 1, 1); }
-            else if (M <= 8u) { role = c.a16 ? kgen::SW8_A16 : kgen::SW8_U; grid = MTLSizeMake(ceil_div(N, 16u), 1, 1); tg = MTLSizeMake(256, 1, 1); }
+            if (M == 1u) { role = mi::SW1; grid = MTLSizeMake(ceil_div(N, 8u), 1, 1); tg = MTLSizeMake(32, 4, 1); }
+            else if (M <= 3u && !c.rows8) { role = mi::SW1 + static_cast<int>(M) - 1; grid = MTLSizeMake(ceil_div(N, 4u), 1, 1); tg = MTLSizeMake(128, 1, 1); }
+            else if (M == 4u && !c.rows8) { role = mi::SW4; grid = MTLSizeMake(ceil_div(N, 8u), 1, 1); tg = MTLSizeMake(128, 1, 1); }
+            else if (M <= 8u) { role = c.a16 ? mi::SW8_A16 : mi::SW8_U; grid = MTLSizeMake(ceil_div(N, 16u), 1, 1); tg = MTLSizeMake(256, 1, 1); }
             else if (M <= 16u || (M >= 25u && M <= 32u)) {
-                role = c.a16 ? kgen::SW16_A16 : kgen::SW16_U; grid = MTLSizeMake(ceil_div(N, 8u), ceil_div(M, 16u), 1); tg = MTLSizeMake(256, 1, 1);
+                role = c.a16 ? mi::SW16_A16 : mi::SW16_U; grid = MTLSizeMake(ceil_div(N, 8u), ceil_div(M, 16u), 1); tg = MTLSizeMake(256, 1, 1);
             } else if (M <= 48u) {
-                role = c.a16 ? kgen::SW24_A16 : kgen::SW24_U; grid = MTLSizeMake(ceil_div(N, 8u), ceil_div(M, 24u), 1); tg = MTLSizeMake(256, 1, 1);
+                role = c.a16 ? mi::SW24_A16 : mi::SW24_U; grid = MTLSizeMake(ceil_div(N, 8u), ceil_div(M, 24u), 1); tg = MTLSizeMake(256, 1, 1);
             } else {
-                role = c.a16 ? kgen::SWT_A16 : kgen::SWT_U; grid = MTLSizeMake(ceil_div(N, 32u), ceil_div(M, 64u), 1); tg = MTLSizeMake(128, 1, 1);
+                role = c.a16 ? mi::SWT_A16 : mi::SWT_U; grid = MTLSizeMake(ceil_div(N, 32u), ceil_div(M, 64u), 1); tg = MTLSizeMake(128, 1, 1);
             }
-            const bool aligned_w = (role == kgen::SW8_A16 || role == kgen::SW16_A16 || role == kgen::SW24_A16 || role == kgen::SWT_A16);
+            const bool aligned_w = (role == mi::SW8_A16 || role == mi::SW16_A16 || role == mi::SW24_A16 || role == mi::SWT_A16);
             const size_t woff = aligned_w ? 0u : 5u;
             const WB& G = aligned_w ? ga : gu;
             const WB& U = aligned_w ? ua : uu;
-            id<MTLComputePipelineState> pso = make_pso(g.dev, lib, kgen::swiglu_name(role, N, K).c_str());
-            CHECK(pso != nil, "no pipeline for %s", kgen::swiglu_name(role, N, K).c_str());
+            const std::string lbl = mi::swiglu_label(role, N, K);
+            id<MTLComputePipelineState> pso = make_tfc_pso(g.dev, g.lib_tfc_linear, mi::swiglu_tfc_args(role, N, K));
+            CHECK(pso != nil, "no pipeline for %s", lbl.c_str());
             std::vector<uint16_t> init(static_cast<size_t>(MMAX) * N, SENTINEL);
             id<MTLBuffer> bY = put(init.data(), init.size() * 2u, 0);
             const QmmParams qp{M, N, K, 0u};
@@ -587,36 +585,36 @@ bool test_kgen_swiglu_fp64(GpuCtx& g) {
                     const size_t i = static_cast<size_t>(m) * N + n;
                     if (m >= M) { touched += (y[i] != SENTINEL); continue; }
                     const double v = static_cast<double>(f16_to_f32(y[i]));
-                    CHECK(std::isfinite(v), "%s: NaN/Inf at row %u col %u", kgen::swiglu_name(role, N, K).c_str(), m, n);
+                    CHECK(std::isfinite(v), "%s: NaN/Inf at row %u col %u", lbl.c_str(), m, n);
                     se += (v - ref[i]) * (v - ref[i]);
                     sr += ref[i] * ref[i];
                 }
             const double rel = std::sqrt(se / std::max(sr, 1e-18));
             worst[role] = std::max(worst[role], rel);
-            CHECK(rel < 1e-3, "%s M=%u: relRMSE=%.3e >= 1e-3", kgen::swiglu_name(role, N, K).c_str(), M, rel);
-            CHECK(touched == 0u, "%s M=%u wrote %u values in rows >= M", kgen::swiglu_name(role, N, K).c_str(), M, touched);
+            CHECK(rel < 1e-3, "%s M=%u: relRMSE=%.3e >= 1e-3", lbl.c_str(), M, rel);
+            CHECK(touched == 0u, "%s M=%u wrote %u values in rows >= M", lbl.c_str(), M, touched);
         }
     }
     std::printf("    worst relRMSE vs FP64 per kernel (3 shapes, sc=80 included):");
-    const char* tag[kgen::SW_COUNT] = {"1", "2", "3", "4", "8a", "8u", "16a", "16u", "24a", "24u", "ta", "tu"};
-    for (int r = 0; r < kgen::SW_COUNT; ++r) std::printf(" %s=%.1e", tag[r], worst[r]);
+    const char* tag[mi::SW_COUNT] = {"1", "2", "3", "4", "8a", "8u", "16a", "16u", "24a", "24u", "ta", "tu"};
+    for (int r = 0; r < mi::SW_COUNT; ++r) std::printf(" %s=%.1e", tag[r], worst[r]);
     std::printf("\n");
     return true;
 }
 
 // ============================================================================
-// Generated Q4 linear layer (src/kgen/kgen.cpp) at every row count against FP64: store, residual add, split-K + reduce
+// Offline TFC Q4 linear layer (shaders/tfc/tfc_linear.metal) at every row count against FP64
 // ============================================================================
 
 // Each case takes the kernel and geometry the engine's encode_qmm_q4_f16x picks. Rows < M are checked against FP64
 // (scales up to 80); rows >= M must keep their initial values. Split-K cases run the partial kernel and its reducer,
 // with and without the residual add. Block and tile kernels run once with aligned weights and once with weights at an
 // odd byte offset.
-bool test_kgen_linear_fp64(GpuCtx& g) {
+bool test_tfc_linear_fp64(GpuCtx& g) {
     struct Shape { uint32_t N, K; };
     const Shape shapes[4] = {{128u, 256u}, {192u, 192u}, {256u, 6144u}, {128u, 12288u}};
     constexpr uint32_t MMAX = 100u;
-    double worst[kgen::LIN_COUNT] = {};
+    double worst[mi::LIN_COUNT] = {};
     uint32_t ran = 0u;
     for (const Shape& sh : shapes) {
         const uint32_t N = sh.N, K = sh.K;
@@ -654,57 +652,52 @@ bool test_kgen_linear_fp64(GpuCtx& g) {
         const WB wa = weights(0), wu = weights(5);
         id<MTLBuffer> bX = put(X_h.data(), X_h.size() * 2u, 0);
         id<MTLBuffer> bPart = put(nullptr, static_cast<size_t>(8u) * mmax * N * 4u, 0);
-        const uint32_t sk = kgen::linear_sk(K);
+        const uint32_t sk = mi::linear_sk(K);
 
         for (bool a16 : {true, false}) {
-            bool mlp_ok = false;
-            std::string why;
-            const kgen::Library src = kgen::engine_library({}, {{N, K, a16}}, 0u, 0u, &mlp_ok, &why);
-            id<MTLLibrary> lib = compile_kgen(g.dev, src.source);
-            CHECK(lib != nil, "linear library failed to compile for N=%u K=%u", N, K);
             const WB& Wb = a16 ? wa : wu;   // the second pass also runs the GEMV kernels on odd-offset weights
             const size_t woff = a16 ? 0u : 5u;
             struct Case { uint32_t M; int role; bool res; };
             std::vector<Case> cases;
             for (bool res : {false, true}) {
                 if (K < 6144u) {
-                    cases.push_back({1, res ? kgen::LIN1_RES : kgen::LIN1_ST, res});
-                    cases.push_back({2, res ? kgen::LIN2_RES : kgen::LIN2_ST, res});
-                    cases.push_back({3, res ? kgen::LIN3_RES : kgen::LIN3_ST, res});
-                    for (uint32_t M : {2u, 5u, 8u}) cases.push_back({M, res ? kgen::LIN8_RES : kgen::LIN8_ST, res});
-                    for (uint32_t M : {12u, 30u}) cases.push_back({M, res ? kgen::LIN16_RES : kgen::LIN16_ST, res});
-                    for (uint32_t M : {20u, 40u}) cases.push_back({M, res ? kgen::LIN24_RES : kgen::LIN24_ST, res});
-                    for (uint32_t M : {64u, 100u}) cases.push_back({M, res ? kgen::LINT_RES : kgen::LINT_ST, res});
+                    cases.push_back({1, res ? mi::LIN1_RES : mi::LIN1_ST, res});
+                    cases.push_back({2, res ? mi::LIN2_RES : mi::LIN2_ST, res});
+                    cases.push_back({3, res ? mi::LIN3_RES : mi::LIN3_ST, res});
+                    for (uint32_t M : {2u, 5u, 8u}) cases.push_back({M, res ? mi::LIN8_RES : mi::LIN8_ST, res});
+                    for (uint32_t M : {12u, 30u}) cases.push_back({M, res ? mi::LIN16_RES : mi::LIN16_ST, res});
+                    for (uint32_t M : {20u, 40u}) cases.push_back({M, res ? mi::LIN24_RES : mi::LIN24_ST, res});
+                    for (uint32_t M : {64u, 100u}) cases.push_back({M, res ? mi::LINT_RES : mi::LINT_ST, res});
                 }
-                cases.push_back({1, kgen::LIN1_P, res});
-                cases.push_back({2, kgen::LIN2_P, res});
-                cases.push_back({3, kgen::LIN3_P, res});
-                for (uint32_t M : {4u, 6u, 8u}) cases.push_back({M, kgen::LIN8_P, res});
-                for (uint32_t M : {3u, 8u}) cases.push_back({M, kgen::LIN8_P8, res});
+                cases.push_back({1, mi::LIN1_P, res});
+                cases.push_back({2, mi::LIN2_P, res});
+                cases.push_back({3, mi::LIN3_P, res});
+                for (uint32_t M : {4u, 6u, 8u}) cases.push_back({M, mi::LIN8_P, res});
+                for (uint32_t M : {3u, 8u}) cases.push_back({M, mi::LIN8_P8, res});
             }
             for (const Case& c : cases) {
                 const uint32_t M = c.M;
-                const bool split = (c.role == kgen::LIN1_P || c.role == kgen::LIN2_P || c.role == kgen::LIN3_P || c.role == kgen::LIN8_P ||
-                                    c.role == kgen::LIN8_P8);
+                const bool split = (c.role == mi::LIN1_P || c.role == mi::LIN2_P || c.role == mi::LIN3_P || c.role == mi::LIN8_P ||
+                                    c.role == mi::LIN8_P8);
                 MTLSize grid, tg;
                 switch (c.role) {
-                    case kgen::LIN1_ST: case kgen::LIN1_RES: grid = MTLSizeMake(ceil_div(N, 8u), 1, 1); tg = MTLSizeMake(32, 4, 1); break;
-                    case kgen::LIN1_P: grid = MTLSizeMake(ceil_div(N, 8u), 1, 2); tg = MTLSizeMake(32, 4, 1); break;
-                    case kgen::LIN2_ST: case kgen::LIN2_RES: case kgen::LIN3_ST: case kgen::LIN3_RES:
+                    case mi::LIN1_ST: case mi::LIN1_RES: grid = MTLSizeMake(ceil_div(N, 8u), 1, 1); tg = MTLSizeMake(32, 4, 1); break;
+                    case mi::LIN1_P: grid = MTLSizeMake(ceil_div(N, 8u), 1, 2); tg = MTLSizeMake(32, 4, 1); break;
+                    case mi::LIN2_ST: case mi::LIN2_RES: case mi::LIN3_ST: case mi::LIN3_RES:
                         grid = MTLSizeMake(ceil_div(N, 16u), 1, 1); tg = MTLSizeMake(128, 1, 1); break;
-                    case kgen::LIN2_P: case kgen::LIN3_P: grid = MTLSizeMake(ceil_div(N, 16u), 1, sk); tg = MTLSizeMake(128, 1, 1); break;
-                    case kgen::LIN8_ST: case kgen::LIN8_RES: grid = MTLSizeMake(ceil_div(N, 32u), 1, 1); tg = MTLSizeMake(256, 1, 1); break;
-                    case kgen::LIN8_P: grid = MTLSizeMake(ceil_div(N, 32u), 1, sk); tg = MTLSizeMake(256, 1, 1); break;
-                    case kgen::LIN8_P8: grid = MTLSizeMake(ceil_div(N, 32u), 1, 8); tg = MTLSizeMake(256, 1, 1); break;
-                    case kgen::LIN16_ST: case kgen::LIN16_RES: grid = MTLSizeMake(ceil_div(N, 32u), ceil_div(M, 16u), 1); tg = MTLSizeMake(256, 1, 1); break;
-                    case kgen::LIN24_ST: case kgen::LIN24_RES: grid = MTLSizeMake(ceil_div(N, 16u), ceil_div(M, 24u), 1); tg = MTLSizeMake(256, 1, 1); break;
+                    case mi::LIN2_P: case mi::LIN3_P: grid = MTLSizeMake(ceil_div(N, 16u), 1, sk); tg = MTLSizeMake(128, 1, 1); break;
+                    case mi::LIN8_ST: case mi::LIN8_RES: grid = MTLSizeMake(ceil_div(N, 32u), 1, 1); tg = MTLSizeMake(256, 1, 1); break;
+                    case mi::LIN8_P: grid = MTLSizeMake(ceil_div(N, 32u), 1, sk); tg = MTLSizeMake(256, 1, 1); break;
+                    case mi::LIN8_P8: grid = MTLSizeMake(ceil_div(N, 32u), 1, 8); tg = MTLSizeMake(256, 1, 1); break;
+                    case mi::LIN16_ST: case mi::LIN16_RES: grid = MTLSizeMake(ceil_div(N, 32u), ceil_div(M, 16u), 1); tg = MTLSizeMake(256, 1, 1); break;
+                    case mi::LIN24_ST: case mi::LIN24_RES: grid = MTLSizeMake(ceil_div(N, 16u), ceil_div(M, 24u), 1); tg = MTLSizeMake(256, 1, 1); break;
                     default: grid = MTLSizeMake(ceil_div(N, 64u), ceil_div(M, 64u), 1); tg = MTLSizeMake(128, 1, 1); break;
                 }
-                const std::string kname = kgen::linear_name(c.role, N, K, a16);
-                id<MTLComputePipelineState> pso = make_pso(g.dev, lib, kname.c_str());
+                const std::string kname = mi::linear_label(c.role, N, K, a16);
+                id<MTLComputePipelineState> pso = make_tfc_pso(g.dev, g.lib_tfc_linear, mi::linear_tfc_args(c.role, N, K, a16));
                 CHECK(pso != nil, "no pipeline for %s", kname.c_str());
                 id<MTLBuffer> bY = put(y0.data(), y0.size() * 4u, 0);
-                const uint32_t ssk = (c.role == kgen::LIN1_P) ? 2u : (c.role == kgen::LIN8_P8 ? 8u : sk);
+                const uint32_t ssk = (c.role == mi::LIN1_P) ? 2u : (c.role == mi::LIN8_P8 ? 8u : sk);
                 const QmmParams qp{M, N, K, c.res ? 1u : 0u};
                 const struct { uint32_t M, N, K, add_residual, sk; } sp{M, N, K, c.res ? 1u : 0u, ssk};
                 id<MTLCommandBuffer> cb = [g.queue commandBuffer];
@@ -716,9 +709,9 @@ bool test_kgen_linear_fp64(GpuCtx& g) {
                 [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
                 if (split) {
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                    const std::string rname = kgen::linear_name(ssk == 2u ? kgen::LIN_RED1 : (ssk == 8u ? kgen::LIN_RED8 : kgen::LIN_RED), N, K, a16);
-                    id<MTLComputePipelineState> rp = make_pso(g.dev, lib, rname.c_str());
-                    CHECK(rp != nil, "no pipeline for %s", rname.c_str());
+                    const int rrole = (ssk == 2u) ? mi::LIN_RED1 : (ssk == 8u ? mi::LIN_RED8 : mi::LIN_RED);
+                    id<MTLComputePipelineState> rp = make_tfc_pso(g.dev, g.lib_tfc_linear, mi::linear_tfc_args(rrole, N, K, a16));
+                    CHECK(rp != nil, "no reduce pipeline for %s", kname.c_str());
                     [enc setComputePipelineState:rp];
                     bind_buffers(enc, {bPart, bY});
                     [enc setBytes:&sp length:sizeof(sp) atIndex:2];
@@ -749,8 +742,8 @@ bool test_kgen_linear_fp64(GpuCtx& g) {
         }
     }
     std::printf("    %u cases; worst relRMSE vs FP64 per kernel:", ran);
-    const char* tag[kgen::LIN_COUNT] = {"1s", "1r", "1p", "2s", "2r", "2p", "3s", "3r", "3p", "8s", "8r", "8p", "16s", "16r", "24s", "24r", "ts", "tr", "red1", "red", "8p8", "red8"};
-    for (int r = 0; r < kgen::LIN_COUNT; ++r) if (r != kgen::LIN_RED1 && r != kgen::LIN_RED && r != kgen::LIN_RED8) std::printf(" %s=%.1e", tag[r], worst[r]);
+    const char* tag[mi::LIN_COUNT] = {"1s", "1r", "1p", "2s", "2r", "2p", "3s", "3r", "3p", "8s", "8r", "8p", "16s", "16r", "24s", "24r", "ts", "tr", "red1", "red", "8p8", "red8"};
+    for (int r = 0; r < mi::LIN_COUNT; ++r) if (r != mi::LIN_RED1 && r != mi::LIN_RED && r != mi::LIN_RED8) std::printf(" %s=%.1e", tag[r], worst[r]);
     std::printf("\n");
     return true;
 }
@@ -1236,10 +1229,10 @@ int main(int argc, char** argv) {
         };
 
         run("1. Runtime compile of every .metal shader (MTLMathModeRelaxed)", test_compile_all_shaders);
-        if (g.lib_common && g.lib_qwen38 && g.lib_dflash) {
+        if (g.lib_common && g.lib_qwen38 && g.lib_dflash && g.lib_tfc_linear) {
             run("2. Q4 -1024.0h*sc_h bias fix vs FP64 (tiled + swiglu + lmhead_max)", test_q4_bias_fix_fp64);
-            run("2b. Generated SwiGLU at every row count vs FP64 (3 shapes, both weight layouts)", test_kgen_swiglu_fp64);
-            run("2c. Generated Q4 linear layer at every row count vs FP64 (store, residual, split-K)", test_kgen_linear_fp64);
+            run("2b. Offline TFC SwiGLU at every row count vs FP64 (3 shapes, both weight layouts)", test_tfc_swiglu_fp64);
+            run("2c. Offline TFC Q4 linear layer at every row count vs FP64 (store, residual, split-K)", test_tfc_linear_fp64);
             run("3. qwen_quest_select_topk c==0.0 needle vs 400 ties + -INF/NaN", test_quest_select_topk_needle);
             run("4. qwen_gqa_prefill_flash_hier extreme Q·K (0 NaN/Inf)", test_prefill_flash_hier_extreme_qk);
             run("5. BF16 stochastic rounding decay (1,200 steps @ g=0.9995)", test_bf16_stochastic_rounding_decay);

@@ -1,17 +1,14 @@
 // Qwen4-35B-A3B: the recurrent and attention branches, the Q4 linear layers, the LM head and the model. See qwen4.hpp.
 //
-// Every kernel here comes from a kgen template, generated at load for the model's shapes:
-//   linear   kgen.cpp linear sets (store epilogue) for each (out, in, alignment), offline TFC ab_proj8/ab_proj16 for the
-//            a/b projections (out = Hv), gemv1 with the argmax epilogue for the LM head, kgen_attn argmax2, a row copy
-//   gdn      kgen_gdn_rest: prefill prework (conv1d + SiLU, q/k normalize, g and beta) in FP32, conv-state update, the
-//            recurrence with an FP32 state (token by token below 64 rows, chunkwise WY in FP32 above), the gated RMSNorm
-//            with the sigmoid (or SiLU) gate
-//   attn     kgen_attn: Q prep (q_norm, RoPE, gate split) and the split combine; kgen_attn_kv: KV prep into a flat
-//            16-bit cache and the flat 24-query-row attention pass (FP32 scores and P V accumulators)
-//   qsa      kgen_qsa (src/models/qwen4/qwen4_qsa.mm): the indexer prep, scores, top-k and the sparse attention pass
-//   decode   kgen_q4dec: the 1-row GEMV, the fused GDN core of 1..8 tokens, the 1-row output projections with the HC inject
-//   verify   kgen_rows gemv_rows with the argmax epilogue (the LM head of a speculative verify call's rows), and the MTP
-//            head's input fusion, embedding gather and accepted-row pick
+// Every GPU kernel runs from offline precompiled embedded .metallib archives specialized via global function constants
+// (shaders/mometal_fc.h):
+//   linear   tfc_linear_m30.metallib (store/res/split-K Q4 linear sets, LM head 1-row argmax, row copy, proj_edit, vcompact),
+//            tfc_head_m30.metallib (ab_proj8/ab_proj16, head_mma_max, argmax2, BitScreen)
+//   gdn      tfc_gdn_m30.metallib (prefill prework, conv update, recurrence, chunkwise WY, gated RMSNorm)
+//   attn     unified_attn_m30.metallib (Q prep, KV prep, flat/paged 2D attention, split combine)
+//   qsa      tfc_qsa_m30.metallib (indexer prep, scores, top-k, sparse attention)
+//   decode   tfc_q4dec_m30.metallib (1-row/2-row/8-row GEMV & MMA with HC inject, fused GDN core, decode attention)
+//   verify   tfc_ops_m30.metallib (multi-row LM head, MTP input fusion, embedding gather, accepted-row pick)
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -20,7 +17,7 @@
 #include "compute_pass.hpp"
 #include "dflash.hpp"
 #include "json.hpp"
-#include "kgen.hpp"
+#include "linear_roles.hpp"
 #include "metal_bind.hpp"
 #include "mometal_fc.h"
 #include "prefix_cache.hpp"
@@ -118,178 +115,15 @@ inline bool aligned16(const Q4W& w) {
     return (w.w.offset & 15u) == 0u && (w.s.offset & 1u) == 0u && (w.b.offset & 1u) == 0u && (w.in & 31u) == 0u;
 }
 
-// dst[i] = src[i] for i < n, float32. Grid n threads, 256 per threadgroup.
-std::string copy_f32_kernel(const std::string& name) {
-    return "kernel void " + name +
-           R"K((const device float* src [[buffer(0)]], device float* dst [[buffer(1)]], constant uint& n [[buffer(2)]],
-    uint i [[thread_position_in_grid]]) {
-    if (i < n) dst[i] = src[i];
-})K";
-}
-
 inline std::string tfc_bs_score_name(uint32_t D, uint32_t NB) {
     const uint32_t nsg = ((D / 32u) + 31u) / 32u;
     const uint32_t cap = (nsg <= 2u) ? 2u : ((nsg <= 4u) ? 4u : 8u);
     return "tfc_bs_score_p" + std::to_string(NB) + "_nsg" + std::to_string(cap);
 }
 
-// Exact FP32 rank-R orthogonal/ablation projection on branch or MoE output Y [M, D]:
-//   delta = -scale * B * (B^T * Y[m]),  Y[m] += delta
-// When also_h != 0 (after fused moe.encode_inject), also updates H[m, s] += delta * INJ[m, s].
-// Grid: (M, 1, 1), Threadgroup: (256, 1, 1). B_all stores transposed bases [slot, R, D] in float32.
-std::string proj_edit_kernel(const std::string& name) {
-    return R"K(#include <metal_stdlib>
-using namespace metal;
-struct ProjEditParams { uint M, D, R, HC, slot_off, also_h; float scale; uint _pad; };
-kernel void )K" + name + R"K((
-    device float* Y [[buffer(0)]],
-    const device float* B_all [[buffer(1)]],
-    device float* H [[buffer(2)]],
-    const device float* INJ [[buffer(3)]],
-    constant ProjEditParams& p [[buffer(4)]],
-    uint tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
-    const uint m = tgid;
-    if (m >= p.M) return;
-    const uint D = p.D, R = p.R, HC = p.HC;
-    device float* yrow = Y + (ulong)m * D;
-    const device float* B = B_all + (ulong)p.slot_off;
-
-    threadgroup float s_part[32 * 8];
-    threadgroup float s_c[32];
-
-    for (uint r = 0u; r < R; ++r) {
-        const device float* br = B + (ulong)r * D;
-        float acc = 0.0f;
-        for (uint d = tid * 4u; d < D; d += 1024u) {
-            const float4 yv = *(const device float4*)(yrow + d);
-            const float4 bv = *(const device float4*)(br + d);
-            acc += dot(yv, bv);
-        }
-        const float sg_sum = simd_sum(acc);
-        if (lane == 0u) s_part[r * 8u + sg] = sg_sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u && lane < R) {
-        float tot = 0.0f;
-        for (uint g = 0u; g < 8u; ++g) tot += s_part[lane * 8u + g];
-        s_c[lane] = -p.scale * tot;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float inj_v[8];
-    if (p.also_h != 0u) {
-        for (uint st = 0u; st < HC; ++st) inj_v[st] = INJ[m * HC + st];
-    }
-    for (uint d = tid * 4u; d < D; d += 1024u) {
-        float4 delta = float4(0.0f);
-        for (uint r = 0u; r < R; ++r) {
-            const float4 bv = *(const device float4*)(B + (ulong)r * D + d);
-            delta = fma(float4(s_c[r]), bv, delta);
-        }
-        *(device float4*)(yrow + d) += delta;
-        if (p.also_h != 0u) {
-            for (uint st = 0u; st < HC; ++st) {
-                device float* hrow = H + ((ulong)m * HC + st) * D + d;
-                *(device float4*)hrow += delta * inj_v[st];
-            }
-        }
-    }
-})K";
-}
-
-// GPU candidate compaction for sampled speculative verify: avoids scanning M * V FP32 logits on CPU.
-// q4_vcompact_clear overlaps concurrently with lm_head (0 ms); q4_vcompact_scan reads row_max directly from vargmax.
-std::string vcompact_kernels() {
-    return R"K(#include <metal_stdlib>
-using namespace metal;
-struct LogitCand { float val; uint id; };
-struct VCompactParams { uint V, max_cands; float margin, repeat_penalty; };
-inline bool vc_is_finite(float x) { return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u; }
-
-kernel void q4_vcompact_clear(device uint* cand_cnt [[buffer(0)]], constant uint& M [[buffer(1)]],
-                              uint tid [[thread_index_in_threadgroup]]) {
-    if (tid < M) cand_cnt[tid] = 0u;
-}
-
-kernel void q4_vcompact_scan(
-    const device float* logits [[buffer(0)]],
-    const device uint* vargmax [[buffer(1)]],
-    device LogitCand* cands [[buffer(2)]],
-    device atomic_uint* cand_cnt [[buffer(3)]],
-    constant VCompactParams& p [[buffer(4)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint2 tg_size [[threads_per_threadgroup]],
-    uint2 n_tg [[threadgroups_per_grid]]) {
-    constexpr uint LOCAL_CAP = 256u;
-    threadgroup LogitCand s_cands[LOCAL_CAP];
-    threadgroup atomic_uint s_cnt;
-    threadgroup uint s_base;
-
-    if (tid == 0u) atomic_store_explicit(&s_cnt, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint row = tgid.y;
-    const device float* lr = logits + (ulong)row * p.V;
-    const uint am = vargmax[row];
-    const float rm = (am < p.V) ? lr[am] : -INFINITY;
-    const float rp = p.repeat_penalty;
-    float cut;
-    if (rp > 1.0f) {
-        cut = ((rm > 0.0f) ? (rm / rp) : (rm * rp)) - p.margin;
-    } else if (rp > 0.0f && rp < 1.0f) {
-        const float t = rm - p.margin;
-        cut = (t > 0.0f) ? (t * rp) : (t / rp);
-    } else {
-        cut = rm - p.margin;
-    }
-
-    device LogitCand* cr = cands + (ulong)row * p.max_cands;
-    const uint stride = tg_size.x * n_tg.x;
-    if (vc_is_finite(rm)) {
-        for (uint i = tgid.x * tg_size.x + tid; i < p.V; i += stride) {
-            const float v = lr[i];
-            if (vc_is_finite(v) && v >= cut) {
-                const uint local_slot = atomic_fetch_add_explicit(&s_cnt, 1u, memory_order_relaxed);
-                if (local_slot < LOCAL_CAP) {
-                    s_cands[local_slot].val = v;
-                    s_cands[local_slot].id = i;
-                } else {
-                    const uint slot = atomic_fetch_add_explicit(&cand_cnt[row], 1u, memory_order_relaxed);
-                    if (slot < p.max_cands) {
-                        cr[slot].val = v;
-                        cr[slot].id = i;
-                    }
-                }
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint n = min(atomic_load_explicit(&s_cnt, memory_order_relaxed), LOCAL_CAP);
-    if (n > 0u) {
-        if (tid == 0u) s_base = atomic_fetch_add_explicit(&cand_cnt[row], n, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint gbase = s_base;
-        for (uint j = tid; j < n; j += tg_size.x) {
-            const uint slot = gbase + j;
-            if (slot < p.max_cands) cr[slot] = s_cands[j];
-        }
-    }
-})K";
-}
-
-id<MTLLibrary> compile_library(id<MTLDevice> dev, const std::string& src, const char* what) {
-    return (id<MTLLibrary>)mi::MetalContext::compile_source_cached(
-        dev, std::string("qwen4_") + (what ? what : "kgen"), src);
-}
-
 id make_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name, uint32_t imm_mask = 0u, bool tg_mult32 = true) {
     return mi::MetalContext::pipeline_cached(
-        dev, "qwen4_kgen", lib, name, mi::PipelineHints::immutable_buffers(imm_mask, tg_mult32));
+        dev, "tfc_qwen4", lib, name, mi::PipelineHints::immutable_buffers(imm_mask, tg_mult32));
 }
 
 id make_tfc_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name,
@@ -385,8 +219,8 @@ struct Branches::Impl {
     struct LinSet {
         uint32_t n = 0, k = 0;
         bool a16 = false;
-        __strong id pso[kgen::LIN_COUNT] = {};
-        __strong id g1 = nil;   // kgen_q4dec GEMV, one row
+        __strong id pso[mi::LIN_COUNT] = {};
+        __strong id g1 = nil;   // tfc_q4dec GEMV, one row
     };
     std::vector<LinSet> lins;
     id ab8 = nil, ab16 = nil, head_max = nil, head_mma8 = nil, argmax2 = nil, copy = nil;
@@ -482,32 +316,24 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         throw std::runtime_error("qwen4: max_rows must be a positive multiple of 64 and kv_capacity positive");
     const auto t0 = std::chrono::steady_clock::now();
 
-    // Library 1: linear sets, a/b projections, LM head argmax, row copy.
-    constexpr uint32_t roles = (1u << kgen::LIN2_ST) | (1u << kgen::LIN8_ST) |
-                               (1u << kgen::LIN16_ST) | (1u << kgen::LIN24_ST) | (1u << kgen::LINT_ST);
-    std::vector<kgen::LinearShape> shapes;
+    // Linear sets (store epilogue), LM head 1-row argmax, row copy via offline tfc_linear_m30.metallib.
+    constexpr uint32_t roles = (1u << mi::LIN2_ST) | (1u << mi::LIN8_ST) |
+                               (1u << mi::LIN16_ST) | (1u << mi::LIN24_ST) | (1u << mi::LINT_ST);
+    std::vector<mi::LinearShape> shapes;
     for (const Q4W* w : linears) {
         if (w == nullptr || w->out == 0) continue;
         if (w->experts != 0) throw std::runtime_error("qwen4: Branches::init takes plain matrices, not stacked experts");
         std::string why;
-        if (!kgen::linear_supported(w->out, w->in, &why)) continue;   // the a/b projections (out = Hv) have their own kernels
+        if (!mi::linear_supported(w->out, w->in, &why)) continue;   // the a/b projections (out = Hv) have their own kernels
         const bool al = aligned16(*w);
         bool have = false;
         for (const auto& s : shapes) have = have || (s.N == w->out && s.K == w->in && s.a16 == al);
-        if (!have) shapes.push_back(kgen::LinearShape{w->out, w->in, al, roles});
+        if (!have) shapes.push_back(mi::LinearShape{w->out, w->in, al, roles});
     }
-    bool mlp_ok = false;
-    std::string why_not;
-    kgen::Library L1 = kgen::engine_library({}, shapes, d.D, 0u, &mlp_ok, &why_not);   // I = 0: linear sets only
-    L1.source += "\n\n" + copy_f32_kernel("q4_copy_f32") + "\n";
-    // LM head: gemv1 with the argmax epilogue for one row; offline TFC head_mma_max for 3..8 rows & gemv_q4_m{2..16} otherwise.
-    std::string head_name;
     if (head != nullptr) {
         if (head->in != d.D || head->out % 8u != 0u) throw std::runtime_error("qwen4: lm_head must be [V, hidden] with V % 8 == 0");
         I.head_n = head->out;
         I.head_k = head->in;
-        head_name = "q4_head_max_n" + std::to_string(head->out) + "_k" + std::to_string(head->in);
-        L1.source += "\n\n" + kgen::gemv1(head_name, head->out, head->in, 1, 1, "argmax") + "\n";
     }
 
     // Validate recurrent and attention decode shapes for offline tfc_gdn_m30 / tfc_q4dec_m30 metallibs.
@@ -552,16 +378,20 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     if (attn_qsa_m8_tn > 0u) I.attn_in_qsa_m8_bn = 8u * attn_qsa_m8_tn;
 
     @autoreleasepool {
-        // Only L1 (linear sets) remains generated until Wave 4d-2; GDN, attention, and decode kernels use offline metallibs.
-        id<MTLLibrary> lib1 = compile_library(dev, L1.source, "linear");
+        id<MTLLibrary> tfc_lin_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_linear_m30.metallib");
+        if (tfc_lin_lib == nil) throw std::runtime_error("qwen4: embedded tfc_linear_m30.metallib unavailable");
 
         for (const auto& s : shapes) {
             Impl::LinSet set;
             set.n = s.N;
             set.k = s.K;
             set.a16 = s.a16;
-            for (int r = 0; r < kgen::LIN_COUNT; ++r)
-                if ((s.roles >> r) & 1u) set.pso[r] = make_pipeline(dev, lib1, kgen::linear_name(r, s.N, s.K, s.a16), 0x7u);
+            for (int r = 0; r < mi::LIN_COUNT; ++r) {
+                if ((s.roles >> r) & 1u) {
+                    const mi::TfcLinearArgs a = mi::linear_tfc_args(r, s.N, s.K, s.a16);
+                    set.pso[r] = make_tfc_pipeline(dev, tfc_lin_lib, a.fn, a.u32, a.b, 0x7u, true);
+                }
+            }
             I.lins.push_back(set);
         }
         id<MTLLibrary> tfc_head_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_head_m30.metallib");
@@ -571,30 +401,15 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         I.ab16 = make_tfc_pipeline(dev, tfc_head_lib, "tfc_ab_proj16",
                                    {{mi::fc::FC_DIM_N, d.Hv}, {mi::fc::FC_DIM_K, d.D}}, {}, 0x3Fu, true);
         I.argmax2 = make_pipeline(dev, tfc_head_lib, "tfc_argmax2", 0x0u);
-        I.copy = make_pipeline(dev, lib1, "q4_copy_f32", 0x0u, /*tg_mult32=*/false);
+        I.copy = make_pipeline(dev, tfc_lin_lib, "tfc_copy_f32", 0x0u, /*tg_mult32=*/false);
         id<MTLLibrary> tfc_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_ops_m30.metallib");
-        if (tfc_lib != nil) {
-            I.tr_h2h = make_pipeline(dev, tfc_lib, "tfc_ane_transpose_f16_f16", 0x0u);
-            I.tr_h2f = make_pipeline(dev, tfc_lib, "tfc_ane_transpose_f16_f32", 0x0u);
-        } else {
-            // Fallback if built without offline Metal toolchain
-            id<MTLLibrary> tr_lib = (id<MTLLibrary>)mi::MetalContext::compile_source_cached(
-                dev, "tfc_ane_tr",
-                "#include <metal_stdlib>\nusing namespace metal;\n"
-                "struct TfcAneTransposeRt{uint R;uint C;uint ss;uint ds;};\n"
-                "template<typename S,typename D> kernel void tr(const device S* s[[buffer(0)]],device D* d[[buffer(1)]],"
-                "constant TfcAneTransposeRt& p[[buffer(2)]],uint2 tg[[threadgroup_position_in_grid]],uint2 t[[thread_position_in_threadgroup]]){"
-                "threadgroup float tile[32][33];uint c0=tg.x*32u,r0=tg.y*32u;"
-                "for(uint i=t.y;i<32u;i+=8u){uint r=r0+i,c=c0+t.x;if(r<p.R&&c<p.C)tile[i][t.x]=float(s[ulong(r)*p.ss+c]);}"
-                "threadgroup_barrier(mem_flags::mem_threadgroup);"
-                "for(uint i=t.y;i<32u;i+=8u){uint c=c0+i,r=r0+t.x;if(r<p.R&&c<p.C)d[ulong(c)*p.ds+r]=D(tile[t.x][i]);}}\n"
-                "template [[host_name(\"tfc_ane_transpose_f16_f16\")]] kernel void tr<half,half>(const device half*,device half*,constant TfcAneTransposeRt&,uint2,uint2);\n"
-                "template [[host_name(\"tfc_ane_transpose_f16_f32\")]] kernel void tr<half,float>(const device half*,device float*,constant TfcAneTransposeRt&,uint2,uint2);\n");
-            I.tr_h2h = make_pipeline(dev, tr_lib, "tfc_ane_transpose_f16_f16", 0x0u);
-            I.tr_h2f = make_pipeline(dev, tr_lib, "tfc_ane_transpose_f16_f32", 0x0u);
-        }
+        if (tfc_lib == nil) throw std::runtime_error("qwen4: embedded tfc_ops_m30.metallib unavailable");
+        I.tr_h2h = make_pipeline(dev, tfc_lib, "tfc_ane_transpose_f16_f16", 0x0u);
+        I.tr_h2f = make_pipeline(dev, tfc_lib, "tfc_ane_transpose_f16_f32", 0x0u);
         if (head != nullptr) {
-            I.head_max = make_pipeline(dev, lib1, head_name, 0x7u);
+            I.head_max = make_tfc_pipeline(
+                dev, tfc_lin_lib, "tfc_lin_gemv1_argmax",
+                {{mi::fc::FC_DIM_N, head->out}, {mi::fc::FC_DIM_K, head->in}}, {}, 0x7u, true);
             const bool head_a16 = aligned16(*head);
             if (head->out % 32u == 0u && head->in % 64u == 0u) {
                 I.head_mma8 = make_tfc_pipeline(
@@ -602,7 +417,6 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
                     {{mi::fc::FC_DIM_N, head->out}, {mi::fc::FC_DIM_K, head->in}},
                     {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
             }
-            if (tfc_lib == nil) throw std::runtime_error("qwen4: embedded tfc_ops_m30.metallib unavailable for LM head rows");
             for (uint32_t bi = 0; bi < 5u; ++bi) {
                 const uint32_t mr = Impl::kHeadRowsMr[bi];
                 I.head_rows_m[bi] = make_tfc_pipeline(
@@ -795,7 +609,7 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     I.dummy = I.buffer(256);
     I.wy_decay = I.buffer(size_t(ceil_div(d.max_rows, 64u)) * d.Hv * 132u * 4u);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[qwen4] kgen: %zu linear shapes, recurrent and attention branches%s, generated and compiled in %.0f ms\n",
+    std::fprintf(stderr, "[qwen4] tfc: %zu linear shapes, recurrent and attention branches%s, specialized in %.0f ms\n",
                  shapes.size(), head != nullptr ? ", LM head" : "", ms);
 }
 
@@ -899,22 +713,22 @@ void Branches::encode_linear(id<MTLComputeCommandEncoder> enc, const Q4W& w, id 
     }
     if (M <= 8u) {   // qwen38.mm encode_qmm_q4_f16x, store epilogue, no split-K (every Qwen4 linear has K < 6144)
         if (M == 2u && (K & 63u) == 0u && (x_off & 15u) == 0u)
-            dispatch(kgen::LIN2_ST, M, x_off, y_off, MTLSizeMake(ceil_div(N, 16u), 1, 1), MTLSizeMake(128, 1, 1));
+            dispatch(mi::LIN2_ST, M, x_off, y_off, MTLSizeMake(ceil_div(N, 16u), 1, 1), MTLSizeMake(128, 1, 1));
         else
-            dispatch(kgen::LIN8_ST, M, x_off, y_off, MTLSizeMake(ceil_div(N, 32u), 1, 1), MTLSizeMake(256, 1, 1));
+            dispatch(mi::LIN8_ST, M, x_off, y_off, MTLSizeMake(ceil_div(N, 32u), 1, 1), MTLSizeMake(256, 1, 1));
         return;
     }
     auto block = [&](uint32_t m, size_t xo, size_t yo) {   // 8/16/24-row blocks
         if (m <= 8u)
-            dispatch(kgen::LIN8_ST, m, xo, yo, MTLSizeMake(ceil_div(N, 32u), 1, 1), MTLSizeMake(256, 1, 1));
+            dispatch(mi::LIN8_ST, m, xo, yo, MTLSizeMake(ceil_div(N, 32u), 1, 1), MTLSizeMake(256, 1, 1));
         else if (m <= 16u || (m >= 25u && m <= 32u))
-            dispatch(kgen::LIN16_ST, m, xo, yo, MTLSizeMake(ceil_div(N, 32u), ceil_div(m, 16u), 1), MTLSizeMake(256, 1, 1));
+            dispatch(mi::LIN16_ST, m, xo, yo, MTLSizeMake(ceil_div(N, 32u), ceil_div(m, 16u), 1), MTLSizeMake(256, 1, 1));
         else
-            dispatch(kgen::LIN24_ST, m, xo, yo, MTLSizeMake(ceil_div(N, 16u), ceil_div(m, 24u), 1), MTLSizeMake(256, 1, 1));
+            dispatch(mi::LIN24_ST, m, xo, yo, MTLSizeMake(ceil_div(N, 16u), ceil_div(m, 24u), 1), MTLSizeMake(256, 1, 1));
     };
     if (M > 64u && (M & 63u) != 0u && (M & 63u) <= 48u) {   // 64-row tiles plus a block for the 1..48-row remainder
         const uint32_t main_m = M & ~63u;
-        dispatch(kgen::LINT_ST, main_m, x_off, y_off, MTLSizeMake(ceil_div(N, 64u), main_m / 64u, 1), MTLSizeMake(128, 1, 1));
+        dispatch(mi::LINT_ST, main_m, x_off, y_off, MTLSizeMake(ceil_div(N, 64u), main_m / 64u, 1), MTLSizeMake(128, 1, 1));
         block(M - main_m, x_off + size_t(main_m) * K * 2, y_off + size_t(main_m) * N * 4);
         return;
     }
@@ -923,7 +737,7 @@ void Branches::encode_linear(id<MTLComputeCommandEncoder> enc, const Q4W& w, id 
         block(M, x_off, y_off);
         return;
     }
-    dispatch(kgen::LINT_ST, M, x_off, y_off, MTLSizeMake(ceil_div(N, 64u), ceil_div(M, 64u), 1), MTLSizeMake(128, 1, 1));
+    dispatch(mi::LINT_ST, M, x_off, y_off, MTLSizeMake(ceil_div(N, 64u), ceil_div(M, 64u), 1), MTLSizeMake(128, 1, 1));
 }
 
 void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, id y, uint32_t M, id h,
@@ -2002,9 +1816,9 @@ struct Qwen4Model::Impl {
         bool use_bs_small() const { return bs && bs_small != 0u && bs_w_small != nil && n_high * 64u <= n_seen; }
         DFlashPipelines pso;
         id pso_sw8 = nil;
-        __strong id pso_fc[kgen::LIN_COUNT] = {};
-        __strong id pso_dn[kgen::LIN_COUNT] = {};
-        __strong id pso_kv[kgen::LIN_COUNT] = {};
+        __strong id pso_fc[mi::LIN_COUNT] = {};
+        __strong id pso_dn[mi::LIN_COUNT] = {};
+        __strong id pso_kv[mi::LIN_COUNT] = {};
 
         mi::spec::DynHorizon dyn;
         float last_confs[8] = {};
@@ -4770,8 +4584,9 @@ void Qwen4Model::Impl::load_edit(id<MTLDevice> dev, const q4m::EditOptions& opt,
         std::memcpy(dst + si * slot_floats, unique_slots[si].data(), slot_floats * sizeof(float));
 
     @autoreleasepool {
-        id<MTLLibrary> lib = q4m::compile_library(dev, q4m::proj_edit_kernel("q4_proj_edit"), "runtime edit");
-        edit.pso = q4m::make_pipeline(dev, lib, "q4_proj_edit", /*imm_mask=*/0x2u);
+        id<MTLLibrary> lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_linear_m30.metallib");
+        if (lib == nil) throw std::runtime_error("qwen4 edit: embedded tfc_linear_m30.metallib unavailable");
+        edit.pso = q4m::make_pipeline(dev, lib, "tfc_proj_edit", /*imm_mask=*/0x2u);
     }
 
     edit.on = true;
@@ -4903,27 +4718,27 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
         sw_a16 = sw_a16 && a16(dl.gate_proj) && a16(dl.up_proj);
     }
 
-    const uint32_t fc_roles = (1u << kgen::LIN1_ST) | (1u << kgen::LIN1_P) | (1u << kgen::LIN2_ST) | (1u << kgen::LIN3_ST) |
-                              (1u << kgen::LIN8_ST) | (1u << kgen::LIN8_P) | (1u << kgen::LIN8_P8) |
-                              (1u << kgen::LIN16_ST) | (1u << kgen::LIN24_ST) | (1u << kgen::LINT_ST);
-    const uint32_t dn_roles = (1u << kgen::LIN8_ST) | (1u << kgen::LIN8_P) | (1u << kgen::LIN8_P8);
-    const uint32_t kv_roles = (1u << kgen::LIN1_ST) | (1u << kgen::LIN2_ST) | (1u << kgen::LIN3_ST) | (1u << kgen::LIN8_ST) |
-                              (1u << kgen::LIN16_ST) | (1u << kgen::LIN24_ST) | (1u << kgen::LINT_ST);
-    const std::vector<kgen::LinearShape> df_lin_shapes = {
-        {H, n_tgt * H, fc_a16, fc_roles},
-        {H, I_df, dn_a16, dn_roles},
-        {Hkv * Dh, H, kv_a16, kv_roles},
-    };
-    bool mlp_ok = false;
-    std::string why;
-    const kgen::Library gen_lin = kgen::engine_library({{I_df, H}}, df_lin_shapes, H, 0u, &mlp_ok, &why);
+    const uint32_t fc_roles = (1u << mi::LIN1_ST) | (1u << mi::LIN1_P) | (1u << mi::LIN2_ST) | (1u << mi::LIN3_ST) |
+                              (1u << mi::LIN8_ST) | (1u << mi::LIN8_P) | (1u << mi::LIN8_P8) |
+                              (1u << mi::LIN16_ST) | (1u << mi::LIN24_ST) | (1u << mi::LINT_ST);
+    const uint32_t dn_roles = (1u << mi::LIN8_ST) | (1u << mi::LIN8_P) | (1u << mi::LIN8_P8);
+    const uint32_t kv_roles = (1u << mi::LIN1_ST) | (1u << mi::LIN2_ST) | (1u << mi::LIN3_ST) | (1u << mi::LIN8_ST) |
+                              (1u << mi::LIN16_ST) | (1u << mi::LIN24_ST) | (1u << mi::LINT_ST);
 
     @autoreleasepool {
-        id<MTLLibrary> lib_lin = q4m::compile_library(dev, gen_lin.source, "DFlash linears");
-        df.pso_sw8 = q4m::make_pipeline(dev, lib_lin, kgen::swiglu_name(sw_a16 ? kgen::SW8_A16 : kgen::SW8_U, I_df, H), 0x3Fu);
+        id<MTLLibrary> lib_lin = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_linear_m30.metallib");
+        if (lib_lin == nil) throw std::runtime_error("qwen4: embedded tfc_linear_m30.metallib unavailable for DFlash");
+        const mi::TfcLinearArgs swa = mi::swiglu_tfc_args(sw_a16 ? mi::SW8_A16 : mi::SW8_U, I_df, H);
+        df.pso_sw8 = q4m::make_tfc_pipeline(dev, lib_lin, swa.fn, swa.u32, swa.b, 0x3Fu, true);
         auto load_lin = [&](__strong id* dst, uint32_t N, uint32_t K, bool al, uint32_t roles) {
-            for (int r = 0; r < kgen::LIN_COUNT; ++r)
-                if ((roles >> r) & 1u) dst[r] = q4m::make_pipeline(dev, lib_lin, kgen::linear_name(r, N, K, al), 0x7u);
+            std::string why;
+            if (!mi::linear_supported(N, K, &why)) throw std::runtime_error("qwen4 DFlash: " + why);
+            for (int r = 0; r < mi::LIN_COUNT; ++r) {
+                if ((roles >> r) & 1u) {
+                    const mi::TfcLinearArgs a = mi::linear_tfc_args(r, N, K, al);
+                    dst[r] = q4m::make_tfc_pipeline(dev, lib_lin, a.fn, a.u32, a.b, 0x7u, true);
+                }
+            }
         };
         load_lin(df.pso_fc, H, n_tgt * H, fc_a16, fc_roles);
         load_lin(df.pso_dn, H, I_df, dn_a16, dn_roles);
@@ -5054,9 +4869,10 @@ void Qwen4Model::Impl::init_verify_compact(id<MTLDevice> dev) {
                                 options:MTLResourceStorageModeShared];
     if (mtp.vcands == nil || mtp.vcnt == nil) throw std::runtime_error("qwen4: failed to allocate verify compact buffers");
     @autoreleasepool {
-        id<MTLLibrary> lib = q4m::compile_library(dev, q4m::vcompact_kernels(), "verify compact");
-        mtp.p_vc_clear = q4m::make_pipeline(dev, lib, "q4_vcompact_clear", 0u);
-        mtp.p_vc_scan = q4m::make_pipeline(dev, lib, "q4_vcompact_scan", 0u);
+        id<MTLLibrary> lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_linear_m30.metallib");
+        if (lib == nil) throw std::runtime_error("qwen4: embedded tfc_linear_m30.metallib unavailable for verify compact");
+        mtp.p_vc_clear = q4m::make_pipeline(dev, lib, "tfc_vcompact_clear", 0u);
+        mtp.p_vc_scan = q4m::make_pipeline(dev, lib, "tfc_vcompact_scan", 0u);
         if ([(id<MTLComputePipelineState>)mtp.p_vc_scan maxTotalThreadsPerThreadgroup] < 256u) mtp.p_vc_scan = nil;
     }
 }
@@ -5085,33 +4901,33 @@ void Qwen4Model::Impl::encode_df_linear(id<MTLComputeCommandEncoder> enc, const 
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     };
     if (M == 1u) {
-        dispatch(kgen::LIN1_ST, 1u, x_off, y_off, MTLSizeMake(q4m::ceil_div(N, 8u), 1, 1), MTLSizeMake(32, 4, 1));
+        dispatch(mi::LIN1_ST, 1u, x_off, y_off, MTLSizeMake(q4m::ceil_div(N, 8u), 1, 1), MTLSizeMake(32, 4, 1));
         return;
     }
     if (M <= 8u) {
         if ((M == 2u || M == 3u) && (K & 63u) == 0u && (x_off & 15u) == 0u)
-            dispatch(M == 2u ? kgen::LIN2_ST : kgen::LIN3_ST, M, x_off, y_off,
+            dispatch(M == 2u ? mi::LIN2_ST : mi::LIN3_ST, M, x_off, y_off,
                      MTLSizeMake(q4m::ceil_div(N, 16u), 1, 1), MTLSizeMake(128, 1, 1));
         else
-            dispatch(kgen::LIN8_ST, M, x_off, y_off, MTLSizeMake(q4m::ceil_div(N, 32u), 1, 1), MTLSizeMake(256, 1, 1));
+            dispatch(mi::LIN8_ST, M, x_off, y_off, MTLSizeMake(q4m::ceil_div(N, 32u), 1, 1), MTLSizeMake(256, 1, 1));
         return;
     }
     auto block = [&](uint32_t m, size_t xo, size_t yo) {
         if (m <= 8u)
-            dispatch(kgen::LIN8_ST, m, xo, yo, MTLSizeMake(q4m::ceil_div(N, 32u), 1, 1), MTLSizeMake(256, 1, 1));
+            dispatch(mi::LIN8_ST, m, xo, yo, MTLSizeMake(q4m::ceil_div(N, 32u), 1, 1), MTLSizeMake(256, 1, 1));
         else if (m <= 16u || (m >= 25u && m <= 32u))
-            dispatch(kgen::LIN16_ST, m, xo, yo, MTLSizeMake(q4m::ceil_div(N, 32u), q4m::ceil_div(m, 16u), 1), MTLSizeMake(256, 1, 1));
+            dispatch(mi::LIN16_ST, m, xo, yo, MTLSizeMake(q4m::ceil_div(N, 32u), q4m::ceil_div(m, 16u), 1), MTLSizeMake(256, 1, 1));
         else
-            dispatch(kgen::LIN24_ST, m, xo, yo, MTLSizeMake(q4m::ceil_div(N, 16u), q4m::ceil_div(m, 24u), 1), MTLSizeMake(256, 1, 1));
+            dispatch(mi::LIN24_ST, m, xo, yo, MTLSizeMake(q4m::ceil_div(N, 16u), q4m::ceil_div(m, 24u), 1), MTLSizeMake(256, 1, 1));
     };
     if (M > 64u && (M & 63u) != 0u && (M & 63u) <= 48u) {
         const uint32_t main_m = M & ~63u;
-        dispatch(kgen::LINT_ST, main_m, x_off, y_off, MTLSizeMake(q4m::ceil_div(N, 64u), main_m / 64u, 1), MTLSizeMake(128, 1, 1));
+        dispatch(mi::LINT_ST, main_m, x_off, y_off, MTLSizeMake(q4m::ceil_div(N, 64u), main_m / 64u, 1), MTLSizeMake(128, 1, 1));
         block(M - main_m, x_off + size_t(main_m) * K * 2u, y_off + size_t(main_m) * N * 4u);
         return;
     }
     if (M <= 48u) { block(M, x_off, y_off); return; }
-    dispatch(kgen::LINT_ST, M, x_off, y_off, MTLSizeMake(q4m::ceil_div(N, 64u), q4m::ceil_div(M, 64u), 1), MTLSizeMake(128, 1, 1));
+    dispatch(mi::LINT_ST, M, x_off, y_off, MTLSizeMake(q4m::ceil_div(N, 64u), q4m::ceil_div(M, 64u), 1), MTLSizeMake(128, 1, 1));
 }
 
 void Qwen4Model::Impl::encode_df_context_commit(id<MTLComputeCommandEncoder> enc, uint32_t cap_row_off,
@@ -5134,12 +4950,12 @@ void Qwen4Model::Impl::encode_df_context_commit(id<MTLComputeCommandEncoder> enc
             const uint32_t sk = (sub == 1u) ? 2u : df.fc_sk;
             const q4m::QmmSkParams sp{sub, fc_w.out_dim, fc_w.in_dim, 0u, sk};
             if (sub == 1u) {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_fc[kgen::LIN1_P]];
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_fc[mi::LIN1_P]];
                 bind_buffers(enc, {fc_w.w, fc_w.s, fc_w.b, {df.buf_capture, cap_off}, df.buf_sk_part});
                 [enc setBytes:&sp length:sizeof(sp) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(q4m::ceil_div(fc_w.out_dim, 8u), 1, sk) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
             } else {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_fc[sk == 8u ? kgen::LIN8_P8 : kgen::LIN8_P]];
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_fc[sk == 8u ? mi::LIN8_P8 : mi::LIN8_P]];
                 bind_buffers(enc, {fc_w.w, fc_w.s, fc_w.b, {df.buf_capture, cap_off}, df.buf_sk_part});
                 [enc setBytes:&sp length:sizeof(sp) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(q4m::ceil_div(fc_w.out_dim, 32u), 1, sk) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -5359,7 +5175,7 @@ void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, in
         const TensorView& next_norm_w = is_last ? df.engine->norm() : df.engine->layer(l + 1).input_layernorm;
         const uint32_t sk = df.down_sk;
         const q4m::QmmSkParams sp{B, H, I_df, 0u, sk};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_dn[sk == 8u ? kgen::LIN8_P8 : kgen::LIN8_P]];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_dn[sk == 8u ? mi::LIN8_P8 : mi::LIN8_P]];
         bind_buffers(enc, {dl.down_proj.w, dl.down_proj.s, dl.down_proj.b, df.buf_mlp_mid, df.buf_sk_part});
         [enc setBytes:&sp length:sizeof(sp) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(q4m::ceil_div(H, 32u), 1, sk) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];

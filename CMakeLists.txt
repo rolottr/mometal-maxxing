@@ -33,7 +33,6 @@ set(MOMETAL_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/cli
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
     ${CMAKE_CURRENT_SOURCE_DIR}/src/ane
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kgen
     ${CMAKE_CURRENT_SOURCE_DIR}/src/server
     ${CMAKE_CURRENT_SOURCE_DIR}/src/models
     ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4
@@ -46,7 +45,7 @@ set(MOMETAL_INCLUDE_DIRS
 
 # ------------------------------------------------------------------------------
 # Strict 4-target library DAG:
-#   1. mometal_host    (100% pure C++20: sampler, server, kgen; zero ObjC++/Metal)
+#   1. mometal_host    (100% pure C++20: sampler, server; zero ObjC++/Metal)
 #   2. mometal_runtime (ObjC++ Apple framework bridge: Metal HAL, safetensors, tokenizer, vision, ANE)
 #   3. mometal_models  (model backends & DFlash 2 drafter)
 #   4. mometal         (CLI executable)
@@ -55,8 +54,6 @@ set(MOMETAL_INCLUDE_DIRS
 add_library(mometal_host STATIC
     src/core/sampler.cpp
     src/server/server.cpp
-    # Load-time Metal kernel generators (pure C++20, slated for Phase 4 TFC retirement)
-    src/kgen/kgen.cpp
 )
 
 add_library(mometal_runtime STATIC
@@ -262,6 +259,7 @@ if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
     mometal_add_metallib("tfc_moe"      "tfc/tfc_moe.metal"    "metal3.0" "m30")
     mometal_add_metallib("tfc_gdn"      "tfc/tfc_gdn.metal"    "metal3.0" "m30")
     mometal_add_metallib("tfc_q4dec"    "tfc/tfc_q4dec.metal"  "metal3.0" "m30")
+    mometal_add_metallib("tfc_linear"   "tfc/tfc_linear.metal" "metal3.0" "m30")
 
     # Probe offline Metal 4.0 support (Xcode 26+ SDK) to precompile m4_matmul_m40.metallib when available.
     set(_MOMETAL_M4_PROBE_SRC "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/_mometal_m4_probe.metal")
@@ -385,16 +383,19 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_v2_gpu_gates COMMAND test_v2_gpu_gates "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 
-    # Kernel generator: library assembly and shape checks (no GPU). With --dump it writes the generated sources.
-    add_executable(test_kgen tests/test_kgen.cpp src/kgen/kgen.cpp)
-    target_include_directories(test_kgen PRIVATE ${MOMETAL_INCLUDE_DIRS})
-    mometal_target_defaults(test_kgen)
-    target_compile_options(test_kgen PRIVATE -Werror)
-    add_test(NAME test_kgen COMMAND test_kgen)
+    # Offline TFC shader suite: embedded .metallib loading, FC specialization, shape predicates, SRAM gates.
+    add_executable(test_tfc_shaders tests/test_tfc_shaders.mm)
+    target_link_libraries(test_tfc_shaders PRIVATE mometal_core)
+    mometal_target_defaults(test_tfc_shaders)
+    target_compile_options(test_tfc_shaders PRIVATE -Werror)
+    if(TARGET mometal_shaders)
+        add_dependencies(test_tfc_shaders mometal_shaders)
+    endif()
+    add_test(NAME test_tfc_shaders COMMAND test_tfc_shaders)
 
     # Kernel tests: compile the shaders from source and compare kernels with CPU references. No model weights.
     foreach(_test IN ITEMS test_kernels_core test_kernels_parity)
-        add_executable(${_test} tests/${_test}.mm src/kgen/kgen.cpp)
+        add_executable(${_test} tests/${_test}.mm)
         target_include_directories(${_test} PRIVATE ${MOMETAL_INCLUDE_DIRS})
         target_link_libraries(${_test} PRIVATE "-framework Metal" "-framework Foundation")
         mometal_target_defaults(${_test})

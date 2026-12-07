@@ -2,7 +2,6 @@
 #import <Metal/Metal.h>
 
 #include "qwen38.hpp"
-#include "kgen.hpp"
 #include "metal_bind.hpp"
 #include "mometal_abi.h"
 #include "mometal_fc.h"
@@ -2985,20 +2984,20 @@ void Qwen38Model::encode_qmm_q4_f16x(
     };
     if (M <= 8u && ((M == 1u && N <= H) || N == H) && K >= 6144u) {
         // Long K: split-K partials into buf_sk_part_ (2 splits at 1 row, sk(K) at 2..8 rows), then the reducer.
-        const uint32_t sk = (M == 1u) ? 2u : kgen::linear_sk(K);
+        const uint32_t sk = (M == 1u) ? 2u : mi::linear_sk(K);
         encode_qmm_partials(enc, w, x_buf, x_off, M, sk);
-        reduce(M == 1u ? kgen::LIN_RED1 : kgen::LIN_RED, sk);
+        reduce(M == 1u ? mi::LIN_RED1 : mi::LIN_RED, sk);
         return;
     }
     if (M <= 8u) {
         int role;
         MTLSize grid, tg;
         if (M == 1u) {
-            role = kgen::LIN1_ST + st; grid = MTLSizeMake(ceil_div(N, 8u), 1, 1); tg = MTLSizeMake(32, 4, 1);
+            role = mi::LIN1_ST + st; grid = MTLSizeMake(ceil_div(N, 8u), 1, 1); tg = MTLSizeMake(32, 4, 1);
         } else if ((M == 2u || M == 3u) && (K & 63u) == 0u && (x_off & 15u) == 0u) {   // GEMV loads X as uint4
-            role = (M == 2u ? kgen::LIN2_ST : kgen::LIN3_ST) + st; grid = MTLSizeMake(ceil_div(N, 16u), 1, 1); tg = MTLSizeMake(128, 1, 1);
+            role = (M == 2u ? mi::LIN2_ST : mi::LIN3_ST) + st; grid = MTLSizeMake(ceil_div(N, 16u), 1, 1); tg = MTLSizeMake(128, 1, 1);
         } else {
-            role = kgen::LIN8_ST + st; grid = MTLSizeMake(ceil_div(N, 32u), 1, 1); tg = MTLSizeMake(256, 1, 1);
+            role = mi::LIN8_ST + st; grid = MTLSizeMake(ceil_div(N, 32u), 1, 1); tg = MTLSizeMake(256, 1, 1);
         }
         [enc setComputePipelineState:(id<MTLComputePipelineState>)lin_pso(w, role)];
         bind_buffers(enc, {w.w, w.s, w.b, {x_buf, x_off}, {y_buf, y_off}});
@@ -3013,17 +3012,17 @@ void Qwen38Model::encode_qmm_q4_f16x(
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, 16u), ceil_div(M, 32u), 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         return;
     }
-    // 64-row tiles: Metal 4 matmul2d on GPUs with neural accelerators, the generated kernel elsewhere.
+    // 64-row tiles: Metal 4 matmul2d on GPUs with neural accelerators, offline TFC kernel elsewhere.
     const bool a16 = q4_is_aligned16(w);
     id m4 = metal4_nax_active_ ? (a16 ? pso_qmm_q4_tiled_f16x_m4_a16_ : pso_qmm_q4_tiled_f16x_m4_) : nil;
-    id tiled = (m4 != nil) ? m4 : lin_pso(w, kgen::LINT_ST + st);
+    id tiled = (m4 != nil) ? m4 : lin_pso(w, mi::LINT_ST + st);
     auto block = [&](uint32_t m, size_t xo, size_t yo) {   // 8/16/24-row blocks, the engine's tile choice for m rows
         const QmmParams pb{m, N, K, add_res ? 1u : 0u};
         int role;
         MTLSize grid;
-        if (m <= 8u) { role = kgen::LIN8_ST + st; grid = MTLSizeMake(ceil_div(N, 32u), 1, 1); }
-        else if (m <= 16u || (m >= 25u && m <= 32u)) { role = kgen::LIN16_ST + st; grid = MTLSizeMake(ceil_div(N, 32u), ceil_div(m, 16u), 1); }
-        else { role = kgen::LIN24_ST + st; grid = MTLSizeMake(ceil_div(N, 16u), ceil_div(m, 24u), 1); }
+        if (m <= 8u) { role = mi::LIN8_ST + st; grid = MTLSizeMake(ceil_div(N, 32u), 1, 1); }
+        else if (m <= 16u || (m >= 25u && m <= 32u)) { role = mi::LIN16_ST + st; grid = MTLSizeMake(ceil_div(N, 32u), ceil_div(m, 16u), 1); }
+        else { role = mi::LIN24_ST + st; grid = MTLSizeMake(ceil_div(N, 16u), ceil_div(m, 24u), 1); }
         [enc setComputePipelineState:(id<MTLComputePipelineState>)lin_pso(w, role)];
         bind_buffers(enc, {w.w, w.s, w.b, {x_buf, xo}, {y_buf, yo}});
         [enc setBytes:&pb length:sizeof(pb) atIndex:5];
@@ -3061,11 +3060,11 @@ void Qwen38Model::encode_qmm_partials(id enc_id, const Q4Weight& w, id x_buf, si
     int role;
     MTLSize grid, tg;
     if (M == 1u) {
-        role = kgen::LIN1_P; grid = MTLSizeMake(ceil_div(N, 8u), 1, sk); tg = MTLSizeMake(32, 4, 1);
+        role = mi::LIN1_P; grid = MTLSizeMake(ceil_div(N, 8u), 1, sk); tg = MTLSizeMake(32, 4, 1);
     } else if ((M == 2u || M == 3u) && (K & 63u) == 0u && (x_off & 15u) == 0u) {
-        role = (M == 2u) ? kgen::LIN2_P : kgen::LIN3_P; grid = MTLSizeMake(ceil_div(N, 16u), 1, sk); tg = MTLSizeMake(128, 1, 1);
+        role = (M == 2u) ? mi::LIN2_P : mi::LIN3_P; grid = MTLSizeMake(ceil_div(N, 16u), 1, sk); tg = MTLSizeMake(128, 1, 1);
     } else {
-        role = (sk == 8u) ? kgen::LIN8_P8 : kgen::LIN8_P; grid = MTLSizeMake(ceil_div(N, 32u), 1, sk); tg = MTLSizeMake(256, 1, 1);
+        role = (sk == 8u) ? mi::LIN8_P8 : mi::LIN8_P; grid = MTLSizeMake(ceil_div(N, 32u), 1, sk); tg = MTLSizeMake(256, 1, 1);
     }
     [enc setComputePipelineState:(id<MTLComputePipelineState>)lin_pso(w, role)];
     bind_buffers(enc, {w.w, w.s, w.b, {x_buf, x_off}, buf_sk_part_});
@@ -3078,7 +3077,7 @@ void Qwen38Model::encode_qmm_q4_f16x_and_norm(
     uint32_t M, const TensorView& next_norm, id normed_buf
 ) {
     id<MTLComputeCommandEncoder> enc = enc_id;
-    const uint32_t sk = (M == 1u) ? 2u : kgen::linear_sk(w.in_dim);
+    const uint32_t sk = (M == 1u) ? 2u : mi::linear_sk(w.in_dim);
     encode_qmm_partials(enc, w, x_buf, x_off, M, sk);
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     encode_sk_reduce_norm_mt(enc, buf_sk_part_, y_buf, y_off, next_norm, nil, normed_buf, M, w.out_dim, w.in_dim, sk);
@@ -3089,7 +3088,7 @@ void Qwen38Model::encode_qmm_q4_f16x_and_dual_norm(
     uint32_t M, const TensorView& next_norm, id out_f32_buf, id out_f16_buf
 ) {
     id<MTLComputeCommandEncoder> enc = enc_id;
-    const uint32_t sk = (M == 1u) ? 2u : kgen::linear_sk(w.in_dim);
+    const uint32_t sk = (M == 1u) ? 2u : mi::linear_sk(w.in_dim);
     encode_qmm_partials(enc, w, x_buf, x_off, M, sk);
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     encode_sk_reduce_norm_mt(enc, buf_sk_part_, y_buf, y_off, next_norm, out_f32_buf, out_f16_buf, M, w.out_dim, w.in_dim, sk);
@@ -3138,9 +3137,9 @@ void Qwen38Model::encode_sk_reduce_norm_mt(
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
-// The MLP kernels, generated at load for the shapes the loaded weights use (src/kgen/kgen.cpp) and compiled with the
-// engine's math options: gate/up + SwiGLU for the target, MTP head and DFlash drafter at every row count, and the
-// fused down + reduce + norm paths for the target when the shape fits. MOMETAL_HAND_MLP=1 skips the fused paths.
+// Offline Two-Tier TFC linear and MLP pipelines specialized from embedded tfc_linear_m30.metallib:
+// gate/up + SwiGLU for the target, MTP head and DFlash drafter at every row count, all Q4 linear sets,
+// and the fused down + reduce + norm paths for the target when the shape fits. MOMETAL_HAND_MLP=1 skips fused paths.
 void Qwen38Model::init_kgen_mlp() {
     const uint32_t H = static_cast<uint32_t>(hidden_size_), I = static_cast<uint32_t>(intermediate_size_);
     std::vector<std::pair<uint32_t, uint32_t>> shapes;
@@ -3154,18 +3153,22 @@ void Qwen38Model::init_kgen_mlp() {
     if (mtp_loaded_) want(mtp_.layer.gate_proj);
     if (dflash_loaded_)
         for (int l = 0; l < dflash_->config().num_layers; ++l) want(as_q4(dflash_->layer(l).gate_proj));
-    if (shapes.size() > 4u) throw std::runtime_error("kgen: more than 4 SwiGLU shapes");
+    if (shapes.size() > 4u) throw std::runtime_error("tfc_linear: more than 4 SwiGLU shapes");
+    for (const auto& [N, K] : shapes) {
+        std::string sw_why;
+        if (!mi::swiglu_supported(N, K, &sw_why)) throw std::runtime_error("tfc_linear: " + sw_why);
+    }
     const bool fused = (std::getenv("MOMETAL_HAND_MLP") == nullptr);
     const auto t0 = std::chrono::steady_clock::now();
-    bool mlp_ok = false;
     std::string why;
+    const bool mlp_ok = fused && mi::mlp_fused_supported(H, I, &why);
     // Linear sets: one per (N, K, alignment), with the roles its weights' call sites can pick.
-    std::vector<kgen::LinearShape> lin;
+    std::vector<mi::LinearShape> lin;
     auto want_lin = [&](const Q4Weight& w, uint32_t roles) {
-        if (w.w.buffer == nil || !kgen::linear_supported(w.out_dim, w.in_dim)) return;
+        if (w.w.buffer == nil || !mi::linear_supported(w.out_dim, w.in_dim)) return;
         const bool a16 = q4_is_aligned16(w);
         for (auto& x : lin) if (x.N == w.out_dim && x.K == w.in_dim && x.a16 == a16) { x.roles |= roles; return; }
-        lin.push_back(kgen::LinearShape{w.out_dim, w.in_dim, a16, roles});
+        lin.push_back(mi::LinearShape{w.out_dim, w.in_dim, a16, roles});
     };
     want_lin(lm_head_, qmm_roles(lm_head_, false));   // full logits (sampling); argmax paths use their own kernels
     for (int l = 0; l < num_layers_; ++l) {
@@ -3185,8 +3188,8 @@ void Qwen38Model::init_kgen_mlp() {
     }
     if (dflash_loaded_) {   // drafter weights: either epilogue, plus the split-K partials its own steps dispatch directly
         auto df = [&](const Q4Weight& w) {
-            uint32_t r = qmm_roles(w, false) | qmm_roles(w, true) | (1u << kgen::LIN1_P) | (1u << kgen::LIN8_P);
-            if (w.in_dim >= 12288u) r |= (1u << kgen::LIN8_P8);
+            uint32_t r = qmm_roles(w, false) | qmm_roles(w, true) | (1u << mi::LIN1_P) | (1u << mi::LIN8_P);
+            if (w.in_dim >= 12288u) r |= (1u << mi::LIN8_P8);
             want_lin(w, r);
         };
         df(as_q4(dflash_->fc()));
@@ -3196,73 +3199,83 @@ void Qwen38Model::init_kgen_mlp() {
                 df(as_q4(*t));
         }
     }
-    if (lin.size() > static_cast<size_t>(kGenLinMax)) throw std::runtime_error("kgen: too many linear shapes");
-    const kgen::Library gen = kgen::engine_library(shapes, lin, H,
-                                                   fused ? I : 0u, &mlp_ok, &why);
-    const auto t1 = std::chrono::steady_clock::now();
+    if (lin.size() > static_cast<size_t>(kGenLinMax)) throw std::runtime_error("tfc_linear: too many linear shapes");
+    size_t n_psos = 0;
     @autoreleasepool {
         id<MTLDevice> dev = (id<MTLDevice>)ctx_.device();
-        id<MTLLibrary> lib = (id<MTLLibrary>)MetalContext::compile_source_cached(dev, "qwen38_kgen_main", gen.source);
-        auto make = [&](const std::string& name) -> id {
-            return MetalContext::pipeline_cached(dev, "qwen38_kgen_main", lib, name);
+        id<MTLLibrary> lib = (id<MTLLibrary>)MetalContext::load_embedded_library(dev, "tfc_linear_m30.metallib");
+        if (lib == nil) throw std::runtime_error("qwen38: embedded tfc_linear_m30.metallib unavailable");
+        auto make_fc = [&](const char* fn, const std::vector<std::pair<uint32_t, uint32_t>>& u32s,
+                           const std::vector<std::pair<uint32_t, bool>>& bs = {}) -> id {
+            ++n_psos;
+            return MetalContext::pipeline_fc_cached(dev, "tfc_lin_q38", lib, fn, u32s, bs);
+        };
+        auto make_plain = [&](const char* fn) -> id {
+            ++n_psos;
+            return MetalContext::pipeline_cached(dev, "tfc_lin_q38", lib, fn);
         };
         gen_sw_count_ = 0;
         for (const auto& [N, K] : shapes) {
             GenSwiglu& g = gen_sw_[gen_sw_count_++];
             g.n = N; g.k = K;
-            for (int r = 0; r < kgen::SW_COUNT; ++r) g.pso[r] = make(kgen::swiglu_name(r, N, K));
+            for (int r = 0; r < mi::SW_COUNT; ++r) {
+                const mi::TfcLinearArgs a = mi::swiglu_tfc_args(r, N, K);
+                g.pso[r] = make_fc(a.fn, a.u32, a.b);
+            }
         }
         gen_lin_count_ = 0;
-        {
-            for (const auto& ls : lin) {
-                GenLinear& L = gen_lin_[gen_lin_count_++];
-                L.n = ls.N; L.k = ls.K; L.a16 = ls.a16;
-                for (int r = 0; r < kgen::LIN_COUNT; ++r)
-                    if ((ls.roles >> r) & 1u) L.pso[r] = make(kgen::linear_name(r, ls.N, ls.K, ls.a16));
+        for (const auto& ls : lin) {
+            GenLinear& L = gen_lin_[gen_lin_count_++];
+            L.n = ls.N; L.k = ls.K; L.a16 = ls.a16;
+            for (int r = 0; r < mi::LIN_COUNT; ++r) {
+                if ((ls.roles >> r) & 1u) {
+                    const mi::TfcLinearArgs a = mi::linear_tfc_args(r, ls.N, ls.K, ls.a16);
+                    L.pso[r] = make_fc(a.fn, a.u32, a.b);
+                }
             }
         }
         const GenSwiglu* tsw = nullptr;
         for (int s = 0; s < gen_sw_count_; ++s) if (gen_sw_[s].n == I && gen_sw_[s].k == H) tsw = &gen_sw_[s];
         if (mlp_ok && tsw != nullptr) {
-            const uint32_t sk = (I >= 12288u) ? 4u : 2u;
-            const std::string h = std::to_string(H), i = std::to_string(I), s = std::to_string(sk);
-            const std::string dn = "g_q4mm_part_n" + h + "_k" + i + "_sk" + s;
-            const std::string sumsq8 = "g_add_sumsq_n" + h + "_sk" + s, apply = "g_rms_apply_n" + h;
-            pso_gen_mlp_[0] = tsw->pso[kgen::SW8_A16]; pso_gen_mlp_[4] = tsw->pso[kgen::SW8_U];
-            pso_gen_mlp_[1] = make(dn + "_a16"); pso_gen_mlp_[5] = make(dn + "_u");
-            pso_gen_mlp_[2] = make(sumsq8); pso_gen_mlp_[3] = make(apply);
-            pso_gen_gemv_[0] = tsw->pso[kgen::SW1];
-            pso_gen_gemv_[1] = make("g_gemv1_part_n" + h + "_k" + i + "_sk2");
-            pso_gen_gemv_[2] = make("g_reduce1_norm_n" + h + "_sk2");
-            pso_gen_gemv_[3] = tsw->pso[kgen::SW2]; pso_gen_gemv_[4] = tsw->pso[kgen::SW3]; pso_gen_gemv_[5] = tsw->pso[kgen::SW4];
-            pso_gen_gemv_[6] = make("g_gemv2_part_n" + h + "_k" + i + "_sk" + s);
-            pso_gen_gemv_[7] = make("g_gemv3_part_n" + h + "_k" + i + "_sk" + s);
-            pso_gen_gemv_[8] = make("g_add_sumsq_m2_n" + h + "_sk" + s);
-            pso_gen_gemv_[9] = make("g_add_sumsq_m3_n" + h + "_sk" + s);
+            const uint32_t sk = mi::linear_sk(I);
+            pso_gen_mlp_[0] = tsw->pso[mi::SW8_A16]; pso_gen_mlp_[4] = tsw->pso[mi::SW8_U];
+            pso_gen_mlp_[1] = make_fc("tfc_lin_nb1_part", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}, {mi::fc::FC_SPLIT_K, sk}},
+                                      {{mi::fc::FC_ALIGNED16, true}});
+            pso_gen_mlp_[5] = make_fc("tfc_lin_nb1_part", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}, {mi::fc::FC_SPLIT_K, sk}},
+                                      {{mi::fc::FC_ALIGNED16, false}});
+            pso_gen_mlp_[2] = make_fc("tfc_lin_reduce_add_sumsq", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_SPLIT_K, sk}});
+            pso_gen_mlp_[3] = make_plain("tfc_lin_rms_apply");
+            pso_gen_gemv_[0] = tsw->pso[mi::SW1];
+            pso_gen_gemv_[1] = make_fc("tfc_lin_gemv1_part", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}, {mi::fc::FC_SPLIT_K, 2u}});
+            pso_gen_gemv_[2] = make_fc("tfc_lin_reduce1_norm", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_SPLIT_K, 2u}});
+            pso_gen_gemv_[3] = tsw->pso[mi::SW2]; pso_gen_gemv_[4] = tsw->pso[mi::SW3]; pso_gen_gemv_[5] = tsw->pso[mi::SW4];
+            pso_gen_gemv_[6] = make_fc("tfc_lin_gemv2_part", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}, {mi::fc::FC_SPLIT_K, sk}});
+            pso_gen_gemv_[7] = make_fc("tfc_lin_gemv3_part", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}, {mi::fc::FC_SPLIT_K, sk}});
+            pso_gen_gemv_[8] = pso_gen_mlp_[2];
+            pso_gen_gemv_[9] = pso_gen_mlp_[2];
             pso_gen_gemv_[10] = pso_gen_mlp_[2]; pso_gen_gemv_[11] = pso_gen_mlp_[3]; pso_gen_gemv_[12] = pso_gen_mlp_[5];
-            pso_gen_tiled_[0] = tsw->pso[kgen::SWT_U];
-            pso_gen_tiled_[1] = make("g_tiled_res_n" + h + "_k" + i + "_u");
-            pso_gen_nb_[0] = tsw->pso[kgen::SW16_U]; pso_gen_nb_[1] = tsw->pso[kgen::SW24_U];
-            pso_gen_nb_[2] = make("g_nb1_res_n" + h + "_k" + i + "_u");
-            pso_gen_nb_[3] = make("g_nb2_res_n" + h + "_k" + i + "_u");
-            pso_gen_nb_[4] = make("g_nb3_res_n" + h + "_k" + i + "_u");
+            pso_gen_tiled_[0] = tsw->pso[mi::SWT_U];
+            pso_gen_tiled_[1] = make_fc("tfc_lin_tiled_res", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}}, {{mi::fc::FC_ALIGNED16, false}});
+            pso_gen_nb_[0] = tsw->pso[mi::SW16_U]; pso_gen_nb_[1] = tsw->pso[mi::SW24_U];
+            pso_gen_nb_[2] = make_fc("tfc_lin_nb1_res", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}}, {{mi::fc::FC_ALIGNED16, false}});
+            pso_gen_nb_[3] = make_fc("tfc_lin_nb2_res", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}}, {{mi::fc::FC_ALIGNED16, false}});
+            pso_gen_nb_[4] = make_fc("tfc_lin_nb3_res", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}}, {{mi::fc::FC_ALIGNED16, false}});
             gen_mlp_sk_ = sk;
             if (clamp_tg_width(pso_gen_gemv_[2], 1024u) != 1024u || clamp_tg_width(pso_mma_sk_reduce_norm_f16_, 1024u) != 1024u) {
-                std::fprintf(stderr, "[kgen] one-row reduce width differs from the engine's; 1..4 rows use the unfused path\n");
+                std::fprintf(stderr, "[tfc] one-row reduce width differs from the engine's; 1..4 rows use the unfused path\n");
                 for (auto& x : pso_gen_gemv_) x = nil;
             }
         } else if (fused) {
-            std::fprintf(stderr, "[kgen] fused MLP paths off for H=%u I=%u: %s\n", H, I, why.c_str());
+            std::fprintf(stderr, "[tfc] fused MLP paths off for H=%u I=%u: %s\n", H, I, why.c_str());
         }
     }
-    const auto t2 = std::chrono::steady_clock::now();
-    std::fprintf(stderr, "[kgen] %zu kernels (%d SwiGLU shape%s, %d linear shape%s%s, fused MLP %s), %zu bytes of Metal, generated in %.1f ms, compiled in %.0f ms\n",
-                 gen.kernels.size(), gen_sw_count_, gen_sw_count_ == 1 ? "" : "s", gen_lin_count_, gen_lin_count_ == 1 ? "" : "s",
-                 "", mlp_ok ? "on" : "off", gen.source.size(),
-                 std::chrono::duration<double, std::milli>(t1 - t0).count(), std::chrono::duration<double, std::milli>(t2 - t1).count());
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[tfc] %zu linear/MLP PSOs (%d SwiGLU shape%s, %d linear shape%s, fused MLP %s) specialized in %.0f ms\n",
+                 n_psos, gen_sw_count_, gen_sw_count_ == 1 ? "" : "s", gen_lin_count_, gen_lin_count_ == 1 ? "" : "s",
+                 mlp_ok ? "on" : "off", ms);
 }
 
-// The generated linear set for this weight's (N, K, alignment), or nullptr for a shape the templates do not cover.
+// The specialized linear set for this weight's (N, K, alignment), or nullptr for a shape not covered.
 const Qwen38Model::GenLinear* Qwen38Model::gen_linear(const Q4Weight& w) const {
     const bool a16 = q4_is_aligned16(w);
     for (int i = 0; i < gen_lin_count_; ++i)
@@ -3274,8 +3287,8 @@ id Qwen38Model::lin_pso(const Q4Weight& w, int role) const {
     const GenLinear* g = gen_linear(w);
     if (g == nullptr || g->pso[role] == nil) {
         // Printed here as well: the throw unwinds through an open command encoder, which Metal reports first.
-        const std::string msg = "kgen: no generated linear kernel " + kgen::linear_name(role, w.out_dim, w.in_dim, q4_is_aligned16(w));
-        std::fprintf(stderr, "[kgen] fatal: %s\n", msg.c_str());
+        const std::string msg = "tfc_linear: no specialized linear kernel " + mi::linear_label(role, w.out_dim, w.in_dim, q4_is_aligned16(w));
+        std::fprintf(stderr, "[tfc] fatal: %s\n", msg.c_str());
         throw std::runtime_error(msg);
     }
     return g->pso[role];
@@ -3285,47 +3298,47 @@ uint32_t Qwen38Model::qmm_roles(const Q4Weight& w, bool residual) const {
     const uint32_t H = static_cast<uint32_t>(hidden_size_), N = w.out_dim, K = w.in_dim;
     const int s = residual ? 1 : 0;
     auto b = [](int r) { return 1u << r; };
-    uint32_t m = b(kgen::LIN8_ST + s) | b(kgen::LIN16_ST + s) | b(kgen::LIN24_ST + s) | b(kgen::LINT_ST + s);
-    if (N <= H && K >= 6144u) m |= b(kgen::LIN1_P) | b(kgen::LIN_RED1);
-    else                      m |= b(kgen::LIN1_ST + s);
-    if (N == H && K >= 6144u) m |= b(kgen::LIN2_P) | b(kgen::LIN3_P) | b(kgen::LIN8_P) | b(kgen::LIN_RED);
-    else                      m |= b(kgen::LIN2_ST + s) | b(kgen::LIN3_ST + s);
+    uint32_t m = b(mi::LIN8_ST + s) | b(mi::LIN16_ST + s) | b(mi::LIN24_ST + s) | b(mi::LINT_ST + s);
+    if (N <= H && K >= 6144u) m |= b(mi::LIN1_P) | b(mi::LIN_RED1);
+    else                      m |= b(mi::LIN1_ST + s);
+    if (N == H && K >= 6144u) m |= b(mi::LIN2_P) | b(mi::LIN3_P) | b(mi::LIN8_P) | b(mi::LIN_RED);
+    else                      m |= b(mi::LIN2_ST + s) | b(mi::LIN3_ST + s);
     return m;
 }
 
-// Gate and up projections with SwiGLU for M rows into y_buf (half), from the generated set for this (N, K).
+// Gate and up projections with SwiGLU for M rows into y_buf (half), from the specialized offline set for this (N, K).
 void Qwen38Model::encode_swiglu(id enc_id, const Q4Weight& g, const Q4Weight& u, id x_buf, size_t x_off, id y_buf, uint32_t M,
                                 bool rows8) {
     id<MTLComputeCommandEncoder> enc = enc_id;
     const GenSwiglu* set = nullptr;
     for (int s = 0; s < gen_sw_count_; ++s) if (gen_sw_[s].n == g.out_dim && gen_sw_[s].k == g.in_dim) set = &gen_sw_[s];
     if (set == nullptr)
-        throw std::runtime_error("kgen: no SwiGLU kernels for N=" + std::to_string(g.out_dim) + " K=" + std::to_string(g.in_dim));
+        throw std::runtime_error("tfc_linear: no SwiGLU kernels for N=" + std::to_string(g.out_dim) + " K=" + std::to_string(g.in_dim));
     const bool a16 = q4_pair_aligned16(g, u);
     const uint32_t N = g.out_dim;
     int role;
     MTLSize grid, tg;
     if (M == 1u) {
-        role = kgen::SW1; grid = MTLSizeMake(ceil_div(N, 8u), 1, 1); tg = MTLSizeMake(32, 4, 1);
+        role = mi::SW1; grid = MTLSizeMake(ceil_div(N, 8u), 1, 1); tg = MTLSizeMake(32, 4, 1);
     } else if (M <= 3u && !rows8) {
-        role = kgen::SW1 + static_cast<int>(M) - 1; grid = MTLSizeMake(ceil_div(N, 4u), 1, 1); tg = MTLSizeMake(128, 1, 1);
+        role = mi::SW1 + static_cast<int>(M) - 1; grid = MTLSizeMake(ceil_div(N, 4u), 1, 1); tg = MTLSizeMake(128, 1, 1);
     } else if (M == 4u && !rows8) {
-        role = kgen::SW4; grid = MTLSizeMake(ceil_div(N, 8u), 1, 1); tg = MTLSizeMake(128, 1, 1);
+        role = mi::SW4; grid = MTLSizeMake(ceil_div(N, 8u), 1, 1); tg = MTLSizeMake(128, 1, 1);
     } else if (M <= 8u) {
-        role = a16 ? kgen::SW8_A16 : kgen::SW8_U; grid = MTLSizeMake(ceil_div(N, 16u), 1, 1); tg = MTLSizeMake(256, 1, 1);
+        role = a16 ? mi::SW8_A16 : mi::SW8_U; grid = MTLSizeMake(ceil_div(N, 16u), 1, 1); tg = MTLSizeMake(256, 1, 1);
     } else if (M <= 16u || (M >= 25u && M <= 32u)) {
-        role = a16 ? kgen::SW16_A16 : kgen::SW16_U; grid = MTLSizeMake(ceil_div(N, 8u), ceil_div(M, 16u), 1); tg = MTLSizeMake(256, 1, 1);
+        role = a16 ? mi::SW16_A16 : mi::SW16_U; grid = MTLSizeMake(ceil_div(N, 8u), ceil_div(M, 16u), 1); tg = MTLSizeMake(256, 1, 1);
     } else if (M <= 48u) {
-        role = a16 ? kgen::SW24_A16 : kgen::SW24_U; grid = MTLSizeMake(ceil_div(N, 8u), ceil_div(M, 24u), 1); tg = MTLSizeMake(256, 1, 1);
+        role = a16 ? mi::SW24_A16 : mi::SW24_U; grid = MTLSizeMake(ceil_div(N, 8u), ceil_div(M, 24u), 1); tg = MTLSizeMake(256, 1, 1);
     } else {
-        role = a16 ? kgen::SWT_A16 : kgen::SWT_U; grid = MTLSizeMake(ceil_div(N, 32u), ceil_div(M, 64u), 1); tg = MTLSizeMake(128, 1, 1);
+        role = a16 ? mi::SWT_A16 : mi::SWT_U; grid = MTLSizeMake(ceil_div(N, 32u), ceil_div(M, 64u), 1); tg = MTLSizeMake(128, 1, 1);
     }
     id pso = set->pso[role];
-    if ((role == kgen::SWT_A16 || role == kgen::SWT_U) && metal4_nax_active_) {
+    if ((role == mi::SWT_A16 || role == mi::SWT_U) && metal4_nax_active_) {
         id m4 = a16 ? pso_qmm_q4_swiglu_f16x_m4_a16_ : pso_qmm_q4_swiglu_f16x_m4_;
         if (m4 != nil) pso = m4;
     } else if (gen_sw_uses_[role]++ == 0) {
-        std::fprintf(stderr, "[kgen] first use of %s (M=%u)\n", kgen::swiglu_name(role, N, g.in_dim).c_str(), M);
+        std::fprintf(stderr, "[tfc] first use of %s (M=%u)\n", mi::swiglu_label(role, N, g.in_dim).c_str(), M);
     }
     const QmmParams qp{M, N, g.in_dim, 0u};
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
@@ -3413,16 +3426,6 @@ void Qwen38Model::prof_finish_round(double cb_ms) {
         std::fprintf(stderr, "[stage_prof] rounds=%d stages=%u cb=%.2f sum=%.2f |%s\n", prof_rounds_, prof_n_,
                      prof_cb_ms_ / prof_rounds_, prof_sum_ms_ / prof_rounds_, line.c_str());
     }
-}
-
-// Compiles generated Metal source through the process-wide flock()-safe MTLBinaryArchive cache.
-static id<MTLLibrary> kgen_compile(id<MTLDevice> dev, const std::string& src, const char* what) {
-    return (id<MTLLibrary>)MetalContext::compile_source_cached(
-        dev, std::string("qwen38_kgen_") + (what ? what : "gen"), src);
-}
-
-static id kgen_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name) {
-    return MetalContext::pipeline_cached(dev, "qwen38_kgen", lib, name);
 }
 
 // Offline Two-Tier TFC recurrent-layer kernels (prefill, 1..8-row recurrence/norm, chunkwise WY, and Tree-WY commit)
@@ -3528,15 +3531,16 @@ bool Qwen38Model::encode_gen_mlp_small(id enc_id, const LayerWeights& lw, uint32
 }
 
 void Qwen38Model::init_gen_proj() {
-    // The fused a/b projection of the recurrent layer for 16-row blocks (prefill): one kernel over both matrices.
+    // The fused a/b projection of the recurrent layer for 16-row blocks (prefill), specialized from tfc_head_m30.metallib.
     if (std::getenv("MOMETAL_HAND_AB16") != nullptr || lin_num_v_heads_ <= 0 || (hidden_size_ % 64) != 0 || (lin_num_v_heads_ % 8) != 0) return;
-    kgen::GemmNb g;
-    g.name = "g_ab16_n" + std::to_string(lin_num_v_heads_) + "_k" + std::to_string(hidden_size_) + "_u";
-    g.K = static_cast<uint32_t>(hidden_size_); g.NW = 1; g.TN = 1; g.NB = 2; g.epi = "store"; g.aligned = false; g.KS = 4;
-    g.segs = {static_cast<uint32_t>(lin_num_v_heads_), static_cast<uint32_t>(lin_num_v_heads_)}; g.red_sum = "direct"; g.pidx = 9;
     @autoreleasepool {
         id<MTLDevice> dev = (id<MTLDevice>)ctx_.device();
-        pso_gen_ab16_ = kgen_pipeline(dev, kgen_compile(dev, kgen::prelude() + "\n\n" + kgen::gemm_q4_nb(g) + "\n", "a/b"), g.name);
+        id<MTLLibrary> lib = (id<MTLLibrary>)MetalContext::load_embedded_library(dev, "tfc_head_m30.metallib");
+        if (lib == nil) return;
+        pso_gen_ab16_ = MetalContext::pipeline_fc_cached(
+            dev, "tfc_ab_q38", lib, "tfc_ab_proj16",
+            {{mi::fc::FC_DIM_N, static_cast<uint32_t>(lin_num_v_heads_)}, {mi::fc::FC_DIM_K, static_cast<uint32_t>(hidden_size_)}},
+            {}, PipelineHints::immutable_buffers(0x3Fu, true));
     }
 }
 
@@ -3577,86 +3581,64 @@ bool Qwen38Model::encode_gen_down_big(id enc_id, const LayerWeights& lw, uint32_
 }
 
 void Qwen38Model::init_gen_d1() {
-    // Generated 1-row decode step outside the MLP: projections, a/b (row-guarded), output projection with reduce + norm,
-    // and vocabulary head. (Attention, argmax2, and GDN prework/recurrence/norm come from offline metallibs.)
+    // Offline Two-Tier TFC 1-row decode step outside the MLP: projections, a/b (row-guarded), output projection with
+    // reduce + norm, and vocabulary head (specialized from tfc_linear_m30.metallib and tfc_head_m30.metallib).
     if (std::getenv("MOMETAL_HAND_D1") != nullptr) return;
     if (num_lin_layers_ <= 0 || num_heads_ <= 0) return;
-    const uint32_t d_hidden = static_cast<uint32_t>(hidden_size_);
+    const uint32_t H0 = static_cast<uint32_t>(hidden_size_);
     const uint32_t d_Hk = static_cast<uint32_t>(lin_num_k_heads_);
     const uint32_t d_Hv = static_cast<uint32_t>(lin_num_v_heads_);
     const uint32_t d_Dk = static_cast<uint32_t>(lin_head_k_dim_);
     const uint32_t d_Dv = static_cast<uint32_t>(lin_head_v_dim_);
     const uint32_t d_C  = 2u * d_Hk * d_Dk + d_Hv * d_Dv;
+    const uint32_t Z0   = d_Hv * d_Dv;
     const uint32_t a_Hq = static_cast<uint32_t>(num_heads_), a_Hkv = static_cast<uint32_t>(num_kv_heads_),
                    a_D = static_cast<uint32_t>(head_dim_), a_vocab = lm_head_.out_dim;
-    const std::string H = std::to_string(d_hidden), Z = std::to_string(d_Hv * d_Dv);
-    const std::string names[13] = {"g_d1_store_n" + std::to_string(d_C), "g_d1_store_n" + Z,
-                                   "g_d1_store_n" + std::to_string(2u * a_Hq * a_D), "g_d1_store_n" + std::to_string(a_Hkv * a_D), "g_d1_ab",
-                                   "g_d1_part_n" + H + "_k" + Z + "_sk2", "g_d1_reduce_norm_n" + H + "_sk2", "g_d1_lmhead_max", "",
-                                   "", "", "", ""};
-    const auto t0 = std::chrono::steady_clock::now();
-    std::string why;
-    auto build_d1 = [&](std::string* why_not) -> kgen::Library {
-        const uint32_t H0 = d_hidden;
-        const char* bad = nullptr;
-        if (H0 == 0 || d_Hk == 0 || d_Hv == 0 || a_Hq == 0 || a_Hkv == 0 || a_vocab == 0) bad = "zero shape";
-        else if (d_Dk != 128 || d_Dv != 128) bad = "recurrent heads need Dk == Dv == 128";
-        else if (d_Hv % d_Hk != 0) bad = "value heads must be a multiple of key heads";
-        else if (d_Hv % 8 != 0) bad = "value heads must be a multiple of 8 (a/b projection)";
-        else if (a_D != 256) bad = "attention needs head_dim 256";
-        else if (a_Hq % a_Hkv != 0) bad = "query heads must be a multiple of KV heads";
-        else if (H0 % 64 != 0) bad = "hidden size must be a multiple of 64";
-        else if (H0 > 8192) bad = "hidden size above 8192 (one-row reduce)";
-        else if (a_vocab % 8 != 0) bad = "vocabulary size must be a multiple of 8";
-        if (bad != nullptr) { if (why_not) *why_not = bad; return {}; }
-        const uint32_t Z0 = d_Hv * d_Dv;
-        kgen::Library out;
-        std::vector<std::string> parts = {kgen::prelude(), kgen::gemv_helpers()};
-        std::unordered_set<std::string> seen;
-        auto add = [&](const std::string& nm, std::string code) {
-            if (!seen.insert(nm).second) return;
-            parts.push_back(std::move(code));
-            out.kernels.push_back(nm);
-        };
-        for (uint32_t N : {d_C, Z0, 2u * a_Hq * a_D, a_Hkv * a_D}) {
-            const std::string nm = "g_d1_store_n" + std::to_string(N);
-            add(nm, kgen::gemv1(nm, N, H0, 1, 1, "store"));
-        }
-        kgen::GemmQ4 ab;
-        ab.name = "g_d1_ab"; ab.M = 8; ab.K = H0; ab.NW = 1; ab.TN = 1; ab.KS = 4; ab.SK = 1; ab.epi = "store"; ab.aligned = false;
-        ab.segs = {d_Hv, d_Hv}; ab.red_sum = "direct"; ab.row_guard = 9;
-        add(ab.name, kgen::gemm_q4(ab));
-        const std::string pn = "g_d1_part_n" + std::to_string(H0) + "_k" + std::to_string(Z0) + "_sk2";
-        add(pn, kgen::gemv1(pn, H0, Z0, 1, 2, "partial"));
-        const std::string rn = "g_d1_reduce_norm_n" + std::to_string(H0) + "_sk2";
-        add(rn, kgen::reduce1_norm(rn, H0, 2, 1024));
-        add("g_d1_lmhead_max", kgen::gemv1("g_d1_lmhead_max", a_vocab, H0, 1, 1, "argmax"));
-        for (size_t i = 0; i < parts.size(); ++i) {
-            if (i > 0) out.source += "\n\n";
-            out.source += parts[i];
-        }
-        out.source += "\n";
-        return out;
-    };
-    const kgen::Library gen = build_d1(&why);
-    if (gen.source.empty()) {
-        std::fprintf(stderr, "[kgen] 1-row decode: %s; using the hand-written path\n", why.c_str());
+    const char* bad = nullptr;
+    if (H0 == 0 || d_Hk == 0 || d_Hv == 0 || a_Hq == 0 || a_Hkv == 0 || a_vocab == 0) bad = "zero shape";
+    else if (d_Dk != 128 || d_Dv != 128) bad = "recurrent heads need Dk == Dv == 128";
+    else if (d_Hv % d_Hk != 0) bad = "value heads must be a multiple of key heads";
+    else if (d_Hv % 8 != 0) bad = "value heads must be a multiple of 8 (a/b projection)";
+    else if (a_D != 256) bad = "attention needs head_dim 256";
+    else if (a_Hq % a_Hkv != 0) bad = "query heads must be a multiple of KV heads";
+    else if (H0 % 64 != 0) bad = "hidden size must be a multiple of 64";
+    else if (H0 > 8192) bad = "hidden size above 8192 (one-row reduce)";
+    else if (a_vocab % 8 != 0) bad = "vocabulary size must be a multiple of 8";
+    if (bad != nullptr) {
+        std::fprintf(stderr, "[tfc] 1-row decode: %s; using the hand-written path\n", bad);
         return;
     }
-    gen_out_k_ = d_Hv * d_Dv;
+    const auto t0 = std::chrono::steady_clock::now();
+    gen_out_k_ = Z0;
     @autoreleasepool {
         id<MTLDevice> dev = (id<MTLDevice>)ctx_.device();
-        id<MTLLibrary> lib = kgen_compile(dev, gen.source, "1-row decode");
-        for (int i = 0; i < 13; ++i)
-            pso_gen_d1_[i] = names[i].empty() ? nil : kgen_pipeline(dev, lib, names[i]);
+        id<MTLLibrary> lin_lib  = (id<MTLLibrary>)MetalContext::load_embedded_library(dev, "tfc_linear_m30.metallib");
+        id<MTLLibrary> head_lib = (id<MTLLibrary>)MetalContext::load_embedded_library(dev, "tfc_head_m30.metallib");
+        if (lin_lib == nil || head_lib == nil) {
+            std::fprintf(stderr, "[tfc] 1-row decode: embedded metallib unavailable; using the hand-written path\n");
+            return;
+        }
+        auto lin_fc = [&](const char* fn, const std::vector<std::pair<uint32_t, uint32_t>>& u32s) -> id {
+            return MetalContext::pipeline_fc_cached(dev, "tfc_d1_q38", lin_lib, fn, u32s, {});
+        };
+        pso_gen_d1_[0] = lin_fc("tfc_lin_gemv1_store",  {{mi::fc::FC_DIM_N, d_C},            {mi::fc::FC_DIM_K, H0}});
+        pso_gen_d1_[1] = lin_fc("tfc_lin_gemv1_store",  {{mi::fc::FC_DIM_N, Z0},             {mi::fc::FC_DIM_K, H0}});
+        pso_gen_d1_[2] = lin_fc("tfc_lin_gemv1_store",  {{mi::fc::FC_DIM_N, 2u * a_Hq * a_D},{mi::fc::FC_DIM_K, H0}});
+        pso_gen_d1_[3] = lin_fc("tfc_lin_gemv1_store",  {{mi::fc::FC_DIM_N, a_Hkv * a_D},    {mi::fc::FC_DIM_K, H0}});
+        pso_gen_d1_[4] = MetalContext::pipeline_fc_cached(
+            dev, "tfc_d1_q38", head_lib, "tfc_ab_proj8",
+            {{mi::fc::FC_DIM_N, d_Hv}, {mi::fc::FC_DIM_K, H0}}, {}, PipelineHints::immutable_buffers(0x3Fu, true));
+        pso_gen_d1_[5] = lin_fc("tfc_lin_gemv1_part",   {{mi::fc::FC_DIM_N, H0}, {mi::fc::FC_DIM_K, Z0}, {mi::fc::FC_SPLIT_K, 2u}});
+        pso_gen_d1_[6] = lin_fc("tfc_lin_reduce1_norm", {{mi::fc::FC_DIM_N, H0}, {mi::fc::FC_SPLIT_K, 2u}});
+        pso_gen_d1_[7] = lin_fc("tfc_lin_gemv1_argmax", {{mi::fc::FC_DIM_N, a_vocab}, {mi::fc::FC_DIM_K, H0}});
         if (clamp_tg_width(pso_gen_d1_[6], 1024u) != 1024u) {
-            std::fprintf(stderr, "[kgen] 1-row decode: one-row reduce width differs; using the hand-written path\n");
+            std::fprintf(stderr, "[tfc] 1-row decode: one-row reduce width differs; using the hand-written path\n");
             for (auto& x : pso_gen_d1_) x = nil;
             return;
         }
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[kgen] 1-row decode: 8 kernels in %.0f ms\n", ms);
+    std::fprintf(stderr, "[tfc] 1-row decode: 8 PSOs specialized in %.0f ms\n", ms);
 }
 
 // One-row output projection (K = value heads x value dim) with split-K, then reduce + residual + the next RMSNorm.
@@ -6375,7 +6357,7 @@ void Qwen38Model::encode_chunk(
                 [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                 barrier();
 
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)((pso_gen_d1_[8] != nil) ? pso_gen_d1_[8] : pso_argmax2_)];
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_argmax2_];
                 bind_buffers(enc, {buf_argmax_parts_, buf_argmax_out_});
                 [enc setBytes:&n_tg length:sizeof(n_tg) atIndex:2];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -6419,7 +6401,7 @@ void Qwen38Model::encode_chunk(
             [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
             barrier();
 
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)((pso_gen_d1_[8] != nil) ? pso_gen_d1_[8] : pso_argmax2_)];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_argmax2_];
             bind_buffers(enc, {buf_argmax_parts_, buf_argmax_out_});
             [enc setBytes:&n_tg length:sizeof(n_tg) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -8632,14 +8614,14 @@ void Qwen38Model::encode_dflash_context_commit(id enc_id, int cap_row_off, int n
             const uint32_t sk = (sub_u == 1u) ? 2u : ((fc_w.in_dim >= 12288u) ? 8u : 2u);
             QmmSkParams sp{sub_u, fc_w.out_dim, fc_w.in_dim, 0u, sk};
             if (sub_u == 1u) {
-                id sk_pso = lin_pso(fc_w, kgen::LIN1_P);
+                id sk_pso = lin_pso(fc_w, mi::LIN1_P);
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)sk_pso];
                 bind_buffers(enc, {fc_w.w, fc_w.s, fc_w.b, {buf_df_capture_, cap_off}, buf_sk_part_});
                 [enc setBytes:&sp length:sizeof(sp) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(ceil_div(fc_w.out_dim, 8u), 1, sk)
                     threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
             } else {
-                id sk_pso = lin_pso(fc_w, sk == 8u ? kgen::LIN8_P8 : kgen::LIN8_P);
+                id sk_pso = lin_pso(fc_w, sk == 8u ? mi::LIN8_P8 : mi::LIN8_P);
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)sk_pso];
                 bind_buffers(enc, {fc_w.w, fc_w.s, fc_w.b, {buf_df_capture_, cap_off}, buf_sk_part_});
                 [enc setBytes:&sp length:sizeof(sp) atIndex:6];
@@ -8971,7 +8953,7 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
             dl.down_proj.in_dim >= 6144u && (can_df_sk_conv || df_pso_.sk_conv_fin_norm != nil)) {
             const uint32_t sk = (dl.down_proj.in_dim >= 12288u) ? 8u : 2u;
             QmmSkParams sp{B, dl.down_proj.out_dim, dl.down_proj.in_dim, 0u, sk};
-            id dn_sk_pso = lin_pso(as_q4(dl.down_proj), sk == 8u ? kgen::LIN8_P8 : kgen::LIN8_P);
+            id dn_sk_pso = lin_pso(as_q4(dl.down_proj), sk == 8u ? mi::LIN8_P8 : mi::LIN8_P);
             [enc setComputePipelineState:(id<MTLComputePipelineState>)dn_sk_pso];
             bind_buffers(enc, {dl.down_proj.w, dl.down_proj.s, dl.down_proj.b, buf_mlp_gate_, buf_sk_part_});
             [enc setBytes:&sp length:sizeof(sp) atIndex:6];

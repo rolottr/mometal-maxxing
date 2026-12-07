@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kgen.hpp"
+#include "linear_roles.hpp"
 
 #include "ane_mlp.hpp"
 #include "ane_share.hpp"
@@ -785,13 +785,12 @@ private:
     void encode_qmm_q4_f16x_and_dual_norm(id enc, const Q4Weight& w, id x_buf, size_t x_off, id y_buf, size_t y_off,
                                           uint32_t M, const TensorView& next_norm, id out_f32_buf, id out_f16_buf);
     void init_kgen_mlp();
-    // Generated gate/up + SwiGLU kernels (kgen::SwigluRole order), one set per (N, K) the loaded weights use: target,
+    // Specialized gate/up + SwiGLU kernels (mi::SwigluRole order), one set per (N, K) the loaded weights use: target,
     // MTP head and DFlash drafter. encode_swiglu dispatches them for any row count.
     struct GenSwiglu { uint32_t n = 0, k = 0; id pso[12] = {}; };
     GenSwiglu gen_sw_[4];
-    // Generated Q4 linear sets (kgen::LinearRole order), one per (N, K, alignment) of the loaded weights except the
-    // vocabulary head. encode_qmm_q4_f16x and its norm variants dispatch them; gen_linear() finds the set for a weight.
-    struct GenLinear { uint32_t n = 0, k = 0; bool a16 = false; id pso[kgen::LIN_COUNT] = {}; };
+    // Specialized Q4 linear sets (mi::LinearRole order), one per (N, K, alignment) of the loaded weights.
+    struct GenLinear { uint32_t n = 0, k = 0; bool a16 = false; id pso[mi::LIN_COUNT] = {}; };
     static constexpr int kGenLinMax = 24;
     GenLinear gen_lin_[kGenLinMax];
     int gen_lin_count_ = 0;
@@ -837,10 +836,9 @@ private:
     // Generated prefill projections: per (N, K, residual, aligned) the 64-row tiled and 8/16/24-row kernels.
     id pso_gen_ab16_ = nil;
     void init_gen_proj();
-    // Generated kernels for a 1-row decode step outside the MLP:
-    // 0..3 stores for qkv/z/q/kv, 4 a/b, 5 split-K output projection, 6 one-row reduce + norm, 7 vocabulary + max,
-    // 8 argmax pass 2, 9 prework, 10 recurrence, 11 gated norm, 12 attention (one 8-row query tile).
-    id pso_gen_d1_[13] = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
+    // Specialized offline TFC kernels for a 1-row decode step outside the MLP:
+    // 0..3 stores for qkv/z/q/kv, 4 a/b, 5 split-K output projection, 6 one-row reduce + norm, 7 vocabulary + max.
+    id pso_gen_d1_[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
     uint64_t gen_d1_uses_[3] = {0, 0, 0};
     uint32_t gen_out_k_ = 0;   // K of the generated split-K output projections (recurrent value heads x value dim)
     void init_gen_d1();

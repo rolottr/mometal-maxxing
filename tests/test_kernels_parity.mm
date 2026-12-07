@@ -4,7 +4,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "kgen.hpp"
 #include "metal_bind.hpp"
 #include "metal_include.hpp"
 #include "mometal_fc.h"
