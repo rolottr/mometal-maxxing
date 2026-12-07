@@ -1,5 +1,7 @@
 #include "ane_builder.hpp"
 #include "ane_mlp.hpp"
+#include "ane_policy.hpp"
+#include "ane_runtime.hpp"
 #include "../core/memory_governor.hpp"
 #include "json.hpp"
 #include "safetensors.hpp"
@@ -270,14 +272,11 @@ std::vector<uint8_t> pb_feature_fp16_dims(const std::string& name, const std::ve
     return fdesc;
 }
 
-std::vector<uint8_t> make_coremldata_bin(int rows, int pw, int hid, bool conv4d = false) {
+std::vector<uint8_t> make_coremldata_bin_io(const std::string& in_name, const std::vector<int64_t>& in_dims,
+                                            const std::string& out_name, const std::vector<int64_t>& out_dims) {
     std::vector<uint8_t> proto;
-    auto in_fd = conv4d
-        ? pb_feature_fp16_dims("x", {1, pw, 1, rows})
-        : pb_feature_fp16_dims("x", {rows, pw});
-    auto out_fd = conv4d
-        ? pb_feature_fp16_dims("down_proj", {1, hid, 1, rows})
-        : pb_feature_fp16_dims("down_proj", {rows, hid});
+    auto in_fd = pb_feature_fp16_dims(in_name, in_dims);
+    auto out_fd = pb_feature_fp16_dims(out_name, out_dims);
     pb_bytes_field(proto, 1u, in_fd.data(), in_fd.size());
     pb_bytes_field(proto, 10u, out_fd.data(), out_fd.size());
 
@@ -304,6 +303,12 @@ std::vector<uint8_t> make_coremldata_bin(int rows, int pw, int hid, bool conv4d 
     push_u32(502u);
     push_zeros(12u);
     return buf;
+}
+
+std::vector<uint8_t> make_coremldata_bin(int rows, int pw, int hid, bool conv4d = false) {
+    return make_coremldata_bin_io(
+        "x", conv4d ? std::vector<int64_t>{1, pw, 1, rows} : std::vector<int64_t>{rows, pw},
+        "down_proj", conv4d ? std::vector<int64_t>{1, hid, 1, rows} : std::vector<int64_t>{rows, hid});
 }
 
 bool write_npy_f16(const std::string& path, const std::vector<uint16_t>& vals) {
@@ -2356,12 +2361,7 @@ bool layer_cache_valid(const std::string& out_dir, const std::string& tag, int L
 
 std::string resolve_ane_build_format(const std::string& format) {
     if (format == "hf4" || format == "lut4" || format == "nf4") return format;
-    std::string arch = AneMlpEngine::detect_ane_arch();
-    if (!arch.empty() &&
-        (arch.rfind("h13", 0) == 0 || arch.rfind("h14", 0) == 0 || arch.rfind("h15", 0) == 0)) {
-        return "nf4";
-    }
-    return "hf4";
+    return default_ane_format_for_arch(detect_ane_arch());
 }
 
 bool verify_ane_pack_matches_model(const std::string& model_dir,
@@ -3214,20 +3214,7 @@ bool build_one_linear_pack(const ShardPool& pool, const std::unordered_map<std::
     }
 
     // coremldata.bin: input x [1, K, 1, rows], output y [1, O, 1, rows].
-    std::vector<uint8_t> proto;
-    const auto in_fd = pb_feature_fp16_dims("x", {1, K, 1, rows});
-    const auto out_fd = pb_feature_fp16_dims("y", {1, O, 1, rows});
-    pb_bytes_field(proto, 1u, in_fd.data(), in_fd.size());
-    pb_bytes_field(proto, 10u, out_fd.data(), out_fd.size());
-    std::vector<uint8_t> cmd;
-    auto push_u32 = [&](uint32_t v) { uint8_t b[4]; std::memcpy(b, &v, 4); cmd.insert(cmd.end(), b, b + 4); };
-    auto push_u64 = [&](uint64_t v) { uint8_t b[8]; std::memcpy(b, &v, 8); cmd.insert(cmd.end(), b, b + 8); };
-    push_u32(502u); push_u32(9u); cmd.insert(cmd.end(), 20u, 0u); push_u64(7u);
-    const char* gen = "generic";
-    cmd.insert(cmd.end(), gen, gen + 7);
-    push_u32(9u); cmd.insert(cmd.end(), 28u, 0u); push_u64(proto.size());
-    cmd.insert(cmd.end(), proto.begin(), proto.end());
-    push_u32(502u); cmd.insert(cmd.end(), 12u, 0u);
+    const std::vector<uint8_t> cmd = make_coremldata_bin_io("x", {1, K, 1, rows}, "y", {1, O, 1, rows});
 
     const std::string mlc = out_dir + "/" + pk.name + "_" + fmt + ".mlmodelc";
     const std::string uniq = std::to_string(static_cast<long long>(::getpid())) + "." +

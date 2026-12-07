@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 
 #include "ane_builder.hpp"
+#include "ane_policy.hpp"
+#include "ane_runtime.hpp"
 #include "inkling2.hpp"
 #include "json.hpp"
 #include "metal_ctx.hpp"
@@ -250,7 +252,7 @@ void Cli::prepare_ane_models() {
                 return is_dir_safe(ane_models_dir + "/L0_mlp_p1_" + t + ".mlmodelc");
             };
             std::string detected_tag;
-            const char* preferred_tags[] = {"nf4", "lut4", "hf4"};
+            const auto preferred_tags = mi::preferred_ane_format_order(mi::detect_ane_arch());
             for (const char* t : preferred_tags) {
                 if (has_p0(t) && has_p1(t)) { detected_tag = t; break; }
             }

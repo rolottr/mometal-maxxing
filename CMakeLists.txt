@@ -62,6 +62,7 @@ add_library(mometal_runtime STATIC
     src/core/vision.mm
     src/core/tokenizer.mm
     src/text/chat_templates.cpp
+    src/ane/ane_runtime.mm
     src/ane/ane_mlp.mm
     src/ane/ane_share.mm
     src/ane/ane_builder.mm

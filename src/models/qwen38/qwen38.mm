@@ -6,6 +6,7 @@
 #include "mometal_abi.h"
 #include "mometal_fc.h"
 #include "ane_builder.hpp"
+#include "ane_policy.hpp"
 #include "json.hpp"
 #include "prefix_cache.hpp"
 #include "state_bank.hpp"
@@ -779,8 +780,9 @@ void Qwen38Model::resolve_ane_pack(const std::string& model_dir, AneCtorState& s
     if (resolved_ane.empty() || resolved_ane == "off" || resolved_ane == "none") {
         resolved_ane.clear();
     } else if (ane_share_layers > 0) {
-        int aned_err = 0;
-        if (!can_access_aned_cache(&aned_err)) {
+        const AneHostPolicy host_pol = probe_ane_host_policy();
+        int aned_err = EPERM;
+        if (host_pol.simulate_sip || !can_access_aned_cache(&aned_err)) {
             const bool prefer_m4_gpu = metal4_nax_active_ && ctx_.supports_apple10();
             uint64_t base_bytes = estimate_model_safetensors_bytes(model_dir);
             if (base_bytes == 0) {
@@ -793,7 +795,7 @@ void Qwen38Model::resolve_ane_pack(const std::string& model_dir, AneCtorState& s
                 static_cast<uint64_t>(num_layers_) * 3ull * static_cast<uint64_t>(hidden_size_) *
                 static_cast<uint64_t>(intermediate_size_) * 60ull / 100ull + (512ull << 20);
             const uint64_t reserve_bytes = (base_bytes >= (4ull << 30)) ? (4ull << 30) : (2ull << 30);
-            const uint64_t total_ram = query_physical_ram_bytes();
+            const uint64_t total_ram = (host_pol.total_ram_bytes > 0) ? host_pol.total_ram_bytes : query_physical_ram_bytes();
             const uint64_t needed_bytes = base_bytes + ane_extra_bytes + reserve_bytes;
             const bool ram_ok = (total_ram > 0) && (needed_bytes <= (total_ram * 85ull / 100ull));
             const double extra_gib = static_cast<double>(ane_extra_bytes) / (1024.0 * 1024.0 * 1024.0);

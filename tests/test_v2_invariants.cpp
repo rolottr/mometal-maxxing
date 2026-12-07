@@ -738,6 +738,17 @@ void test_wave5a_state_radix_and_io() {
         check(!mi::state_bank::prefix_image_spans_match(toks, 5, 99, 2u), "state_bank_rejects_wrong_image_count");
         check(mi::state_bank::prefix_image_spans_match(toks, 8, 99, 2u), "state_bank_accepts_two_image_spans");
     }
+
+    // 6. Unified ANE format preference policy across M1-M3, M4+, and unknown arch.
+    {
+        check(mi::default_ane_format_for_arch("h13g") == "nf4" &&
+              mi::default_ane_format_for_arch("h14g") == "nf4" &&
+              mi::default_ane_format_for_arch("h15g") == "nf4" &&
+              mi::default_ane_format_for_arch("") == "nf4" &&
+              mi::default_ane_format_for_arch("h16g") == "hf4" &&
+              mi::default_ane_format_for_arch("h17g") == "hf4",
+              "ane_policy_unified_format_for_arch");
+    }
 }
 
 } // namespace

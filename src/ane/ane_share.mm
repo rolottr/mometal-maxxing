@@ -3,6 +3,7 @@
 
 #include "ane_share.hpp"
 #include "ane_policy.hpp"
+#include "ane_runtime.hpp"
 #include "../core/memory_governor.hpp"
 
 #include <algorithm>
@@ -348,48 +349,6 @@ struct SrcLinear {
     std::array<uint8_t, 32> fp0_g8{};   // G=8:  rows 0..7,  k=0..7 (32 B)
     std::array<uint8_t, 32> fp0_g32{};  // G=32: rows 0..31, k=0..1 (32 B)
 };
-
-void detect_mil_layout_share(const std::string& mlmodelc_dir, int& out_rows, bool& out_conv4d) {
-    out_rows = 256;
-    out_conv4d = false;
-    std::ifstream mfs(mlmodelc_dir + "/model.mil", std::ios::binary);
-    if (!mfs) return;
-    std::string head(4096, '\0');
-    mfs.read(head.data(), static_cast<std::streamsize>(head.size()));
-    head.resize(static_cast<size_t>(mfs.gcount()));
-    size_t fm = head.find("func main<");
-    if (fm == std::string::npos) return;
-    size_t tp = head.find("tensor<fp16, [", fm);
-    if (tp == std::string::npos) return;
-    size_t p = tp + 14u;
-    size_t rb = head.find(']', p);
-    if (rb == std::string::npos) return;
-    std::vector<int> dims;
-    while (p < rb) {
-        while (p < rb && (head[p] == ' ' || head[p] == ',')) ++p;
-        if (p >= rb) break;
-        int val = 0;
-        bool any = false;
-        while (p < rb && std::isdigit(static_cast<unsigned char>(head[p]))) {
-            val = val * 10 + (head[p] - '0');
-            any = true;
-            ++p;
-            if (val > 1000000) return;
-        }
-        if (!any) return;
-        dims.push_back(val);
-    }
-    // 4D conv1x1: [1, PW, 1, S] -> S; 2D linear: [R, PW] -> R
-    if (dims.size() == 4 && dims[0] == 1 && dims[2] == 1 &&
-        dims[3] >= 16 && dims[3] <= 512 && (dims[3] % 16) == 0) {
-        out_conv4d = true;
-        out_rows = dims[3];
-    } else if (dims.size() == 2 &&
-               dims[0] >= 16 && dims[0] <= 512 && (dims[0] % 16) == 0) {
-        out_conv4d = false;
-        out_rows = dims[0];
-    }
-}
 
 bool read_blob_data_offset(std::ifstream& wf, uint64_t meta_off, uint64_t& out_data_off) {
     uint8_t hdr[24];
@@ -1260,7 +1219,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
     is_nonuniform_lut_ = l0_probe.is_nonuniform_lut;
     int mil_block_rows = 256;
     bool mil_is_conv4d = false;
-    detect_mil_layout_share(l0_dir, mil_block_rows, mil_is_conv4d);
+    (void)detect_mil_layout(l0_dir, mil_block_rows, mil_is_conv4d);
     // Packs of 96+ rows store weights in 8-row groups on M4. The 32-row layout is also probed, so that a chip
     // or compiler version that groups differently is detected and reported. The GPU kernels read only G=8.
     const uint32_t preferred_g = 8u;

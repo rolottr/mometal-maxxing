@@ -5,6 +5,8 @@
 #import <Metal/Metal.h>
 
 #include "ane_mlp.hpp"
+#include "ane_policy.hpp"
+#include "ane_runtime.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,57 +31,8 @@ namespace mi {
 
 namespace {
 
-constexpr OSType kOneComponent16Half = 0x4C303068; // 'L00h': one FP16 component
-
-// Holds a retain on a CVPixelBufferRef. The no-copy MTLBuffer's deallocator captures it, so the
-// IOSurface stays alive until Metal releases the buffer.
-struct CvPbHolder {
-    CVPixelBufferRef pb = nullptr;
-    explicit CvPbHolder(CVPixelBufferRef p) : pb(p) {
-        if (pb) CVPixelBufferRetain(pb);
-    }
-    ~CvPbHolder() {
-        if (pb) {
-            CVPixelBufferRelease(pb);
-            pb = nullptr;
-        }
-    }
-    CvPbHolder(const CvPbHolder&) = delete;
-    CvPbHolder& operator=(const CvPbHolder&) = delete;
-};
-
-std::string ns_err_str(NSError* err, const char* fallback) {
-    if (err) {
-        const char* s = [[err localizedDescription] UTF8String];
-        if (s && s[0] != '\0') return std::string(s);
-    }
-    return std::string(fallback);
-}
-
-std::string ns_ex_str(NSException* ex) {
-    if (ex) {
-        NSString* reason = ex.reason ?: ex.name;
-        if (reason) {
-            const char* s = [reason UTF8String];
-            if (s && s[0] != '\0') return std::string(s);
-        }
-    }
-    return "NSException";
-}
-
-bool is_h16_or_newer(const std::string& arch) {
-    if (arch.size() < 3 || (arch[0] != 'h' && arch[0] != 'H')) return false;
-    int gen = 0;
-    size_t i = 1;
-    bool any = false;
-    while (i < arch.size() && std::isdigit(static_cast<unsigned char>(arch[i]))) {
-        gen = gen * 10 + (arch[i] - '0');
-        any = true;
-        ++i;
-        if (gen > 999) return false;
-    }
-    return any && gen >= 16;
-}
+inline std::string ns_err_str(NSError* err, const char* fallback) { return ane_ns_err_str(err, fallback); }
+inline std::string ns_ex_str(NSException* ex) { return ane_ns_ex_str(ex); }
 
 // Checks that CoreML wrote the output into dst_pb, as MLPredictionOptions.outputBackings requested.
 // If CoreML returned a separate MLMultiArray, copies its FP16 data into dst_pb row by row with both
@@ -105,15 +58,8 @@ bool verify_or_copy_output_backing(id<MLFeatureProvider> res,
         return false;
     }
     CVPixelBufferRef res_pb = arr.pixelBuffer;
-    if (res_pb == dst_pb) {
-        return true; // CoreML wrote into dst_pb
-    }
-    if (res_pb != nullptr) {
-        IOSurfaceRef s_res = CVPixelBufferGetIOSurface(res_pb);
-        IOSurfaceRef s_dst = CVPixelBufferGetIOSurface(dst_pb);
-        if (s_res != nullptr && s_dst != nullptr && IOSurfaceGetID(s_res) == IOSurfaceGetID(s_dst)) {
-            return true; // a different CVPixelBuffer over the same IOSurface
-        }
+    if (same_backing_iosurface(res_pb, dst_pb)) {
+        return true; // CoreML wrote into dst_pb (or a wrapper over the same IOSurface)
     }
 
     // CoreML ignored outputBackings and returned its own MLMultiArray.
@@ -269,15 +215,8 @@ bool load_npy_f32(const std::string& path, std::vector<float>& out, size_t max_e
 
 std::string detect_tag(const std::string& dir, const std::string& ane_arch, int& out_pieces) {
     namespace fs = std::filesystem;
-    // Prefer hf4 only when the chip is identified as M4 or newer (h16+). On M1 to M3 (h13 to h15) or an
-    // unknown chip, prefer the palettized formats (nf4, lut4): there hf4 weights are promoted to INT8,
-    // which doubles their size.
-    const bool prefer_lut4 = !is_h16_or_newer(ane_arch);
-    const char* cands_m4[] = {"hf4", "nf4", "lut4"};
-    const char* cands_m1[] = {"nf4", "lut4", "hf4"};
-    const char* const* cands = prefer_lut4 ? cands_m1 : cands_m4;
-    for (int i = 0; i < 3; ++i) {
-        const char* t = cands[i];
+    const auto cands = preferred_ane_format_order(ane_arch);
+    for (const char* t : cands) {
         std::string p0 = dir + "/L0_mlp_p0_" + t + ".mlmodelc";
         if (fs::is_directory(p0)) {
             std::string p1 = dir + "/L0_mlp_p1_" + t + ".mlmodelc";
@@ -306,205 +245,19 @@ std::string detect_tag(const std::string& dir, const std::string& ane_arch, int&
     return "";
 }
 
-void detect_mil_layout(const std::string& mlmodelc_dir, int& out_rows, bool& out_conv4d) {
-    out_rows = 256;
-    out_conv4d = false;
-    std::ifstream ifs(mlmodelc_dir + "/model.mil", std::ios::binary);
-    if (!ifs) return;
-    std::string head(4096, '\0');
-    ifs.read(head.data(), static_cast<std::streamsize>(head.size()));
-    head.resize(static_cast<size_t>(ifs.gcount()));
-    size_t fm = head.find("func main<");
-    if (fm == std::string::npos) return;
-    size_t tp = head.find("tensor<fp16, [", fm);
-    if (tp == std::string::npos) return;
-    size_t p = tp + 14u;
-    size_t rb = head.find(']', p);
-    if (rb == std::string::npos) return;
-    std::vector<int> dims;
-    while (p < rb) {
-        while (p < rb && (head[p] == ' ' || head[p] == ',')) ++p;
-        if (p >= rb) break;
-        int val = 0;
-        bool any = false;
-        while (p < rb && head[p] >= '0' && head[p] <= '9') {
-            val = val * 10 + (head[p] - '0');
-            any = true;
-            ++p;
-            if (val > 1000000) return;
-        }
-        if (!any) return;
-        dims.push_back(val);
-    }
-    if (dims.size() == 4 && dims[0] == 1 && dims[2] == 1 &&
-        dims[3] > 0 && dims[3] <= 512 && (dims[3] % 16) == 0) {
-        out_conv4d = true;
-        out_rows = dims[3];
-    } else if (dims.size() == 2 &&
-               dims[0] > 0 && dims[0] <= 512 && (dims[0] % 16) == 0) {
-        out_conv4d = false;
-        out_rows = dims[0];
-    }
-}
-
 } // namespace
 
 std::string AneMlpEngine::detect_ane_arch() {
-    static const std::string cached = []() -> std::string {
-        std::string arch;
-        @autoreleasepool {
-            void* handle = dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine", RTLD_LAZY);
-            if (handle) {
-                Class cls = NSClassFromString(@"_ANEDeviceInfo");
-                SEL sel = NSSelectorFromString(@"aneArchitectureType");
-                if (cls && [cls respondsToSelector:sel]) {
-                    using Fn = NSString* (*)(id, SEL);
-                    NSString* ns_arch = reinterpret_cast<Fn>(objc_msgSend)(cls, sel);
-                    if (ns_arch && [ns_arch isKindOfClass:[NSString class]]) {
-                        const char* utf8 = [ns_arch UTF8String];
-                        if (utf8 && utf8[0] != '\0') {
-                            arch = utf8;
-                        }
-                    }
-                }
-            }
-        }
-        if (!arch.empty()) return arch;
-
-        // Fall back to the public sysctl brand string when the private _ANEDeviceInfo class gives no answer.
-        char brand[128] = {};
-        size_t bsz = sizeof(brand);
-        if (sysctlbyname("machdep.cpu.brand_string", brand, &bsz, nullptr, 0) == 0 && bsz > 0) {
-            std::string lo(brand);
-            for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (lo.find("apple m1") != std::string::npos) return "h13";
-            if (lo.find("apple m2") != std::string::npos) return "h14";
-            if (lo.find("apple m3") != std::string::npos) return "h15";
-            if (lo.find("apple m4") != std::string::npos) return "h16";
-            if (lo.find("apple m5") != std::string::npos) return "h17";
-        }
-        return "";
-    }();
-    return cached;
+    return mi::detect_ane_arch();
 }
 
 AneMlpEngine::IoSurfaceBinding AneMlpEngine::create_iosurface_io(int seq_rows, int channels, bool conv4d) {
-    IoSurfaceBinding b{};
-    // 2D linear: [seq_rows, channels] -> width=channels, height=seq_rows (texture coord (ch, tok))
-    // 4D conv1x1: [1, channels, 1, seq_rows] -> width=seq_rows, height=channels (texture coord (tok, ch))
-    const int width  = conv4d ? seq_rows : channels;
-    const int height = conv4d ? channels : seq_rows;
-    CVPixelBufferRef pb = nullptr;
-    NSDictionary* attrs = @{
-        (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
-        (id)kCVPixelBufferMetalCompatibilityKey  : @YES
-    };
-    CVReturn st = CVPixelBufferCreate(
-        kCFAllocatorDefault,
-        static_cast<size_t>(width),
-        static_cast<size_t>(height),
-        kOneComponent16Half,
-        (__bridge CFDictionaryRef)attrs,
-        &pb
-    );
-    if (st != kCVReturnSuccess || !pb) {
-        throw std::runtime_error("CVPixelBufferCreate failed for ANE IOSurface (status=" + std::to_string(st) + ")");
-    }
-    struct PbReleaseGuard {
-        CVPixelBufferRef ref = nullptr;
-        ~PbReleaseGuard() { if (ref) CVPixelBufferRelease(ref); }
-    } pb_guard{pb};
-    b.pixel_buffer = pb;
-
-    // Zero the IOSurface once under the CVPixelBuffer lock and record its base address and row stride.
-    CVReturn lock_st = CVPixelBufferLockBaseAddress(pb, 0);
-    if (lock_st != kCVReturnSuccess) {
-        throw std::runtime_error("CVPixelBufferLockBaseAddress failed (status=" + std::to_string(lock_st) + ")");
-    }
-    void* pb_base = CVPixelBufferGetBaseAddress(pb);
-    const size_t pb_bpr = CVPixelBufferGetBytesPerRow(pb);
-    IOSurfaceRef surf = CVPixelBufferGetIOSurface(pb);
-    void* sf_base = surf ? IOSurfaceGetBaseAddress(surf) : nullptr;
-    if (!pb_base || pb_bpr < static_cast<size_t>(width) * sizeof(uint16_t)) {
-        CVPixelBufferUnlockBaseAddress(pb, 0);
-        throw std::runtime_error("CVPixelBufferGetBaseAddress/BytesPerRow invalid");
-    }
-    std::memset(pb_base, 0, pb_bpr * static_cast<size_t>(height));
-    CVPixelBufferUnlockBaseAddress(pb, 0);
-
-    // MLMultiArray over the same CVPixelBuffer.
-    NSArray<NSNumber*>* shape = conv4d
-        ? @[@1, @(channels), @1, @(seq_rows)]
-        : @[@(seq_rows), @(channels)];
-    b.multi_array = [[MLMultiArray alloc] initWithPixelBuffer:pb shape:shape];
-    if (!b.multi_array) {
-        throw std::runtime_error("MLMultiArray initWithPixelBuffer failed");
-    }
-
-    // MTLTexture over the same IOSurface, for the paths that do not use the MTLBuffer.
-    if (!surf) {
-        throw std::runtime_error("CVPixelBufferGetIOSurface returned null");
-    }
-    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
-                                                                                  width:static_cast<NSUInteger>(width)
-                                                                                 height:static_cast<NSUInteger>(height)
-                                                                              mipmapped:NO];
-    td.storageMode = MTLStorageModeShared;
-    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    id<MTLTexture> tex = [(id<MTLDevice>)ctx_.device() newTextureWithDescriptor:td iosurface:surf plane:0];
-    if (!tex) {
-        throw std::runtime_error("newTextureWithDescriptor:iosurface: failed");
-    }
-    b.mtl_texture = tex;
-
-    // No-copy MTLBuffer over IOSurfaceGetBaseAddress. Requires a single plane (plane_cnt <= 1; non-planar 'L00h'
-    // reports 0), the base and row stride of the CVPixelBuffer, and a page-aligned base. The length is
-    // IOSurfaceGetAllocSize rounded up to a page. The deallocator releases the CVPixelBuffer.
-    const size_t plane_cnt = IOSurfaceGetPlaneCount(surf);
-    const size_t sf_bpr    = IOSurfaceGetBytesPerRow(surf);
-    const size_t alloc_sz  = IOSurfaceGetAllocSize(surf);
-    const size_t page_sz   = static_cast<size_t>(getpagesize());
-    const size_t min_bytes = sf_bpr * static_cast<size_t>(height);
-    b.bytes_per_row        = sf_bpr;
-
-    if (plane_cnt <= 1u &&
-        sf_base != nullptr && sf_base == pb_base &&
-        sf_bpr == pb_bpr &&
-        sf_bpr >= static_cast<size_t>(width) * sizeof(uint16_t) &&
-        (sf_bpr % sizeof(uint16_t)) == 0u &&
-        alloc_sz >= min_bytes &&
-        page_sz > 0u &&
-        (reinterpret_cast<uintptr_t>(sf_base) % page_sz) == 0u &&
-        alloc_sz <= std::numeric_limits<size_t>::max() - (page_sz - 1u)) {
-        const size_t aligned_sz = ((alloc_sz + page_sz - 1u) / page_sz) * page_sz;
-        auto pb_holder = std::make_shared<CvPbHolder>(pb);
-        __block std::shared_ptr<CvPbHolder> block_holder = pb_holder;
-        id<MTLBuffer> mbuf = [(id<MTLDevice>)ctx_.device()
-            newBufferWithBytesNoCopy:sf_base
-                              length:aligned_sz
-                             options:MTLResourceStorageModeShared
-                         deallocator:^(void*, NSUInteger) {
-                             block_holder.reset();
-                         }];
-        if (mbuf) {
-            b.mtl_buffer = mbuf;
-            b.buffer_bytes = aligned_sz;
-        }
-    }
-    pb_guard.ref = nullptr;
-    return b;
+    return create_ane_io_plane(ctx_.device(), seq_rows, channels, conv4d,
+                               /*want_texture=*/true, /*require_mtl_buffer=*/false);
 }
 
 void AneMlpEngine::destroy_iosurface_io(IoSurfaceBinding& b) {
-    b.mtl_buffer = nil;
-    b.mtl_texture = nil;
-    b.multi_array = nil;
-    b.bytes_per_row = 0;
-    b.buffer_bytes = 0;
-    if (b.pixel_buffer) {
-        CVPixelBufferRelease(static_cast<CVPixelBufferRef>(b.pixel_buffer));
-        b.pixel_buffer = nullptr;
-    }
+    destroy_ane_io_plane(b);
 }
 
 void AneMlpEngine::cleanup_iosurfaces() noexcept {
@@ -558,7 +311,9 @@ AneMlpEngine::AneMlpEngine(MetalContext& ctx, const std::string& models_dir, int
     }
 
     // Read the rows per dispatch and the layout (4D conv1x1 or 2D linear) from the L0 model.mil.
-    detect_mil_layout(models_dir + "/L0_mlp_p0_" + tag_ + ".mlmodelc", block_rows_, is_conv4d_);
+    block_rows_ = 256;
+    is_conv4d_ = false;
+    (void)detect_mil_layout(models_dir + "/L0_mlp_p0_" + tag_ + ".mlmodelc", block_rows_, is_conv4d_);
     const int max_subs = std::clamp(1024 / std::max(1, block_rows_), 1, MAX_SUBS);
     const int want_half = std::max(max_half_tokens, block_rows_);
     active_subs_ = std::clamp((want_half + block_rows_ - 1) / std::max(1, block_rows_), 1, max_subs);
@@ -969,18 +724,7 @@ id AneMlpEngine::shared_event(int slot) const {
 }
 
 void AneMlpEngine::signal_event_monotonic(id shared_event, uint64_t val) noexcept {
-    if (shared_event == nil || val == 0) return;
-    try {
-        std::lock_guard<std::mutex> lk(event_sig_mtx_);
-        @try {
-            id<MTLSharedEvent> sev = (id<MTLSharedEvent>)shared_event;
-            if (sev.signaledValue < val) {
-                sev.signaledValue = val;
-            }
-        } @catch (NSException*) {
-        }
-    } catch (...) {
-    }
+    monotonic_signal_shared_event(shared_event, val, event_sig_mtx_);
 }
 
 namespace {

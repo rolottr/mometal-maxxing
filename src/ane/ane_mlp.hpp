@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ane_runtime.hpp"
 #include "metal_ctx.hpp"
 
 #include <algorithm>
@@ -103,14 +104,7 @@ public:
     void wait();
 
 private:
-    struct IoSurfaceBinding {
-        void* pixel_buffer = nullptr; // CVPixelBufferRef
-        id multi_array = nil;         // MLMultiArray*
-        id mtl_texture = nil;         // id<MTLTexture> (R16Float view of the same IOSurface)
-        id mtl_buffer = nil;          // id<MTLBuffer> (no-copy over IOSurfaceGetBaseAddress), nil if unavailable
-        size_t bytes_per_row = 0;     // IOSurfaceGetBytesPerRow
-        size_t buffer_bytes = 0;      // MTLBuffer length: IOSurfaceGetAllocSize rounded up to a page
-    };
+    using IoSurfaceBinding = AneIoPlane;
 
     struct PieceCall {
         id model = nil;    // MLModel*

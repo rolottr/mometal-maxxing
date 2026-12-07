@@ -8,6 +8,7 @@
 #include "qwen4_ane.hpp"
 
 #include "ane_builder.hpp"
+#include "ane_runtime.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -22,64 +23,7 @@
 
 namespace q4m {
 
-namespace {
-
-constexpr OSType kPlaneFormat = 0x4C303068;   // 'L00h': one FP16 component
-
-std::string ns_err(NSError* e) { return e ? std::string([[e localizedDescription] UTF8String]) : std::string("unknown error"); }
-
-std::string read_mil_head(const std::string& mlc) {
-    std::ifstream f(mlc + "/model.mil");
-    std::string head(8192, '\0');
-    f.read(head.data(), static_cast<std::streamsize>(head.size()));
-    head.resize(static_cast<size_t>(f.gcount()));
-    return head;
-}
-
-// Rows per dispatch, from the input declaration "tensor<fp16, [1, K, 1, S]> x" of model.mil.
-int pack_rows(const std::string& mlc) {
-    const std::string head = read_mil_head(mlc);
-    const size_t fm = head.find("func main<");
-    const size_t tp = fm == std::string::npos ? fm : head.find("tensor<fp16, [", fm);
-    if (tp == std::string::npos) return 0;
-    int dims[4] = {0, 0, 0, 0};
-    if (std::sscanf(head.c_str() + tp, "tensor<fp16, [%d, %d, %d, %d]>", &dims[0], &dims[1], &dims[2], &dims[3]) != 4) return 0;
-    return dims[3];
-}
-
-// Output channels O from "tensor<fp16, [1, O, 1, S]> y = ..." in model.mil
-// (handles both single `conv(` and split K==4096 `add(x = y0, y = y1)` outputs).
-uint32_t pack_out_channels(const std::string& mlc) {
-    const std::string head = read_mil_head(mlc);
-    size_t yp = head.find("> y = conv(");
-    if (yp == std::string::npos) yp = head.find("> y = add(");
-    if (yp == std::string::npos) yp = head.find("> y = ");
-    if (yp == std::string::npos) return 0;
-    const size_t tp = head.rfind("tensor<fp16, [", yp);
-    if (tp == std::string::npos) return 0;
-    int dims[4] = {0, 0, 0, 0};
-    if (std::sscanf(head.c_str() + tp, "tensor<fp16, [%d, %d, %d, %d]>", &dims[0], &dims[1], &dims[2], &dims[3]) != 4 || dims[1] <= 0)
-        return 0;
-    return static_cast<uint32_t>(dims[1]);
-}
-
-bool same_backing_iosurface(CVPixelBufferRef got_pb, CVPixelBufferRef want_pb) {
-    if (got_pb == want_pb) return true;
-    if (!got_pb || !want_pb) return false;
-    IOSurfaceRef gs = CVPixelBufferGetIOSurface(got_pb);
-    IOSurfaceRef ws = CVPixelBufferGetIOSurface(want_pb);
-    return gs != nullptr && ws != nullptr && IOSurfaceGetID(gs) == IOSurfaceGetID(ws);
-}
-
-}  // namespace
-
 struct AneProj::Impl {
-    struct Plane {
-        CVPixelBufferRef pb = nullptr;
-        MLMultiArray* ma = nil;
-        id<MTLBuffer> buf = nil;
-        size_t bpr = 0;
-    };
     struct Call {
         id<MLFeatureProvider> prov = nil;
         MLPredictionOptions* opts = nil;
@@ -92,7 +36,7 @@ struct AneProj::Impl {
         Call calls[kSlots][8];
     };
     id<MTLDevice> dev = nil;
-    std::vector<Plane> planes;   // [plane][slot][sub]
+    std::vector<mi::AneIoPlane> planes; // [plane][slot][sub]
     std::vector<Pack> packs_in;  // [layer]
     std::vector<Pack> packs_sh;  // [layer] (empty if !has_sh_)
     std::vector<Pack> packs_out; // [layer] (empty if !has_out_)
@@ -106,24 +50,18 @@ struct AneProj::Impl {
     std::atomic<int> in_flight{0};
     std::atomic<bool> cancelled{false};
 
-    Plane& plane(int p, int slot, int sub) { return planes[(size_t(p) * kSlots + size_t(slot)) * size_t(n_subs) + size_t(sub)]; }
+    mi::AneIoPlane& plane(int p, int slot, int sub) {
+        return planes[(size_t(p) * kSlots + size_t(slot)) * size_t(n_subs) + size_t(sub)];
+    }
     void fail(const std::string& e) {
         std::lock_guard<std::mutex> lk(err_mtx);
         if (err.empty()) err = e;
     }
     void raise(id<MTLSharedEvent> ev, uint64_t v) {
-        std::lock_guard<std::mutex> lk(ev_mtx);
-        if (ev.signaledValue < v) ev.signaledValue = v;
+        mi::monotonic_signal_shared_event(ev, v, ev_mtx);
     }
-    // The planes' IOSurface references: each CVPixelBufferCreate holds one (released here), each no-copy MTLBuffer one
-    // more (released by its deallocator). Also runs when the AneProj constructor throws.
     ~Impl() {
-        for (auto& P : planes) {
-            P.ma = nil;
-            P.buf = nil;
-            if (P.pb) CVPixelBufferRelease(P.pb);
-            P.pb = nullptr;
-        }
+        for (auto& P : planes) mi::destroy_ane_io_plane(P);
     }
 };
 
@@ -152,8 +90,12 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
 
     for (int L = 0; L < n_layers; ++L) {
         if (is_attn[size_t(L)]) {
-            const uint32_t oc = pack_out_channels(dir + "/L" + std::to_string(L) + "_in_" + fmt + ".mlmodelc");
-            if (oc > 0) channels_[OUT_ATTN] = oc;
+            int tmp_rows = 0;
+            bool tmp_c4d = false;
+            uint32_t oc = 0u;
+            (void)mi::detect_mil_layout(dir + "/L" + std::to_string(L) + "_in_" + fmt + ".mlmodelc",
+                                        tmp_rows, tmp_c4d, &oc);
+            if (oc > 0u) channels_[OUT_ATTN] = oc;
             break;
         }
     }
@@ -202,51 +144,26 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
         if (!I.err.empty()) throw std::runtime_error(I.err);
     }
 
-    rows_ = pack_rows(dir + "/L0_in_" + fmt + ".mlmodelc");
-    if (rows_ < 16 || rows_ > 1024) throw std::runtime_error("ANE pack " + dir + "/L0_in_" + fmt + ".mlmodelc: cannot read its rows");
+    rows_ = 0;
+    bool is_c4d = false;
+    (void)mi::detect_mil_layout(dir + "/L0_in_" + fmt + ".mlmodelc", rows_, is_c4d);
+    if (!is_c4d || rows_ < 16 || rows_ > 1024)
+        throw std::runtime_error("ANE pack " + dir + "/L0_in_" + fmt + ".mlmodelc: cannot read its rows");
     subs_ = std::max(1, (max_chunk + rows_ - 1) / rows_);
     if (subs_ > 8) throw std::runtime_error("ANE packs: too many sub-blocks per chunk");
     I.n_subs = subs_;
 
-    // IO planes: an IOSurface-backed CVPixelBuffer (width = tokens, height = channels), the MLMultiArray CoreML reads or
-    // writes, and a no-copy MTLBuffer over the same pages for the GPU.
+    // IO planes via shared mi::create_ane_io_plane (IOSurface-backed CVPixelBuffer + MLMultiArray + no-copy MTLBuffer).
     I.planes.resize(size_t(PLANES) * kSlots * size_t(subs_));
-    const size_t page = static_cast<size_t>(getpagesize());
     for (int p = 0; p < PLANES; ++p) {
         if (channels_[p] == 0) continue;
         for (int s = 0; s < kSlots; ++s) {
             for (int b = 0; b < subs_; ++b) {
-                Impl::Plane& P = I.plane(p, s, b);
-                NSDictionary* attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}, (id)kCVPixelBufferMetalCompatibilityKey : @YES};
-                if (CVPixelBufferCreate(kCFAllocatorDefault, size_t(rows_), channels_[p], kPlaneFormat, (__bridge CFDictionaryRef)attrs,
-                                        &P.pb) != kCVReturnSuccess || P.pb == nullptr)
-                    throw std::runtime_error("ANE packs: CVPixelBufferCreate failed");
-                IOSurfaceRef surf = CVPixelBufferGetIOSurface(P.pb);
-                if (surf == nullptr)
-                    throw std::runtime_error("ANE packs: CVPixelBuffer has no backing IOSurface");
-                IOSurfaceLock(surf, 0, nullptr);
-                void* base = IOSurfaceGetBaseAddress(surf);
-                P.bpr = IOSurfaceGetBytesPerRow(surf);
-                const size_t alloc = IOSurfaceGetAllocSize(surf);
-                const size_t need_bytes = P.bpr * size_t(channels_[p]);
-                const bool ok_surf = (base != nullptr && alloc >= need_bytes && (reinterpret_cast<uintptr_t>(base) % page) == 0 &&
-                                      (P.bpr % 2) == 0 && IOSurfaceGetPlaneCount(surf) <= 1);
-                if (ok_surf) std::memset(base, 0, need_bytes);
-                IOSurfaceUnlock(surf, 0, nullptr);
-                if (!ok_surf)
-                    throw std::runtime_error("ANE packs: IOSurface is not page-aligned single-plane memory");
-                if (b == 0 && s == 0) stride_[p] = static_cast<uint32_t>(P.bpr / 2);
-                else if (stride_[p] != P.bpr / 2) throw std::runtime_error("ANE packs: IOSurface row strides differ");
-                CVPixelBufferRetain(P.pb);
-                CVPixelBufferRef keep = P.pb;
-                P.buf = [dev newBufferWithBytesNoCopy:base length:(alloc + page - 1) / page * page options:MTLResourceStorageModeShared
-                                          deallocator:^(void*, NSUInteger) { CVPixelBufferRelease(keep); }];
-                if (P.buf == nil) {
-                    CVPixelBufferRelease(keep);
-                    throw std::runtime_error("ANE packs: no-copy MTLBuffer over the IOSurface failed");
-                }
-                P.ma = [[MLMultiArray alloc] initWithPixelBuffer:P.pb shape:@[@1, @(channels_[p]), @1, @(rows_)]];
-                if (P.ma == nil) throw std::runtime_error("ANE packs: MLMultiArray over the IOSurface failed");
+                mi::AneIoPlane& P = I.plane(p, s, b);
+                P = mi::create_ane_io_plane(dev, rows_, static_cast<int>(channels_[p]),
+                                            /*conv4d=*/true, /*want_texture=*/false, /*require_mtl_buffer=*/true);
+                if (b == 0 && s == 0) stride_[p] = static_cast<uint32_t>(P.bytes_per_row / 2u);
+                else if (stride_[p] != P.bytes_per_row / 2u) throw std::runtime_error("ANE packs: IOSurface row strides differ");
             }
         }
     }
@@ -268,7 +185,7 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
                         MLModel* m = [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:jb.path.c_str()]]
                                                        configuration:cfg error:&e];
                         if (m == nil) {
-                            I.fail("cannot load " + jb.path + ": " + ns_err(e));
+                            I.fail("cannot load " + jb.path + ": " + mi::ane_ns_err_str(e));
                             return;
                         }
                         Impl::Pack& pk = *jb.dst;
@@ -278,14 +195,14 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
                         pk.label = jb.label;
                         for (int s = 0; s < kSlots; ++s) {
                             for (int b = 0; b < subs_; ++b) {
-                                MLFeatureValue* fv = [MLFeatureValue featureValueWithMultiArray:I.plane(pk.in_plane, s, b).ma];
+                                MLFeatureValue* fv = [MLFeatureValue featureValueWithMultiArray:(MLMultiArray*)I.plane(pk.in_plane, s, b).multi_array];
                                 pk.calls[s][b].prov = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x" : fv} error:&e];
                                 if (pk.calls[s][b].prov == nil) {
-                                    I.fail("feature provider for " + jb.path + ": " + ns_err(e));
+                                    I.fail("feature provider for " + jb.path + ": " + mi::ane_ns_err_str(e));
                                     return;
                                 }
                                 MLPredictionOptions* o = [MLPredictionOptions new];
-                                o.outputBackings = @{@"y" : I.plane(pk.out_plane, s, b).ma};
+                                o.outputBackings = @{@"y" : (MLMultiArray*)I.plane(pk.out_plane, s, b).multi_array};
                                 pk.calls[s][b].opts = o;
                             }
                         }
@@ -323,11 +240,11 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
                         NSError* e = nil;
                         id<MLFeatureProvider> r = [pk.model predictionFromFeatures:pk.calls[ws][wb].prov options:pk.calls[ws][wb].opts error:&e];
                         if (r == nil) {
-                            I.fail("warm-up of pack " + pk.label + " failed: " + ns_err(e));
+                            I.fail("warm-up of pack " + pk.label + " failed: " + mi::ane_ns_err_str(e));
                             return;
                         }
                         MLMultiArray* got = [r featureValueForName:@"y"].multiArrayValue;
-                        if (!same_backing_iosurface(got.pixelBuffer, I.plane(pk.out_plane, ws, wb).pb)) {
+                        if (!mi::same_backing_iosurface(got.pixelBuffer, I.plane(pk.out_plane, ws, wb).pixel_buffer)) {
                             I.fail("CoreML did not write into the IOSurface output backing for " + pk.label);
                             return;
                         }
@@ -345,11 +262,11 @@ AneProj::~AneProj() {
     if (impl_ && impl_->in_flight.load() > 0) abandon();
 }
 
-id AneProj::buffer(Plane p, int slot, int sub) const { return impl_->plane(p, slot, sub).buf; }
+id AneProj::buffer(Plane p, int slot, int sub) const { return impl_->plane(p, slot, sub).mtl_buffer; }
 std::vector<id> AneProj::all_buffers() const {
     std::vector<id> out;
     for (const auto& P : impl_->planes)
-        if (P.buf != nil) out.push_back(P.buf);
+        if (P.mtl_buffer != nil) out.push_back(P.mtl_buffer);
     return out;
 }
 id AneProj::gpu_event(int slot) const { return impl_->gpu_ev[slot]; }
@@ -423,20 +340,20 @@ void AneProj::submit(int layer, int slot, int n_subs, uint64_t wait, uint64_t si
                     continue;
                 }
                 const Impl::Call& c = pk->calls[slot][b];
-                CVPixelBufferRef want = I->plane(pk->out_plane, slot, b).pb;
+                void* want = I->plane(pk->out_plane, slot, b).pixel_buffer;
                 @try {
                     [pk->model predictionFromFeatures:c.prov options:c.opts completionHandler:^(id<MLFeatureProvider> r, NSError* e) {
                         @try {
-                            if (r == nil) I->fail(pk->label + " pack: " + ns_err(e));
-                            else if (!same_backing_iosurface([r featureValueForName:@"y"].multiArrayValue.pixelBuffer, want))
+                            if (r == nil) I->fail(pk->label + " pack: " + mi::ane_ns_err_str(e));
+                            else if (!mi::same_backing_iosurface([r featureValueForName:@"y"].multiArrayValue.pixelBuffer, want))
                                 I->fail(pk->label + " pack: CoreML did not write into the output backing");
                         } @catch (NSException* ex) {
-                            I->fail(pk->label + " pack exception: " + (ex.reason ? std::string([ex.reason UTF8String]) : "NSException"));
+                            I->fail(pk->label + " pack exception: " + mi::ane_ns_ex_str(ex));
                         }
                         finish_one();
                     }];
                 } @catch (NSException* ex) {
-                    I->fail(pk->label + " pack submit exception: " + (ex.reason ? std::string([ex.reason UTF8String]) : "NSException"));
+                    I->fail(pk->label + " pack submit exception: " + mi::ane_ns_ex_str(ex));
                     finish_one();
                 }
             }

@@ -2,6 +2,8 @@
 
 #include "../core/memory_governor.hpp"
 
+#include <array>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +13,34 @@
 extern "C" int csr_get_active_config(uint32_t* config) __attribute__((weak_import));
 
 namespace mi {
+
+inline bool is_h16_or_newer_ane_arch(const std::string& arch) noexcept {
+    if (arch.size() < 3u || (arch[0] != 'h' && arch[0] != 'H')) return false;
+    int gen = 0;
+    size_t i = 1u;
+    bool any = false;
+    while (i < arch.size() && std::isdigit(static_cast<unsigned char>(arch[i]))) {
+        gen = gen * 10 + (arch[i] - '0');
+        any = true;
+        ++i;
+        if (gen > 999) return false;
+    }
+    return any && gen >= 16;
+}
+
+// Single source of truth for ANE MLP 4-bit pack format preference across builder, loader, and CLI:
+// - M4+ (h16+): prefer native int4 ("hf4"), then "nf4", then "lut4".
+// - M1-M3 (h13-h15) or unknown arch: prefer palettized ("nf4", "lut4") over "hf4" (where hf4 promotes to INT8).
+inline std::array<const char*, 3> preferred_ane_format_order(const std::string& arch) noexcept {
+    if (is_h16_or_newer_ane_arch(arch)) {
+        return {"hf4", "nf4", "lut4"};
+    }
+    return {"nf4", "lut4", "hf4"};
+}
+
+inline std::string default_ane_format_for_arch(const std::string& arch) {
+    return std::string(preferred_ane_format_order(arch)[0]);
+}
 
 struct AneHostPolicy {
     uint64_t total_ram_bytes = 0;
