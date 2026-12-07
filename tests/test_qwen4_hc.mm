@@ -12,7 +12,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "kgen_hc.hpp"
 #include "qwen4_parts.hpp"
 #include "safetensors.hpp"
 

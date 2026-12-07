@@ -27,7 +27,7 @@
 #import <Metal/Metal.h>
 
 #include "json.hpp"
-#include "kgen_ple.hpp"
+#include "qwen4_ple_hash.hpp"
 #include "qwen4_parts.hpp"
 
 #include <dispatch/dispatch.h>
@@ -151,7 +151,7 @@ static bool fetch_hf_constants(std::map<std::string, std::vector<int64_t>>& out,
 }
 
 // ------------------------------------------------------------------------------------------------ 1. hash
-static void test_hash(const kgen::PleHash& H, const std::string& hash_file, bool net) {
+static void test_hash(const q4m::PleHash& H, const std::string& hash_file, bool net) {
     std::printf("[hash] sizes %llu..%llu, mults %llu %llu %llu\n", (unsigned long long)H.sizes.front(),
                 (unsigned long long)H.sizes.back(), (unsigned long long)H.mults[0], (unsigned long long)H.mults[1],
                 (unsigned long long)H.mults[2]);
@@ -510,10 +510,10 @@ static void test_timing(Gpu& g, const std::string& model, const RefData& r, cons
                      false, true);
     q4m::Ple ple;
     ple.init(g.dev, model, st, pc, d);
-    kgen::PleHashConfig hc;
+    q4m::PleHashConfig hc;
     hc.vocab_size = pc.vocab_size;
     hc.eos = pc.eos_token_id;
-    const kgen::PleHash H(hc);
+    const q4m::PleHash H(hc);
     TablePages tp;
     tp.open(model, pc.layer, H.heads, pc.ple_embed_dim / H.heads);
 
@@ -610,7 +610,7 @@ int main(int argc, char** argv) {
     try {
         q4m::PleConfig pc;   // layer 1, ple_index 0, the config.json / config.py values
         q4m::Dims d;
-        kgen::PleHashConfig hc;
+        q4m::PleHashConfig hc;
         hc.vocab_size = pc.vocab_size;
         hc.ngram_vocab_size_base = pc.ngram_vocab_size_base;
         hc.seed = pc.seed;
@@ -618,7 +618,7 @@ int main(int argc, char** argv) {
         hc.heads_per_ngram = pc.heads_per_ngram;
         hc.ple_index = pc.ple_index;
         hc.eos = pc.eos_token_id;
-        test_hash(kgen::PleHash(hc), hash_file, net);
+        test_hash(q4m::PleHash(hc), hash_file, net);
         if (gpu) {
             Gpu g;
             g.dev = MTLCreateSystemDefaultDevice();

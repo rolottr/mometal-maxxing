@@ -251,8 +251,10 @@ kernel void tfc_ple_gate_impl(
     if (tid == 0u) SIG[tg] = sgm;
 }
 
+template [[host_name("tfc_ple_gate_nv1")]] kernel void tfc_ple_gate_impl<1u>(device float*, const device float*, const device float*, const device float*, const device float*, const device float*, device float*, constant TfcPleRt&, uint, uint, uint, uint, uint);
 template [[host_name("tfc_ple_gate_nv2")]] kernel void tfc_ple_gate_impl<2u>(device float*, const device float*, const device float*, const device float*, const device float*, const device float*, device float*, constant TfcPleRt&, uint, uint, uint, uint, uint);
 template [[host_name("tfc_ple_gate_nv4")]] kernel void tfc_ple_gate_impl<4u>(device float*, const device float*, const device float*, const device float*, const device float*, const device float*, device float*, constant TfcPleRt&, uint, uint, uint, uint, uint);
+template [[host_name("tfc_ple_gate_nv8")]] kernel void tfc_ple_gate_impl<8u>(device float*, const device float*, const device float*, const device float*, const device float*, const device float*, device float*, constant TfcPleRt&, uint, uint, uint, uint, uint);
 
 kernel void tfc_ple_conv(
     device float*       H      [[buffer(0)]],

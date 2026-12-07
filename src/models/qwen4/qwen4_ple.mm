@@ -16,7 +16,7 @@
 
 #include "embedded_metallib.hpp"
 #include "json.hpp"
-#include "kgen_ple.hpp"
+#include "qwen4_ple_hash.hpp"
 #include "metal_bind.hpp"
 #include "metal_ctx.hpp"
 #include "mometal_fc.h"
@@ -48,15 +48,45 @@ namespace q4m {
 
 namespace {
 
-struct QmmParamsHost { uint32_t M, N, K, add_residual; };   // prelude()'s QmmParams
+constexpr uint32_t PLE_GATE_TG = 256u;
+constexpr uint32_t PLE_CONV_TG = 256u;
+enum PleRole : int {
+    PL_KEY1 = 0, PL_KEY2, PL_KEY3, PL_KEY4, PL_KEY8, PL_KEYT,
+    PL_VAL1, PL_VAL2, PL_VAL3, PL_VAL4, PL_VAL8, PL_VALT,
+    PL_GATE, PL_CONV, PL_COUNT
+};
+
+struct QmmParamsHost { uint32_t M, N, K, add_residual; };
 struct PleRtHost { uint32_t M; float eps; uint32_t state_valid; uint32_t pad; };
 
-id<MTLLibrary> compile_library(id<MTLDevice> dev, const std::string& src) {
-    return (id<MTLLibrary>)mi::MetalContext::compile_source_cached(dev, "qwen4_ple", src);
-}
-
-id<MTLComputePipelineState> make_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name) {
-    return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_cached(dev, "qwen4_ple", lib, name);
+id<MTLComputePipelineState> ple_tfc_pipeline(
+    id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name,
+    const std::vector<std::pair<uint32_t, uint32_t>>& u32_consts,
+    const std::vector<std::pair<uint32_t, bool>>& bool_consts = {}) {
+    @autoreleasepool {
+        MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
+        for (const auto& [idx, val] : u32_consts) {
+            uint32_t v = val;
+            [fcv setConstantValue:&v type:MTLDataTypeUInt atIndex:idx];
+        }
+        for (const auto& [idx, val] : bool_consts) {
+            bool b = val;
+            [fcv setConstantValue:&b type:MTLDataTypeBool atIndex:idx];
+        }
+        NSError* err = nil;
+        NSString* ns = [NSString stringWithUTF8String:name.c_str()];
+        id<MTLFunction> fn = [lib newFunctionWithName:ns constantValues:fcv error:&err];
+        if (!fn) {
+            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
+            throw std::runtime_error("Ple: failed to specialize TFC kernel " + name + ": " + msg);
+        }
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+        if (!pso) {
+            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
+            throw std::runtime_error("Ple: failed to create TFC PSO " + name + ": " + msg);
+        }
+        return pso;
+    }
 }
 
 // A small float tensor (BF16, F16 or F32) read through its host pointer as n floats.
@@ -458,7 +488,7 @@ constexpr uint32_t kAdviseHereRows = 4; // up to this many rows, prepare issues 
 struct Ple::Impl {
     PleConfig c;
     Dims d;
-    std::unique_ptr<kgen::PleHash> hash;
+    std::unique_ptr<PleHash> hash;
     std::vector<std::unique_ptr<mi::CpuMmapQ4Weight>> tables;
     std::vector<mi::CpuMmapQ4Weight*> table_ptrs;   // the same, for the gather tasks
     std::unique_ptr<ShardedMmapQ4Table> sharded;    // non-null when loaded from mlx-vlm ngram_embedding.shards.0..S-1
@@ -468,7 +498,7 @@ struct Ple::Impl {
     std::atomic<bool> saw_cold{false};              // the last prepare met a cold row
     uint32_t heads = 0, row_dim = 0, E = 0, C = 0, NS = 0;
     Q4W key, val;
-    id<MTLComputePipelineState> pso[kgen::PL_COUNT];
+    id<MTLComputePipelineState> pso[PL_COUNT];
     id<MTLBuffer> emb[kSlots];
     id<MTLBuffer> key_buf, val_buf, sig_buf, state[2], wk, wq, wc, cw;
 
@@ -500,7 +530,7 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
     if (c.ngram_size < 2 || c.heads_per_ngram < 1 || c.conv_kernel < 1) throw std::invalid_argument("Ple: bad n-gram config");
     if (d.max_rows < 1) throw std::invalid_argument("Ple: Dims.max_rows must be >= 1");
 
-    kgen::PleHashConfig hc;
+    PleHashConfig hc;
     hc.vocab_size = c.vocab_size;
     hc.ngram_vocab_size_base = c.ngram_vocab_size_base;
     hc.seed = c.seed;
@@ -508,7 +538,7 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
     hc.heads_per_ngram = c.heads_per_ngram;
     hc.ple_index = c.ple_index;
     hc.eos = c.eos_token_id;
-    I.hash = std::make_unique<kgen::PleHash>(hc);
+    I.hash = std::make_unique<PleHash>(hc);
     I.heads = I.hash->heads;
     I.E = c.ple_embed_dim;
     if (I.E % I.heads != 0) throw std::invalid_argument("Ple: ple_embed_dim is not a multiple of the hash head count");
@@ -569,47 +599,52 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
     // conv1d.weight is [C, taps, 1] (mlx) or [C, 1, taps] (torch): either way c * taps + j in memory.
     const std::vector<float> cw = read_f32(st.get(pre + "conv1d.weight"), static_cast<size_t>(I.C) * c.conv_kernel, "conv1d.weight");
 
-    kgen::PleShape s;
-    s.D = d.D;
-    s.HC = d.HC;
-    s.E = I.E;
-    s.taps = c.conv_kernel;
-    s.dil = c.ngram_size;
-    // The 64-row tiles load weight words in pairs: aligned uint2 loads when the words start 8-byte aligned.
-    s.key_a16 = (I.key.w.offset % 8 == 0);
-    s.val_a16 = (I.val.w.offset % 8 == 0);
-    std::string why;
-    const kgen::Library lib = kgen::ple_library(s, &why);
-    if (lib.source.empty()) throw std::runtime_error("Ple: unsupported shape: " + why);
+    if (d.D == 0u || d.HC == 0u || I.E == 0u || d.D % (4u * PLE_GATE_TG) != 0u || (I.C % PLE_CONV_TG) != 0u ||
+        I.E % 64u != 0u || d.D % 64u != 0u || c.conv_kernel < 1u || c.ngram_size < 1u)
+        throw std::runtime_error("Ple: unsupported PLE dimensions for offline TFC kernels");
+    const bool key_a16 = (I.key.w.offset % 16u == 0u);
+    const bool val_a16 = (I.val.w.offset % 16u == 0u);
+    const bool key_a8  = (I.key.w.offset % 8u == 0u);
+    const bool val_a8  = (I.val.w.offset % 8u == 0u);
 
     @autoreleasepool {
-        id<MTLLibrary> mlib = compile_library(dev, lib.source);
-        for (int r = 0; r < kgen::PL_COUNT; ++r) I.pso[r] = make_pipeline(dev, mlib, lib.kernels[r]);
-        if (mi::kernel_backend_is_tfc()) {
-            const uint32_t nv = d.D / (4u * kgen::PLE_GATE_TG);
-            id<MTLLibrary> tfc_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_ops_m30.metallib");
-            if (tfc_lib != nil && (nv == 2u || nv == 4u)) {
-                auto make_tfc = [&](NSString* fn_name, uint32_t conv_w) -> id<MTLComputePipelineState> {
-                    MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
-                    uint32_t fd = d.D, fhc = d.HC, fcw = conv_w;
-                    [fcv setConstantValue:&fd  type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_D];
-                    [fcv setConstantValue:&fhc type:MTLDataTypeUInt atIndex:mi::fc::FC_HC_BRANCHES];
-                    if (conv_w > 0u) [fcv setConstantValue:&fcw type:MTLDataTypeUInt atIndex:mi::fc::FC_CONV_WIDTH];
-                    NSError* err = nil;
-                    id<MTLFunction> fn = [tfc_lib newFunctionWithName:fn_name constantValues:fcv error:&err];
-                    if (!fn) return nil;
-                    return [dev newComputePipelineStateWithFunction:fn error:&err];
-                };
-                id<MTLComputePipelineState> pg = make_tfc(nv == 2u ? @"tfc_ple_gate_nv2" : @"tfc_ple_gate_nv4", 0u);
-                id<MTLComputePipelineState> pc = make_tfc(@"tfc_ple_conv", c.conv_kernel);
-                if (pg != nil && pc != nil) {
-                    I.pso[kgen::PL_GATE] = pg;
-                    I.pso[kgen::PL_CONV] = pc;
-                }
-            }
+        id<MTLLibrary> ops_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_ops_m30.metallib");
+        id<MTLLibrary> hp_lib  = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_hc_ple_m30.metallib");
+        if (ops_lib == nil || hp_lib == nil)
+            throw std::runtime_error("Ple: embedded tfc_ops/tfc_hc_ple metallibs unavailable");
+
+        for (uint32_t mr = 1u; mr <= 4u; ++mr) {
+            const std::string gname = "tfc_gemv_q4_m" + std::to_string(mr);
+            I.pso[PL_KEY1 + int(mr - 1u)] = ple_tfc_pipeline(
+                dev, ops_lib, gname,
+                {{mi::fc::FC_DIM_N, I.C}, {mi::fc::FC_DIM_K, I.E}, {mi::fc::FC_EPILOGUE, 0u}},
+                {{mi::fc::FC_ALIGNED16, key_a16}, {mi::fc::FC_ADD_RESIDUAL, false}, {mi::fc::FC_SKIP_LOGITS, false}});
+            I.pso[PL_VAL1 + int(mr - 1u)] = ple_tfc_pipeline(
+                dev, ops_lib, gname,
+                {{mi::fc::FC_DIM_N, d.D}, {mi::fc::FC_DIM_K, I.E}, {mi::fc::FC_EPILOGUE, 0u}},
+                {{mi::fc::FC_ALIGNED16, val_a16}, {mi::fc::FC_ADD_RESIDUAL, false}, {mi::fc::FC_SKIP_LOGITS, false}});
         }
-        if ([I.pso[kgen::PL_KEY8] maxTotalThreadsPerThreadgroup] < 256u) I.pso[kgen::PL_KEY8] = nil;
-        if ([I.pso[kgen::PL_VAL8] maxTotalThreadsPerThreadgroup] < 256u) I.pso[kgen::PL_VAL8] = nil;
+        I.pso[PL_KEY8] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_gemm_m8_tn4",
+                                          {{mi::fc::FC_DIM_N, I.C}, {mi::fc::FC_DIM_K, I.E}},
+                                          {{mi::fc::FC_ALIGNED16, key_a8}});
+        I.pso[PL_KEYT] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_tiled_q4_store",
+                                          {{mi::fc::FC_DIM_N, I.C}, {mi::fc::FC_DIM_K, I.E}},
+                                          {{mi::fc::FC_ALIGNED16, key_a8}});
+        I.pso[PL_VAL8] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_gemm_m8_tn2",
+                                          {{mi::fc::FC_DIM_N, d.D}, {mi::fc::FC_DIM_K, I.E}},
+                                          {{mi::fc::FC_ALIGNED16, val_a8}});
+        I.pso[PL_VALT] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_tiled_q4_store",
+                                          {{mi::fc::FC_DIM_N, d.D}, {mi::fc::FC_DIM_K, I.E}},
+                                          {{mi::fc::FC_ALIGNED16, val_a8}});
+        const uint32_t nv = d.D / (4u * PLE_GATE_TG);
+        const uint32_t nv_cap = (nv <= 1u) ? 1u : ((nv <= 2u) ? 2u : ((nv <= 4u) ? 4u : 8u));
+        I.pso[PL_GATE] = ple_tfc_pipeline(dev, ops_lib, "tfc_ple_gate_nv" + std::to_string(nv_cap),
+                                          {{mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC}});
+        I.pso[PL_CONV] = ple_tfc_pipeline(dev, ops_lib, "tfc_ple_conv",
+                                          {{mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC},
+                                           {mi::fc::FC_CONV_WIDTH, c.conv_kernel}});
+        if ([I.pso[PL_KEY8] maxTotalThreadsPerThreadgroup] < 256u) I.pso[PL_KEY8] = nil;
+        if ([I.pso[PL_VAL8] maxTotalThreadsPerThreadgroup] < 256u) I.pso[PL_VAL8] = nil;
     }
 
     const MTLResourceOptions priv = MTLResourceStorageModePrivate;
@@ -728,40 +763,40 @@ void Ple::encode(id<MTLComputeCommandEncoder> enc, id h, uint32_t M) {
     auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
     barrier();   // h may have been written just before
     auto proj = [&](const Q4W& w, int role1, int role8, uint32_t m8_bn, int role_t, id<MTLBuffer> y, uint32_t N) {
+        const QmmParamsHost qp{M, N, w.in, 0u};
         if (M <= 4) {
             [enc setComputePipelineState:I.pso[role1 + static_cast<int>(M) - 1]];
-            bind_buffers(enc, {w.w, w.s, w.b, x, y});
-            [enc dispatchThreadgroups:MTLSizeMake(N / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            bind_buffers(enc, {w.w, w.s, w.b, x, y, y});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(N / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         } else if (M <= 8 && I.pso[role8] != nil) {
-            const QmmParamsHost qp{M, N, w.in, 0u};
             [enc setComputePipelineState:I.pso[role8]];
             bind_buffers(enc, {w.w, w.s, w.b, x, y});
             [enc setBytes:&qp length:sizeof(qp) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(N / m8_bn, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
-            const QmmParamsHost qp{M, N, w.in, 0u};
             [enc setComputePipelineState:I.pso[role_t]];
             bind_buffers(enc, {w.w, w.s, w.b, x, y});
             [enc setBytes:&qp length:sizeof(qp) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(N / 64, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
     };
-    proj(I.key, kgen::PL_KEY1, kgen::PL_KEY8, 32u, kgen::PL_KEYT, I.key_buf, I.C);
-    proj(I.val, kgen::PL_VAL1, kgen::PL_VAL8, 16u, kgen::PL_VALT, I.val_buf, I.d.D);
+    proj(I.key, PL_KEY1, PL_KEY8, 32u, PL_KEYT, I.key_buf, I.C);
+    proj(I.val, PL_VAL1, PL_VAL8, 16u, PL_VALT, I.val_buf, I.d.D);
     barrier();
 
-    [enc setComputePipelineState:I.pso[kgen::PL_GATE]];
+    [enc setComputePipelineState:I.pso[PL_GATE]];
     bind_buffers(enc, {I.key_buf, I.val_buf, h, I.wk, I.wq, I.wc, I.sig_buf});
     [enc setBytes:&rt length:sizeof(rt) atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(M) * I.d.HC, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(kgen::PLE_GATE_TG, 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(PLE_GATE_TG, 1, 1)];
     barrier();
 
-    [enc setComputePipelineState:I.pso[kgen::PL_CONV]];
+    [enc setComputePipelineState:I.pso[PL_CONV]];
     bind_buffers(enc, {h, I.key_buf, I.val_buf, I.sig_buf, I.cw, I.state[I.st_cur], I.state[I.st_cur ^ 1u]});
     [enc setBytes:&rt length:sizeof(rt) atIndex:7];
-    [enc dispatchThreadgroups:MTLSizeMake(I.C / kgen::PLE_CONV_TG, M + I.NS, 1)
-        threadsPerThreadgroup:MTLSizeMake(kgen::PLE_CONV_TG, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(I.C / PLE_CONV_TG, M + I.NS, 1)
+        threadsPerThreadgroup:MTLSizeMake(PLE_CONV_TG, 1, 1)];
     barrier();   // h and the new state, for whatever the caller records next
 
     I.st_cur ^= 1u;
@@ -823,11 +858,11 @@ void Ple::encode_keep(id<MTLComputeCommandEncoder> enc) {
         if (I.keep_h == nil) throw std::runtime_error("Ple: buffer allocation failed");
     }
     const uint32_t n = I.keep_n;
-    const PleRtHost rt{n, I.d.eps, I.mark_valid ? 1u : 0u, 0u};
-    [enc setComputePipelineState:I.pso[kgen::PL_CONV]];
+    const PleRtHost rt{n, I.d.eps, I.mark_valid ? 1u : 0u, I.c.ngram_size};
+    [enc setComputePipelineState:I.pso[PL_CONV]];
     bind_buffers(enc, {I.keep_h, I.key_buf, I.val_buf, I.sig_buf, I.cw, I.state[I.st_cur ^ 1u], I.state[I.st_cur]});
     [enc setBytes:&rt length:sizeof(rt) atIndex:7];
-    [enc dispatchThreadgroups:MTLSizeMake(I.C / kgen::PLE_CONV_TG, n + I.NS, 1) threadsPerThreadgroup:MTLSizeMake(kgen::PLE_CONV_TG, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(I.C / PLE_CONV_TG, n + I.NS, 1) threadsPerThreadgroup:MTLSizeMake(PLE_CONV_TG, 1, 1)];
     if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     I.keep_n = 0;
 }

@@ -1,18 +1,10 @@
 // Qwen4 hyper-connection residual (layers.py GatedResidual, _inject; model.py tile and hyper_connection_mixer).
-// Kernels come from src/kgen/kgen_hc.cpp, compiled once in init() for the model's (D, HC, R).
-//
-// encode_mix / encode_final pick a path by M:
-//   M <= small_max (default 4): per chunk of up to 4 rows, DOWNV (norm folded into the down GEMV; writes a, inject and
-//     rinv) then UPV (up GEMV, sigmoid, combine). 2 dispatches per chunk.
-//   M > small_max: NORM (rinv, n half, inject), DOWN_MM (split-K for small grids, then REDUCE), UP_MM. 3 or 4
-//     dispatches; 16-row tiles up to HcTune::mm_small_max rows.
-// Scratch (owned here, reused by every call): a [max_rows, R] f32, rinv [max_rows, HC] f32, n [max_rows, HC * D] half,
-// split-K partials f32 (4 MB at max_rows = 512 with the default tiles; ~13 MB of scratch in all).
+// Uses offline embedded shaders/tfc/tfc_hc_ple.metal (specialized via MTLFunctionConstantValues in init()).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
 #include "qwen4_parts.hpp"
-#include "kgen_hc.hpp"
+#include "mometal_fc.h"
 #include "metal_bind.hpp"
 #include "metal_ctx.hpp"
 
@@ -20,18 +12,155 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace q4m {
 
 namespace {
 
-id<MTLLibrary> hc_compile(id<MTLDevice> dev, const std::string& src) {
-    return (id<MTLLibrary>)mi::MetalContext::compile_source_cached(dev, "qwen4_hc", src);
+constexpr uint32_t HC_MAX_MR = 4u;
+
+struct HcShape {
+    uint32_t D = 2048;
+    uint32_t HC = 4;
+    uint32_t R = 256;
+};
+
+struct HcTune {
+    uint32_t down_rb = 4;
+    uint32_t down_sps = 4;
+    uint32_t up_nsg = 8;
+    uint32_t mm_down_bm = 64, mm_down_bm_s = 16, mm_down_bn = 32;
+    uint32_t mm_up_bm = 64, mm_up_bm_s = 16, mm_up_bd = 8, mm_up_bd_s = 8;
+    uint32_t mm_small_max = 48;
+    uint32_t mm_target_tgs = 512;
+    uint32_t mm_target_tgs_s = 256;
+    uint32_t mm_min_steps = 4;
+};
+
+enum HcRole : int {
+    HC_TILE = 0, HC_INJECT,
+    HC_DOWNV_C1, HC_DOWNV_C2, HC_DOWNV_C3, HC_DOWNV_C4,
+    HC_DOWNV_F1, HC_DOWNV_F2, HC_DOWNV_F3, HC_DOWNV_F4,
+    HC_UPV1, HC_UPV2, HC_UPV3, HC_UPV4,
+    HC_NORM_C, HC_NORM_F, HC_DOWN_MM_S, HC_REDUCE, HC_UP_MM_S,
+    HC_NORM_CI,
+    HC_DOWN_T, HC_UP_T,
+    HC_NORM_M8, HC_NORM_CI8, HC_DOWN_C8, HC_DOWN_F8, HC_UP_M8,
+    HC_COUNT
+};
+
+struct HcGrid { uint32_t x = 1, y = 1, z = 1, threads = 32; };
+
+bool hc_supported(const HcShape& s, const HcTune& t, std::string* why_not) {
+    const char* bad = nullptr;
+    if (s.D == 0 || s.HC == 0 || s.R == 0) bad = "zero dimension";
+    else if (s.HC > 8u) bad = "HC > 8 not supported by offline TFC kernels";
+    else if (s.D % 1024u != 0 || s.D > 8192u) bad = "D must be a multiple of 1024 (<= 8192)";
+    else if (s.HC * s.D > 32768u) bad = "HC * D > 32768";
+    else if (s.HC * t.down_sps > 32u) bad = "HC * down_sps > 32";
+    else if (t.down_sps == 0 || s.D % (512u * t.down_sps) != 0) bad = "D % (512 * down_sps) != 0";
+    else if (s.R < 64u || s.R > 512u || s.R % 64u != 0 || 32u % (s.R / 32u) != 0)
+        bad = "R must be 64, 128, 256 or 512";
+    else if (s.D % (t.up_nsg * (32u / (s.R / 32u))) != 0) bad = "D % (up_nsg * dps) != 0";
+    else if (s.R % t.mm_down_bn != 0) bad = "R % mm_down_bn != 0";
+    else if (64u % s.HC != 0 || s.D % (64u / s.HC) != 0) bad = "HC must divide 64 and 64 / HC divide D";
+    if (bad == nullptr) return true;
+    if (why_not != nullptr) *why_not = std::string("hc: ") + bad;
+    return false;
 }
 
-id<MTLComputePipelineState> hc_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name, uint32_t imm_mask = 0x7u) {
-    return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_cached(
-        dev, "qwen4_hc", lib, name, mi::PipelineHints::immutable_buffers(imm_mask, /*tg_mult32=*/true));
+bool hc_mm_small(const HcTune& t, uint32_t M) { return M <= t.mm_small_max; }
+
+uint32_t hc_split_k_t(const HcShape& s, uint32_t M) {
+    const uint32_t tiles = (s.R / 64u) * ((M + 63u) / 64u), K = s.HC * s.D;
+    uint32_t sk = 1;
+    while (tiles * sk * 2u <= 640u && K % (sk * 2u * 64u) == 0u && K / (sk * 2u) >= 512u) sk *= 2u;
+    return sk;
+}
+
+uint32_t hc_split_k(const HcShape& s, const HcTune& t, uint32_t M) {
+    const bool small = hc_mm_small(t, M);
+    const uint32_t bm = small ? t.mm_down_bm_s : t.mm_down_bm, bk = 64u, min_cols = 64u * t.mm_min_steps;
+    const uint32_t tiles = (s.R / t.mm_down_bn) * ((M + bm - 1u) / bm), K = s.HC * s.D;
+    uint32_t sk = 1;
+    const uint32_t target = small ? t.mm_target_tgs_s : t.mm_target_tgs;
+    while (tiles * sk * 2u <= target && K % (sk * 2u * bk) == 0u && K / (sk * 2u) >= min_cols) sk *= 2u;
+    return sk;
+}
+
+HcGrid hc_grid(int role, const HcShape& s, const HcTune& t, uint32_t M) {
+    HcGrid g;
+    const uint32_t elems = M * s.HC * (s.D / 4u);
+    switch (role) {
+        case HC_TILE:
+        case HC_INJECT: g.threads = 256; g.x = (elems + 255u) / 256u; break;
+        case HC_DOWNV_C1: case HC_DOWNV_C2: case HC_DOWNV_C3: case HC_DOWNV_C4:
+            g.threads = s.HC * t.down_sps * 32u; g.x = (s.R + s.HC + t.down_rb - 1u) / t.down_rb; break;
+        case HC_DOWNV_F1: case HC_DOWNV_F2: case HC_DOWNV_F3: case HC_DOWNV_F4:
+            g.threads = s.HC * t.down_sps * 32u; g.x = (s.R + t.down_rb - 1u) / t.down_rb; break;
+        case HC_UPV1: case HC_UPV2: case HC_UPV3: case HC_UPV4:
+            g.threads = t.up_nsg * 32u;
+            g.x = s.D / (t.up_nsg * (32u / (s.R / 32u)));
+            break;
+        case HC_NORM_C: case HC_NORM_F: case HC_NORM_CI: g.threads = 256; g.x = M; break;
+        case HC_DOWN_T: g.threads = 128; g.x = s.R / 64u; g.y = (M + 63u) / 64u; g.z = hc_split_k_t(s, M); break;
+        case HC_UP_T: g.threads = 128; g.x = s.D / (64u / s.HC); g.y = (M + 63u) / 64u; break;
+        case HC_DOWN_MM_S: {
+            const uint32_t bm = t.mm_down_bm_s;
+            g.threads = 128; g.x = s.R / t.mm_down_bn; g.y = (M + bm - 1u) / bm; g.z = hc_split_k(s, t, M);
+            break;
+        }
+        case HC_REDUCE: g.threads = 256; g.x = (M * s.R + 31u) / 32u; break;
+        case HC_UP_MM_S: {
+            const uint32_t bm = t.mm_up_bm_s;
+            g.threads = 128; g.x = s.D / t.mm_up_bd_s; g.y = (M + bm - 1u) / bm;
+            break;
+        }
+        case HC_NORM_M8: case HC_NORM_CI8: g.threads = 256; g.x = M * s.HC; break;
+        case HC_DOWN_C8: g.threads = 512; g.x = (s.R + s.HC + 7u) / 8u; break;
+        case HC_DOWN_F8: g.threads = 512; g.x = (s.R + 7u) / 8u; break;
+        case HC_UP_M8: g.threads = 32u * std::min<uint32_t>(s.R / 64u, 8u); g.x = s.D / 8u; break;
+        default: break;
+    }
+    return g;
+}
+
+id<MTLComputePipelineState> hc_tfc_pipeline(
+    id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name,
+    const std::vector<std::pair<uint32_t, uint32_t>>& u32_consts,
+    const std::vector<std::pair<uint32_t, bool>>& bool_consts,
+    uint32_t imm_mask) {
+    @autoreleasepool {
+        MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
+        for (const auto& [idx, val] : u32_consts) {
+            uint32_t v = val;
+            [fcv setConstantValue:&v type:MTLDataTypeUInt atIndex:idx];
+        }
+        for (const auto& [idx, val] : bool_consts) {
+            bool b = val;
+            [fcv setConstantValue:&b type:MTLDataTypeBool atIndex:idx];
+        }
+        NSError* err = nil;
+        NSString* ns = [NSString stringWithUTF8String:name.c_str()];
+        id<MTLFunction> fn = [lib newFunctionWithName:ns constantValues:fcv error:&err];
+        if (!fn) {
+            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
+            throw std::runtime_error("HyperConn: failed to specialize TFC kernel " + name + ": " + msg);
+        }
+        MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+        desc.computeFunction = fn;
+        desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+        for (uint32_t b = 0; b < 31u; ++b) {
+            if ((imm_mask >> b) & 1u) desc.buffers[b].mutability = MTLMutabilityImmutable;
+        }
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
+        if (!pso) {
+            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
+            throw std::runtime_error("HyperConn: failed to create TFC PSO " + name + ": " + msg);
+        }
+        return pso;
+    }
 }
 
 int64_t numel(const mi::TensorView& t) { return t.numel(); }
@@ -52,15 +181,15 @@ HcWeights load_hc(const mi::SafetensorsStore& st, const std::string& prefix) {
 
 struct HyperConn::Impl {
     Dims d;
-    kgen::HcShape shape;
-    kgen::HcTune tune;
+    HcShape shape;
+    HcTune tune;
     uint32_t small_max = 2u;
     id<MTLDevice> dev = nil;
-    id<MTLComputePipelineState> pso[2][kgen::HC_COUNT] = {};   // [aligned]
+    id<MTLComputePipelineState> pso[2][HC_COUNT] = {};   // [aligned]
     id<MTLBuffer> a = nil, rinv = nil, n = nil, part = nil, inj_dummy = nil;
 
     void dispatch(id<MTLComputeCommandEncoder> enc, int role, bool aligned, uint32_t M) const {
-        const kgen::HcGrid g = kgen::hc_grid(role, shape, tune, M);
+        const HcGrid g = hc_grid(role, shape, tune, M);
         [enc setComputePipelineState:pso[aligned ? 1 : 0][role]];
         [enc dispatchThreadgroups:MTLSizeMake(g.x, g.y, g.z) threadsPerThreadgroup:MTLSizeMake(g.threads, 1, 1)];
     }
@@ -68,7 +197,6 @@ struct HyperConn::Impl {
         if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
     static bool aligned(const Q4W& q) {
-        // The aligned library reads weight words with up to 16-byte loads; scales and biases are always read byte-wise.
         return (q.w.offset % 16u) == 0u;
     }
     void check(const HcWeights& w, bool combine, uint32_t M) const {
@@ -79,7 +207,6 @@ struct HyperConn::Impl {
             throw std::invalid_argument(combine ? "HyperConn::encode_mix: weight shapes do not match Dims"
                                                 : "HyperConn::encode_final: weight shapes do not match Dims");
     }
-    // y_inj (combine only, M > small_max): h += inject * y_inj first, in the NORM pass.
     void mix(id<MTLComputeCommandEncoder> enc, const HcWeights& w, id<MTLBuffer> h, id<MTLBuffer> x, id<MTLBuffer> inject,
              uint32_t M, bool combine, id<MTLBuffer> y_inj = nil) const {
         check(w, combine, M);
@@ -88,9 +215,9 @@ struct HyperConn::Impl {
         const bool al_d = aligned(w.down), al_u = aligned(w.up);
         id<MTLBuffer> inj = combine ? inject : inj_dummy;
         if (M <= small_max) {
-            for (uint32_t m0 = 0; m0 < M; m0 += kgen::HC_MAX_MR) {
-                const uint32_t mr = std::min<uint32_t>(kgen::HC_MAX_MR, M - m0);
-                const int down = (combine ? kgen::HC_DOWNV_C1 : kgen::HC_DOWNV_F1) + static_cast<int>(mr - 1);
+            for (uint32_t m0 = 0; m0 < M; m0 += HC_MAX_MR) {
+                const uint32_t mr = std::min<uint32_t>(HC_MAX_MR, M - m0);
+                const int down = (combine ? HC_DOWNV_C1 : HC_DOWNV_F1) + static_cast<int>(mr - 1);
                 const size_t h_off = static_cast<size_t>(m0) * K * 4u;
                 const size_t i_off = combine ? static_cast<size_t>(m0) * d.HC * 4u : 0u;
                 bind_buffers(enc, {w.down.w, w.down.s, w.down.b, {h, h_off}, w.norm, a, rinv, {inj, i_off}});
@@ -98,8 +225,8 @@ struct HyperConn::Impl {
                 dispatch(enc, down, al_d, mr);
                 barrier(enc);
                 bind_buffers(enc, {w.up.w, w.up.s, w.up.b, a, {h, h_off}, w.norm, rinv, {x, static_cast<size_t>(m0) * d.D * 2u}});
-                dispatch(enc, kgen::HC_UPV1 + static_cast<int>(mr - 1), al_u, mr);
-                if (m0 + mr < M) barrier(enc);   // the next chunk reuses a and rinv
+                dispatch(enc, HC_UPV1 + static_cast<int>(mr - 1), al_u, mr);
+                if (m0 + mr < M) barrier(enc);
             }
             return;
         }
@@ -107,45 +234,44 @@ struct HyperConn::Impl {
             bind_buffers(enc, {h, w.norm, n});
             [enc setBytes:&d.eps length:sizeof(float) atIndex:3];
             if (y_inj != nil) bind_buffers(enc, {y_inj, inj}, 4);
-            dispatch(enc, y_inj != nil ? kgen::HC_NORM_CI8 : kgen::HC_NORM_M8, false, M);
+            dispatch(enc, y_inj != nil ? HC_NORM_CI8 : HC_NORM_M8, false, M);
             barrier(enc);
             bind_buffers(enc, {w.down.w, w.down.s, w.down.b, n, a, inj});
             [enc setBytes:&M length:sizeof(uint32_t) atIndex:6];
-            dispatch(enc, combine ? kgen::HC_DOWN_C8 : kgen::HC_DOWN_F8, al_d, M);
+            dispatch(enc, combine ? HC_DOWN_C8 : HC_DOWN_F8, al_d, M);
             barrier(enc);
             bind_buffers(enc, {w.up.w, w.up.s, w.up.b, a, n, x});
             [enc setBytes:&M length:sizeof(uint32_t) atIndex:6];
-            dispatch(enc, kgen::HC_UP_M8, al_u, M);
+            dispatch(enc, HC_UP_M8, al_u, M);
             return;
         }
-        const bool small = kgen::hc_mm_small(tune, M);   // else the 64 x 64 tile kernels DOWN_T and UP_T
-        const uint32_t sk = small ? kgen::hc_split_k(shape, tune, M) : kgen::hc_split_k_t(shape, M);
+        const bool small = hc_mm_small(tune, M);
+        const uint32_t sk = small ? hc_split_k(shape, tune, M) : hc_split_k_t(shape, M);
         bind_buffers(enc, {h, w.norm, w.down.w, w.down.s, w.down.b, n, rinv, inj});
         [enc setBytes:&d.eps length:sizeof(float) atIndex:8];
         if (y_inj != nil) [enc setBuffer:y_inj offset:0 atIndex:9];
-        dispatch(enc, y_inj != nil ? kgen::HC_NORM_CI : (combine ? kgen::HC_NORM_C : kgen::HC_NORM_F), false, M);
+        dispatch(enc, y_inj != nil ? HC_NORM_CI : (combine ? HC_NORM_C : HC_NORM_F), false, M);
         barrier(enc);
         bind_buffers(enc, {w.down.w, w.down.s, w.down.b, n, a});
         [enc setBytes:&M length:sizeof(uint32_t) atIndex:5];
         [enc setBuffer:part offset:0 atIndex:6];
-        dispatch(enc, small ? kgen::HC_DOWN_MM_S : kgen::HC_DOWN_T, al_d, M);
+        dispatch(enc, small ? HC_DOWN_MM_S : HC_DOWN_T, al_d, M);
         barrier(enc);
         if (sk > 1u) {
             const uint32_t msk[2] = {M, sk};
             bind_buffers(enc, {part, a});
             [enc setBytes:msk length:sizeof(msk) atIndex:2];
-            dispatch(enc, kgen::HC_REDUCE, false, M);
+            dispatch(enc, HC_REDUCE, false, M);
             barrier(enc);
         }
         if (small) {
             bind_buffers(enc, {w.up.w, w.up.s, w.up.b, a, h, w.norm, rinv, x});
             [enc setBytes:&M length:sizeof(uint32_t) atIndex:8];
-            dispatch(enc, kgen::HC_UP_MM_S, al_u, M);
+            dispatch(enc, HC_UP_MM_S, al_u, M);
         } else {
-            // Large-M UP_T reads already-normalized half N directly (2x less epilogue read bandwidth than H+WN+RINV).
             bind_buffers(enc, {w.up.w, w.up.s, w.up.b, a, n, x});
             [enc setBytes:&M length:sizeof(uint32_t) atIndex:6];
-            dispatch(enc, kgen::HC_UP_T, al_u, M);
+            dispatch(enc, HC_UP_T, al_u, M);
         }
     }
 };
@@ -157,28 +283,63 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
     Impl& I = *impl_;
     I.d = d;
     I.dev = dev;
-    I.shape = kgen::HcShape{d.D, d.HC, d.R};
+    I.shape = HcShape{d.D, d.HC, d.R};
     if (const char* e = std::getenv("MOMETAL_HC_SMALL_MAX")) I.small_max = static_cast<uint32_t>(std::strtoul(e, nullptr, 10));
     std::string why;
-    if (!kgen::hc_supported(I.shape, I.tune, &why)) throw std::invalid_argument("HyperConn::init: " + why);
+    if (!hc_supported(I.shape, I.tune, &why)) throw std::invalid_argument("HyperConn::init: " + why);
     @autoreleasepool {
+        id<MTLLibrary> lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_hc_ple_m30.metallib");
+        if (lib == nil) throw std::runtime_error("HyperConn::init: embedded tfc_hc_ple_m30.metallib unavailable");
+
+        const uint32_t hc_cap = (d.HC <= 4u) ? 4u : 8u;
+        const std::string hc_sfx = "_hc" + std::to_string(hc_cap);
+        const uint32_t ni_full = (d.HC * d.D) / 1024u;
+        const uint32_t ni_cap = (ni_full <= 8u) ? 8u : ((ni_full <= 16u) ? 16u : 32u);
+        const uint32_t ni8 = d.D / 1024u;
+        const uint32_t ni8_cap = (ni8 <= 2u) ? 2u : ((ni8 <= 4u) ? 4u : 8u);
+        const uint32_t up_ks = std::min<uint32_t>(d.R / 64u, 8u);
+        const std::vector<std::pair<uint32_t, uint32_t>> u32_dhc = {{mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC}};
+        const std::vector<std::pair<uint32_t, uint32_t>> u32_all = {{mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC}, {mi::fc::FC_DIM_N, d.R}};
+        const std::vector<std::pair<uint32_t, uint32_t>> u32_red = {{mi::fc::FC_HC_BRANCHES, d.HC}, {mi::fc::FC_DIM_N, d.R}};
+
+        // Alignment-independent kernels
+        id<MTLComputePipelineState> p_tile     = hc_tfc_pipeline(dev, lib, "tfc_hc_tile", u32_dhc, {}, 0u);
+        id<MTLComputePipelineState> p_inject   = hc_tfc_pipeline(dev, lib, "tfc_hc_inject", u32_dhc, {}, 0u);
+        id<MTLComputePipelineState> p_reduce   = hc_tfc_pipeline(dev, lib, "tfc_hc_reduce", u32_red, {}, 0u);
+        id<MTLComputePipelineState> p_norm_c   = hc_tfc_pipeline(dev, lib, "tfc_hc_norm_c_ni" + std::to_string(ni_cap), u32_all, {}, 0x1Eu);
+        id<MTLComputePipelineState> p_norm_f   = hc_tfc_pipeline(dev, lib, "tfc_hc_norm_f_ni" + std::to_string(ni_cap), u32_all, {}, 0x1Eu);
+        id<MTLComputePipelineState> p_norm_ci  = hc_tfc_pipeline(dev, lib, "tfc_hc_norm_ci_ni" + std::to_string(ni_cap), u32_all, {}, 0x1Eu);
+        id<MTLComputePipelineState> p_norm_m8  = hc_tfc_pipeline(dev, lib, "tfc_hc_norm_m8_ni" + std::to_string(ni8_cap), u32_dhc, {}, 0x2u);
+        id<MTLComputePipelineState> p_norm_ci8 = hc_tfc_pipeline(dev, lib, "tfc_hc_norm_ci8_ni" + std::to_string(ni8_cap), u32_dhc, {}, 0x2u);
+
         for (int al = 0; al < 2; ++al) {
-            const kgen::Library lib = kgen::hc_library(I.shape, al == 1, I.tune);
-            id<MTLLibrary> mlib = hc_compile(dev, lib.source);
-            for (int r = 0; r < kgen::HC_COUNT; ++r) {
-                // Only static model weight buffers (W, S, B, WN) are MTLMutabilityImmutable; scratch/activation
-                // buffers (H, N, A, Y, INJ, P) change between dispatches within the same command buffer.
-                uint32_t imm = 0x7u;
-                if (r == kgen::HC_TILE || r == kgen::HC_INJECT || r == kgen::HC_REDUCE) imm = 0u;
-                else if (r == kgen::HC_NORM_C || r == kgen::HC_NORM_F || r == kgen::HC_NORM_CI) imm = 0x1Eu;
-                else if (r == kgen::HC_NORM_M8 || r == kgen::HC_NORM_CI8) imm = 0x2u;
-                I.pso[al][r] = hc_pipeline(dev, mlib, lib.kernels[r], imm);
+            const bool a16 = (al == 1);
+            const std::vector<std::pair<uint32_t, bool>> b_al = {{mi::fc::FC_ALIGNED16, a16}};
+            I.pso[al][HC_TILE]     = p_tile;
+            I.pso[al][HC_INJECT]   = p_inject;
+            I.pso[al][HC_REDUCE]   = p_reduce;
+            I.pso[al][HC_NORM_C]   = p_norm_c;
+            I.pso[al][HC_NORM_F]   = p_norm_f;
+            I.pso[al][HC_NORM_CI]  = p_norm_ci;
+            I.pso[al][HC_NORM_M8]  = p_norm_m8;
+            I.pso[al][HC_NORM_CI8] = p_norm_ci8;
+            for (uint32_t mr = 1u; mr <= 4u; ++mr) {
+                I.pso[al][HC_DOWNV_C1 + int(mr - 1u)] = hc_tfc_pipeline(dev, lib, "tfc_hc_downv_c" + std::to_string(mr), u32_all, b_al, 0x7u);
+                I.pso[al][HC_DOWNV_F1 + int(mr - 1u)] = hc_tfc_pipeline(dev, lib, "tfc_hc_downv_f" + std::to_string(mr), u32_all, b_al, 0x7u);
+                I.pso[al][HC_UPV1     + int(mr - 1u)] = hc_tfc_pipeline(dev, lib, "tfc_hc_upv_m" + std::to_string(mr) + hc_sfx, u32_all, b_al, 0x7u);
             }
+            I.pso[al][HC_DOWN_MM_S] = hc_tfc_pipeline(dev, lib, "tfc_hc_down_mm_s", u32_all, b_al, 0x7u);
+            I.pso[al][HC_UP_MM_S]   = hc_tfc_pipeline(dev, lib, "tfc_hc_up_mm_s" + hc_sfx, u32_all, b_al, 0x7u);
+            I.pso[al][HC_DOWN_T]    = hc_tfc_pipeline(dev, lib, "tfc_hc_down_t", u32_all, b_al, 0x7u);
+            I.pso[al][HC_UP_T]      = hc_tfc_pipeline(dev, lib, "tfc_hc_up_t", u32_all, b_al, 0x7u);
+            I.pso[al][HC_DOWN_C8]   = hc_tfc_pipeline(dev, lib, "tfc_hc_down_m8", u32_all, {{mi::fc::FC_ALIGNED16, a16}, {mi::fc::FC_ADD_RESIDUAL, true}}, 0x7u);
+            I.pso[al][HC_DOWN_F8]   = hc_tfc_pipeline(dev, lib, "tfc_hc_down_m8", u32_all, {{mi::fc::FC_ALIGNED16, a16}, {mi::fc::FC_ADD_RESIDUAL, false}}, 0x7u);
+            I.pso[al][HC_UP_M8]     = hc_tfc_pipeline(dev, lib, "tfc_hc_up_m8_ks" + std::to_string(up_ks) + hc_sfx, u32_all, b_al, 0x7u);
         }
     }
     for (int al = 0; al < 2; ++al)
-        for (int r = 0; r < kgen::HC_COUNT; ++r) {
-            const kgen::HcGrid g = kgen::hc_grid(r, I.shape, I.tune, 1);
+        for (int r = 0; r < HC_COUNT; ++r) {
+            const HcGrid g = hc_grid(r, I.shape, I.tune, 1);
             if ([I.pso[al][r] maxTotalThreadsPerThreadgroup] < g.threads)
                 throw std::runtime_error("HyperConn::init: pipeline allows fewer threads per threadgroup than its dispatch");
         }
@@ -187,12 +348,13 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
     I.a = [dev newBufferWithLength:rows * d.R * sizeof(float) options:opt];
     I.rinv = [dev newBufferWithLength:rows * d.HC * sizeof(float) options:opt];
     I.n = [dev newBufferWithLength:rows * d.HC * d.D * 2u options:opt];
-    size_t part_floats = 1;   // the largest split-K partial set over M = small_max + 1 .. max_rows
+    size_t part_floats = 1;
     for (uint32_t M = I.small_max + 1; M <= d.max_rows; ++M)
-        part_floats = std::max<size_t>(part_floats, size_t(std::max(kgen::hc_split_k(I.shape, I.tune, M), kgen::hc_split_k_t(I.shape, M))) * M * d.R);
+        part_floats = std::max<size_t>(part_floats, size_t(std::max(hc_split_k(I.shape, I.tune, M), hc_split_k_t(I.shape, M))) * M * d.R);
     I.part = [dev newBufferWithLength:part_floats * sizeof(float) options:opt];
     I.inj_dummy = [dev newBufferWithLength:16 options:opt];
-    if (I.a == nil || I.rinv == nil || I.n == nil || I.part == nil || I.inj_dummy == nil) throw std::runtime_error("HyperConn::init: scratch allocation failed");
+    if (I.a == nil || I.rinv == nil || I.n == nil || I.part == nil || I.inj_dummy == nil)
+        throw std::runtime_error("HyperConn::init: scratch allocation failed");
 }
 
 void HyperConn::encode_tile(id<MTLComputeCommandEncoder> enc, id e, id h, uint32_t M) {
@@ -201,7 +363,7 @@ void HyperConn::encode_tile(id<MTLComputeCommandEncoder> enc, id e, id h, uint32
     if (M > I.d.max_rows) throw std::invalid_argument("HyperConn::encode_tile: M above Dims::max_rows");
     bind_buffers(enc, {e, h});
     [enc setBytes:&M length:sizeof(uint32_t) atIndex:2];
-    I.dispatch(enc, kgen::HC_TILE, false, M);
+    I.dispatch(enc, HC_TILE, false, M);
 }
 
 void HyperConn::encode_mix(id<MTLComputeCommandEncoder> enc, const HcWeights& w, id h, id x, id inject, uint32_t M) {
@@ -214,7 +376,7 @@ void HyperConn::encode_inject(id<MTLComputeCommandEncoder> enc, id h, id y, id i
     if (M > I.d.max_rows) throw std::invalid_argument("HyperConn::encode_inject: M above Dims::max_rows");
     bind_buffers(enc, {h, y, inject});
     [enc setBytes:&M length:sizeof(uint32_t) atIndex:3];
-    I.dispatch(enc, kgen::HC_INJECT, false, M);
+    I.dispatch(enc, HC_INJECT, false, M);
 }
 
 void HyperConn::encode_inject_mix(id<MTLComputeCommandEncoder> enc, const HcWeights& w, id h, id y, id x, id inject, uint32_t M) {
