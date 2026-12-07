@@ -109,6 +109,7 @@ function(mometal_target_defaults TARGET)
         $<$<CONFIG:Release,RelWithDebInfo>:-fno-math-errno>
         -Wall
         -Wextra
+        -Werror
         $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
     )
     if(MOMETAL_ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")

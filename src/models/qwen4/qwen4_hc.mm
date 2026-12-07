@@ -5,6 +5,7 @@
 
 #include "qwen4_parts.hpp"
 #include "mometal_fc.h"
+#include "compute_pass.hpp"
 #include "metal_bind.hpp"
 #include "metal_ctx.hpp"
 
@@ -131,36 +132,9 @@ id<MTLComputePipelineState> hc_tfc_pipeline(
     const std::vector<std::pair<uint32_t, uint32_t>>& u32_consts,
     const std::vector<std::pair<uint32_t, bool>>& bool_consts,
     uint32_t imm_mask) {
-    @autoreleasepool {
-        MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
-        for (const auto& [idx, val] : u32_consts) {
-            uint32_t v = val;
-            [fcv setConstantValue:&v type:MTLDataTypeUInt atIndex:idx];
-        }
-        for (const auto& [idx, val] : bool_consts) {
-            bool b = val;
-            [fcv setConstantValue:&b type:MTLDataTypeBool atIndex:idx];
-        }
-        NSError* err = nil;
-        NSString* ns = [NSString stringWithUTF8String:name.c_str()];
-        id<MTLFunction> fn = [lib newFunctionWithName:ns constantValues:fcv error:&err];
-        if (!fn) {
-            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
-            throw std::runtime_error("HyperConn: failed to specialize TFC kernel " + name + ": " + msg);
-        }
-        MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
-        desc.computeFunction = fn;
-        desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
-        for (uint32_t b = 0; b < 31u; ++b) {
-            if ((imm_mask >> b) & 1u) desc.buffers[b].mutability = MTLMutabilityImmutable;
-        }
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
-        if (!pso) {
-            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
-            throw std::runtime_error("HyperConn: failed to create TFC PSO " + name + ": " + msg);
-        }
-        return pso;
-    }
+    return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+        dev, "tfc_hc_ple", lib, name, u32_consts, bool_consts,
+        mi::PipelineHints::immutable_buffers(imm_mask, /*tg_mult32=*/true));
 }
 
 int64_t numel(const mi::TensorView& t) { return t.numel(); }
@@ -193,6 +167,11 @@ struct HyperConn::Impl {
         [enc setComputePipelineState:pso[aligned ? 1 : 0][role]];
         [enc dispatchThreadgroups:MTLSizeMake(g.x, g.y, g.z) threadsPerThreadgroup:MTLSizeMake(g.threads, 1, 1)];
     }
+    void dispatch_pass(mi::ComputePass& pass, int role, bool aligned, uint32_t M) const {
+        const HcGrid g = hc_grid(role, shape, tune, M);
+        pass.set_pipeline(pso[aligned ? 1 : 0][role]);
+        pass.dispatch(MTLSizeMake(g.x, g.y, g.z), MTLSizeMake(g.threads, 1, 1));
+    }
     static void barrier(id<MTLComputeCommandEncoder> enc) {
         if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
@@ -211,6 +190,7 @@ struct HyperConn::Impl {
              uint32_t M, bool combine, id<MTLBuffer> y_inj = nil) const {
         check(w, combine, M);
         if (M == 0) return;
+        mi::ComputePass pass(enc, enc.dispatchType == MTLDispatchTypeConcurrent);
         const uint32_t K = d.HC * d.D;
         const bool al_d = aligned(w.down), al_u = aligned(w.up);
         id<MTLBuffer> inj = combine ? inject : inj_dummy;
@@ -220,58 +200,58 @@ struct HyperConn::Impl {
                 const int down = (combine ? HC_DOWNV_C1 : HC_DOWNV_F1) + static_cast<int>(mr - 1);
                 const size_t h_off = static_cast<size_t>(m0) * K * 4u;
                 const size_t i_off = combine ? static_cast<size_t>(m0) * d.HC * 4u : 0u;
-                bind_buffers(enc, {w.down.w, w.down.s, w.down.b, {h, h_off}, w.norm, a, rinv, {inj, i_off}});
-                [enc setBytes:&d.eps length:sizeof(float) atIndex:8];
-                dispatch(enc, down, al_d, mr);
-                barrier(enc);
-                bind_buffers(enc, {w.up.w, w.up.s, w.up.b, a, {h, h_off}, w.norm, rinv, {x, static_cast<size_t>(m0) * d.D * 2u}});
-                dispatch(enc, HC_UPV1 + static_cast<int>(mr - 1), al_u, mr);
-                if (m0 + mr < M) barrier(enc);
+                pass.bind_buffers({w.down.w, w.down.s, w.down.b, {h, h_off}, w.norm, a, rinv, {inj, i_off}});
+                pass.set_bytes(d.eps, 8);
+                dispatch_pass(pass, down, al_d, mr);
+                pass.barrier();
+                pass.bind_buffers({w.up.w, w.up.s, w.up.b, a, {h, h_off}, w.norm, rinv, {x, static_cast<size_t>(m0) * d.D * 2u}});
+                dispatch_pass(pass, HC_UPV1 + static_cast<int>(mr - 1), al_u, mr);
+                if (m0 + mr < M) pass.barrier();
             }
             return;
         }
         if (M <= 8u) {
-            bind_buffers(enc, {h, w.norm, n});
-            [enc setBytes:&d.eps length:sizeof(float) atIndex:3];
-            if (y_inj != nil) bind_buffers(enc, {y_inj, inj}, 4);
-            dispatch(enc, y_inj != nil ? HC_NORM_CI8 : HC_NORM_M8, false, M);
-            barrier(enc);
-            bind_buffers(enc, {w.down.w, w.down.s, w.down.b, n, a, inj});
-            [enc setBytes:&M length:sizeof(uint32_t) atIndex:6];
-            dispatch(enc, combine ? HC_DOWN_C8 : HC_DOWN_F8, al_d, M);
-            barrier(enc);
-            bind_buffers(enc, {w.up.w, w.up.s, w.up.b, a, n, x});
-            [enc setBytes:&M length:sizeof(uint32_t) atIndex:6];
-            dispatch(enc, HC_UP_M8, al_u, M);
+            pass.bind_buffers({h, w.norm, n});
+            pass.set_bytes(d.eps, 3);
+            if (y_inj != nil) pass.bind_buffers({y_inj, inj}, 4);
+            dispatch_pass(pass, y_inj != nil ? HC_NORM_CI8 : HC_NORM_M8, false, M);
+            pass.barrier();
+            pass.bind_buffers({w.down.w, w.down.s, w.down.b, n, a, inj});
+            pass.set_bytes(M, 6);
+            dispatch_pass(pass, combine ? HC_DOWN_C8 : HC_DOWN_F8, al_d, M);
+            pass.barrier();
+            pass.bind_buffers({w.up.w, w.up.s, w.up.b, a, n, x});
+            pass.set_bytes(M, 6);
+            dispatch_pass(pass, HC_UP_M8, al_u, M);
             return;
         }
         const bool small = hc_mm_small(tune, M);
         const uint32_t sk = small ? hc_split_k(shape, tune, M) : hc_split_k_t(shape, M);
-        bind_buffers(enc, {h, w.norm, w.down.w, w.down.s, w.down.b, n, rinv, inj});
-        [enc setBytes:&d.eps length:sizeof(float) atIndex:8];
-        if (y_inj != nil) [enc setBuffer:y_inj offset:0 atIndex:9];
-        dispatch(enc, y_inj != nil ? HC_NORM_CI : (combine ? HC_NORM_C : HC_NORM_F), false, M);
-        barrier(enc);
-        bind_buffers(enc, {w.down.w, w.down.s, w.down.b, n, a});
-        [enc setBytes:&M length:sizeof(uint32_t) atIndex:5];
-        [enc setBuffer:part offset:0 atIndex:6];
-        dispatch(enc, small ? HC_DOWN_MM_S : HC_DOWN_T, al_d, M);
-        barrier(enc);
+        pass.bind_buffers({h, w.norm, w.down.w, w.down.s, w.down.b, n, rinv, inj});
+        pass.set_bytes(d.eps, 8);
+        if (y_inj != nil) pass.bind_buffers({y_inj}, 9);
+        dispatch_pass(pass, y_inj != nil ? HC_NORM_CI : (combine ? HC_NORM_C : HC_NORM_F), false, M);
+        pass.barrier();
+        pass.bind_buffers({w.down.w, w.down.s, w.down.b, n, a});
+        pass.set_bytes(M, 5);
+        pass.bind_buffers({part}, 6);
+        dispatch_pass(pass, small ? HC_DOWN_MM_S : HC_DOWN_T, al_d, M);
+        pass.barrier();
         if (sk > 1u) {
             const uint32_t msk[2] = {M, sk};
-            bind_buffers(enc, {part, a});
-            [enc setBytes:msk length:sizeof(msk) atIndex:2];
-            dispatch(enc, HC_REDUCE, false, M);
-            barrier(enc);
+            pass.bind_buffers({part, a});
+            pass.set_bytes_raw(msk, sizeof(msk), 2);
+            dispatch_pass(pass, HC_REDUCE, false, M);
+            pass.barrier();
         }
         if (small) {
-            bind_buffers(enc, {w.up.w, w.up.s, w.up.b, a, h, w.norm, rinv, x});
-            [enc setBytes:&M length:sizeof(uint32_t) atIndex:8];
-            dispatch(enc, HC_UP_MM_S, al_u, M);
+            pass.bind_buffers({w.up.w, w.up.s, w.up.b, a, h, w.norm, rinv, x});
+            pass.set_bytes(M, 8);
+            dispatch_pass(pass, HC_UP_MM_S, al_u, M);
         } else {
-            bind_buffers(enc, {w.up.w, w.up.s, w.up.b, a, n, x});
-            [enc setBytes:&M length:sizeof(uint32_t) atIndex:6];
-            dispatch(enc, HC_UP_T, al_u, M);
+            pass.bind_buffers({w.up.w, w.up.s, w.up.b, a, n, x});
+            pass.set_bytes(M, 6);
+            dispatch_pass(pass, HC_UP_T, al_u, M);
         }
     }
 };

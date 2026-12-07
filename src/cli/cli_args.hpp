@@ -1,6 +1,7 @@
 // CLI flag definitions, usage printer, strict numeric parsers, and argument validator.
 #pragma once
 
+#include "model_spec.hpp"
 #include "qwen4_loop.hpp"
 #include "qwen4_parts.hpp"
 #include "sampler.hpp"
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>

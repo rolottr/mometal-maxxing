@@ -691,54 +691,113 @@ Inkling2Model::Inkling2Model(
         mtp_loaded_ = true;
     }
 
-    // Scratch buffers, allocated once and reused by every chunk.
+    // Scratch buffers, packed into a single phase-aliased PlacementArena (MTLHeapTypePlacement).
+    // Phase 0x1: trunk/residual persistent across sublayers
+    // Phase 0x2: attention sublayer (disjoint from MoE)
+    // Phase 0x4: MoE sublayer (disjoint from attention)
+    // Phase 0x8: LM-head argmax scratch
     size_t C = static_cast<size_t>(chunk_size_);
     size_t D = static_cast<size_t>(hidden_size_);
     size_t q_dim = static_cast<size_t>(num_heads_) * head_dim_;
 
-    buf_token_ids_     = ctx_.alloc_shared(C * sizeof(int));
-    buf_x_             = ctx_.alloc_private(C * D * sizeof(float));
-    buf_entry_x_       = ctx_.alloc_private(C * D * sizeof(float));
-    buf_closed_        = ctx_.alloc_private(6ull * C * D * sizeof(float));
-    buf_entry_closed_  = ctx_.alloc_private(4ull * C * D * sizeof(float));
-    buf_msg_bank_      = ctx_.alloc_private(4ull * C * D * sizeof(float));
-    buf_msg_out_       = ctx_.alloc_private(4ull * C * D * sizeof(float));
-    buf_read_out_      = ctx_.alloc_private(3ull * C * D * sizeof(float));
-    buf_q_in_          = ctx_.alloc_private(C * D * sizeof(float));
-    buf_k_in_          = ctx_.alloc_private(C * D * sizeof(float));
-    buf_v_in_          = ctx_.alloc_private(C * D * sizeof(float));
-    buf_q_lin_         = ctx_.alloc_private(C * q_dim * sizeof(float));
-    buf_k_lin_         = ctx_.alloc_private(C * kv_dim * sizeof(float));
-    buf_v_lin_         = ctx_.alloc_private(C * kv_dim * sizeof(float));
-    buf_k_conv_        = ctx_.alloc_private(C * kv_dim * sizeof(float));
-    buf_v_conv_        = ctx_.alloc_private(C * kv_dim * sizeof(float));
-    buf_dyn_w_k_       = ctx_.alloc_private(C * num_kv_heads_ * 4 * sizeof(float));
-    buf_dyn_w_v_       = ctx_.alloc_private(C * num_kv_heads_ * 4 * sizeof(float));
-    buf_router_logits_ = ctx_.alloc_private(C * num_experts_ * sizeof(float));
-    buf_r_lin_         = ctx_.alloc_private(C * num_heads_ * d_rel_ * sizeof(float));
-    buf_sink_          = ctx_.alloc_private(C * num_heads_ * sizeof(float));
-    buf_gate_          = ctx_.alloc_private(C * q_dim * sizeof(float));
-    buf_q_ready_       = ctx_.alloc_private(C * q_dim * sizeof(float));
-    buf_r_ready_       = ctx_.alloc_private(C * num_heads_ * d_rel_ * sizeof(float));
-    buf_profiles_      = ctx_.alloc_private(C * num_heads_ * rel_extent_ * sizeof(float));
-    buf_attn_out_      = ctx_.alloc_private(C * q_dim * sizeof(float));
-    buf_proj_out_      = ctx_.alloc_private(C * D * sizeof(float));
-    buf_residual_      = ctx_.alloc_private(C * D * sizeof(float));
-    buf_ffn_in_        = ctx_.alloc_private(C * D * sizeof(float));
-    buf_ffn_q_         = ctx_.alloc_private(C * D * sizeof(float));
-    buf_ffn_outer_     = ctx_.alloc_private(C * sizeof(float));
-    buf_top_idx_       = ctx_.alloc_private(C * top_k_ * sizeof(uint32_t));
-    buf_top_w_         = ctx_.alloc_private(C * top_k_ * sizeof(float));
-    buf_moe_mid_       = ctx_.alloc_private(C * top_k_ * moe_inter_ * sizeof(float));
-    buf_moe_mid_q_     = ctx_.alloc_private(C * top_k_ * moe_inter_ * sizeof(float));
-    buf_moe_mid_outer_ = ctx_.alloc_private(C * top_k_ * sizeof(float));
-    buf_moe_out_       = ctx_.alloc_private(C * D * sizeof(float));
-    buf_moe_exp_cnt_   = ctx_.alloc_private(static_cast<size_t>(num_experts_) * sizeof(uint32_t));
-    buf_moe_exp_off_   = ctx_.alloc_private(static_cast<size_t>(num_experts_) * sizeof(uint32_t));
-    buf_moe_sorted_    = ctx_.alloc_private(C * top_k_ * sizeof(uint32_t));
-    buf_moe_slot_out_  = ctx_.alloc_private(C * top_k_ * D * sizeof(float));
+    buf_token_ids_ = ctx_.alloc_shared(C * sizeof(int));
+    constexpr uint64_t kPhTrunk = 0x7ull; // live across trunk, attention, and MoE
+    constexpr uint64_t kPhAttn  = 0x2ull;
+    constexpr uint64_t kPhMoe   = 0x4ull;
+    constexpr uint64_t kPhHead  = 0x8ull;
+
+    const uint32_t h_x            = scratch_arena_.declare("x",            C * D * sizeof(float), kPhTrunk);
+    const uint32_t h_entry_x      = scratch_arena_.declare("entry_x",      C * D * sizeof(float), kPhTrunk);
+    const uint32_t h_closed       = scratch_arena_.declare("closed",       6ull * C * D * sizeof(float), kPhTrunk);
+    const uint32_t h_entry_closed = scratch_arena_.declare("entry_closed", 4ull * C * D * sizeof(float), kPhTrunk);
+    const uint32_t h_msg_bank     = scratch_arena_.declare("msg_bank",     4ull * C * D * sizeof(float), kPhTrunk);
+    const uint32_t h_msg_out      = scratch_arena_.declare("msg_out",      4ull * C * D * sizeof(float), kPhTrunk);
+    const uint32_t h_read_out     = scratch_arena_.declare("read_out",     3ull * C * D * sizeof(float), kPhTrunk);
+    const uint32_t h_proj_out     = scratch_arena_.declare("proj_out",     C * D * sizeof(float), kPhTrunk);
+    const uint32_t h_residual     = scratch_arena_.declare("residual",     C * D * sizeof(float), kPhTrunk);
+
+    const uint32_t h_q_in         = scratch_arena_.declare("q_in",         C * D * sizeof(float), kPhAttn);
+    const uint32_t h_k_in         = scratch_arena_.declare("k_in",         C * D * sizeof(float), kPhAttn);
+    const uint32_t h_v_in         = scratch_arena_.declare("v_in",         C * D * sizeof(float), kPhAttn);
+    const uint32_t h_q_lin        = scratch_arena_.declare("q_lin",        C * q_dim * sizeof(float), kPhAttn);
+    const uint32_t h_k_lin        = scratch_arena_.declare("k_lin",        C * kv_dim * sizeof(float), kPhAttn);
+    const uint32_t h_v_lin        = scratch_arena_.declare("v_lin",        C * kv_dim * sizeof(float), kPhAttn);
+    const uint32_t h_k_conv       = scratch_arena_.declare("k_conv",       C * kv_dim * sizeof(float), kPhAttn);
+    const uint32_t h_v_conv       = scratch_arena_.declare("v_conv",       C * kv_dim * sizeof(float), kPhAttn);
+    const uint32_t h_dyn_w_k      = scratch_arena_.declare("dyn_w_k",      C * num_kv_heads_ * 4 * sizeof(float), kPhAttn);
+    const uint32_t h_dyn_w_v      = scratch_arena_.declare("dyn_w_v",      C * num_kv_heads_ * 4 * sizeof(float), kPhAttn);
+    const uint32_t h_r_lin        = scratch_arena_.declare("r_lin",        C * num_heads_ * d_rel_ * sizeof(float), kPhAttn);
+    const uint32_t h_sink         = scratch_arena_.declare("sink",         C * num_heads_ * sizeof(float), kPhAttn);
+    const uint32_t h_gate         = scratch_arena_.declare("gate",         C * q_dim * sizeof(float), kPhAttn);
+    const uint32_t h_q_ready      = scratch_arena_.declare("q_ready",      C * q_dim * sizeof(float), kPhAttn);
+    const uint32_t h_r_ready      = scratch_arena_.declare("r_ready",      C * num_heads_ * d_rel_ * sizeof(float), kPhAttn);
+    const uint32_t h_profiles     = scratch_arena_.declare("profiles",     C * num_heads_ * rel_extent_ * sizeof(float), kPhAttn);
+    const uint32_t h_attn_out     = scratch_arena_.declare("attn_out",     C * q_dim * sizeof(float), kPhAttn);
+
+    const uint32_t h_router_logits = scratch_arena_.declare("router_logits", C * num_experts_ * sizeof(float), kPhMoe);
+    const uint32_t h_ffn_in        = scratch_arena_.declare("ffn_in",        C * D * sizeof(float), kPhMoe);
+    const uint32_t h_ffn_q         = scratch_arena_.declare("ffn_q",         C * D * sizeof(float), kPhMoe);
+    const uint32_t h_ffn_outer     = scratch_arena_.declare("ffn_outer",     C * sizeof(float), kPhMoe);
+    const uint32_t h_top_idx       = scratch_arena_.declare("top_idx",       C * top_k_ * sizeof(uint32_t), kPhMoe);
+    const uint32_t h_top_w         = scratch_arena_.declare("top_w",         C * top_k_ * sizeof(float), kPhMoe);
+    const uint32_t h_moe_mid       = scratch_arena_.declare("moe_mid",       C * top_k_ * moe_inter_ * sizeof(float), kPhMoe);
+    const uint32_t h_moe_mid_q     = scratch_arena_.declare("moe_mid_q",     C * top_k_ * moe_inter_ * sizeof(float), kPhMoe);
+    const uint32_t h_moe_mid_outer = scratch_arena_.declare("moe_mid_outer", C * top_k_ * sizeof(float), kPhMoe);
+    const uint32_t h_moe_out       = scratch_arena_.declare("moe_out",       C * D * sizeof(float), kPhMoe);
+    const uint32_t h_moe_exp_cnt   = scratch_arena_.declare("moe_exp_cnt",   static_cast<size_t>(num_experts_) * sizeof(uint32_t), kPhMoe);
+    const uint32_t h_moe_exp_off   = scratch_arena_.declare("moe_exp_off",   static_cast<size_t>(num_experts_) * sizeof(uint32_t), kPhMoe);
+    const uint32_t h_moe_sorted    = scratch_arena_.declare("moe_sorted",    C * top_k_ * sizeof(uint32_t), kPhMoe);
+    const uint32_t h_moe_slot_out  = scratch_arena_.declare("moe_slot_out",  C * top_k_ * D * sizeof(float), kPhMoe);
+
+    const uint32_t h_argmax_parts  = scratch_arena_.declare("argmax_parts",  4 * 128 * 8, kPhHead);
+
+    scratch_arena_.finalize((id<MTLDevice>)ctx_.device(), /*untracked=*/false);
+    if (scratch_arena_.heap() != nil) {
+        ctx_.add_resident_allocations({scratch_arena_.heap()}, /*commit_now=*/true);
+    }
+
+    buf_x_             = scratch_arena_.buffer(h_x);
+    buf_entry_x_       = scratch_arena_.buffer(h_entry_x);
+    buf_closed_        = scratch_arena_.buffer(h_closed);
+    buf_entry_closed_  = scratch_arena_.buffer(h_entry_closed);
+    buf_msg_bank_      = scratch_arena_.buffer(h_msg_bank);
+    buf_msg_out_       = scratch_arena_.buffer(h_msg_out);
+    buf_read_out_      = scratch_arena_.buffer(h_read_out);
+    buf_q_in_          = scratch_arena_.buffer(h_q_in);
+    buf_k_in_          = scratch_arena_.buffer(h_k_in);
+    buf_v_in_          = scratch_arena_.buffer(h_v_in);
+    buf_q_lin_         = scratch_arena_.buffer(h_q_lin);
+    buf_k_lin_         = scratch_arena_.buffer(h_k_lin);
+    buf_v_lin_         = scratch_arena_.buffer(h_v_lin);
+    buf_k_conv_        = scratch_arena_.buffer(h_k_conv);
+    buf_v_conv_        = scratch_arena_.buffer(h_v_conv);
+    buf_dyn_w_k_       = scratch_arena_.buffer(h_dyn_w_k);
+    buf_dyn_w_v_       = scratch_arena_.buffer(h_dyn_w_v);
+    buf_router_logits_ = scratch_arena_.buffer(h_router_logits);
+    buf_r_lin_         = scratch_arena_.buffer(h_r_lin);
+    buf_sink_          = scratch_arena_.buffer(h_sink);
+    buf_gate_          = scratch_arena_.buffer(h_gate);
+    buf_q_ready_       = scratch_arena_.buffer(h_q_ready);
+    buf_r_ready_       = scratch_arena_.buffer(h_r_ready);
+    buf_profiles_      = scratch_arena_.buffer(h_profiles);
+    buf_attn_out_      = scratch_arena_.buffer(h_attn_out);
+    buf_proj_out_      = scratch_arena_.buffer(h_proj_out);
+    buf_residual_      = scratch_arena_.buffer(h_residual);
+    buf_ffn_in_        = scratch_arena_.buffer(h_ffn_in);
+    buf_ffn_q_         = scratch_arena_.buffer(h_ffn_q);
+    buf_ffn_outer_     = scratch_arena_.buffer(h_ffn_outer);
+    buf_top_idx_       = scratch_arena_.buffer(h_top_idx);
+    buf_top_w_         = scratch_arena_.buffer(h_top_w);
+    buf_moe_mid_       = scratch_arena_.buffer(h_moe_mid);
+    buf_moe_mid_q_     = scratch_arena_.buffer(h_moe_mid_q);
+    buf_moe_mid_outer_ = scratch_arena_.buffer(h_moe_mid_outer);
+    buf_moe_out_       = scratch_arena_.buffer(h_moe_out);
+    buf_moe_exp_cnt_   = scratch_arena_.buffer(h_moe_exp_cnt);
+    buf_moe_exp_off_   = scratch_arena_.buffer(h_moe_exp_off);
+    buf_moe_sorted_    = scratch_arena_.buffer(h_moe_sorted);
+    buf_moe_slot_out_  = scratch_arena_.buffer(h_moe_slot_out);
     buf_logits_        = ctx_.alloc_shared(static_cast<size_t>(vocab_size_) * sizeof(float));
-    buf_argmax_parts_  = ctx_.alloc_private(4 * 128 * 8);
+    buf_argmax_parts_  = scratch_arena_.buffer(h_argmax_parts);
     buf_argmax_out_    = ctx_.alloc_shared(4 * sizeof(uint32_t));
 
     // ModelInfo
@@ -772,7 +831,11 @@ Inkling2Model::Inkling2Model(
     info_.load_time_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
-Inkling2Model::~Inkling2Model() = default;
+Inkling2Model::~Inkling2Model() {
+    if (scratch_arena_.heap() != nil) {
+        ctx_.remove_resident_allocations({scratch_arena_.heap()}, /*commit_now=*/true);
+    }
+}
 
 void Inkling2Model::reset() {
     @autoreleasepool {

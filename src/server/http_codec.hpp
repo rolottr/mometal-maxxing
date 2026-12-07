@@ -428,7 +428,7 @@ inline bool has_suffix(const std::string& s, std::string_view suffix) {
 
 enum class HostKind { NAME, IP, LOOPBACK_IP };
 
-HostKind classify_host(const std::string& host) {
+inline HostKind classify_host(const std::string& host) {
     in_addr a4{};
     if (inet_pton(AF_INET, host.c_str(), &a4) == 1) {
         return ((ntohl(a4.s_addr) >> 24) == 127u) ? HostKind::LOOPBACK_IP : HostKind::IP;

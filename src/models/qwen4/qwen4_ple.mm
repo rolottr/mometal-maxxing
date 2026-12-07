@@ -62,31 +62,11 @@ struct PleRtHost { uint32_t M; float eps; uint32_t state_valid; uint32_t pad; };
 id<MTLComputePipelineState> ple_tfc_pipeline(
     id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name,
     const std::vector<std::pair<uint32_t, uint32_t>>& u32_consts,
-    const std::vector<std::pair<uint32_t, bool>>& bool_consts = {}) {
-    @autoreleasepool {
-        MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
-        for (const auto& [idx, val] : u32_consts) {
-            uint32_t v = val;
-            [fcv setConstantValue:&v type:MTLDataTypeUInt atIndex:idx];
-        }
-        for (const auto& [idx, val] : bool_consts) {
-            bool b = val;
-            [fcv setConstantValue:&b type:MTLDataTypeBool atIndex:idx];
-        }
-        NSError* err = nil;
-        NSString* ns = [NSString stringWithUTF8String:name.c_str()];
-        id<MTLFunction> fn = [lib newFunctionWithName:ns constantValues:fcv error:&err];
-        if (!fn) {
-            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
-            throw std::runtime_error("Ple: failed to specialize TFC kernel " + name + ": " + msg);
-        }
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) {
-            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
-            throw std::runtime_error("Ple: failed to create TFC PSO " + name + ": " + msg);
-        }
-        return pso;
-    }
+    const std::vector<std::pair<uint32_t, bool>>& bool_consts = {},
+    uint32_t imm_mask = 0u) {
+    return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+        dev, "tfc_ple", lib, name, u32_consts, bool_consts,
+        mi::PipelineHints::immutable_buffers(imm_mask, /*tg_mult32=*/true));
 }
 
 // A small float tensor (BF16, F16 or F32) read through its host pointer as n floats.

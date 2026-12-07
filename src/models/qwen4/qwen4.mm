@@ -17,6 +17,7 @@
 
 #include "qwen4.hpp"
 
+#include "compute_pass.hpp"
 #include "dflash.hpp"
 #include "json.hpp"
 #include "kgen.hpp"
@@ -319,36 +320,9 @@ id make_tfc_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& n
                      const std::vector<std::pair<uint32_t, uint32_t>>& u32_consts,
                      const std::vector<std::pair<uint32_t, bool>>& bool_consts = {},
                      uint32_t imm_mask = 0u, bool tg_mult32 = true) {
-    @autoreleasepool {
-        MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
-        for (const auto& [idx, val] : u32_consts) {
-            uint32_t v = val;
-            [fcv setConstantValue:&v type:MTLDataTypeUInt atIndex:idx];
-        }
-        for (const auto& [idx, val] : bool_consts) {
-            bool b = val;
-            [fcv setConstantValue:&b type:MTLDataTypeBool atIndex:idx];
-        }
-        NSError* err = nil;
-        NSString* ns = [NSString stringWithUTF8String:name.c_str()];
-        id<MTLFunction> fn = [lib newFunctionWithName:ns constantValues:fcv error:&err];
-        if (!fn) {
-            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
-            throw std::runtime_error("qwen4: failed to specialize TFC kernel " + name + ": " + msg);
-        }
-        MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
-        desc.computeFunction = fn;
-        desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = tg_mult32 ? YES : NO;
-        for (uint32_t b = 0; b < 31u; ++b) {
-            if ((imm_mask >> b) & 1u) desc.buffers[b].mutability = MTLMutabilityImmutable;
-        }
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc options:0 reflection:nil error:&err];
-        if (!pso) {
-            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
-            throw std::runtime_error("qwen4: failed to build TFC pipeline " + name + ": " + msg);
-        }
-        return pso;
-    }
+    return mi::MetalContext::pipeline_fc_cached(
+        dev, "tfc_qwen4", lib, name, u32_consts, bool_consts,
+        mi::PipelineHints::immutable_buffers(imm_mask, tg_mult32));
 }
 
 // The KV split count of an attention pass: a roofline model of the pass and the combine (qwen38.mm choose_split_kv).
@@ -1763,16 +1737,6 @@ struct Qwen4Model::Impl {
     MetalContext& ctx;
     std::vector<id> res_allocs;           // non-slab buffers registered in ctx.residency_set()
     std::vector<id> resident_slab_bufs;   // paged KV/bkeys slab buffers registered in ctx.residency_set()
-    void register_resident(std::initializer_list<id> bufs) {
-        if (!ctx.supports_residency_set()) return;
-        std::vector<id> add;
-        for (id b : bufs)
-            if (b != nil) {
-                add.push_back(b);
-                res_allocs.push_back(b);
-            }
-        if (!add.empty()) ctx.add_resident_allocations(add, /*commit_now=*/false);
-    }
     ModelInfo info;
     q4m::Dims dims;
     q4m::BranchDims bd;
@@ -3552,11 +3516,9 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     [cb commit];
     committed.push_back(cb);
     if (dsplit || verify) {
-        // Busy-wait: a sleep (waitUntilCompleted, or sleeping through most of the expected wait) wakes up late by about 0.5
-        // ms per step or more, so this core stays busy while the GPU runs the step.
-        while (cb.status < MTLCommandBufferStatusCompleted) {}
+        mi::CompletionSync::wait(cb, /*low_latency_spin=*/true);
     } else {
-        [cb waitUntilCompleted];
+        mi::CompletionSync::wait(cb, /*low_latency_spin=*/false);
     }
     for (id<MTLCommandBuffer> c : committed) MetalContext::check_command_buffer(c, "qwen4 forward");
     if (gpu_ms != nullptr) {
@@ -5840,7 +5802,7 @@ double Qwen4Model::Impl::run_mtp_step(uint32_t pos0, int token, bool from_pend, 
         T.chain_cb = cb;
         return 0.0;
     }
-    while (cb.status < MTLCommandBufferStatusCompleted) {}
+    mi::CompletionSync::wait(cb, /*low_latency_spin=*/true);
     MetalContext::check_command_buffer(cb, "qwen4 MTP draft");
     return q4m::cb_gpu_ms(cb);
 }
@@ -5849,7 +5811,7 @@ double Qwen4Model::Impl::wait_mtp_step() {
     id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)mtp.chain_cb;
     mtp.chain_cb = nil;
     if (cb == nil) return 0.0;
-    while (cb.status < MTLCommandBufferStatusCompleted) {}
+    mi::CompletionSync::wait(cb, /*low_latency_spin=*/true);
     MetalContext::check_command_buffer(cb, "qwen4 MTP draft");
     return q4m::cb_gpu_ms(cb);
 }
@@ -6344,7 +6306,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
             I.encode_df_draft_step(enc, old_pos, anchor_token, sampler);
             [enc endEncoding];
             [cb commit];
-            while (cb.status < MTLCommandBufferStatusCompleted) {}
+            mi::CompletionSync::wait(cb, /*low_latency_spin=*/true);
             MetalContext::check_command_buffer(cb, "qwen4 DFlash draft");
             ms += q4m::cb_gpu_ms(cb);
         }

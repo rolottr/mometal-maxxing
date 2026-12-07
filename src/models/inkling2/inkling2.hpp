@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_arena.hpp"
 #include "metal_ctx.hpp"
 #include "model.hpp"
 #include "safetensors.hpp"
@@ -272,6 +273,8 @@ private:
     id buf_mtp_eff_h_ = nil;     // private f32[D]
     id buf_mtp_tok_ring_ = nil;  // shared uint32[8] ([anchor, draft0, draft1, ...])
     id buf_mtp_verify_logits_ = nil; // private f32[4, unpadded_vocab_size]
+
+    PlacementArena scratch_arena_;
 
     // Cached pipelines
     id pso_qmm_q4_ = nil;

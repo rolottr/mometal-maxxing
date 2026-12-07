@@ -94,7 +94,7 @@ inline std::string classify_schema_param_type(const Json& pv) {
     return "any";
 }
 
-ToolSchemaMap extract_tool_schemas(const Json& req) {
+inline ToolSchemaMap extract_tool_schemas(const Json& req) {
     ToolSchemaMap out;
     if (!req.contains("tools") || !req["tools"].is_array()) return out;
     for (const auto& t : req["tools"].as_array()) {
@@ -358,7 +358,7 @@ inline bool parse_effort_string(const std::string& raw, std::string& out, std::s
     return false;
 }
 
-std::vector<int> encode_chat_cached(
+inline std::vector<int> encode_chat_cached(
     ServerState& st,
     const std::vector<ChatMessage>& msgs,
     bool add_gen_prompt,

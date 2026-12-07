@@ -13,7 +13,7 @@
 #ifdef __OBJC__
 #import <Metal/Metal.h>
 #else
-typedef void* id;
+#error "metal_ctx.hpp requires Objective-C++ (.mm); do not include from pure C++ (.cpp) to prevent ARC id ODR UB"
 #endif
 
 namespace mi {
@@ -81,8 +81,9 @@ public:
     // else compiles the .metal source. Honors MOMETAL_SHADER_OVERRIDE_DIR for live shader development.
     void load_shader_file(const std::string& tag, const std::string& path);
 
-    // Loads an embedded offline-compiled .metallib directly by tag (e.g. "tfc_ops" -> "tfc_ops_m30.metallib"),
-    // honoring MOMETAL_SHADER_OVERRIDE_DIR when set.
+    // Loads an embedded offline-compiled .metallib (e.g. "tfc_ops_m30.metallib") backed by a process-wide
+    // flock()-safe MTLBinaryArchive. Honors MOMETAL_SHADER_OVERRIDE_DIR and MOMETAL_STRICT_MATH=1, and falls
+    // back to compiling the corresponding .metal source when offline .metallib blobs are absent.
     static id load_embedded_library(id dev, const std::string& filename);
 
     // Compiles in-memory Metal 3.0 source under `tag` and opens/creates an on-disk MTLBinaryArchive keyed by
@@ -116,6 +117,12 @@ public:
                                     bool allow_metal31_on_apple9 = false);
     static id pipeline_cached(id dev, const std::string& domain_tag, id lib, const std::string& func_name,
                               PipelineHints hints = {});
+    static id pipeline_fc_cached(id dev, const std::string& domain_tag, id lib, const std::string& func_name,
+                                 const std::vector<std::pair<uint32_t, uint32_t>>& u32_consts,
+                                 const std::vector<std::pair<uint32_t, bool>>& bool_consts = {},
+                                 PipelineHints hints = {});
+    static size_t global_pso_archive_hits() noexcept;
+    static size_t global_pso_archive_misses() noexcept;
     static void flush_global_pso_cache();
 
     // Queue-level MTLResidencySet (macOS 15+). When it is unavailable, add and remove do nothing.

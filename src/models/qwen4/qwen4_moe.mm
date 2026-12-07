@@ -133,27 +133,18 @@ struct Core {
         @autoreleasepool {
             id<MTLLibrary> moe_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_moe_m30.metallib");
             expect(moe_lib != nil, "embedded tfc_moe_m30.metallib unavailable");
-            auto mk_tfc = [&](const std::string& fn_name, bool a16_v, bool with_a16) -> id<MTLComputePipelineState> {
-                MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
-                uint32_t fd = shape.D, fe = shape.E, fk = shape.K, fi = shape.I;
-                [fcv setConstantValue:&fd type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_D];
-                [fcv setConstantValue:&fe type:MTLDataTypeUInt atIndex:mi::fc::FC_NUM_EXPERTS];
-                [fcv setConstantValue:&fk type:MTLDataTypeUInt atIndex:mi::fc::FC_TOP_K];
-                [fcv setConstantValue:&fi type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_INTER];
-                if (with_a16) {
-                    bool ba = a16_v;
-                    [fcv setConstantValue:&ba type:MTLDataTypeBool atIndex:mi::fc::FC_ALIGNED16];
-                }
-                NSError* err = nil;
-                NSString* ns = [NSString stringWithUTF8String:fn_name.c_str()];
-                id<MTLFunction> fn = [moe_lib newFunctionWithName:ns constantValues:fcv error:&err];
-                expect(fn != nil, "failed to specialize TFC kernel " + fn_name);
-                MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
-                desc.computeFunction = fn;
-                desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
-                id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
-                expect(p != nil, "failed to create TFC PSO " + fn_name);
-                return p;
+            auto mk_tfc = [&](const std::string& fn_name, bool a16_v, bool with_a16, uint32_t imm_mask = 0u) -> id<MTLComputePipelineState> {
+                const std::vector<std::pair<uint32_t, uint32_t>> u32c = {
+                    {mi::fc::FC_DIM_D, shape.D},
+                    {mi::fc::FC_NUM_EXPERTS, shape.E},
+                    {mi::fc::FC_TOP_K, shape.K},
+                    {mi::fc::FC_DIM_INTER, shape.I},
+                };
+                std::vector<std::pair<uint32_t, bool>> boolc;
+                if (with_a16) boolc.emplace_back(mi::fc::FC_ALIGNED16, a16_v);
+                return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+                    dev, "tfc_moe", moe_lib, fn_name, u32c, boolc,
+                    mi::PipelineHints::immutable_buffers(imm_mask, /*tg_mult32=*/true));
             };
             const uint32_t epl = shape.E / 32u;
             const uint32_t epl_cap = (epl <= 2u) ? 2u : ((epl <= 4u) ? 4u : 8u);

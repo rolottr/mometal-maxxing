@@ -54,36 +54,9 @@ id<MTLComputePipelineState> qsa_tfc_pipeline(
     const std::vector<std::pair<uint32_t, uint32_t>>& u32_consts,
     const std::vector<std::pair<uint32_t, bool>>& bool_consts = {},
     uint32_t imm_mask = 0u) {
-    @autoreleasepool {
-        MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
-        for (const auto& [idx, val] : u32_consts) {
-            uint32_t v = val;
-            [fcv setConstantValue:&v type:MTLDataTypeUInt atIndex:idx];
-        }
-        for (const auto& [idx, val] : bool_consts) {
-            bool b = val;
-            [fcv setConstantValue:&b type:MTLDataTypeBool atIndex:idx];
-        }
-        NSError* err = nil;
-        NSString* ns = [NSString stringWithUTF8String:name.c_str()];
-        id<MTLFunction> fn = [lib newFunctionWithName:ns constantValues:fcv error:&err];
-        if (!fn) {
-            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
-            throw std::runtime_error("qwen4 QSA: failed to specialize TFC kernel " + name + ": " + msg);
-        }
-        MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
-        desc.computeFunction = fn;
-        desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
-        for (uint32_t b = 0; b < 31u; ++b) {
-            if ((imm_mask >> b) & 1u) desc.buffers[b].mutability = MTLMutabilityImmutable;
-        }
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
-        if (!pso) {
-            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
-            throw std::runtime_error("qwen4 QSA: failed to create TFC PSO " + name + ": " + msg);
-        }
-        return pso;
-    }
+    return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+        dev, "tfc_qsa", lib, name, u32_consts, bool_consts,
+        mi::PipelineHints::immutable_buffers(imm_mask, /*tg_mult32=*/true));
 }
 
 void validate_qsa_dims(const QsaDims& d) {

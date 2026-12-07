@@ -66,36 +66,9 @@ enum LoopRole : int {
 id<MTLComputePipelineState> loop_tfc_pipeline(
     id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name,
     const std::vector<std::pair<uint32_t, uint32_t>>& u32_consts, uint32_t imm_mask) {
-    if (u32_consts.empty()) {
-        return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_cached(
-            dev, "qwen4_loop", lib, name, mi::PipelineHints::immutable_buffers(imm_mask, /*tg_mult32=*/true));
-    }
-    @autoreleasepool {
-        MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
-        for (const auto& [idx, val] : u32_consts) {
-            uint32_t v = val;
-            [fcv setConstantValue:&v type:MTLDataTypeUInt atIndex:idx];
-        }
-        NSError* err = nil;
-        NSString* ns = [NSString stringWithUTF8String:name.c_str()];
-        id<MTLFunction> fn = [lib newFunctionWithName:ns constantValues:fcv error:&err];
-        if (!fn) {
-            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
-            throw std::runtime_error("qwen4 loop: failed to specialize TFC kernel " + name + ": " + msg);
-        }
-        MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
-        desc.computeFunction = fn;
-        desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
-        for (uint32_t b = 0; b < 31u; ++b) {
-            if ((imm_mask >> b) & 1u) desc.buffers[b].mutability = MTLMutabilityImmutable;
-        }
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
-        if (!pso) {
-            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
-            throw std::runtime_error("qwen4 loop: failed to create TFC PSO " + name + ": " + msg);
-        }
-        return pso;
-    }
+    return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+        dev, "tfc_loop", lib, name, u32_consts, {},
+        mi::PipelineHints::immutable_buffers(imm_mask, /*tg_mult32=*/true));
 }
 
 inline void loop_barrier(id<MTLComputeCommandEncoder> enc) {

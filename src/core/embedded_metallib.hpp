@@ -35,11 +35,4 @@ inline size_t total_embedded_metallib_bytes() noexcept {
     return total;
 }
 
-// Kernel backend switch (MOMETAL_KERNEL_BACKEND=tfc|legacy, default tfc for migrated offline TFC domains).
-inline bool kernel_backend_is_tfc() noexcept {
-    const char* v = std::getenv("MOMETAL_KERNEL_BACKEND");
-    if (!v || v[0] == '\0') return true;
-    return std::strcmp(v, "legacy") != 0 && std::strcmp(v, "kgen") != 0;
-}
-
 } // namespace mi
