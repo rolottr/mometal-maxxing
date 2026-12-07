@@ -1,4 +1,4 @@
-// QSA indexer and sparse attention (see qwen4_qsa.hpp). Kernels from src/kgen/kgen_qsa.cpp, compiled once in init().
+// QSA indexer and sparse attention (see qwen4_qsa.hpp). Uses offline embedded shaders/tfc/tfc_qsa.metal.
 //
 // Per chunk of M tokens at pos, after the caller's index_qk_proj projection:
 //   prep    one dispatch: q RMSNorm + RoPE (sparse chunks only), raw keys into the ring, keys of the completed blocks
@@ -12,7 +12,7 @@
 
 #include "qwen4_qsa.hpp"
 
-#include "kgen_qsa.hpp"
+#include "mometal_fc.h"
 #include "metal_bind.hpp"
 #include "metal_ctx.hpp"
 
@@ -49,13 +49,56 @@ inline void barrier(id<MTLComputeCommandEncoder> enc) {
     if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
-id<MTLLibrary> qsa_compile(id<MTLDevice> dev, const std::string& src) {
-    return (id<MTLLibrary>)mi::MetalContext::compile_source_cached(dev, "qwen4_qsa", src);
+id<MTLComputePipelineState> qsa_tfc_pipeline(
+    id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name,
+    const std::vector<std::pair<uint32_t, uint32_t>>& u32_consts,
+    const std::vector<std::pair<uint32_t, bool>>& bool_consts = {},
+    uint32_t imm_mask = 0u) {
+    @autoreleasepool {
+        MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
+        for (const auto& [idx, val] : u32_consts) {
+            uint32_t v = val;
+            [fcv setConstantValue:&v type:MTLDataTypeUInt atIndex:idx];
+        }
+        for (const auto& [idx, val] : bool_consts) {
+            bool b = val;
+            [fcv setConstantValue:&b type:MTLDataTypeBool atIndex:idx];
+        }
+        NSError* err = nil;
+        NSString* ns = [NSString stringWithUTF8String:name.c_str()];
+        id<MTLFunction> fn = [lib newFunctionWithName:ns constantValues:fcv error:&err];
+        if (!fn) {
+            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
+            throw std::runtime_error("qwen4 QSA: failed to specialize TFC kernel " + name + ": " + msg);
+        }
+        MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+        desc.computeFunction = fn;
+        desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+        for (uint32_t b = 0; b < 31u; ++b) {
+            if ((imm_mask >> b) & 1u) desc.buffers[b].mutability = MTLMutabilityImmutable;
+        }
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
+        if (!pso) {
+            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
+            throw std::runtime_error("qwen4 QSA: failed to create TFC PSO " + name + ": " + msg);
+        }
+        return pso;
+    }
 }
 
-id<MTLComputePipelineState> qsa_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name, uint32_t imm_mask = 0u) {
-    return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_cached(
-        dev, "qwen4_qsa", lib, name, mi::PipelineHints::immutable_buffers(imm_mask, /*tg_mult32=*/true));
+void validate_qsa_dims(const QsaDims& d) {
+    if (d.ID != 128u) throw std::runtime_error("qwen4 QSA: QSA templates need indexer_head_dim 128 (32 lanes x 4 values)");
+    if (d.IH == 0u || 8u % d.IH != 0u) throw std::runtime_error("qwen4 QSA: QSA scoring needs indexer_n_heads dividing 8");
+    if (d.compress == 0u || 16u % d.compress != 0u) throw std::runtime_error("qwen4 QSA: QSA attention needs compress_ratio dividing 16");
+    if (d.Dh != 256u) throw std::runtime_error("qwen4 QSA: QSA attention needs head_dim 256");
+    if (d.Hkv == 0u || d.Hq % d.Hkv != 0u || d.Hq / d.Hkv > 8u)
+        throw std::runtime_error("qwen4 QSA: QSA attention needs Hq a multiple of Hkv, at most 8 per KV head");
+    if (d.kv_bits != 16u && d.kv_bits != 8u && d.kv_bits != 4u)
+        throw std::runtime_error("qwen4 QSA: QSA attention needs kv_bits in {16, 8, 4}");
+    if (d.paged && d.compress != 4u)
+        throw std::runtime_error("qwen4 QSA: QSA paged slabs need compress_ratio 4 (8 blocks per 32-token page)");
+    if (!d.paged && d.kv_bits != 16u)
+        throw std::runtime_error("qwen4 QSA: QSA flat attention supports 16-bit KV only");
 }
 
 // Rows lo..lo+n of a Q4 weight as a weight of its own.
@@ -136,20 +179,35 @@ void Qsa::init(id<MTLDevice> dev, const QsaDims& d) {
     I.d = d;
     if (d.rotary_dim % 64u != 0u || d.rotary_dim > d.ID) throw std::runtime_error("qwen4 QSA: rotary_dim must be a multiple of 64, at most 128");
     if (d.topk == 0u) throw std::runtime_error("qwen4 QSA: indexer_budget must be at least indexer_compress_ratio");
-    const kgen::QsaShape s{d.IH, d.ID, d.compress, d.Hq, d.Hkv, d.Dh, d.kv_bits, d.paged, d.bkeys_f16};
-    std::string why;
-    const kgen::Library L = kgen::qsa_library(s, &why);
-    if (L.source.empty()) throw std::runtime_error("qwen4 QSA: " + why);
+    validate_qsa_dims(d);
     @autoreleasepool {
-        id<MTLLibrary> lib = qsa_compile(dev, L.source);
-        I.prep = qsa_pipeline(dev, lib, L.kernels[0], d.paged ? 0x86u : 0x6u);
-        I.score2 = qsa_pipeline(dev, lib, L.kernels[1], d.paged ? 0x10u : 0u);
-        I.score8 = qsa_pipeline(dev, lib, L.kernels[2], d.paged ? 0x10u : 0u);
-        I.topk = qsa_pipeline(dev, lib, L.kernels[3], 0u);
-        I.attn = qsa_pipeline(dev, lib, L.kernels[4], 0u);
-        I.topk_part = qsa_pipeline(dev, lib, L.kernels[5], 0u);
-        I.topk_merge = qsa_pipeline(dev, lib, L.kernels[6], 0u);
-        I.attn32 = qsa_pipeline(dev, lib, L.kernels[7], 0u);
+        id<MTLLibrary> lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_qsa_m30.metallib");
+        if (lib == nil) throw std::runtime_error("qwen4 QSA: embedded tfc_qsa_m30.metallib unavailable");
+        const std::string mode_tag = std::string(d.paged ? "paged_" : "flat_") + (d.bkeys_f16 ? "f16" : "f32");
+        const uint32_t nq2 = (2u * d.IH) / 8u;
+        const uint32_t nq8 = (8u * d.IH) / 8u;
+        I.prep = qsa_tfc_pipeline(
+            dev, lib, d.paged ? "tfc_qsa_prep_paged" : "tfc_qsa_prep_flat",
+            {{mi::fc::FC_DIM_N, d.IH}, {mi::fc::FC_DIM_K, d.compress}},
+            {{mi::fc::FC_BKEYS_F16, d.bkeys_f16}},
+            d.paged ? 0x86u : 0x6u);
+        if (nq2 > 0u && (2u * d.IH) % 8u == 0u) {
+            I.score2 = qsa_tfc_pipeline(
+                dev, lib, "tfc_qsa_score_" + mode_tag + "_tq2_nq" + std::to_string(nq2),
+                {{mi::fc::FC_DIM_N, d.IH}, {mi::fc::FC_DIM_K, d.compress}}, {}, d.paged ? 0x10u : 0u);
+        }
+        I.score8 = qsa_tfc_pipeline(
+            dev, lib, "tfc_qsa_score_" + mode_tag + "_tq8_nq" + std::to_string(nq8),
+            {{mi::fc::FC_DIM_N, d.IH}, {mi::fc::FC_DIM_K, d.compress}}, {}, d.paged ? 0x10u : 0u);
+        I.topk = qsa_tfc_pipeline(dev, lib, "tfc_qsa_topk_whole", {{mi::fc::FC_DIM_K, d.compress}});
+        I.topk_part = qsa_tfc_pipeline(dev, lib, "tfc_qsa_topk_part", {{mi::fc::FC_DIM_K, d.compress}});
+        I.topk_merge = qsa_tfc_pipeline(dev, lib, "tfc_qsa_topk_merge", {{mi::fc::FC_DIM_K, d.compress}});
+        const std::vector<std::pair<uint32_t, uint32_t>> attn_u32 = {
+            {mi::fc::FC_NUM_Q_HEADS, d.Hq}, {mi::fc::FC_NUM_KV_HEADS, d.Hkv},
+            {mi::fc::FC_KV_BITS, d.kv_bits}, {mi::fc::FC_DIM_K, d.compress}};
+        const std::vector<std::pair<uint32_t, bool>> attn_b = {{mi::fc::FC_KV_PAGED, d.paged}};
+        I.attn   = qsa_tfc_pipeline(dev, lib, "tfc_qsa_attn_bk16", attn_u32, attn_b, 0u);
+        I.attn32 = qsa_tfc_pipeline(dev, lib, "tfc_qsa_attn_bk32", attn_u32, attn_b, 0u);
     }
     for (id<MTLComputePipelineState> ps : {I.topk, I.topk_part, I.topk_merge})
         if ([ps maxTotalThreadsPerThreadgroup] < 1024u) throw std::runtime_error("qwen4 QSA: the top-k kernels need 1024 threads");
@@ -227,7 +285,7 @@ void Qsa::encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uin
     if (rows == 0) throw std::runtime_error("qwen4 QSA: score buffer too small for one row group");
     if (steps != 3 && rows < M)
         throw std::invalid_argument("qwen4 QSA: split score/topk steps require all M rows to fit in score buffer");
-    const bool small = M <= 8u;
+    const bool small = (M <= 8u && I.score2 != nil);
     const uint32_t TQ = small ? 2u : 8u;
     // Few rows over many blocks: one threadgroup per row would run the whole top-k on one core; split each row into
     // slices of about sqrt(blocks x topk) blocks (the two stages then read about as many values each).

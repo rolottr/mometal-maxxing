@@ -66,11 +66,9 @@ add_library(mometal_host STATIC
     src/kgen/kgen_gdn.cpp
     src/kgen/kgen_gdn_rest.cpp
     src/kgen/kgen_hc.cpp
-    src/kgen/kgen_loop.cpp
     src/kgen/kgen_moe.cpp
     src/kgen/kgen_ple.cpp
     src/kgen/kgen_q4dec.cpp
-    src/kgen/kgen_qsa.cpp
 )
 
 add_library(mometal_runtime STATIC
@@ -267,6 +265,9 @@ if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
     mometal_add_metallib("vision"       "vision.metal"       "metal3.1" "m31")
     mometal_add_metallib("tfc_ops"      "tfc/tfc_ops.metal"  "metal3.0" "m30")
     mometal_add_metallib("tfc_head"     "tfc/tfc_head.metal" "metal3.0" "m30")
+    mometal_add_metallib("tfc_loop"     "tfc/tfc_loop.metal" "metal3.0" "m30")
+    mometal_add_metallib("tfc_loop"     "tfc/tfc_loop.metal" "metal3.1" "m31")
+    mometal_add_metallib("tfc_qsa"      "tfc/tfc_qsa.metal"  "metal3.0" "m30")
 
     # Probe offline Metal 4.0 support (Xcode 26+ SDK) to precompile m4_matmul_m40.metallib when available.
     set(_MOMETAL_M4_PROBE_SRC "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/_mometal_m4_probe.metal")

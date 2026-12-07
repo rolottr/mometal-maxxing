@@ -1,28 +1,28 @@
-// Kernel generator templates for Qwen4 recurrent-depth loop adapters (see kgen_loop.hpp).
-#include "kgen_loop.hpp"
-#include "kgen_util.hpp"
+// Offline Two-Tier Template + Function Constant (TFC) shader library for Qwen4 recurrent-depth loop adapters.
+// Precompiled as both tfc_loop_m30.metallib (Metal 3.0 half MMA) and tfc_loop_m31.metallib (Metal 3.1 Apple9+ bfloat MMA).
+// Retires runtime string generation in src/kgen/kgen_loop.cpp.
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+#include "../mometal_fc.h"
 
-#include <vector>
+using namespace metal;
 
-namespace kgen {
-using namespace kgen::util;
+constant uint FC_LOOP_DIM_D [[function_constant(FC_DIM_D)]];
+constant uint FC_LOOP_HC    [[function_constant(FC_HC_BRANCHES)]];
 
-namespace {
+struct TfcLoopPrepParams { uint M; float eps; uint mode; uint pad; };
+struct TfcLoopGemmParams { uint M; uint K; uint N; uint split_k; uint out_bf16; uint pad; };
+struct TfcLoopProjARedParams { uint M; uint R; uint split_k; uint pad; };
+struct TfcLoopEntryMixRedParams { uint M; uint R; uint sk_ns; uint sk_na; uint n_mix; uint z_mix_stride; uint m0_dst; uint pad; };
+struct TfcLoopApplyParams { uint M; float eps; uint delta_rms_match; uint pad; };
+struct TfcLoopCdParams { uint M; float omega; float eps; uint flags; };
 
-std::string loop_helpers() {
-    return R"K(struct LoopPrepParams { uint M; float eps; uint mode; uint pad; };
-struct LoopGemmParams { uint M; uint K; uint N; uint split_k; uint out_bf16; uint pad; };
-struct LoopProjARedParams { uint M; uint R; uint split_k; uint pad; };
-struct LoopEntryMixRedParams { uint M; uint R; uint sk_ns; uint sk_na; uint n_mix; uint z_mix_stride; uint m0_dst; uint pad; };
-struct LoopApplyParams { uint M; float eps; uint delta_rms_match; uint pad; };
-struct LoopCdParams { uint M; float omega; float eps; uint flags; };
-
-inline float loop_bf16f(ushort b) { return as_type<float>(uint(b) << 16); }
-inline ushort loop_f32_to_bf16(float x) {
+inline float tfc_loop_bf16f(ushort b) { return as_type<float>(uint(b) << 16u); }
+inline ushort tfc_loop_f32_to_bf16(float x) {
     uint u = as_type<uint>(x);
-    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) return ushort((u >> 16) | 0x0040u);
-    u += 0x7FFFu + ((u >> 16) & 1u);
-    return ushort(u >> 16);
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) return ushort((u >> 16u) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return ushort(u >> 16u);
 }
 
 #if __METAL_VERSION__ >= 310
@@ -32,28 +32,32 @@ inline loop_m_t loop_u16_to_m(ushort b) { return as_type<bfloat>(b); }
 #else
 typedef half loop_m_t;
 typedef simdgroup_half8x8 loop_sg8x8_t;
-inline loop_m_t loop_u16_to_m(ushort b) { return half(clamp(loop_bf16f(b), -65504.0f, 65504.0f)); }
+inline loop_m_t loop_u16_to_m(ushort b) { return half(clamp(tfc_loop_bf16f(b), -65504.0f, 65504.0f)); }
 #endif
-)K";
-}
 
-std::string k_entry_prep(const std::string& name, const LoopShape& s) {
-    const uint32_t D4 = s.D / 4u;
-    const uint32_t E4 = (D4 + 255u) / 256u;
-    const std::string guard = (D4 % 256u != 0u) ? "if (col4 < D4) " : "";
-    return F(R"K(// Per-(token, stream) grouped RMSNorm of s_prev and anchor -> separate ns_bf16 [M, S] and na_bf16 [M, S] + stats [M, HC].
-// Grid (HC, M, 1), 256 threads. Vectorized float4 loads / ushort4 stores.
-kernel void $(const device float* anchor [[buffer(0)]], const device float* s_prev [[buffer(1)]],
-    const device float* w_ns [[buffer(2)]], const device float* w_na [[buffer(3)]],
-    device ushort* ns_bf16 [[buffer(4)]], device ushort* na_bf16 [[buffer(5)]],
-    device float4* stats [[buffer(6)]], constant LoopPrepParams& p [[buffer(7)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr uint D = $u, D4 = $u, HC = $u, E4 = $u;
+// ============================================================================
+// 1. Entry Prep & Mixer Prep (Tier-1 E4 template + Tier-2 FC_DIM_D, FC_HC_BRANCHES)
+// ============================================================================
+template <uint E4>
+kernel void tfc_loop_entry_prep_impl(
+    const device float* anchor [[buffer(0)]],
+    const device float* s_prev [[buffer(1)]],
+    const device float* w_ns   [[buffer(2)]],
+    const device float* w_na   [[buffer(3)]],
+    device ushort* ns_bf16     [[buffer(4)]],
+    device ushort* na_bf16     [[buffer(5)]],
+    device float4* stats       [[buffer(6)]],
+    constant TfcLoopPrepParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint D = FC_LOOP_DIM_D, D4 = D >> 2u, HC = FC_LOOP_HC;
     const uint st = tgid.x, m = tgid.y;
     if (st >= HC || m >= p.M) return;
-    const ulong base4 = ((ulong)m * HC + st) * D4;
-    const ulong wbase4 = (ulong)st * D4;
+    const ulong base4 = (ulong(m) * HC + st) * D4;
+    const ulong wbase4 = ulong(st) * D4;
     const device float4* a4 = (const device float4*)anchor + base4;
     const device float4* s4 = (const device float4*)s_prev + base4;
     float4 af[E4], sf[E4];
@@ -61,11 +65,13 @@ kernel void $(const device float* anchor [[buffer(0)]], const device float* s_pr
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < E4; ++j) {
         const uint col4 = j * 256u + tid;
-        ${
+        if (col4 < D4) {
             const float4 a = a4[col4], sv = s4[col4];
             af[j] = a; sf[j] = sv;
             sa2 = fma(a.x, a.x, fma(a.y, a.y, fma(a.z, a.z, fma(a.w, a.w, sa2))));
             ss2 = fma(sv.x, sv.x, fma(sv.y, sv.y, fma(sv.z, sv.z, fma(sv.w, sv.w, ss2))));
+        } else {
+            af[j] = float4(0.0f); sf[j] = float4(0.0f);
         }
     }
     threadgroup float sm_a[8], sm_s[8];
@@ -85,14 +91,14 @@ kernel void $(const device float* anchor [[buffer(0)]], const device float* s_pr
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < E4; ++j) {
         const uint col4 = j * 256u + tid;
-        ${
+        if (col4 < D4) {
             const float4 ns = sf[j] * inv_s * (float4(1.0f) + wns4[col4]);
             const float4 na = af[j] * inv_a * (float4(1.0f) + wna4[col4]);
             sns2 = fma(ns.x, ns.x, fma(ns.y, ns.y, fma(ns.z, ns.z, fma(ns.w, ns.w, sns2))));
-            out_ns4[col4] = ushort4(loop_f32_to_bf16(ns.x), loop_f32_to_bf16(ns.y),
-                                    loop_f32_to_bf16(ns.z), loop_f32_to_bf16(ns.w));
-            out_na4[col4] = ushort4(loop_f32_to_bf16(na.x), loop_f32_to_bf16(na.y),
-                                    loop_f32_to_bf16(na.z), loop_f32_to_bf16(na.w));
+            out_ns4[col4] = ushort4(tfc_loop_f32_to_bf16(ns.x), tfc_loop_f32_to_bf16(ns.y),
+                                    tfc_loop_f32_to_bf16(ns.z), tfc_loop_f32_to_bf16(ns.w));
+            out_na4[col4] = ushort4(tfc_loop_f32_to_bf16(na.x), tfc_loop_f32_to_bf16(na.y),
+                                    tfc_loop_f32_to_bf16(na.z), tfc_loop_f32_to_bf16(na.w));
         }
     }
     const float w_ns2 = simd_sum(sns2);
@@ -103,37 +109,38 @@ kernel void $(const device float* anchor [[buffer(0)]], const device float* s_pr
         const float tot_ns = (sm_s[0] + sm_s[1]) + (sm_s[2] + sm_s[3]) + (sm_s[4] + sm_s[5]) + (sm_s[6] + sm_s[7]);
         const float rms_ns = sqrt(tot_ns * (1.0f / float(D)) + p.eps);
         const float s_hat_scale = (p.mode != 0u) ? rms_a : (rms_a / rms_ns);
-        stats[(ulong)m * HC + st] = float4(rms_s, rms_a, s_hat_scale, 0.0f);
+        stats[ulong(m) * HC + st] = float4(rms_s, rms_a, s_hat_scale, 0.0f);
     }
-})K",
-             name, s.D, D4, s.HC, E4, guard, guard);
 }
 
-std::string k_mixer_prep(const std::string& name, const LoopShape& s) {
-    const uint32_t D4 = s.D / 4u;
-    const uint32_t E4 = (D4 + 255u) / 256u;
-    const std::string guard = (D4 % 256u != 0u) ? "if (col4 < D4) " : "";
-    return F(R"K(// Per-(token, stream) grouped RMSNorm of m_src -> u_bf16 [M, HC * D].
-// Grid (HC, M, 1), 256 threads. Vectorized float4 loads / ushort4 stores.
-kernel void $(const device float* m_src [[buffer(0)]], const device float* w_norm [[buffer(1)]],
-    device ushort* u_bf16 [[buffer(2)]], constant LoopPrepParams& p [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr uint D = $u, D4 = $u, HC = $u, E4 = $u;
+template <uint E4>
+kernel void tfc_loop_mixer_prep_impl(
+    const device float* m_src  [[buffer(0)]],
+    const device float* w_norm [[buffer(1)]],
+    device ushort* u_bf16      [[buffer(2)]],
+    constant TfcLoopPrepParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint D = FC_LOOP_DIM_D, D4 = D >> 2u, HC = FC_LOOP_HC;
     const uint st = tgid.x, m = tgid.y;
     if (st >= HC || m >= p.M) return;
-    const ulong base4 = ((ulong)m * HC + st) * D4;
-    const ulong wbase4 = (ulong)st * D4;
+    const ulong base4 = (ulong(m) * HC + st) * D4;
+    const ulong wbase4 = ulong(st) * D4;
     const device float4* m4 = (const device float4*)m_src + base4;
     float4 mf[E4];
     float sm2 = 0.0f;
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < E4; ++j) {
         const uint col4 = j * 256u + tid;
-        ${
+        if (col4 < D4) {
             const float4 v = m4[col4];
             mf[j] = v;
             sm2 = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, sm2))));
+        } else {
+            mf[j] = float4(0.0f);
         }
     }
     threadgroup float sm[8];
@@ -147,25 +154,28 @@ kernel void $(const device float* m_src [[buffer(0)]], const device float* w_nor
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < E4; ++j) {
         const uint col4 = j * 256u + tid;
-        ${
+        if (col4 < D4) {
             const float4 u = mf[j] * inv_rms * (float4(1.0f) + wn4[col4]);
-            out4[col4] = ushort4(loop_f32_to_bf16(u.x), loop_f32_to_bf16(u.y),
-                                 loop_f32_to_bf16(u.z), loop_f32_to_bf16(u.w));
+            out4[col4] = ushort4(tfc_loop_f32_to_bf16(u.x), tfc_loop_f32_to_bf16(u.y),
+                                 tfc_loop_f32_to_bf16(u.z), tfc_loop_f32_to_bf16(u.w));
         }
     }
-})K",
-             name, s.D, D4, s.HC, E4, guard, guard);
 }
 
-std::string k_gemm_m8(const std::string& name) {
-    return F(R"K(// Small-M (M <= 8) BF16 MMA GEMM: Y [M, N] = X [M, K] @ W [K, N], with optional split_k.
-// Tile BM=8, BN=32, BK=32; 4 simdgroups (128 threads), each SG owns 8 output columns.
-// Grid (ceil(N / 32), 1, split_k), 128 threads.
-kernel void $(const device ushort* X [[buffer(0)]], const device ushort* W [[buffer(1)]],
-    device uchar* Y_raw [[buffer(2)]], device float* part [[buffer(3)]],
-    constant LoopGemmParams& p [[buffer(4)]], uint3 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
+// ============================================================================
+// 2. BF16/FP16 MMA GEMMs & Split-K Reducers (shape-independent)
+// ============================================================================
+kernel void tfc_loop_gemm_m8(
+    const device ushort* X [[buffer(0)]],
+    const device ushort* W [[buffer(1)]],
+    device uchar* Y_raw    [[buffer(2)]],
+    device float* part     [[buffer(3)]],
+    constant TfcLoopGemmParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
     const uint n0 = tgid.x * 32u;
     const uint sk = tgid.z;
     if (n0 >= p.N || sk >= p.split_k || p.M == 0u) return;
@@ -179,39 +189,35 @@ kernel void $(const device ushort* X [[buffer(0)]], const device ushort* W [[buf
 
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    const uint a_row = tid >> 4;           // 0..7
-    const uint a_col = (tid & 15u) * 2u;   // 0, 2, ..., 30
-    const uint b_row = tid >> 2;           // 0..31
-    const uint b_col = (tid & 3u) * 8u;    // 0, 8, 16, 24
+    const uint a_row = tid >> 4u;
+    const uint a_col = (tid & 15u) * 2u;
+    const uint b_row = tid >> 2u;
+    const uint b_col = (tid & 3u) * 8u;
     const uint sg_n = sg * 8u;
 
     for (uint k = k0; k < k1; k += 32u) {
         if (a_row < p.M && k + a_col + 1u < k1) {
-            const packed_ushort2 v = *(const device packed_ushort2*)(X + (ulong)a_row * p.K + k + a_col);
+            const packed_ushort2 v = *(const device packed_ushort2*)(X + ulong(a_row) * p.K + k + a_col);
             sA[a_row][a_col + 0u] = loop_u16_to_m(v.x);
             sA[a_row][a_col + 1u] = loop_u16_to_m(v.y);
         } else {
-            sA[a_row][a_col + 0u] = (a_row < p.M && k + a_col + 0u < k1) ? loop_u16_to_m(X[(ulong)a_row * p.K + k + a_col + 0u]) : loop_m_t(0.0f);
-            sA[a_row][a_col + 1u] = (a_row < p.M && k + a_col + 1u < k1) ? loop_u16_to_m(X[(ulong)a_row * p.K + k + a_col + 1u]) : loop_m_t(0.0f);
+            sA[a_row][a_col + 0u] = (a_row < p.M && k + a_col + 0u < k1) ? loop_u16_to_m(X[ulong(a_row) * p.K + k + a_col + 0u]) : loop_m_t(0.0f);
+            sA[a_row][a_col + 1u] = (a_row < p.M && k + a_col + 1u < k1) ? loop_u16_to_m(X[ulong(a_row) * p.K + k + a_col + 1u]) : loop_m_t(0.0f);
         }
 
         const uint gk = k + b_row, gn = n0 + b_col;
         if (gk < k1 && gn + 7u < p.N) {
-            const device ushort* wp = W + (ulong)gk * p.N + gn;
+            const device ushort* wp = W + ulong(gk) * p.N + gn;
             const packed_ushort4 v0 = *(const device packed_ushort4*)(wp);
             const packed_ushort4 v1 = *(const device packed_ushort4*)(wp + 4u);
-            sB[b_row][b_col + 0u] = loop_u16_to_m(v0.x);
-            sB[b_row][b_col + 1u] = loop_u16_to_m(v0.y);
-            sB[b_row][b_col + 2u] = loop_u16_to_m(v0.z);
-            sB[b_row][b_col + 3u] = loop_u16_to_m(v0.w);
-            sB[b_row][b_col + 4u] = loop_u16_to_m(v1.x);
-            sB[b_row][b_col + 5u] = loop_u16_to_m(v1.y);
-            sB[b_row][b_col + 6u] = loop_u16_to_m(v1.z);
-            sB[b_row][b_col + 7u] = loop_u16_to_m(v1.w);
+            sB[b_row][b_col + 0u] = loop_u16_to_m(v0.x); sB[b_row][b_col + 1u] = loop_u16_to_m(v0.y);
+            sB[b_row][b_col + 2u] = loop_u16_to_m(v0.z); sB[b_row][b_col + 3u] = loop_u16_to_m(v0.w);
+            sB[b_row][b_col + 4u] = loop_u16_to_m(v1.x); sB[b_row][b_col + 5u] = loop_u16_to_m(v1.y);
+            sB[b_row][b_col + 6u] = loop_u16_to_m(v1.z); sB[b_row][b_col + 7u] = loop_u16_to_m(v1.w);
         } else {
             #pragma clang loop unroll(full)
             for (uint j = 0u; j < 8u; ++j)
-                sB[b_row][b_col + j] = (gk < k1 && gn + j < p.N) ? loop_u16_to_m(W[(ulong)gk * p.N + gn + j]) : loop_m_t(0.0f);
+                sB[b_row][b_col + j] = (gk < k1 && gn + j < p.N) ? loop_u16_to_m(W[ulong(gk) * p.N + gn + j]) : loop_m_t(0.0f);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -227,8 +233,8 @@ kernel void $(const device ushort* X [[buffer(0)]], const device ushort* W [[buf
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const uint qid = lane >> 2;
-    const uint fm  = (qid & 4u) + ((lane >> 1) & 3u);
+    const uint qid = lane >> 2u;
+    const uint fm  = (qid & 4u) + ((lane >> 1u) & 3u);
     const uint fn  = (qid & 2u) * 2u + (lane & 1u) * 2u;
     const uint gn0 = n0 + sg_n + fn;
     if (fm >= p.M || gn0 >= p.N) return;
@@ -236,7 +242,7 @@ kernel void $(const device ushort* X [[buffer(0)]], const device ushort* W [[buf
     const float v0 = acc.thread_elements()[0];
     const float v1 = acc.thread_elements()[1];
     if (p.split_k > 1u) {
-        const ulong base = ((ulong)fm * p.split_k + sk) * p.N + gn0;
+        const ulong base = (ulong(fm) * p.split_k + sk) * p.N + gn0;
         if (gn0 + 1u < p.N && ((p.N & 1u) == 0u)) {
             *(device float2*)(part + base) = float2(v0, v1);
         } else {
@@ -244,14 +250,14 @@ kernel void $(const device ushort* X [[buffer(0)]], const device ushort* W [[buf
             if (gn0 + 1u < p.N) part[base + 1u] = v1;
         }
     } else if (p.out_bf16 != 0u) {
-        device ushort* out = (device ushort*)Y_raw + (ulong)fm * p.N + gn0;
+        device ushort* out = (device ushort*)Y_raw + ulong(fm) * p.N + gn0;
         if (gn0 + 1u < p.N) {
-            *(device packed_ushort2*)out = packed_ushort2(loop_f32_to_bf16(v0), loop_f32_to_bf16(v1));
+            *(device packed_ushort2*)out = packed_ushort2(tfc_loop_f32_to_bf16(v0), tfc_loop_f32_to_bf16(v1));
         } else {
-            out[0] = loop_f32_to_bf16(v0);
+            out[0] = tfc_loop_f32_to_bf16(v0);
         }
     } else {
-        device float* out = (device float*)Y_raw + (ulong)fm * p.N + gn0;
+        device float* out = (device float*)Y_raw + ulong(fm) * p.N + gn0;
         if (gn0 + 1u < p.N && ((p.N & 1u) == 0u)) {
             *(device float2*)out = float2(v0, v1);
         } else {
@@ -259,19 +265,19 @@ kernel void $(const device ushort* X [[buffer(0)]], const device ushort* W [[buf
             if (gn0 + 1u < p.N) out[1] = v1;
         }
     }
-})K",
-             name);
 }
 
-std::string k_gemm_t64(const std::string& name) {
-    return F(R"K(// Prefill (M > 8) 64x64 Tiled BF16 MMA GEMM: Y [M, N] = X [M, K] @ W [K, N], with optional split_k.
-// Tile BM=64, BN=64, BK=32; 4 simdgroups (128 threads, 2x2 layout, 32x32 per SG).
-// Grid (ceil(N / 64), ceil(M / 64), split_k), 128 threads.
-kernel void $(const device ushort* X [[buffer(0)]], const device ushort* W [[buffer(1)]],
-    device uchar* Y_raw [[buffer(2)]], device float* part [[buffer(3)]],
-    constant LoopGemmParams& p [[buffer(4)]], uint3 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
+kernel void tfc_loop_gemm_t64(
+    const device ushort* X [[buffer(0)]],
+    const device ushort* W [[buffer(1)]],
+    device uchar* Y_raw    [[buffer(2)]],
+    device float* part     [[buffer(3)]],
+    constant TfcLoopGemmParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
     const uint n0 = tgid.x * 64u;
     const uint m0 = tgid.y * 64u;
     const uint sk = tgid.z;
@@ -287,16 +293,16 @@ kernel void $(const device ushort* X [[buffer(0)]], const device ushort* W [[buf
     simdgroup_float8x8 acc[4][4];
     #pragma clang loop unroll(full)
     for (uint im = 0u; im < 4u; ++im)
-    #pragma clang loop unroll(full)
-    for (uint in_ = 0u; in_ < 4u; ++in_)
-        acc[im][in_] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        #pragma clang loop unroll(full)
+        for (uint in_ = 0u; in_ < 4u; ++in_)
+            acc[im][in_] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    const uint sg_m = (sg >> 1) * 32u;
+    const uint sg_m = (sg >> 1u) * 32u;
     const uint sg_n = (sg & 1u) * 32u;
-    const uint a_row0 = tid >> 2;          // 0..31 (2 passes -> 0..63)
-    const uint a_col  = (tid & 3u) * 8u;   // 0, 8, 16, 24
-    const uint b_row0 = tid >> 3;          // 0..15 (2 passes -> 0..31)
-    const uint b_col  = (tid & 7u) * 8u;   // 0, 8, ..., 56
+    const uint a_row0 = tid >> 2u;
+    const uint a_col  = (tid & 3u) * 8u;
+    const uint b_row0 = tid >> 3u;
+    const uint b_col  = (tid & 7u) * 8u;
 
     for (uint k = k0; k < k1; k += 32u) {
         const bool k_full = (k + a_col + 7u < k1);
@@ -305,7 +311,7 @@ kernel void $(const device ushort* X [[buffer(0)]], const device ushort* W [[buf
             const uint r = a_row0 + ri * 32u;
             const uint gm = m0 + r;
             if (gm < p.M && k_full) {
-                const device ushort* xp = X + (ulong)gm * p.K + k + a_col;
+                const device ushort* xp = X + ulong(gm) * p.K + k + a_col;
                 const packed_ushort4 v0 = *(const device packed_ushort4*)(xp);
                 const packed_ushort4 v1 = *(const device packed_ushort4*)(xp + 4u);
                 sA[r][a_col + 0u] = loop_u16_to_m(v0.x); sA[r][a_col + 1u] = loop_u16_to_m(v0.y);
@@ -315,7 +321,7 @@ kernel void $(const device ushort* X [[buffer(0)]], const device ushort* W [[buf
             } else {
                 #pragma clang loop unroll(full)
                 for (uint j = 0u; j < 8u; ++j)
-                    sA[r][a_col + j] = (gm < p.M && k + a_col + j < k1) ? loop_u16_to_m(X[(ulong)gm * p.K + k + a_col + j]) : loop_m_t(0.0f);
+                    sA[r][a_col + j] = (gm < p.M && k + a_col + j < k1) ? loop_u16_to_m(X[ulong(gm) * p.K + k + a_col + j]) : loop_m_t(0.0f);
             }
         }
 
@@ -326,7 +332,7 @@ kernel void $(const device ushort* X [[buffer(0)]], const device ushort* W [[buf
             const uint r = b_row0 + ri * 16u;
             const uint gk = k + r;
             if (gk < k1 && n_full) {
-                const device ushort* wp = W + (ulong)gk * p.N + gn;
+                const device ushort* wp = W + ulong(gk) * p.N + gn;
                 const packed_ushort4 v0 = *(const device packed_ushort4*)(wp);
                 const packed_ushort4 v1 = *(const device packed_ushort4*)(wp + 4u);
                 sB[r][b_col + 0u] = loop_u16_to_m(v0.x); sB[r][b_col + 1u] = loop_u16_to_m(v0.y);
@@ -336,7 +342,7 @@ kernel void $(const device ushort* X [[buffer(0)]], const device ushort* W [[buf
             } else {
                 #pragma clang loop unroll(full)
                 for (uint j = 0u; j < 8u; ++j)
-                    sB[r][b_col + j] = (gk < k1 && gn + j < p.N) ? loop_u16_to_m(W[(ulong)gk * p.N + gn + j]) : loop_m_t(0.0f);
+                    sB[r][b_col + j] = (gk < k1 && gn + j < p.N) ? loop_u16_to_m(W[ulong(gk) * p.N + gn + j]) : loop_m_t(0.0f);
             }
         }
 
@@ -351,16 +357,16 @@ kernel void $(const device ushort* X [[buffer(0)]], const device ushort* W [[buf
             for (uint in_ = 0u; in_ < 4u; ++in_) simdgroup_load(b[in_], &sB[kk][sg_n + 8u * in_], 68);
             #pragma clang loop unroll(full)
             for (uint im = 0u; im < 4u; ++im)
-            #pragma clang loop unroll(full)
-            for (uint in_ = 0u; in_ < 4u; ++in_)
-                simdgroup_multiply_accumulate(acc[im][in_], a[im], b[in_], acc[im][in_]);
+                #pragma clang loop unroll(full)
+                for (uint in_ = 0u; in_ < 4u; ++in_)
+                    simdgroup_multiply_accumulate(acc[im][in_], a[im], b[in_], acc[im][in_]);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const uint qid = lane >> 2;
-    const uint fm  = (qid & 4u) + ((lane >> 1) & 3u);
+    const uint qid = lane >> 2u;
+    const uint fm  = (qid & 4u) + ((lane >> 1u) & 3u);
     const uint fn  = (qid & 2u) * 2u + (lane & 1u) * 2u;
     const bool n_even = ((p.N & 1u) == 0u);
 
@@ -375,100 +381,104 @@ kernel void $(const device ushort* X [[buffer(0)]], const device ushort* W [[buf
             const float v0 = acc[im][in_].thread_elements()[0];
             const float v1 = acc[im][in_].thread_elements()[1];
             if (p.split_k > 1u) {
-                const ulong base = ((ulong)gm * p.split_k + sk) * p.N + gn0;
+                const ulong base = (ulong(gm) * p.split_k + sk) * p.N + gn0;
                 if (n_even && gn0 + 1u < p.N) *(device float2*)(part + base) = float2(v0, v1);
                 else { part[base] = v0; if (gn0 + 1u < p.N) part[base + 1u] = v1; }
             } else if (p.out_bf16 != 0u) {
-                device ushort* out = (device ushort*)Y_raw + (ulong)gm * p.N + gn0;
-                if (gn0 + 1u < p.N) *(device packed_ushort2*)out = packed_ushort2(loop_f32_to_bf16(v0), loop_f32_to_bf16(v1));
-                else out[0] = loop_f32_to_bf16(v0);
+                device ushort* out = (device ushort*)Y_raw + ulong(gm) * p.N + gn0;
+                if (gn0 + 1u < p.N) *(device packed_ushort2*)out = packed_ushort2(tfc_loop_f32_to_bf16(v0), tfc_loop_f32_to_bf16(v1));
+                else out[0] = tfc_loop_f32_to_bf16(v0);
             } else {
-                device float* out = (device float*)Y_raw + (ulong)gm * p.N + gn0;
+                device float* out = (device float*)Y_raw + ulong(gm) * p.N + gn0;
                 if (n_even && gn0 + 1u < p.N) *(device float2*)out = float2(v0, v1);
                 else { out[0] = v0; if (gn0 + 1u < p.N) out[1] = v1; }
             }
         }
     }
-})K",
-             name);
 }
 
-std::string k_proj_a_reduce(const std::string& name) {
-    return F(R"K(// Reduce split-K FP32 partials [M, split_k, R] -> out_z BF16 [M, R].
-// Grid (ceil(R / 128), M, 1), 128 threads.
-kernel void $(const device float* part [[buffer(0)]], device ushort* out_z [[buffer(1)]],
-    constant LoopProjARedParams& p [[buffer(2)]], uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+kernel void tfc_loop_proj_a_reduce(
+    const device float* part [[buffer(0)]],
+    device ushort* out_z     [[buffer(1)]],
+    constant TfcLoopProjARedParams& p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]
+) {
     const uint r = tgid.x * 128u + tid, m = tgid.y;
     if (r >= p.R || m >= p.M) return;
     float sum = 0.0f;
-    const ulong mbase = (ulong)m * p.split_k * p.R + r;
-    for (uint s = 0u; s < p.split_k; ++s) sum += part[mbase + (ulong)s * p.R];
-    out_z[(ulong)m * p.R + r] = loop_f32_to_bf16(sum);
-})K",
-             name);
+    const ulong mbase = ulong(m) * p.split_k * p.R + r;
+    for (uint s = 0u; s < p.split_k; ++s) sum += part[mbase + ulong(s) * p.R];
+    out_z[ulong(m) * p.R + r] = tfc_loop_f32_to_bf16(sum);
 }
 
-std::string k_entry_mix_reduce(const std::string& name) {
-    return F(R"K(// Reduce split-K FP32 partials of ns @ [entry_a_s, mix_a_0..n_mix-1] and na @ entry_a_a.
-// tgid.z == 0: out_z_entry[m, r] = bf16(sum_s part_ns[m, s, r] + sum_s part_na[m, s, r]).
-// tgid.z = 1..n_mix (j = tgid.z - 1): out_z_mix[j, m0_dst + m, r] = bf16(sum_s part_ns[m, s, (1+j)*R + r]).
-// Grid (ceil(R / 128), M, 1 + n_mix), 128 threads.
-kernel void $(const device float* part_ns [[buffer(0)]], const device float* part_na [[buffer(1)]],
-    device ushort* out_z_entry [[buffer(2)]], device ushort* out_z_mix [[buffer(3)]],
-    constant LoopEntryMixRedParams& p [[buffer(4)]], uint3 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+kernel void tfc_loop_entry_mix_reduce(
+    const device float* part_ns [[buffer(0)]],
+    const device float* part_na [[buffer(1)]],
+    device ushort* out_z_entry  [[buffer(2)]],
+    device ushort* out_z_mix    [[buffer(3)]],
+    constant TfcLoopEntryMixRedParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]
+) {
     const uint r = tgid.x * 128u + tid;
     const uint m = tgid.y;
     const uint blk = tgid.z;
     if (r >= p.R || m >= p.M || blk > p.n_mix) return;
     const uint N_all = (1u + p.n_mix) * p.R;
-    const ulong base_ns = (ulong)m * p.sk_ns * N_all + (ulong)blk * p.R + r;
+    const ulong base_ns = ulong(m) * p.sk_ns * N_all + ulong(blk) * p.R + r;
     float sum = 0.0f;
-    for (uint s = 0u; s < p.sk_ns; ++s) sum += part_ns[base_ns + (ulong)s * N_all];
+    for (uint s = 0u; s < p.sk_ns; ++s) sum += part_ns[base_ns + ulong(s) * N_all];
     if (blk == 0u) {
-        const ulong base_na = (ulong)m * p.sk_na * p.R + r;
-        for (uint s = 0u; s < p.sk_na; ++s) sum += part_na[base_na + (ulong)s * p.R];
-        out_z_entry[(ulong)m * p.R + r] = loop_f32_to_bf16(sum);
+        const ulong base_na = ulong(m) * p.sk_na * p.R + r;
+        for (uint s = 0u; s < p.sk_na; ++s) sum += part_na[base_na + ulong(s) * p.R];
+        out_z_entry[ulong(m) * p.R + r] = tfc_loop_f32_to_bf16(sum);
     } else {
         const uint j = blk - 1u;
-        const ulong dst = ((ulong)j * p.z_mix_stride + (p.m0_dst + m)) * p.R + r;
-        out_z_mix[dst] = loop_f32_to_bf16(sum);
+        const ulong dst = (ulong(j) * p.z_mix_stride + (p.m0_dst + m)) * p.R + r;
+        out_z_mix[dst] = tfc_loop_f32_to_bf16(sum);
     }
-})K",
-             name);
 }
 
-std::string k_entry_apply(const std::string& name, const LoopShape& s) {
-    const uint32_t D4 = s.D / 4u;
-    const uint32_t E4 = (D4 + 255u) / 256u;
-    const std::string guard = (D4 % 256u != 0u) ? "if (col4 < D4) " : "";
-    return F(R"K(// WorkspaceEntry residual blend from L2-resident delta [M, HC, D] with optional delta_rms_match.
-// Grid (HC, M, 1), 256 threads. Vectorized float4 loads/stores.
-kernel void $(const device float* delta [[buffer(0)]], const device float* anchor [[buffer(1)]],
-    const device float* s_prev [[buffer(2)]], const device float* w_ns [[buffer(3)]],
-    const device float* gs_tanh [[buffer(4)]], const device float* gm_eff [[buffer(5)]],
-    const device float4* stats [[buffer(6)]], device float* h_out [[buffer(7)]],
-    constant LoopApplyParams& p [[buffer(8)]], uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr uint D = $u, D4 = $u, HC = $u, E4 = $u;
+// ============================================================================
+// 3. Entry Apply, Mixer Apply & LoopCD Extrapolation (Tier-1 E4 template)
+// ============================================================================
+template <uint E4>
+kernel void tfc_loop_entry_apply_impl(
+    const device float*  delta   [[buffer(0)]],
+    const device float*  anchor  [[buffer(1)]],
+    const device float*  s_prev  [[buffer(2)]],
+    const device float*  w_ns    [[buffer(3)]],
+    const device float*  gs_tanh [[buffer(4)]],
+    const device float*  gm_eff  [[buffer(5)]],
+    const device float4* stats   [[buffer(6)]],
+    device float*        h_out   [[buffer(7)]],
+    constant TfcLoopApplyParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint D = FC_LOOP_DIM_D, D4 = D >> 2u, HC = FC_LOOP_HC;
     const uint st = tgid.x, m = tgid.y;
     if (st >= HC || m >= p.M) return;
-    const ulong base4 = ((ulong)m * HC + st) * D4;
-    const ulong wbase4 = (ulong)st * D4;
+    const ulong base4 = (ulong(m) * HC + st) * D4;
+    const ulong wbase4 = ulong(st) * D4;
     const device float4* d4 = (const device float4*)delta + base4;
     float4 dv[E4];
     float sq = 0.0f;
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < E4; ++j) {
         const uint col4 = j * 256u + tid;
-        ${
+        if (col4 < D4) {
             const float4 d = d4[col4];
             dv[j] = d;
             if (p.delta_rms_match != 0u) sq = fma(d.x, d.x, fma(d.y, d.y, fma(d.z, d.z, fma(d.w, d.w, sq))));
+        } else {
+            dv[j] = float4(0.0f);
         }
     }
-    const float4 stv = stats[(ulong)m * HC + st];
+    const float4 stv = stats[ulong(m) * HC + st];
     const float inv_rms_s = 1.0f / stv.x;
     const float rms_a = stv.y;
     const float s_hat_scale = stv.z;
@@ -491,31 +501,31 @@ kernel void $(const device float* delta [[buffer(0)]], const device float* ancho
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < E4; ++j) {
         const uint col4 = j * 256u + tid;
-        ${
+        if (col4 < D4) {
             const float4 af = a4[col4];
             const float4 s_hat = (s4[col4] * s_mul) * (float4(1.0f) + wns4[col4]);
             ho4[col4] = fma(gs4[col4], s_hat - af, fma(gm4[col4], dv[j] * d_scale, af));
         }
     }
-})K",
-             name, s.D, D4, s.HC, E4, guard, guard);
 }
 
-std::string k_mixer_apply(const std::string& name, const LoopShape& s) {
-    const uint32_t D4 = s.D / 4u;
-    const uint32_t E4 = (D4 + 255u) / 256u;
-    const std::string guard = (D4 % 256u != 0u) ? "if (col4 < D4) " : "";
-    return F(R"K(// CrossPassMixer in-place residual update from L2-resident delta [M, HC, D] with optional delta_rms_match.
-// Grid (HC, M, 1), 256 threads. Vectorized float4 loads/stores.
-kernel void $(const device float* delta [[buffer(0)]], const device float* one_plus_dk_eff [[buffer(1)]],
-    const device float* gamma_eff [[buffer(2)]], device float* h_cur [[buffer(3)]],
-    constant LoopApplyParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr uint D = $u, D4 = $u, HC = $u, E4 = $u;
+template <uint E4>
+kernel void tfc_loop_mixer_apply_impl(
+    const device float* delta           [[buffer(0)]],
+    const device float* one_plus_dk_eff [[buffer(1)]],
+    const device float* gamma_eff       [[buffer(2)]],
+    device float*       h_cur           [[buffer(3)]],
+    constant TfcLoopApplyParams& p      [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint D = FC_LOOP_DIM_D, D4 = D >> 2u, HC = FC_LOOP_HC;
     const uint st = tgid.x, m = tgid.y;
     if (st >= HC || m >= p.M) return;
-    const ulong base4 = ((ulong)m * HC + st) * D4;
-    const ulong wbase4 = (ulong)st * D4;
+    const ulong base4 = (ulong(m) * HC + st) * D4;
+    const ulong wbase4 = ulong(st) * D4;
     const device float4* d4 = (const device float4*)delta + base4;
     device float4* h4 = (device float4*)h_cur + base4;
     float4 dv[E4], xv[E4];
@@ -523,13 +533,15 @@ kernel void $(const device float* delta [[buffer(0)]], const device float* one_p
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < E4; ++j) {
         const uint col4 = j * 256u + tid;
-        ${
+        if (col4 < D4) {
             const float4 d = d4[col4], x = h4[col4];
             dv[j] = d; xv[j] = x;
             if (p.delta_rms_match != 0u) {
                 sq_d = fma(d.x, d.x, fma(d.y, d.y, fma(d.z, d.z, fma(d.w, d.w, sq_d))));
                 sq_x = fma(x.x, x.x, fma(x.y, x.y, fma(x.z, x.z, fma(x.w, x.w, sq_x))));
             }
+        } else {
+            dv[j] = float4(0.0f); xv[j] = float4(0.0f);
         }
     }
     float d_scale = 1.0f;
@@ -547,27 +559,25 @@ kernel void $(const device float* delta [[buffer(0)]], const device float* one_p
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < E4; ++j) {
         const uint col4 = j * 256u + tid;
-        ${
+        if (col4 < D4) {
             h4[col4] = fma(dk4[col4], xv[j], gm4[col4] * (dv[j] * d_scale));
         }
     }
-})K",
-             name, s.D, D4, s.HC, E4, guard, guard);
 }
 
-std::string k_loop_cd(const std::string& name, const LoopShape& s) {
-    const uint32_t D4 = s.D / 4u;
-    const uint32_t E4 = (D4 + 255u) / 256u;
-    const uint32_t S = s.HC * s.D;
-    const uint32_t S4 = S / 4u;
-    const std::string guard = (D4 % 256u != 0u) ? "if (col4 < D4) " : "";
-    return F(R"K(// LoopCD-Hidden extrapolation: ext = s_final + omega * (s_final - s_ref), optionally RMS-matched to s_final.
-// flags bit 0: rms_match, bit 1: global (Grid (1, M)) vs per_stream (Grid (HC, M)). 256 threads.
-kernel void $(const device float* s_final [[buffer(0)]], const device float* s_ref [[buffer(1)]],
-    device float* h_out [[buffer(2)]], constant LoopCdParams& p [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr uint D = $u, D4 = $u, HC = $u, S = $u, S4 = $u, E4 = $u;
+template <uint E4>
+kernel void tfc_loop_cd_impl(
+    const device float* s_final [[buffer(0)]],
+    const device float* s_ref   [[buffer(1)]],
+    device float*       h_out   [[buffer(2)]],
+    constant TfcLoopCdParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint D = FC_LOOP_DIM_D, D4 = D >> 2u, HC = FC_LOOP_HC;
+    const uint S = HC * D, S4 = S >> 2u;
     const uint m = tgid.y;
     if (m >= p.M) return;
     const bool rms_match = (p.flags & 1u) != 0u;
@@ -575,7 +585,7 @@ kernel void $(const device float* s_final [[buffer(0)]], const device float* s_r
     if (!global_mode) {
         const uint st = tgid.x;
         if (st >= HC) return;
-        const ulong base4 = ((ulong)m * HC + st) * D4;
+        const ulong base4 = (ulong(m) * HC + st) * D4;
         const device float4* sf4 = (const device float4*)s_final + base4;
         const device float4* sr4 = (const device float4*)s_ref + base4;
         device float4* ho4 = (device float4*)h_out + base4;
@@ -584,7 +594,7 @@ kernel void $(const device float* s_final [[buffer(0)]], const device float* s_r
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < E4; ++j) {
             const uint col4 = j * 256u + tid;
-            ${
+            if (col4 < D4) {
                 const float4 sf = sf4[col4], sr = sr4[col4];
                 const float4 ex = fma(p.omega, sf - sr, sf);
                 ev[j] = ex;
@@ -592,6 +602,8 @@ kernel void $(const device float* s_final [[buffer(0)]], const device float* s_r
                     sq_e = fma(ex.x, ex.x, fma(ex.y, ex.y, fma(ex.z, ex.z, fma(ex.w, ex.w, sq_e))));
                     sq_f = fma(sf.x, sf.x, fma(sf.y, sf.y, fma(sf.z, sf.z, fma(sf.w, sf.w, sq_f))));
                 }
+            } else {
+                ev[j] = float4(0.0f);
             }
         }
         float scale = 1.0f;
@@ -607,10 +619,10 @@ kernel void $(const device float* s_final [[buffer(0)]], const device float* s_r
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < E4; ++j) {
             const uint col4 = j * 256u + tid;
-            $ho4[col4] = ev[j] * scale;
+            if (col4 < D4) ho4[col4] = ev[j] * scale;
         }
     } else {
-        const ulong base4 = (ulong)m * S4;
+        const ulong base4 = ulong(m) * S4;
         const device float4* sf4 = (const device float4*)s_final + base4;
         const device float4* sr4 = (const device float4*)s_ref + base4;
         device float4* ho4 = (device float4*)h_out + base4;
@@ -639,60 +651,17 @@ kernel void $(const device float* s_final [[buffer(0)]], const device float* s_r
             }
         }
     }
-})K",
-             name, s.D, D4, s.HC, S, S4, E4, guard, guard);
 }
 
-}  // namespace
+#define INST_LOOP_E4(E4) \
+    template [[host_name("tfc_loop_entry_prep_e" #E4)]]  kernel void tfc_loop_entry_prep_impl<E4##u>(const device float*, const device float*, const device float*, const device float*, device ushort*, device ushort*, device float4*, constant TfcLoopPrepParams&, uint2, uint, uint, uint); \
+    template [[host_name("tfc_loop_mixer_prep_e" #E4)]]  kernel void tfc_loop_mixer_prep_impl<E4##u>(const device float*, const device float*, device ushort*, constant TfcLoopPrepParams&, uint2, uint, uint, uint); \
+    template [[host_name("tfc_loop_entry_apply_e" #E4)]] kernel void tfc_loop_entry_apply_impl<E4##u>(const device float*, const device float*, const device float*, const device float*, const device float*, const device float*, const device float4*, device float*, constant TfcLoopApplyParams&, uint2, uint, uint, uint); \
+    template [[host_name("tfc_loop_mixer_apply_e" #E4)]] kernel void tfc_loop_mixer_apply_impl<E4##u>(const device float*, const device float*, const device float*, device float*, constant TfcLoopApplyParams&, uint2, uint, uint, uint); \
+    template [[host_name("tfc_loop_cd_e" #E4)]]          kernel void tfc_loop_cd_impl<E4##u>(const device float*, const device float*, device float*, constant TfcLoopCdParams&, uint2, uint, uint, uint)
 
-std::string loop_name(int role, const LoopShape& s) {
-    switch (role) {
-        case LOOP_ENTRY_PREP:       return F("q4_loop_entry_prep_d$_hc$", s.D, s.HC);
-        case LOOP_MIXER_PREP:       return F("q4_loop_mixer_prep_d$_hc$", s.D, s.HC);
-        case LOOP_GEMM_M8:          return "q4_loop_gemm_m8";
-        case LOOP_GEMM_T64:         return "q4_loop_gemm_t64";
-        case LOOP_PROJ_A_REDUCE:    return "q4_loop_proj_a_reduce";
-        case LOOP_ENTRY_MIX_REDUCE: return "q4_loop_entry_mix_reduce";
-        case LOOP_ENTRY_APPLY:      return F("q4_loop_entry_apply_d$_hc$", s.D, s.HC);
-        case LOOP_MIXER_APPLY:      return F("q4_loop_mixer_apply_d$_hc$", s.D, s.HC);
-        case LOOP_CD:               return F("q4_loop_cd_d$_hc$", s.D, s.HC);
-        default: break;
-    }
-    throw std::invalid_argument("kgen: unknown loop role");
-}
+INST_LOOP_E4(2);
+INST_LOOP_E4(4);
+INST_LOOP_E4(8);
 
-bool loop_supported(const LoopShape& s, std::string* why_not) {
-    const char* bad = nullptr;
-    if (s.D == 0u || (s.D % 256u) != 0u) bad = "hidden_size must be a positive multiple of 256";
-    else if (s.HC == 0u) bad = "hc_count must be positive";
-    if (bad != nullptr && why_not != nullptr) *why_not = bad;
-    return bad == nullptr;
-}
-
-Library loop_library(const LoopShape& s, std::string* why_not) {
-    if (!loop_supported(s, why_not)) return {};
-    Library out;
-    std::vector<std::string> parts = {prelude(), loop_helpers()};
-    for (int r = 0; r < LOOP_COUNT; ++r) {
-        const std::string n = loop_name(r, s);
-        std::string code;
-        switch (r) {
-            case LOOP_ENTRY_PREP:       code = k_entry_prep(n, s); break;
-            case LOOP_MIXER_PREP:       code = k_mixer_prep(n, s); break;
-            case LOOP_GEMM_M8:          code = k_gemm_m8(n); break;
-            case LOOP_GEMM_T64:         code = k_gemm_t64(n); break;
-            case LOOP_PROJ_A_REDUCE:    code = k_proj_a_reduce(n); break;
-            case LOOP_ENTRY_MIX_REDUCE: code = k_entry_mix_reduce(n); break;
-            case LOOP_ENTRY_APPLY:      code = k_entry_apply(n, s); break;
-            case LOOP_MIXER_APPLY:      code = k_mixer_apply(n, s); break;
-            case LOOP_CD:               code = k_loop_cd(n, s); break;
-            default: break;
-        }
-        parts.push_back(std::move(code));
-        out.kernels.push_back(n);
-    }
-    out.source = join(parts, "\n\n") + "\n";
-    return out;
-}
-
-}  // namespace kgen
+#undef INST_LOOP_E4

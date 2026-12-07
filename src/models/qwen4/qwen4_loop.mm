@@ -1,10 +1,10 @@
-// Qwen4 recurrent-depth loop adapter runtime (see qwen4_loop.hpp and kgen_loop.hpp).
+// Qwen4 recurrent-depth loop adapter runtime (see qwen4_loop.hpp and shaders/tfc/tfc_loop.metal).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
 #include "qwen4_loop.hpp"
 #include "qwen4_parts.hpp"
-#include "kgen_loop.hpp"
+#include "mometal_fc.h"
 #include "json.hpp"
 #include "metal_bind.hpp"
 #include "metal_ctx.hpp"
@@ -50,14 +50,52 @@ inline uint16_t f32_to_bf16(float x) {
     return static_cast<uint16_t>(u >> 16);
 }
 
-id<MTLLibrary> loop_compile(id<MTLDevice> dev, const std::string& src) {
-    return (id<MTLLibrary>)mi::MetalContext::compile_source_cached(
-        dev, "qwen4_loop", src, /*allow_metal31_on_apple9=*/true);
-}
+enum LoopRole : int {
+    LOOP_ENTRY_PREP = 0,
+    LOOP_MIXER_PREP,
+    LOOP_GEMM_M8,
+    LOOP_GEMM_T64,
+    LOOP_PROJ_A_REDUCE,
+    LOOP_ENTRY_MIX_REDUCE,
+    LOOP_ENTRY_APPLY,
+    LOOP_MIXER_APPLY,
+    LOOP_CD,
+    LOOP_COUNT
+};
 
-id<MTLComputePipelineState> loop_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name, uint32_t imm_mask) {
-    return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_cached(
-        dev, "qwen4_loop", lib, name, mi::PipelineHints::immutable_buffers(imm_mask, /*tg_mult32=*/true));
+id<MTLComputePipelineState> loop_tfc_pipeline(
+    id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name,
+    const std::vector<std::pair<uint32_t, uint32_t>>& u32_consts, uint32_t imm_mask) {
+    if (u32_consts.empty()) {
+        return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_cached(
+            dev, "qwen4_loop", lib, name, mi::PipelineHints::immutable_buffers(imm_mask, /*tg_mult32=*/true));
+    }
+    @autoreleasepool {
+        MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
+        for (const auto& [idx, val] : u32_consts) {
+            uint32_t v = val;
+            [fcv setConstantValue:&v type:MTLDataTypeUInt atIndex:idx];
+        }
+        NSError* err = nil;
+        NSString* ns = [NSString stringWithUTF8String:name.c_str()];
+        id<MTLFunction> fn = [lib newFunctionWithName:ns constantValues:fcv error:&err];
+        if (!fn) {
+            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
+            throw std::runtime_error("qwen4 loop: failed to specialize TFC kernel " + name + ": " + msg);
+        }
+        MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+        desc.computeFunction = fn;
+        desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+        for (uint32_t b = 0; b < 31u; ++b) {
+            if ((imm_mask >> b) & 1u) desc.buffers[b].mutability = MTLMutabilityImmutable;
+        }
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
+        if (!pso) {
+            std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
+            throw std::runtime_error("qwen4 loop: failed to create TFC PSO " + name + ": " + msg);
+        }
+        return pso;
+    }
 }
 
 inline void loop_barrier(id<MTLComputeCommandEncoder> enc) {
@@ -136,7 +174,7 @@ struct LoopAdapter::Impl {
     BufSlice entry_and_mix_a_t;
 
     // Pipelines & scratch buffers
-    id<MTLComputePipelineState> pso[kgen::LOOP_COUNT] = {};
+    id<MTLComputePipelineState> pso[LOOP_COUNT] = {};
     id<MTLBuffer> buf_cat = nil;     // [kLoopChunkRows, S] ns_bf16 + [kLoopChunkRows, S] na_bf16; aliases delta F32 [kLoopChunkRows, S]
     size_t na_byte_off = 0;          // kLoopChunkRows * S * 2
     id<MTLBuffer> buf_z = nil;       // [kLoopChunkRows, max_rank] bf16
@@ -164,7 +202,7 @@ struct LoopAdapter::Impl {
                      uint32_t split_k, bool out_bf16) const {
         const LoopGemmParamsHost p{M, K, N, split_k, out_bf16 ? 1u : 0u, 0u};
         const bool m8 = (M <= 8u);
-        [enc setComputePipelineState:pso[m8 ? kgen::LOOP_GEMM_M8 : kgen::LOOP_GEMM_T64]];
+        [enc setComputePipelineState:pso[m8 ? LOOP_GEMM_M8 : LOOP_GEMM_T64]];
         bind_buffers(enc, {{x_buf, x_off}, {w_t.buf, w_t.off}, {y_buf, y_off}, part_buf});
         [enc setBytes:&p length:sizeof(p) atIndex:4];
         const MTLSize grid = m8
@@ -181,7 +219,7 @@ struct LoopAdapter::Impl {
         loop_barrier(enc);
         if (sk > 1u) {
             const LoopProjARedParamsHost rp{M, R, sk, 0u};
-            [enc setComputePipelineState:pso[kgen::LOOP_PROJ_A_REDUCE]];
+            [enc setComputePipelineState:pso[LOOP_PROJ_A_REDUCE]];
             bind_buffers(enc, {buf_part, buf_z});
             [enc setBytes:&rp length:sizeof(rp) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u(R, 128u), M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -464,17 +502,32 @@ bool LoopAdapter::init(id dev_id, const LoopOptions& opt, const Dims& dims, int 
         }
     }
 
-    // Compile Metal kernels
-    kgen::LoopShape ls{c.hidden_size, c.hc_count};
-    std::string why;
-    const kgen::Library gen = kgen::loop_library(ls, &why);
-    if (gen.source.empty()) throw std::runtime_error("qwen4 loop kgen unsupported: " + why);
+    // Specialize offline embedded TFC Metal kernels (Metal 3.1 native BF16 MMA on Apple9+, Metal 3.0 FP16 fallback).
+    if (c.hidden_size == 0u || (c.hidden_size % 256u) != 0u || c.hidden_size > 8192u)
+        throw std::runtime_error("qwen4 loop: hidden_size must be a positive multiple of 256 (<= 8192)");
+    if (c.hc_count == 0u)
+        throw std::runtime_error("qwen4 loop: hc_count must be positive");
     @autoreleasepool {
-        id<MTLLibrary> lib = loop_compile(dev, gen.source);
+        const bool apple9 = [dev supportsFamily:MTLGPUFamilyApple9];
+        const char* lib_name = apple9 ? "tfc_loop_m31.metallib" : "tfc_loop_m30.metallib";
+        id<MTLLibrary> lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, lib_name);
+        if (lib == nil && apple9) lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_loop_m30.metallib");
+        if (lib == nil) throw std::runtime_error("qwen4 loop: embedded tfc_loop metallib unavailable");
+        const uint32_t e4 = ((c.hidden_size / 4u) + 255u) / 256u;
+        const uint32_t e_cap = (e4 <= 2u) ? 2u : ((e4 <= 4u) ? 4u : 8u);
+        const std::string esfx = "_e" + std::to_string(e_cap);
+        const std::vector<std::pair<uint32_t, uint32_t>> fcs = {
+            {mi::fc::FC_DIM_D, c.hidden_size}, {mi::fc::FC_HC_BRANCHES, c.hc_count}};
         // Only read-only adapter weights are immutable; scratch/activation buffers are written within the same encoder.
-        const uint32_t imm[kgen::LOOP_COUNT] = {0xCu, 0x2u, 0x2u, 0x2u, 0x0u, 0x0u, 0x38u, 0x6u, 0x0u};
-        for (int r = 0; r < kgen::LOOP_COUNT; ++r)
-            I.pso[r] = loop_pipeline(dev, lib, kgen::loop_name(r, ls), imm[r]);
+        I.pso[LOOP_ENTRY_PREP]       = loop_tfc_pipeline(dev, lib, "tfc_loop_entry_prep" + esfx, fcs, 0xCu);
+        I.pso[LOOP_MIXER_PREP]       = loop_tfc_pipeline(dev, lib, "tfc_loop_mixer_prep" + esfx, fcs, 0x2u);
+        I.pso[LOOP_GEMM_M8]          = loop_tfc_pipeline(dev, lib, "tfc_loop_gemm_m8", {}, 0x2u);
+        I.pso[LOOP_GEMM_T64]         = loop_tfc_pipeline(dev, lib, "tfc_loop_gemm_t64", {}, 0x2u);
+        I.pso[LOOP_PROJ_A_REDUCE]    = loop_tfc_pipeline(dev, lib, "tfc_loop_proj_a_reduce", {}, 0x0u);
+        I.pso[LOOP_ENTRY_MIX_REDUCE] = loop_tfc_pipeline(dev, lib, "tfc_loop_entry_mix_reduce", {}, 0x0u);
+        I.pso[LOOP_ENTRY_APPLY]      = loop_tfc_pipeline(dev, lib, "tfc_loop_entry_apply" + esfx, fcs, 0x38u);
+        I.pso[LOOP_MIXER_APPLY]      = loop_tfc_pipeline(dev, lib, "tfc_loop_mixer_apply" + esfx, fcs, 0x6u);
+        I.pso[LOOP_CD]               = loop_tfc_pipeline(dev, lib, "tfc_loop_cd" + esfx, fcs, 0x0u);
     }
 
     // Scratch buffers
@@ -554,7 +607,7 @@ void LoopAdapter::encode_workspace_entry(id enc_id, int pass_idx, id anchor, id 
         const size_t off = size_t(m0) * row_bytes;
 
         const LoopPrepParamsHost pp{sub, c.eps, s_hat_mul, 0u};
-        [enc setComputePipelineState:I.pso[kgen::LOOP_ENTRY_PREP]];
+        [enc setComputePipelineState:I.pso[LOOP_ENTRY_PREP]];
         bind_buffers(enc, {{anchor, off}, {s_prev, off}, {I.entry_norm_s.buf, I.entry_norm_s.off},
                            {I.entry_norm_a.buf, I.entry_norm_a.off},
                            I.buf_cat, {I.buf_cat, I.na_byte_off}, I.buf_stats});
@@ -574,7 +627,7 @@ void LoopAdapter::encode_workspace_entry(id enc_id, int pass_idx, id anchor, id 
         loop_barrier(enc);
 
         const LoopEntryMixRedParamsHost rp{sub, R, sk_ns, sk_na, n_mix, I.max_z_rows, m0, 0u};
-        [enc setComputePipelineState:I.pso[kgen::LOOP_ENTRY_MIX_REDUCE]];
+        [enc setComputePipelineState:I.pso[LOOP_ENTRY_MIX_REDUCE]];
         bind_buffers(enc, {I.buf_part, I.buf_part_na, I.buf_z,
                            {do_fuse ? I.buf_z_mix : I.buf_z, z_mix_slot_off}});
         [enc setBytes:&rp length:sizeof(rp) atIndex:4];
@@ -585,7 +638,7 @@ void LoopAdapter::encode_workspace_entry(id enc_id, int pass_idx, id anchor, id 
         I.encode_proj_b(enc, I.buf_z, 0, I.entry_b_t, sub, R, S);
 
         const LoopApplyParamsHost ap{sub, c.eps, c.delta_rms_match ? 1u : 0u, 0u};
-        [enc setComputePipelineState:I.pso[kgen::LOOP_ENTRY_APPLY]];
+        [enc setComputePipelineState:I.pso[LOOP_ENTRY_APPLY]];
         bind_buffers(enc, {I.buf_cat, {anchor, off}, {s_prev, off},
                            {I.entry_norm_s.buf, I.entry_norm_s.off}, {ep.gs_tanh.buf, ep.gs_tanh.off},
                            {ep.gm_eff.buf, ep.gm_eff.off}, I.buf_stats, {h_out, off}});
@@ -625,7 +678,7 @@ void LoopAdapter::encode_mixer(id enc_id, int pass_idx, int layer_idx, id h_cur,
             I.encode_proj_b(enc, I.buf_z_mix, z_off, ms.mix_b_t, sub, ms.rank, S);
         } else {
             const LoopPrepParamsHost pp{sub, c.eps, 0u, 0u};
-            [enc setComputePipelineState:I.pso[kgen::LOOP_MIXER_PREP]];
+            [enc setComputePipelineState:I.pso[LOOP_MIXER_PREP]];
             bind_buffers(enc, {{m_source, off}, {ms.norm_w.buf, ms.norm_w.off}, I.buf_cat});
             [enc setBytes:&pp length:sizeof(pp) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(c.hc_count, sub, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -636,7 +689,7 @@ void LoopAdapter::encode_mixer(id enc_id, int pass_idx, int layer_idx, id h_cur,
         }
 
         const LoopApplyParamsHost ap{sub, c.eps, c.delta_rms_match ? 1u : 0u, 0u};
-        [enc setComputePipelineState:I.pso[kgen::LOOP_MIXER_APPLY]];
+        [enc setComputePipelineState:I.pso[LOOP_MIXER_APPLY]];
         bind_buffers(enc, {I.buf_cat,
                            {mp.one_plus_dk_eff.buf, mp.one_plus_dk_eff.off},
                            {mp.gamma_eff.buf, mp.gamma_eff.off}, {h_cur, off}});
@@ -654,7 +707,7 @@ void LoopAdapter::encode_loop_cd(id enc_id, id s_final, id s_ref, id h_out, uint
     const bool global_mode = (c.loop_cd_rms_mode == "global");
     const uint32_t flags = (c.loop_cd_rms_match ? 1u : 0u) | (global_mode ? 2u : 0u);
     const LoopCdParamsHost p{M, c.loop_cd_omega, c.eps, flags};
-    [enc setComputePipelineState:I.pso[kgen::LOOP_CD]];
+    [enc setComputePipelineState:I.pso[LOOP_CD]];
     bind_buffers(enc, {s_final, s_ref, h_out});
     [enc setBytes:&p length:sizeof(p) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(global_mode ? 1u : c.hc_count, M, 1)
