@@ -6,9 +6,6 @@
 //  3. Mach VM telemetry sanity check (phys_footprint, available_ram, total_ram)
 
 #include "ane_policy.hpp"
-#include "kgen_attn.hpp"
-#include "kgen_attn_kv.hpp"
-#include "kgen_attn_rest.hpp"
 #include "kgen_q4dec.hpp"
 #include "memory_governor.hpp"
 #include "mometal_abi.h"
@@ -18,6 +15,9 @@
 #include "runtime.hpp"
 #include "sampler.hpp"
 #include "spec_engine.hpp"
+
+#include <fstream>
+#include <sstream>
 #include "state_bank.hpp"
 #include "vm_stats.hpp"
 
@@ -579,15 +579,32 @@ void test_32slab_mask_invariant() {
     }
     check(roundtrip_ok, "radix_kv_32slab_pack_unpack_all_32");
 
-    // 2. Every paged KV kernel generator must mask slab indices with & 31u, never stale & 15u.
+    // 2. Every offline Metal shader & remaining paged KV generator must mask slab indices with 31u / kv_slab_idx, never stale & 15u.
+    const std::string shader_root = MOMETAL_SHADER_DIR;
+    auto read_file_str = [](const std::string& path) {
+        std::ifstream f(path);
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    };
+    const std::string kv_codec_src = read_file_str(shader_root + "/core/kv_codec.h");
+    check(kv_codec_src.find("MOMETAL_KV_MAX_SLABS = 32u") != std::string::npos &&
+          kv_codec_src.find("MOMETAL_KV_SLAB_MASK = MOMETAL_KV_MAX_SLABS - 1u") != std::string::npos &&
+          kv_codec_src.find("kv_slab_idx") != std::string::npos,
+          "kv_codec_defines_32slab_mask");
+    bool shaders_clean = true;
+    for (const char* rel : {"qwen38.metal", "unified_attn.metal", "tfc/tfc_qsa.metal"}) {
+        const std::string s = read_file_str(shader_root + "/" + rel);
+        if (s.empty() || s.find(">> 16) & 15u") != std::string::npos ||
+            s.find(">> 16u) & 15u") != std::string::npos ||
+            s.find("kv_slab_idx") == std::string::npos) {
+            std::fprintf(stderr, "  32-slab shader failure in %s\n", rel);
+            shaders_clean = false;
+        }
+    }
+    check(shaders_clean, "offline_shaders_use_canonical_32slab_kv_codec");
+
     const std::vector<std::pair<const char*, std::string>> sources = {
-        {"kgen_attn_kv_prep", kgen::attn_kv_prep("t_kvp", 256, false)},
-        {"kgen_attn_bq", kgen::attn_bq("t_bq", 256, 8, 3)},
-        {"kgen_attn_kv_prep_kv", kgen::kv_prep_kv("t_kvp8", 4, 2, 256, /*paged=*/true, 0)},
-        {"kgen_attn_p1_kv", kgen::attn_p1_kv("t_p1", 4, 16, 2, 256, /*paged=*/true)},
-        {"kgen_attn_rest_hier", kgen::fa_prefill_hier("t_hier", 16, 2, 256)},
-        {"kgen_attn_rest_bq48", kgen::fa_attn_bq48("t_bq48", 16, 2, 256)},
-        {"kgen_attn_rest_rq", kgen::fa_attn_rq("t_rq", 16, 2, 256, 2)},
         {"kgen_q4d_attn_dec", kgen::q4d_attn_dec("t_dec", 16, 2, 256, 8, /*paged=*/true)},
         {"kgen_q4d_attn_dec_m2", kgen::q4d_attn_dec_m2("t_dec2", 16, 2, 256, 8, /*paged=*/true)},
         {"kgen_q4d_attn_prep", kgen::q4d_attn_prep("t_prep", 16, 2, 256, 4, 4, 8, /*paged=*/true, true)},

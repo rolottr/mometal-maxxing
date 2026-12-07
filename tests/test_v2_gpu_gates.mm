@@ -15,6 +15,7 @@
 #include "metal_ctx.hpp"
 #include "mometal_abi.h"
 #include "mometal_fc.h"
+#include "radix_kv.hpp"
 #include "sampler.hpp"
 #include "spec_engine.hpp"
 #include "vm_stats.hpp"
@@ -595,6 +596,138 @@ void test_embedded_metallibs_and_tfc_ops() {
             run_topk(p_q1k, 1024u, sel1, cnt1);
             run_topk(p_q512, 512u, sel2, cnt2);
             check(cnt1 == cnt2 && sel1 == sel2, "tfc_qsa_topk_whole_tg512_exact_parity");
+        }
+    }
+
+    // Real GPU execution test on KV slab index >= 16 (slab 19) using embedded qwen38 + unified_attn metallibs:
+    // proves the 32-slab bitmask (& 31u) works end-to-end on GPU without aliasing slab 19 onto slab 3.
+    {
+        id<MTLLibrary> q38_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "qwen38_m30.metallib");
+        id<MTLLibrary> ua_lib  = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "unified_attn_m30.metallib");
+        check(q38_lib != nil && ua_lib != nil, "embedded_q38_and_uattn_loaded_for_slab19");
+        if (q38_lib != nil && ua_lib != nil) {
+            constexpr uint32_t M = 2u, Hq = 4u, Hkv = 1u, D = 256u, ROT = 64u;
+            constexpr uint32_t SLAB_TARGET = 19u;
+            constexpr uint32_t SLAB_ALIAS  = SLAB_TARGET & 15u; // 3 — would be hit under stale & 15u mask
+            id<MTLComputePipelineState> p_kvp = (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+                dev, "v2_slab19", q38_lib, "qwen_full_attn_kv_prep_unified",
+                {{0u, 8u}, {1u, 0u}}, {{2u, true}}, mi::PipelineHints::immutable_buffers(0x4u, true));
+            id<MTLComputePipelineState> p_att = (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+                dev, "v2_slab19", ua_lib, "mometal_unified_attn_p1_2d",
+                {{20u, D}, {21u, Hq / Hkv}, {22u, 1u}}, {}, mi::PipelineHints::immutable_buffers(0u, true));
+            check(p_kvp != nil && p_att != nil, "slab19_kv_prep_and_attn2d_psos_built");
+
+            const size_t page_kv_bytes = size_t(Hkv) * 32u * D;        // KV8: 1B/elem
+            const size_t page_sb_bytes = size_t(Hkv) * 32u * (D / 64u) * 4u; // half2 per 64
+            id<MTLBuffer> b_k19  = (id<MTLBuffer>)ctx.alloc_shared(page_kv_bytes);
+            id<MTLBuffer> b_v19  = (id<MTLBuffer>)ctx.alloc_shared(page_kv_bytes);
+            id<MTLBuffer> b_ks19 = (id<MTLBuffer>)ctx.alloc_shared(page_sb_bytes);
+            id<MTLBuffer> b_vs19 = (id<MTLBuffer>)ctx.alloc_shared(page_sb_bytes);
+            id<MTLBuffer> b_k3   = (id<MTLBuffer>)ctx.alloc_shared(page_kv_bytes);
+            id<MTLBuffer> b_v3   = (id<MTLBuffer>)ctx.alloc_shared(page_kv_bytes);
+            id<MTLBuffer> b_ks3  = (id<MTLBuffer>)ctx.alloc_shared(page_sb_bytes);
+            id<MTLBuffer> b_vs3  = (id<MTLBuffer>)ctx.alloc_shared(page_sb_bytes);
+            std::memset([b_k3 contents], 0, page_kv_bytes);
+            std::memset([b_v3 contents], 0, page_kv_bytes);
+            std::memset([b_ks3 contents], 0, page_sb_bytes);
+            std::memset([b_vs3 contents], 0, page_sb_bytes);
+
+            struct SlabTbl { uint64_t k[32], v[32], ks[32], vs[32]; };
+            SlabTbl tbl{};
+            for (uint32_t s = 0u; s < 32u; ++s) {
+                tbl.k[s]  = [b_k3 gpuAddress];
+                tbl.v[s]  = [b_v3 gpuAddress];
+                tbl.ks[s] = [b_ks3 gpuAddress];
+                tbl.vs[s] = [b_vs3 gpuAddress];
+            }
+            tbl.k[SLAB_TARGET]  = [b_k19 gpuAddress];
+            tbl.v[SLAB_TARGET]  = [b_v19 gpuAddress];
+            tbl.ks[SLAB_TARGET] = [b_ks19 gpuAddress];
+            tbl.vs[SLAB_TARGET] = [b_vs19 gpuAddress];
+            (void)SLAB_ALIAS;
+            id<MTLBuffer> b_tbl = (id<MTLBuffer>)ctx.alloc_shared_copy(&tbl, sizeof(tbl));
+
+            const uint32_t pt_val = mi::RadixKvPool::pack_page_id(SLAB_TARGET, 0u);
+            id<MTLBuffer> b_pt = (id<MTLBuffer>)ctx.alloc_shared_copy(&pt_val, sizeof(pt_val));
+
+            std::vector<float> h_kp(M * Hkv * D, 1.0f), h_vp(M * Hkv * D, 2.5f);
+            std::vector<uint16_t> h_kn(D, 0x3F80u); // BF16 1.0
+            std::vector<float> h_q(M * Hq * D, 0.25f);
+            std::vector<float> h_z(M * Hq * D, 0.0f); // sigmoid(0) = 0.5
+            id<MTLBuffer> b_kp  = (id<MTLBuffer>)ctx.alloc_shared_copy(h_kp.data(), h_kp.size() * 4u);
+            id<MTLBuffer> b_vp  = (id<MTLBuffer>)ctx.alloc_shared_copy(h_vp.data(), h_vp.size() * 4u);
+            id<MTLBuffer> b_kn  = (id<MTLBuffer>)ctx.alloc_shared_copy(h_kn.data(), h_kn.size() * 2u);
+            id<MTLBuffer> b_q   = (id<MTLBuffer>)ctx.alloc_shared_copy(h_q.data(), h_q.size() * 4u);
+            id<MTLBuffer> b_z   = (id<MTLBuffer>)ctx.alloc_shared_copy(h_z.data(), h_z.size() * 4u);
+            id<MTLBuffer> b_out = (id<MTLBuffer>)ctx.alloc_shared(M * Hq * D * 4u);
+            id<MTLBuffer> b_dum = (id<MTLBuffer>)ctx.alloc_shared(256u);
+
+            struct FullAttnP {
+                uint32_t M, Hq, Hkv, D, rotary_dim, pos, kv_len;
+                float rope_theta, eps, scale;
+                uint32_t num_splits; int32_t rope_offset; uint32_t win_sink, win_recent;
+            } fp{M, Hq, Hkv, D, ROT, 0u, M, 1000000.0f, 1e-6f, 1.0f / 16.0f, 1u, 0, 0u, 0u};
+
+            mi::UnifiedAttnParams up{};
+            up.Q_batch = M; up.kv_len = M; up.q_start_pos = 0u; up.num_splits = 1u;
+            up.scale_log2 = (1.0f / 16.0f) * 1.4426950408889634f;
+            up.mask_mode = 0u; up.use_page_table = 2u;
+            up.num_q_heads = Hq; up.num_kv_heads = Hkv; up.head_dim = D;
+            up.flags = 1u; // UATTN_FLAG_HAS_GATE (FP32 output)
+
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc useResource:b_k19 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc useResource:b_v19 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc useResource:b_ks19 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc useResource:b_vs19 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc useResource:b_k3 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc useResource:b_v3 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc useResource:b_ks3 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc useResource:b_vs3 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [enc setComputePipelineState:p_kvp];
+            [enc setBuffer:b_kp offset:0 atIndex:0];
+            [enc setBuffer:b_vp offset:0 atIndex:1];
+            [enc setBuffer:b_kn offset:0 atIndex:2];
+            [enc setBytes:&fp length:sizeof(fp) atIndex:3];
+            [enc setBuffer:b_tbl offset:0 atIndex:8];
+            [enc setBuffer:b_pt offset:0 atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(Hkv, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            [enc setComputePipelineState:p_att];
+            [enc setBuffer:b_q offset:0 atIndex:0];
+            [enc setBuffer:b_tbl offset:0 atIndex:1];
+            [enc setBuffer:b_pt offset:0 atIndex:2];
+            [enc setBuffer:b_dum offset:0 atIndex:3];
+            [enc setBuffer:b_dum offset:0 atIndex:4];
+            [enc setBuffer:b_z offset:0 atIndex:5];
+            [enc setBuffer:b_out offset:0 atIndex:6];
+            [enc setBuffer:b_dum offset:0 atIndex:7];
+            [enc setBytes:&up length:sizeof(up) atIndex:8];
+            [enc setBuffer:b_dum offset:0 atIndex:9];
+            [enc setBuffer:b_dum offset:0 atIndex:10];
+            [enc setBuffer:b_dum offset:0 atIndex:11];
+            [enc setBuffer:b_dum offset:0 atIndex:12];
+            [enc setBuffer:b_dum offset:0 atIndex:13];
+            [enc dispatchThreadgroups:MTLSizeMake(1, Hkv, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            mi::CompletionSync::wait(cb, true);
+
+            const float* out = (const float*)[b_out contents];
+            // V is constant 2.5 and gate is 0 => sigmoid(0)=0.5 => expected output is 1.25 everywhere!
+            // Also slab 3 must remain all-zero (no stale & 15u alias).
+            float max_err = 0.0f;
+            for (size_t i = 0; i < M * Hq * D; ++i) {
+                max_err = std::max(max_err, std::fabs(out[i] - 1.25f));
+            }
+            const uint8_t* v3_bytes = (const uint8_t*)[b_v3 contents];
+            bool slab3_untouched = true;
+            for (size_t i = 0; i < page_kv_bytes; ++i) {
+                if (v3_bytes[i] != 0u) { slab3_untouched = false; break; }
+            }
+            check(cb.error == nil && max_err < 0.05f && slab3_untouched,
+                  "paged_kv_slab19_gpu_kvprep_and_attn2d_exact_no_alias");
         }
     }
 }

@@ -21,8 +21,6 @@
 #include "dflash.hpp"
 #include "json.hpp"
 #include "kgen.hpp"
-#include "kgen_attn.hpp"
-#include "kgen_attn_kv.hpp"
 #include "kgen_gdn_rest.hpp"
 #include "kgen_q4dec.hpp"
 #include "metal_bind.hpp"
@@ -532,16 +530,6 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
                                             kgen::gdn_gated_norm(n_norm, gs, /*f16_in=*/false, d.gate_sigmoid ? "sigmoid" : "silu"),
                                             kgen::gdn_wy_factor(n_wyf, gs, /*f32=*/true), kgen::gdn_wy_recurrence(n_wyr, gs, /*f32=*/true)});
 
-    // Library 3: KV prep and the 24-row attention pass (flat FP16 or paged KV16/KV8/KV4).
-    const uint32_t ak_roles = d.paged_kv ? ((1u << kgen::AK_KV_PREP_SEQ) | (1u << kgen::AK_2D))
-                                         : ((1u << kgen::AK_KV_PREP_FLAT_SEQ) | (1u << kgen::AK_FLAT_2D));
-    const kgen::Library L3 = kgen::attn_kv_library(d.kv_bits, d.Hq, d.Hkv, d.Dh, d.rotary_dim, ak_roles, &why);
-    if (L3.source.empty()) throw std::runtime_error("qwen4: attention shape not supported by the generator: " + why);
-
-    // Library 4: Q prep and the split combine.
-    const std::string L4 = join_src({kgen::prelude(), kgen::attn_structs(), kgen::attn_q_prep("q4_q_prep", d.Dh, false),
-                                            kgen::attn_combine("q4_attn_combine", d.Dh)});
-
     // Library 5: decode kernels: the fused GDN core (1..kDecodeRows tokens), the 1-row output projections D x (Hv Dv) and
     // D x (Hq Dh) with the HC inject epilogue, fused 1-row GDN & attention input projections, dedicated GQA FlashDecoding
     // pass for M <= kDecodeRows, paged KV COW/transfer kernels, and a 1-row GEMV per linear shape.
@@ -551,7 +539,7 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     auto inj_name = [](uint32_t k) { return "q4d_out_inj_k" + std::to_string(k); };
     auto inj_m_name = [](uint32_t k, uint32_t mr) { return "q4d_out_inj_m" + std::to_string(mr) + "_k" + std::to_string(k); };
     auto inj_m8_name = [](uint32_t k) { return "q4d_out_inj_mma8_k" + std::to_string(k); };
-    std::vector<std::string> l5 = {kgen::prelude(), kgen::gemv_helpers(), kgen::attn_structs(), kgen::q4d_helpers(),
+    std::vector<std::string> l5 = {kgen::prelude(), kgen::gemv_helpers(), kgen::q4d_helpers(),
                                    kgen::q4d_gdn_core("q4d_gdn_core", gs, d.gate_sigmoid),
                                    kgen::q4d_gdn_core_512("q4d_gdn_core_512", gs, d.gate_sigmoid),
                                    kgen::q4d_gdn_core_512_p1("q4d_gdn_core_512_p1", gs),
@@ -636,9 +624,9 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     const std::string L5 = join_src(l5);
 
     @autoreleasepool {
-        // Compile all 5 generated libraries concurrently across threads.
-        id<MTLLibrary> lib1 = nil, lib2 = nil, lib3 = nil, lib4 = nil, lib5 = nil;
-        std::exception_ptr ex2, ex3, ex4, ex5;
+        // Compile remaining generated libraries concurrently across threads (attention uses offline embedded metallibs).
+        id<MTLLibrary> lib1 = nil, lib2 = nil, lib5 = nil;
+        std::exception_ptr ex2, ex5;
         auto run_compile = [&](__strong id<MTLLibrary>& out, const std::string& src, const char* what, std::exception_ptr& ex) {
             return std::thread([&, what]() {
                 @autoreleasepool {
@@ -651,8 +639,6 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
             });
         };
         std::thread t2 = run_compile(lib2, L2, "recurrent layer", ex2);
-        std::thread t3 = run_compile(lib3, L3.source, "attention (flat KV16)", ex3);
-        std::thread t4 = run_compile(lib4, L4, "attention (Q prep, combine)", ex4);
         std::thread t5 = run_compile(lib5, L5, "decode", ex5);
         std::exception_ptr ex1;
         try {
@@ -661,10 +647,8 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
             ex1 = std::current_exception();
         }
         t2.join();
-        t3.join();
-        t4.join();
         t5.join();
-        for (const std::exception_ptr& e : {ex1, ex2, ex3, ex4, ex5})
+        for (const std::exception_ptr& e : {ex1, ex2, ex5})
             if (e) std::rethrow_exception(e);
 
         for (const auto& s : shapes) {
@@ -732,14 +716,21 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         I.gdn_wy_factor = make_pipeline(dev, lib2, n_wyf, 0x0u);
         I.gdn_wy_rec = make_pipeline(dev, lib2, n_wyr, 0x0u);
 
-        auto ak = [&](int role, uint32_t imm) { return make_pipeline(dev, lib3, kgen::attn_kv_name(role, d.kv_bits, d.Hq, d.Hkv, d.Dh), imm); };
-        I.kv_prep = ak(d.paged_kv ? kgen::AK_KV_PREP_SEQ : kgen::AK_KV_PREP_FLAT_SEQ, 0x4u);
-        I.attn_2d = ak(d.paged_kv ? kgen::AK_2D : kgen::AK_FLAT_2D, 0x0u);
+        id<MTLLibrary> q38_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "qwen38_m30.metallib");
+        id<MTLLibrary> uattn_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "unified_attn_m30.metallib");
+        if (q38_lib == nil || uattn_lib == nil)
+            throw std::runtime_error("qwen4: embedded qwen38/unified_attn metallib unavailable");
+        const uint32_t kv_qmode = (d.kv_bits == 16u) ? 0u : ((d.kv_bits == 8u) ? 1u : 2u);
+        I.q_prep = make_tfc_pipeline(dev, q38_lib, "qwen_full_attn_q_prep_unified",
+                                     {{1u, 0u}}, {{3u, false}}, 0x2u, true);
+        I.kv_prep = make_tfc_pipeline(dev, q38_lib, "qwen_full_attn_kv_prep_unified",
+                                      {{0u, d.kv_bits}, {1u, 0u}}, {{2u, d.paged_kv}}, 0x4u, true);
+        I.attn_2d = make_tfc_pipeline(dev, uattn_lib, "mometal_unified_attn_p1_2d",
+                                      {{20u, d.Dh}, {21u, d.Hq / d.Hkv}, {22u, kv_qmode}}, {}, 0x0u, true);
         if ([(id<MTLComputePipelineState>)I.attn_2d maxTotalThreadsPerThreadgroup] < 192u)
             throw std::runtime_error("qwen4: the attention pass needs 192 threads per threadgroup");
-
-        I.q_prep = make_pipeline(dev, lib4, "q4_q_prep", 0x2u);
-        I.combine = make_pipeline(dev, lib4, "q4_attn_combine", 0x0u);
+        I.combine = make_tfc_pipeline(dev, uattn_lib, "mometal_unified_attn_combine_p2",
+                                      {{20u, d.Dh}}, {}, 0x0u, true);
 
         I.gdn_core = make_pipeline(dev, lib5, "q4d_gdn_core", 0x04C2u);  // static weights only: conv_w(1), A_log(6), dt_bias(7), norm(10)
         I.gdn_core_tg = 32u * kgen::Q4D_GDN_SG;
@@ -1348,7 +1339,7 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
             up.mask_base_pos = pos;
             up.min_q_pos = pos;
             up.max_q_pos = pos + M - 1u;
-            up.use_page_table = d.paged_kv ? 1u : 0u;
+            up.use_page_table = d.paged_kv ? 2u : 0u;
             up.num_q_heads = d.Hq;
             up.num_kv_heads = d.Hkv;
             up.head_dim = d.Dh;
@@ -1356,7 +1347,7 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
             [enc setComputePipelineState:(id<MTLComputePipelineState>)I.attn_2d];
             bind_buffers(enc, {I.yg, kv0, kv1, I.dummy, I.dummy, I.z, splits == 1u ? I.gn : I.split_o, splits == 1u ? I.dummy : I.split_lse});
             [enc setBytes:&up length:sizeof(up) atIndex:8];
-            [enc setBuffer:(id<MTLBuffer>)I.dummy offset:0 atIndex:9];
+            bind_buffers(enc, {I.dummy, I.dummy, I.dummy, I.dummy, I.dummy}, 9);
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(q_rows, BQ), d.Hkv, splits) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
             if (splits > 1u) {
                 barrier(enc);
@@ -1536,7 +1527,7 @@ void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeig
     up.mask_base_pos = pos;
     up.min_q_pos = pos;
     up.max_q_pos = pos + M - 1u;
-    up.use_page_table = d.paged_kv ? 1u : 0u;
+    up.use_page_table = d.paged_kv ? 2u : 0u;
     up.num_q_heads = d.Hq;
     up.num_kv_heads = d.Hkv;
     up.head_dim = d.Dh;
@@ -1544,7 +1535,7 @@ void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeig
     [enc setComputePipelineState:(id<MTLComputePipelineState>)I.attn_2d];
     bind_buffers(enc, {aq, kv0, kv1, I.dummy, I.dummy, gate, splits == 1u ? ao : I.split_o, splits == 1u ? I.dummy : I.split_lse});
     [enc setBytes:&up length:sizeof(up) atIndex:8];
-    [enc setBuffer:(id<MTLBuffer>)I.dummy offset:0 atIndex:9];
+    bind_buffers(enc, {I.dummy, I.dummy, I.dummy, I.dummy, I.dummy}, 9);
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(q_rows, BQ), d.Hkv, splits) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
     if (splits > 1u) {
         barrier(enc);

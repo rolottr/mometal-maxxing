@@ -1,7 +1,6 @@
 #pragma once
 
 #include "kgen.hpp"
-#include "kgen_attn_rest.hpp"
 
 #include "ane_mlp.hpp"
 #include "ane_share.hpp"
@@ -824,17 +823,6 @@ private:
     id pso_gen_gdn_[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
     uint64_t gen_gdn_uses_ = 0;
     void init_gen_gdn();
-    // Experiment: generated attention layers and vocabulary projection (MOMETAL_GEN_ATTN=<dir> with gen_attn.metal and
-    // gen_attn_core.metal). 0 q/k/v, 1 vocabulary projection + max, 2 argmax pass 2, 3/4 Q prep seq/tree, 5/6 KV prep seq/tree,
-    // 7 attention (BQ 24), 8 split combine.
-    id pso_gen_attn_[9] = {nil, nil, nil, nil, nil, nil, nil, nil, nil};
-    bool gen_fa_active_ = false;
-    uint64_t gen_attn_uses_ = 0, gen_head_uses_ = 0;
-    void init_gen_attn();
-    // Generated prefill (hierarchical Q prep, hierarchical pass, 48-row tiles) and 2..7-row (16/24-row tiles) attention.
-    id pso_gen_ar_[kgen::AR_COUNT] = {};
-    uint64_t gen_ar_uses_[kgen::AR_COUNT] = {};
-    void init_gen_attn_rest();
     bool need_gdn_wy_ = false;
     void init_gen_gdn_rest();
     // Generated MLP kernels for 1..4 rows.

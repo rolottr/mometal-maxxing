@@ -57,9 +57,6 @@ add_library(mometal_host STATIC
     src/server/server.cpp
     # Load-time Metal kernel generators (pure C++20, slated for Phase 4 TFC retirement)
     src/kgen/kgen.cpp
-    src/kgen/kgen_attn.cpp
-    src/kgen/kgen_attn_kv.cpp
-    src/kgen/kgen_attn_rest.cpp
     src/kgen/kgen_gdn.cpp
     src/kgen/kgen_gdn_rest.cpp
     src/kgen/kgen_q4dec.cpp
@@ -374,6 +371,7 @@ if(BUILD_TESTING)
     # Phase 0 v2 pure-C++20 invariants: links ONLY mometal_host (zero ObjC++ / zero Metal).
     add_executable(test_v2_invariants tests/test_v2_invariants.cpp)
     target_link_libraries(test_v2_invariants PRIVATE mometal_host)
+    target_compile_definitions(test_v2_invariants PRIVATE MOMETAL_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders")
     mometal_target_defaults(test_v2_invariants)
     target_compile_options(test_v2_invariants PRIVATE -Werror)
     add_test(NAME test_v2_invariants COMMAND test_v2_invariants)

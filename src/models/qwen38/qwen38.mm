@@ -3,8 +3,6 @@
 
 #include "qwen38.hpp"
 #include "kgen.hpp"
-#include "kgen_attn.hpp"
-#include "kgen_attn_rest.hpp"
 #include "kgen_gdn.hpp"
 #include "kgen_gdn_rest.hpp"
 #include "metal_bind.hpp"
@@ -556,8 +554,6 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     init_kgen_mlp();
     init_stage_prof();
     init_gen_gdn();
-    init_gen_attn();
-    init_gen_attn_rest();
     init_gen_gdn_rest();
     init_gen_proj();
     init_gen_d1();
@@ -3486,49 +3482,6 @@ void Qwen38Model::init_gen_gdn_rest() {
     std::fprintf(stderr, "[kgen] recurrent layer (prefill, 1..8-row, commit): %zu kernels in %.0f ms\n", gen.kernels.size(), ms);
 }
 
-void Qwen38Model::init_gen_attn_rest() {
-    if (std::getenv("MOMETAL_HAND_ATTN_REST") != nullptr || kv_bits_ != 8) return;
-    std::string why;
-    const kgen::Library gen = kgen::attn_rest_library(static_cast<uint32_t>(num_heads_), static_cast<uint32_t>(num_kv_heads_),
-                                                      static_cast<uint32_t>(head_dim_), static_cast<uint32_t>(rotary_dim_), &why);
-    if (gen.source.empty()) {
-        std::fprintf(stderr, "[kgen] prefill attention: %s; using the hand-written kernels\n", why.c_str());
-        return;
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    @autoreleasepool {
-        id<MTLDevice> dev = (id<MTLDevice>)ctx_.device();
-        id<MTLLibrary> lib = kgen_compile(dev, gen.source, "prefill attention");
-        for (int r = 0; r < kgen::AR_COUNT; ++r) pso_gen_ar_[r] = kgen_pipeline(dev, lib, gen.kernels[r]);
-    }
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[kgen] prefill and 2..7-row attention: %zu kernels in %.0f ms\n", gen.kernels.size(), ms);
-}
-
-void Qwen38Model::init_gen_attn() {
-    // Generated attention for verify rounds and decode: fused q/k/v (8 rows), vocabulary head with maxima, argmax,
-    // Q/KV prep (sequential and tree positions, paged KV8), the 24-query-row attention pass and the combine.
-    if (std::getenv("MOMETAL_HAND_ATTN") != nullptr) return;
-    if (num_heads_ <= 0 || (rotary_dim_ % 64) != 0) return;
-    const kgen::AttnShapes a{static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(num_heads_), static_cast<uint32_t>(num_kv_heads_),
-                             static_cast<uint32_t>(head_dim_), lm_head_.out_dim};
-    const auto t0 = std::chrono::steady_clock::now();
-    std::string why;
-    const kgen::Library proj = kgen::attn_library(a, /*aligned=*/false, &why);
-    const kgen::Library core = kgen::attn_core_library(a, 3, &why);
-    if (proj.source.empty() || core.source.empty()) {
-        std::fprintf(stderr, "[kgen] attention: %s; using the hand-written path\n", why.c_str());
-        return;
-    }
-    @autoreleasepool {
-        id<MTLDevice> dev = (id<MTLDevice>)ctx_.device();
-        id<MTLLibrary> libs[2] = {kgen_compile(dev, proj.source, "attention projections"), kgen_compile(dev, core.source, "attention core")};
-        for (int i = 0; i < 9; ++i) pso_gen_attn_[i] = kgen_pipeline(dev, libs[i < 3 ? 0 : 1], i < 3 ? proj.kernels[i] : core.kernels[i - 3]);
-    }
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[kgen] attention: 9 kernels in %.0f ms\n", ms);
-}
-
 // The MLP block for 1..4 rows with the generated kernels. Returns false when the layer does not match them.
 bool Qwen38Model::encode_gen_mlp_small(id enc_id, const LayerWeights& lw, uint32_t M, const TensorView& next_norm, size_t hid_off) {
     if (pso_gen_gemv_[0] == nil || M < 1u || M > 4u) return false;
@@ -3635,48 +3588,43 @@ bool Qwen38Model::encode_gen_down_big(id enc_id, const LayerWeights& lw, uint32_
 
 void Qwen38Model::init_gen_d1() {
     // Generated 1-row decode step outside the MLP: projections, a/b (row-guarded), output projection with reduce + norm,
-    // vocabulary head, recurrent prework/recurrence/gated norm, and the 8-query-row attention pass.
+    // vocabulary head, and recurrent prework/recurrence/gated norm. (Attention & argmax2 come from offline metallibs.)
     if (std::getenv("MOMETAL_HAND_D1") != nullptr) return;
     if (num_lin_layers_ <= 0 || num_heads_ <= 0) return;
     const kgen::GdnShape d{static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(lin_num_k_heads_), static_cast<uint32_t>(lin_num_v_heads_),
                            static_cast<uint32_t>(lin_head_k_dim_), static_cast<uint32_t>(lin_head_v_dim_)};
-    const kgen::AttnShapes a{static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(num_heads_), static_cast<uint32_t>(num_kv_heads_),
-                             static_cast<uint32_t>(head_dim_), lm_head_.out_dim};
-    // Stores for N = qkv/conv channels, value heads x value dim, q projection (with its gate) and k/v projections.
+    const uint32_t a_Hq = static_cast<uint32_t>(num_heads_), a_Hkv = static_cast<uint32_t>(num_kv_heads_),
+                   a_D = static_cast<uint32_t>(head_dim_), a_vocab = lm_head_.out_dim;
     const std::string H = std::to_string(d.hidden), Z = std::to_string(d.Hv * d.Dv);
     const std::string names[13] = {"g_d1_store_n" + std::to_string(d.C()), "g_d1_store_n" + Z,
-                                   "g_d1_store_n" + std::to_string(2u * a.Hq * a.D), "g_d1_store_n" + std::to_string(a.Hkv * a.D), "g_d1_ab",
-                                   "g_d1_part_n" + H + "_k" + Z + "_sk2", "g_d1_reduce_norm_n" + H + "_sk2", "g_d1_lmhead_max", "g_d1_argmax2",
-                                   "g_d1_prework", "g_d1_recurrence", "g_d1_gnorm", "g_d1_attn_bq8"};
+                                   "g_d1_store_n" + std::to_string(2u * a_Hq * a_D), "g_d1_store_n" + std::to_string(a_Hkv * a_D), "g_d1_ab",
+                                   "g_d1_part_n" + H + "_k" + Z + "_sk2", "g_d1_reduce_norm_n" + H + "_sk2", "g_d1_lmhead_max", "",
+                                   "g_d1_prework", "g_d1_recurrence", "g_d1_gnorm", ""};
     const auto t0 = std::chrono::steady_clock::now();
     std::string why;
-    auto build_d1 = [&](const kgen::GdnShape& g, const kgen::AttnShapes& at, std::string* why_not) -> kgen::Library {
+    auto build_d1 = [&](const kgen::GdnShape& g, std::string* why_not) -> kgen::Library {
         const uint32_t H0 = g.hidden;
         const char* bad = nullptr;
-        if (H0 == 0 || g.Hk == 0 || g.Hv == 0 || at.Hq == 0 || at.Hkv == 0 || at.vocab == 0) bad = "zero shape";
-        else if (at.hidden != H0) bad = "recurrent and attention layers have different hidden sizes";
+        if (H0 == 0 || g.Hk == 0 || g.Hv == 0 || a_Hq == 0 || a_Hkv == 0 || a_vocab == 0) bad = "zero shape";
         else if (g.Dk != 128 || g.Dv != 128) bad = "recurrent heads need Dk == Dv == 128";
         else if (g.Hv % g.Hk != 0) bad = "value heads must be a multiple of key heads";
         else if (g.Hv % 8 != 0) bad = "value heads must be a multiple of 8 (a/b projection)";
-        else if (at.D != 256) bad = "attention needs head_dim 256";
-        else if (at.Hq % at.Hkv != 0) bad = "query heads must be a multiple of KV heads";
+        else if (a_D != 256) bad = "attention needs head_dim 256";
+        else if (a_Hq % a_Hkv != 0) bad = "query heads must be a multiple of KV heads";
         else if (H0 % 64 != 0) bad = "hidden size must be a multiple of 64";
         else if (H0 > 8192) bad = "hidden size above 8192 (one-row reduce)";
-        else if (at.vocab % 8 != 0) bad = "vocabulary size must be a multiple of 8";
+        else if (a_vocab % 8 != 0) bad = "vocabulary size must be a multiple of 8";
         if (bad != nullptr) { if (why_not) *why_not = bad; return {}; }
         const uint32_t Z0 = g.Hv * g.Dv;
-        std::string att = kgen::attn_structs();
-        if (size_t pos = att.find("struct TreeParams {"); pos != std::string::npos)
-            att.replace(pos, std::strlen("struct TreeParams {"), "struct TreeParams_att {");
         kgen::Library out;
-        std::vector<std::string> parts = {kgen::prelude(), kgen::gemv_helpers(), kgen::gdn_structs(), att};
+        std::vector<std::string> parts = {kgen::prelude(), kgen::gemv_helpers(), kgen::gdn_structs()};
         std::unordered_set<std::string> seen;
         auto add = [&](const std::string& nm, std::string code) {
             if (!seen.insert(nm).second) return;
             parts.push_back(std::move(code));
             out.kernels.push_back(nm);
         };
-        for (uint32_t N : {g.C(), Z0, 2u * at.Hq * at.D, at.Hkv * at.D}) {
+        for (uint32_t N : {g.C(), Z0, 2u * a_Hq * a_D, a_Hkv * a_D}) {
             const std::string nm = "g_d1_store_n" + std::to_string(N);
             add(nm, kgen::gemv1(nm, N, H0, 1, 1, "store"));
         }
@@ -3688,12 +3636,10 @@ void Qwen38Model::init_gen_d1() {
         add(pn, kgen::gemv1(pn, H0, Z0, 1, 2, "partial"));
         const std::string rn = "g_d1_reduce_norm_n" + std::to_string(H0) + "_sk2";
         add(rn, kgen::reduce1_norm(rn, H0, 2, 1024));
-        add("g_d1_lmhead_max", kgen::gemv1("g_d1_lmhead_max", at.vocab, H0, 1, 1, "argmax"));
-        add("g_d1_argmax2", kgen::argmax2("g_d1_argmax2"));
+        add("g_d1_lmhead_max", kgen::gemv1("g_d1_lmhead_max", a_vocab, H0, 1, 1, "argmax"));
         add("g_d1_prework", kgen::prework_linear("g_d1_prework", g));
         add("g_d1_recurrence", kgen::recurrence_seq("g_d1_recurrence", g));
         add("g_d1_gnorm", kgen::gated_norm("g_d1_gnorm", g));
-        add("g_d1_attn_bq8", kgen::attn_bq("g_d1_attn_bq8", at.D, at.Hq / at.Hkv, 1));
         for (size_t i = 0; i < parts.size(); ++i) {
             if (i > 0) out.source += "\n\n";
             out.source += parts[i];
@@ -3701,7 +3647,7 @@ void Qwen38Model::init_gen_d1() {
         out.source += "\n";
         return out;
     };
-    const kgen::Library gen = build_d1(d, a, &why);
+    const kgen::Library gen = build_d1(d, &why);
     if (gen.source.empty()) {
         std::fprintf(stderr, "[kgen] 1-row decode: %s; using the hand-written path\n", why.c_str());
         return;
@@ -3709,7 +3655,8 @@ void Qwen38Model::init_gen_d1() {
     @autoreleasepool {
         id<MTLDevice> dev = (id<MTLDevice>)ctx_.device();
         id<MTLLibrary> lib = kgen_compile(dev, gen.source, "1-row decode");
-        for (int i = 0; i < 13; ++i) pso_gen_d1_[i] = kgen_pipeline(dev, lib, names[i]);
+        for (int i = 0; i < 13; ++i)
+            pso_gen_d1_[i] = names[i].empty() ? nil : kgen_pipeline(dev, lib, names[i]);
         if (clamp_tg_width(pso_gen_d1_[6], 1024u) != 1024u) {
             std::fprintf(stderr, "[kgen] 1-row decode: one-row reduce width differs; using the hand-written path\n");
             for (auto& x : pso_gen_d1_) x = nil;
@@ -3717,7 +3664,7 @@ void Qwen38Model::init_gen_d1() {
         }
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[kgen] 1-row decode: 13 kernels in %.0f ms\n", ms);
+    std::fprintf(stderr, "[kgen] 1-row decode: 11 kernels in %.0f ms\n", ms);
 }
 
 // One-row output projection (K = value heads x value dim) with split-K, then reduce + residual + the next RMSNorm.
@@ -4147,26 +4094,6 @@ void Qwen38Model::encode_unified_attn(
                           : (use_m1_reg ? pso_p1_m1_reg
                                         : (use_2d ? pso_p1_2d : (is_mtp ? pso_mtp_unified_attn_p1_ : pso_unified_attn_p1_))));
     id pso_p2 = is_mtp ? pso_mtp_unified_attn_p2_ : pso_unified_attn_p2_;
-    // Generated passes for the default configuration (paged KV8, gate, half output, no Quest, no window).
-    const bool ar_ok = !is_mtp && is_paged && !use_quest && win_size == 0u && out_f16 && z_gate != nil;
-    int ar_role = -1;
-    if (ar_ok && use_bq48) ar_role = kgen::AR_BQ48;
-    if (ar_ok && use_reg4d && bq_reg4d == 16u) ar_role = kgen::AR_BQ16;
-    if (ar_ok && use_reg4d && bq_reg4d == 24u) ar_role = kgen::AR_BQ24;
-    if (ar_role >= 0 && pso_gen_ar_[ar_role] != nil) {
-        pso_p1 = pso_gen_ar_[ar_role];
-        if (gen_ar_uses_[ar_role]++ == 0) std::fprintf(stderr, "[kgen] first use of %s (M=%u, %s)\n",
-            kgen::attn_rest_name(ar_role, num_heads_, num_kv_heads_, head_dim_).c_str(), Q_batch, is_tree ? "tree" : "causal");
-    }
-    if (gen_fa_active_ && use_reg4d && bq_reg4d == 8u && pso_gen_d1_[12] != nil && !use_quest && win_size == 0u && splits <= 128u && out_f16 && z_gate != nil) {
-        pso_p1 = pso_gen_d1_[12];
-        pso_p2 = pso_gen_attn_[8];
-    }
-    if (gen_fa_active_ && use_reg4d && bq_reg4d == 24u && !use_quest && win_size == 0u && splits <= 128u && out_f16 && z_gate != nil) {
-        pso_p1 = pso_gen_attn_[7];
-        pso_p2 = pso_gen_attn_[8];
-        if (gen_attn_uses_++ == 0) std::fprintf(stderr, "[gen-attn] first use (attention, %s, %u splits)\n", is_tree ? "tree" : "causal", splits);
-    }
 
     if (is_paged) {
         use_kv_slab_resources(enc, paged_layer_idx, /*write=*/false);
@@ -5699,11 +5626,7 @@ void Qwen38Model::encode_fa_q_prep(
     bool is_hier, uint32_t pos_mode, bool use_tree_buf, const void* wide_rope_params
 ) {
     id<MTLComputeCommandEncoder> enc = enc_id;
-    id pso = (gen_fa_active_ && !is_hier && (pos_mode == 0u || pos_mode == 2u)) ? pso_gen_attn_[pos_mode == 0u ? 3 : 4]
-           : ((is_hier && pos_mode == 0u && pso_gen_ar_[kgen::AR_Q_PREP_HIER] != nil) ? pso_gen_ar_[kgen::AR_Q_PREP_HIER]
-                                                                                  : pso_fa_q_prep_[is_hier ? 1 : 0][pos_mode]);
-    if (pso == pso_gen_ar_[kgen::AR_Q_PREP_HIER] && gen_ar_uses_[kgen::AR_Q_PREP_HIER]++ == 0)
-        std::fprintf(stderr, "[kgen] first use of the hierarchical Q prep (M=%u)\n", fp.M);
+    id pso = pso_fa_q_prep_[is_hier ? 1 : 0][pos_mode];
     const uint32_t rows = is_hier ? ((fp.M + 63u) & ~63u) : fp.M;
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
     bind_buffers(enc, {buf_qkv_, q_norm});
@@ -5727,8 +5650,7 @@ void Qwen38Model::encode_fa_kv_prep(
     id k_sb, id v_sb, uint32_t pos_mode, bool use_tree_buf, const void* wide_rope_params
 ) {
     id<MTLComputeCommandEncoder> enc = enc_id;
-    id pso = (gen_fa_active_ && is_paged && (pos_mode == 0u || pos_mode == 2u)) ? pso_gen_attn_[pos_mode == 0u ? 5 : 6]
-             : (is_paged ? pso_fa_kv_prep_paged_[pos_mode] : pso_fa_kv_prep_mtp_[pos_mode]);
+    id pso = is_paged ? pso_fa_kv_prep_paged_[pos_mode] : pso_fa_kv_prep_mtp_[pos_mode];
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
     bind_buffers(enc, {buf_k_, buf_v_, k_norm});
     [enc setBytes:&fp length:sizeof(fp) atIndex:3];
@@ -5758,10 +5680,7 @@ void Qwen38Model::encode_fa_prefill_hier(
     id<MTLComputeCommandEncoder> enc = enc_id;
     const uint32_t gqa = static_cast<uint32_t>(num_heads_ / num_kv_heads_);
     const uint32_t M_pad = (fp.M + 63u) & ~63u;
-    id pso = is_paged ? ((pso_gen_ar_[kgen::AR_PREFILL_HIER] != nil) ? pso_gen_ar_[kgen::AR_PREFILL_HIER] : pso_fa_prefill_hier_paged_)
-                      : pso_fa_prefill_hier_mtp_;
-    if (pso == pso_gen_ar_[kgen::AR_PREFILL_HIER] && gen_ar_uses_[kgen::AR_PREFILL_HIER]++ == 0)
-        std::fprintf(stderr, "[kgen] first use of the hierarchical prefill pass (M=%u)\n", fp.M);
+    id pso = is_paged ? pso_fa_prefill_hier_paged_ : pso_fa_prefill_hier_mtp_;
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
     bind_buffers(enc, {buf_qkv_conv_, buf_z_, buf_attn_out_, buf_split_o_});
     [enc setBytes:&fp length:sizeof(fp) atIndex:4];
@@ -5820,22 +5739,12 @@ void Qwen38Model::encode_full_attn_layer(
         barrier();
     }
 
-    const bool gen_fa = (pso_gen_attn_[0] != nil) && (M == 8u) && !is_mtp && is_paged && (kv_bits_ == 8) &&
-                        (cur_mrope_buf_ == nil) && (sparse_kv_budget_ == 0) && (pso_gen_gdn_[5] != nil) && (next_norm != nullptr) &&
-                        (lw.o_proj.in_dim == gen_out_k_) && (lw.o_proj.out_dim == static_cast<uint32_t>(hidden_size_));
-    const bool gen_fa1 = (pso_gen_d1_[0] != nil) && (pso_gen_attn_[3] != nil) && (M == 1u) && !is_mtp && is_paged && (kv_bits_ == 8) &&
+    const bool gen_fa1 = (pso_gen_d1_[0] != nil) && (M == 1u) && !is_mtp && is_paged && (kv_bits_ == 8) &&
                          (cur_mrope_buf_ == nil) && (sparse_kv_budget_ == 0) && (next_norm != nullptr) &&
                          (lw.o_proj.in_dim == gen_out_k_) && (lw.o_proj.out_dim == static_cast<uint32_t>(hidden_size_));
-    gen_fa_active_ = gen_fa || gen_fa1;
     if (gen_fa1 && gen_d1_uses_[1]++ == 0) std::fprintf(stderr, "[gen-d1] first use (attention layer)\n");
     // Q with gate, K and V projections, dispatched together.
-    if (gen_fa) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_attn_[0]];
-        bind_buffers(enc, {lw.q_proj.w, lw.q_proj.s, lw.q_proj.b, lw.k_proj.w, lw.k_proj.s, lw.k_proj.b, lw.v_proj.w, lw.v_proj.s,
-                           lw.v_proj.b, buf_normed_, buf_qkv_, buf_k_, buf_v_});
-        [enc dispatchThreadgroups:MTLSizeMake((lw.q_proj.out_dim + lw.k_proj.out_dim + lw.v_proj.out_dim) / 32u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    } else if (gen_fa1) {
+    if (gen_fa1) {
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_d1_[2]];
         bind_buffers(enc, {lw.q_proj.w, lw.q_proj.s, lw.q_proj.b, buf_normed_, buf_qkv_});
         [enc dispatchThreadgroups:MTLSizeMake(lw.q_proj.out_dim / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
@@ -5845,9 +5754,9 @@ void Qwen38Model::encode_full_attn_layer(
         bind_buffers(enc, {lw.v_proj.w, lw.v_proj.s, lw.v_proj.b, buf_normed_, buf_v_});
         [enc dispatchThreadgroups:MTLSizeMake(lw.v_proj.out_dim / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     } else {
-    qmm(lw.q_proj, buf_normed_, 0, buf_qkv_, 0, false);
-    qmm(lw.k_proj, buf_normed_, 0, buf_k_,   0, false);
-    qmm(lw.v_proj, buf_normed_, 0, buf_v_,   0, false);
+        qmm(lw.q_proj, buf_normed_, 0, buf_qkv_, 0, false);
+        qmm(lw.k_proj, buf_normed_, 0, buf_k_,   0, false);
+        qmm(lw.v_proj, buf_normed_, 0, buf_v_,   0, false);
     }
     barrier();
     enc = prof_mark(enc, "fa.attn");
@@ -5929,25 +5838,8 @@ void Qwen38Model::encode_full_attn_layer(
 
     enc = prof_mark(enc, "fa.out");
     const TensorView& pan = (lw.ane_share_idx >= 0) ? lw.post_attn_norm_share : lw.post_attn_norm;
-    gen_fa_active_ = false;
     if (gen_fa1) {
         encode_gen_d1_outproj(enc, lw.o_proj, buf_attn_out_, pan);
-    } else if (gen_fa) {
-        const uint32_t Hh = static_cast<uint32_t>(hidden_size_);
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_gdn_[5]];
-        bind_buffers(enc, {lw.o_proj.w, lw.o_proj.s, lw.o_proj.b, buf_attn_out_, buf_sk_part_});
-        { QmmSkParams sp{M, Hh, lw.o_proj.in_dim, 1u, 2u}; [enc setBytes:&sp length:sizeof(sp) atIndex:6]; }
-        [enc dispatchThreadgroups:MTLSizeMake(Hh / 32u, 1, 2) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        barrier();
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_gdn_[6]];
-        bind_buffers(enc, {buf_sk_part_, buf_hidden_, buf_sk_part_sq_});
-        [enc dispatchThreadgroups:MTLSizeMake(Hh / 512u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        barrier();
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_gdn_[7]];
-        bind_buffers(enc, {buf_hidden_, pan, buf_sk_part_sq_, buf_normed_});
-        { const struct { uint32_t N; float eps; } nr{Hh, rms_eps_}; [enc setBytes:&nr length:sizeof(nr) atIndex:4]; }
-        [enc dispatchThreadgroups:MTLSizeMake(Hh / 512u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        barrier();
     } else if (M >= 1u && M <= 8u && lw.o_proj.out_dim == static_cast<uint32_t>(hidden_size_) && lw.o_proj.in_dim >= 6144u) {
         // o_proj with its split-K reduce, residual add and the post-attention norm in one pass.
         encode_qmm_q4_f16x_and_norm(enc, lw.o_proj, buf_attn_out_, 0, buf_hidden_, 0, M, pan, buf_normed_);
@@ -6379,7 +6271,6 @@ void Qwen38Model::encode_chunk(
         const uint32_t V = static_cast<uint32_t>(vocab_size_);
         uint32_t n_tg_am = 128u;
         bool fused_lmh_max = false;
-        bool gen_head = false;
         if (M >= 2u && M <= 8u) {
             if (!fuse_final_dual) {
                 NormParams np{M, static_cast<uint32_t>(hidden_size_), rms_eps_};
@@ -6404,10 +6295,7 @@ void Qwen38Model::encode_chunk(
                 QmmParams qp{M, lm_head_.out_dim, lm_head_.in_dim, skip_logits};
                 n_tg_am = ceil_div(lm_head_.out_dim, 32u);
                 const bool lmh_a16 = q4_is_aligned16(lm_head_);
-                gen_head = (pso_gen_attn_[1] != nil) && (M == 8u) && compute_argmax && (compact_margin == 0.0f);
-                if (gen_head && gen_head_uses_++ == 0) std::fprintf(stderr, "[gen-attn] first use (vocabulary projection)\n");
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)(gen_head ? pso_gen_attn_[1]
-                    : (lmh_a16 ? pso_mma_lmhead_max_f16x_a16_ : pso_mma_lmhead_max_f16x_))];
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)(lmh_a16 ? pso_mma_lmhead_max_f16x_a16_ : pso_mma_lmhead_max_f16x_)];
                 bind_buffers(enc, {lm_head_.w, lm_head_.s, lm_head_.b, buf_normed_, buf_mtp_logits_,
                                    buf_argmax_parts_});
                 [enc setBytes:&qp length:sizeof(qp) atIndex:6];
@@ -6443,7 +6331,7 @@ void Qwen38Model::encode_chunk(
                 [enc dispatchThreadgroups:MTLSizeMake(n_tg_am, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 barrier();
             }
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)(gen_head ? pso_gen_attn_[2] : pso_argmax2_)];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_argmax2_];
             bind_buffers(enc, {buf_argmax_parts_, buf_mtp_argmax_});
             [enc setBytes:&n_tg_am length:sizeof(n_tg_am) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];

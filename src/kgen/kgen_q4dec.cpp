@@ -23,7 +23,30 @@ inline float moe_dot8bf(uint4 w, uint4 xu) {
 }
 
 std::string q4d_helpers() {
-    return R"K(struct Q4GdnCoreRt { float eps_qk; float eps_norm; uint Dk; uint Dv; uint M; uint flush_keep; uint flags; uint _pad; };
+    return R"K(struct UnifiedAttnParams { uint Q_batch; uint kv_len; uint q_start_pos; uint num_splits; float scale_log2; uint window_size;
+                           uint sink_tokens; uint ring_capacity; uint mask_mode; uint mask_base_pos; uint min_q_pos; uint max_q_pos;
+                           uint use_page_table; uint num_active_pages; uint page_table_stride; uint num_q_heads; uint num_kv_heads;
+                           uint head_dim; uint flags; uint pad0; };
+inline half2 clamp_h2(float2 x) { return half2(clamp(x, float2(-65504.0f), float2(65504.0f))); }
+inline void rope_regs(thread float (&v)[8], uint rotary_dim, float rope_theta, int pos_val, uint lane) {
+    const uint rot = min(rotary_dim, 256u) & ~1u;
+    const uint half_rot = rot >> 1;
+    if (half_rot == 0u) return;
+    const float neg_log2_theta = -log2(rope_theta);
+    const float inv_rot = 2.0f / float(rot);
+    const uint hr_blocks = min(half_rot >> 5, 4u);
+    for (uint b = 0u; b < hr_blocks; ++b) {
+        const uint j = b * 32u + lane;
+        const float freq = exp2(neg_log2_theta * (float(j) * inv_rot));
+        const float pos_f = float(pos_val);
+        float c;
+        const float s = sincos(pos_f * freq, c);
+        const float x0 = v[b], x1 = v[b + hr_blocks];
+        v[b]             = fma(x0, c, -x1 * s);
+        v[b + hr_blocks] = fma(x1, c,  x0 * s);
+    }
+}
+struct Q4GdnCoreRt { float eps_qk; float eps_norm; uint Dk; uint Dv; uint M; uint flush_keep; uint flags; uint _pad; };
 struct Q4AttnPrepRt {
     uint M, pos, rotary_dim, proj_stride, k_off, ring_mask, do_q, pad;
     float rope_theta, eps;
