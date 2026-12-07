@@ -475,59 +475,61 @@ std::string q4d_moe_router_nb(const std::string& name, const MoeShape& s) {
              name, s.D, s.E, s.K, s.SI);
 }
 
+std::string q4d_moe_topk(const std::string& name, const MoeShape& s) {
+    check(s.E % 32 == 0 && s.K >= 1 && s.K <= 32 && s.K < s.E, "q4d topk: E % 32 == 0, K <= 32");
+    return F(R"K(kernel void $(const device float* L [[buffer(0)]], device uint* IDX [[buffer(1)]],
+    device float* WT [[buffer(2)]], uint m [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint KT = $u, E = $u, EPL = E / 32u;
+    float v[EPL];
+    $
+    for (uint j = 0u; j < EPL; ++j) v[j] = L[(ulong)m * E + j * 32u + lane];
+    uint sel_i[KT];
+    float sel_v[KT];
+    $
+    for (uint t = 0u; t < KT; ++t) {
+        float bv = -INFINITY;
+        uint bi = 0xFFFFFFFFu;
+        $
+        for (uint j = 0u; j < EPL; ++j) if (v[j] > bv) { bv = v[j]; bi = j * 32u + lane; }
+        for (ushort off = 16; off > 0; off >>= 1) {
+            const float ov = simd_shuffle_xor(bv, off);
+            const uint oi = simd_shuffle_xor(bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        sel_i[t] = bi;
+        sel_v[t] = bv;
+        $
+        for (uint j = 0u; j < EPL; ++j) if (bi == j * 32u + lane) v[j] = -INFINITY;
+    }
+    uint my_i = 0u;
+    float my_v = 0.0f;
+    $
+    for (uint t = 0u; t < KT; ++t) if (lane == t) { my_i = sel_i[t]; my_v = sel_v[t]; }
+    uint rank = 0u;
+    $
+    for (uint t = 0u; t < KT; ++t) rank += (sel_i[t] < my_i) ? 1u : 0u;
+    const float ex = (lane < KT) ? precise::exp(my_v - sel_v[0]) : 0.0f;
+    const float tot = simd_sum(ex);
+    if (lane < KT) {
+        IDX[(ulong)m * KT + rank] = my_i;
+        WT[(ulong)m * KT + rank] = ex / tot;
+    }
+})K",
+             name, s.K, s.E, U, U, U, U, U, U);
+}
+
 std::string q4d_moe_gu(const std::string& name, const MoeShape& s, uint32_t R, uint32_t NSG) {
     check(s.D % 1024 == 0 && s.I % (NSG * R) == 0 && s.E % 32 == 0 && s.K >= 1 && s.K <= 32 && s.K < s.E,
           "q4d gu: D % 1024 == 0, I % (NSG * rows) == 0, E % 32 == 0, K <= 32");
     std::string body = F(R"K(kernel void $(const device uchar* WG [[buffer(0)]], const device uchar* SG [[buffer(1)]], const device uchar* BG [[buffer(2)]],
     const device uchar* WU [[buffer(3)]], const device uchar* SU [[buffer(4)]], const device uchar* BU [[buffer(5)]],
-    const device half* X [[buffer(6)]], const device float* L [[buffer(7)]], device uint* IDX [[buffer(8)]],
-    device float* WT [[buffer(9)]], device half* MID [[buffer(10)]], constant MoeRt& rt [[buffer(11)]],
+    const device half* X [[buffer(6)]], const device uint* IDX [[buffer(7)]],
+    device half* MID [[buffer(8)]], constant MoeRt& rt [[buffer(9)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr uint D = $u, I = $u, KT = $u, E = $u, R = $u, NSG = $u, KW = D / 8u, G = D / 64u, EPL = E / 32u;
+    constexpr uint D = $u, I = $u, KT = $u, R = $u, NSG = $u, KW = D / 8u, G = D / 64u;
     constexpr ulong EW = (ulong)I * KW * 4u, ES = (ulong)I * G * 2u;
     const uint slot = tgid.y, m = slot / KT;
-    threadgroup uint s_e;
-    if (sg == 0u) {   // top-K of the token's router logits (ties: lower expert id), ranked by expert id
-        float v[EPL];
-        $
-        for (uint j = 0u; j < EPL; ++j) v[j] = L[(ulong)m * E + j * 32u + lane];
-        uint sel_i[KT];
-        float sel_v[KT];
-        $
-        for (uint t = 0u; t < KT; ++t) {
-            float bv = -INFINITY;
-            uint bi = 0xFFFFFFFFu;
-            $
-            for (uint j = 0u; j < EPL; ++j) if (v[j] > bv) { bv = v[j]; bi = j * 32u + lane; }
-            for (ushort off = 16; off > 0; off >>= 1) {
-                const float ov = simd_shuffle_xor(bv, off);
-                const uint oi = simd_shuffle_xor(bi, off);
-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-            }
-            sel_i[t] = bi;
-            sel_v[t] = bv;
-            $
-            for (uint j = 0u; j < EPL; ++j) if (bi == j * 32u + lane) v[j] = -INFINITY;
-        }
-        uint my_i = 0u;
-        float my_v = 0.0f;
-        $
-        for (uint t = 0u; t < KT; ++t) if (lane == t) { my_i = sel_i[t]; my_v = sel_v[t]; }
-        uint rank = 0u;
-        $
-        for (uint t = 0u; t < KT; ++t) rank += (sel_i[t] < my_i) ? 1u : 0u;
-        if (lane < KT && rank == slot % KT) s_e = my_i;
-        if (tgid.x == 0u && slot % KT == 0u) {   // one threadgroup per token writes the ids and the softmax weights
-            const float ex = (lane < KT) ? precise::exp(my_v - sel_v[0]) : 0.0f;
-            const float tot = simd_sum(ex);
-            if (lane < KT) {
-                IDX[(ulong)m * KT + rank] = my_i;
-                WT[(ulong)m * KT + rank] = ex / tot;
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint e = s_e;
+    const uint e = IDX[slot];
     const device uchar* W_G = WG + (ulong)e * EW;
     const device uchar* S_G = SG + (ulong)e * ES;
     const device uchar* B_G = BG + (ulong)e * ES;
@@ -563,7 +565,7 @@ std::string q4d_moe_gu(const std::string& name, const MoeShape& s, uint32_t R, u
         if (lane == 0u) MID[(ulong)slot * I + o0 + r] = clamp_h(silu(gv) * uv);
     }
 })K",
-                         name, s.D, s.I, s.K, s.E, R, NSG, U, U, U, U, U, U, U, U, U, U, U);
+                         name, s.D, s.I, s.K, R, NSG, U, U, U, U, U);
     return body;
 }
 
