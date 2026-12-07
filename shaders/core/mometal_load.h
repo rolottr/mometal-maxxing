@@ -44,6 +44,10 @@ inline half tfc_clamp_h(float v) {
     return half(clamp(v, -65504.0f, 65504.0f));
 }
 
+inline half2 tfc_clamp_h2(float2 v) {
+    return half2(clamp(v, float2(-65504.0f), float2(65504.0f)));
+}
+
 inline half4 tfc_clamp_h4(float4 v) {
     return half4(clamp(v, float4(-65504.0f), float4(65504.0f)));
 }
@@ -82,4 +86,46 @@ inline float tfc_dot32_q4_f16(uint4 uq, thread const half4 (&xv)[8]) {
         acc += dot(qa, float4(a)) + dot(qb, float4(b));
     }
     return acc;
+}
+
+// Fast 1024-trick Q4 nibble dot product over 32 FP16 activations (pointer-based, matches kgen dot32).
+inline float tfc_dot32_q4_f16_ptr(uint4 uq, const thread half4* xv) {
+    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+    const uint ws[4] = {uq.x, uq.y, uq.z, uq.w};
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < 4u; ++t) {
+        const uint u = ws[t];
+        const half2 h0 = as_type<half2>(( u         & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 h1 = as_type<half2>(((u >> 4u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 h2 = as_type<half2>(((u >> 8u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 h3 = as_type<half2>(((u >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        acc0 = fma(float4(h0.x, h1.x, h2.x, h3.x), float4(xv[2u * t]), acc0);
+        acc1 = fma(float4(h0.y, h1.y, h2.y, h3.y), float4(xv[2u * t + 1u]), acc1);
+    }
+    const float4 s = acc0 + acc1;
+    return (s.x + s.y) + (s.z + s.w);
+}
+
+// Single-unpack 2-row Q4 dot product over 32 FP16 activations.
+inline void tfc_dot32_q4_f16_m2(uint4 uq, const thread half4* xv0, const thread half4* xv1,
+                                thread float& d0, thread float& d1) {
+    float4 a00 = float4(0.0f), a01 = float4(0.0f), a10 = float4(0.0f), a11 = float4(0.0f);
+    const uint ws[4] = {uq.x, uq.y, uq.z, uq.w};
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < 4u; ++t) {
+        const uint u = ws[t];
+        const half2 h0 = as_type<half2>(( u         & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 h1 = as_type<half2>(((u >> 4u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 h2 = as_type<half2>(((u >> 8u)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 h3 = as_type<half2>(((u >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const float4 fl = float4(h0.x, h1.x, h2.x, h3.x);
+        const float4 fh = float4(h0.y, h1.y, h2.y, h3.y);
+        a00 = fma(fl, float4(xv0[2u * t]), a00);
+        a01 = fma(fh, float4(xv0[2u * t + 1u]), a01);
+        a10 = fma(fl, float4(xv1[2u * t]), a10);
+        a11 = fma(fh, float4(xv1[2u * t + 1u]), a11);
+    }
+    const float4 s0 = a00 + a01, s1 = a10 + a11;
+    d0 = (s0.x + s0.y) + (s0.z + s0.w);
+    d1 = (s1.x + s1.y) + (s1.z + s1.w);
 }

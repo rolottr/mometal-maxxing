@@ -6,7 +6,6 @@
 //  3. Mach VM telemetry sanity check (phys_footprint, available_ram, total_ram)
 
 #include "ane_policy.hpp"
-#include "kgen_q4dec.hpp"
 #include "memory_governor.hpp"
 #include "mometal_abi.h"
 #include "mometal_fc.h"
@@ -75,14 +74,15 @@ void test_fc_registry_unique() {
         FC_MOE_HAS_SHARED, FC_LOOP_PASSES, FC_CONV_WIDTH,
         FC_HAS_PENALTIES, FC_SKIP_LOGITS, FC_HAS_LOGIT_MASK, FC_ANE_GROUP_ROWS,
         FC_ANE_IS_LUT4, FC_BITSCREEN_B,
-        FC_SPLIT_K, FC_RING_WINDOW, FC_DF_TARGETS, FC_MAX_ID
+        FC_SPLIT_K, FC_RING_WINDOW, FC_DF_TARGETS,
+        FC_SEG_N0, FC_SEG_N1, FC_SEG_N2, FC_SEG_N3, FC_IDX_HEADS, FC_IDX_COMPRESS, FC_MAX_ID
     };
     std::set<uint32_t> seen;
     bool ok = true;
     for (uint32_t id : ids) {
         if (id > FC_MAX_ID || !seen.insert(id).second) ok = false;
     }
-    check(ok && seen.size() == 48u, "fc_registry_global_48_unique");
+    check(ok && seen.size() == 54u, "fc_registry_global_54_unique");
     // Ensure compatibility with unified_attn.metal's fixed legacy slots (20, 21, 22)
     check(FC_ATTN_HEAD_DIM == 20u && FC_ATTN_GQA == 21u && FC_KV_BITS == 22u,
           "fc_registry_unified_attn_compat");
@@ -593,7 +593,7 @@ void test_32slab_mask_invariant() {
           kv_codec_src.find("kv_slab_idx") != std::string::npos,
           "kv_codec_defines_32slab_mask");
     bool shaders_clean = true;
-    for (const char* rel : {"qwen38.metal", "unified_attn.metal", "tfc/tfc_qsa.metal"}) {
+    for (const char* rel : {"qwen38.metal", "unified_attn.metal", "tfc/tfc_qsa.metal", "tfc/tfc_q4dec.metal"}) {
         const std::string s = read_file_str(shader_root + "/" + rel);
         if (s.empty() || s.find(">> 16) & 15u") != std::string::npos ||
             s.find(">> 16u) & 15u") != std::string::npos ||
@@ -603,27 +603,6 @@ void test_32slab_mask_invariant() {
         }
     }
     check(shaders_clean, "offline_shaders_use_canonical_32slab_kv_codec");
-
-    const std::vector<std::pair<const char*, std::string>> sources = {
-        {"kgen_q4d_attn_dec", kgen::q4d_attn_dec("t_dec", 16, 2, 256, 8, /*paged=*/true)},
-        {"kgen_q4d_attn_dec_m2", kgen::q4d_attn_dec_m2("t_dec2", 16, 2, 256, 8, /*paged=*/true)},
-        {"kgen_q4d_attn_prep", kgen::q4d_attn_prep("t_prep", 16, 2, 256, 4, 4, 8, /*paged=*/true, true)},
-        {"kgen_q4d_kv_copy", kgen::q4d_kv_copy_page("t_cpy", 2, 256, 8, true)},
-        {"kgen_q4d_kv_xfer", kgen::q4d_kv_paged_transfer("t_xfer", 2, 256, 8, true)},
-    };
-    bool all_clean = true;
-    for (const auto& [label, src] : sources) {
-        const bool has_stale_15 = (src.find(">> 16) & 15u") != std::string::npos ||
-                                  src.find(">> 16u) & 15u") != std::string::npos);
-        const bool has_valid_31 = (src.find(">> 16) & 31u") != std::string::npos ||
-                                  src.find(">> 16u) & 31u") != std::string::npos);
-        if (has_stale_15 || !has_valid_31) {
-            std::fprintf(stderr, "  32-slab mask failure in %s (stale15=%d valid31=%d)\n",
-                         label, int(has_stale_15), int(has_valid_31));
-            all_clean = false;
-        }
-    }
-    check(all_clean, "kgen_paged_kv_uses_32slab_mask_no_15u");
 }
 
 } // namespace

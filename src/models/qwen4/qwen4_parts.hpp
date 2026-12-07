@@ -99,6 +99,58 @@ private:
 };
 
 // ---- Sparse MoE block (layers.py SparseMoeBlock).
+struct MoeShape {
+    uint32_t D = 2048;
+    uint32_t E = 256;
+    uint32_t K = 8;
+    uint32_t I = 512;
+    uint32_t SI = 512;
+    uint32_t max_rows = 512;
+};
+
+constexpr uint32_t MOE_DECODE_MAX_ROWS = 8;
+constexpr uint32_t MOE_GEMV_MAX_ROWS = 96;
+constexpr uint32_t MOE_R1_ROWS = 2;
+constexpr uint32_t MOE_RT_BM = 32;
+constexpr uint32_t MOE_RT_BN = 64;
+constexpr uint32_t MOE_TOPK_ROWS = 4;
+constexpr uint32_t MOE_SORT_TG = 1024;
+constexpr uint32_t MOE_GU1_R = 2;
+constexpr uint32_t MOE_DN1_R = 2;
+constexpr uint32_t MOE_BM = 32;
+constexpr uint32_t MOE_GU_BN = 64;
+constexpr uint32_t MOE_DN_BN = 128;
+constexpr uint32_t MOE_RED_TG = 256;
+constexpr uint32_t MOE_BMV = 8;
+constexpr uint32_t MOE_GUV_R = 2;
+constexpr uint32_t MOE_DNV_R = 4;
+constexpr uint32_t MOE_BM64 = 64;
+
+enum MoeRole : int {
+    MOE_ROUTER1_A16 = 0, MOE_ROUTER1_U,
+    MOE_ROUTERT_A16, MOE_ROUTERT_U,
+    MOE_TOPK_A16, MOE_TOPK_U,
+    MOE_SORT,
+    MOE_GU1_A16, MOE_GU1_U,
+    MOE_DN1_A16, MOE_DN1_U,
+    MOE_GUT_A16, MOE_GUT_U,
+    MOE_DNT_A16, MOE_DNT_U,
+    MOE_REDUCE,
+    MOE_SORT8,
+    MOE_GUV_A16, MOE_GUV_U,
+    MOE_DNV_A16, MOE_DNV_U,
+    MOE_SORT64,
+    MOE_GUT64_A16, MOE_GUT64_U,
+    MOE_DNT64_A16, MOE_DNT64_U,
+    MOE_COUNT
+};
+
+inline uint32_t moe_max_items(const MoeShape& s, uint32_t M, uint32_t BM) {
+    const uint64_t slots = static_cast<uint64_t>(M) * s.K;
+    const uint64_t used = slots < s.E ? slots : s.E;
+    return static_cast<uint32_t>(slots / BM + used + (M + BM - 1) / BM);
+}
+
 struct MoeWeights {
     mi::TensorView router;          // mlp.gate.weight, bf16 [E, D], not quantized; logits in float32
     Q4W gate, up, down;             // mlp.switch_mlp.{gate,up,down}_proj: [E, I, D], [E, I, D], [E, D, I]

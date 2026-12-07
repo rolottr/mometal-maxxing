@@ -76,7 +76,13 @@ MOMETAL_FC_CONST FC_BITSCREEN_B      = 43u;  // BitScreen batch size P in [1..8]
 MOMETAL_FC_CONST FC_SPLIT_K          = 44u;  // Split-K factor (0 = single buffer, >=1 = SK partials)
 MOMETAL_FC_CONST FC_RING_WINDOW      = 45u;  // Sliding-window ring capacity (e.g. DFlash window)
 MOMETAL_FC_CONST FC_DF_TARGETS       = 46u;  // DFlash captured target layer count
-MOMETAL_FC_CONST FC_MAX_ID           = 47u;
+MOMETAL_FC_CONST FC_SEG_N0           = 47u;  // Fused multi-segment projection segment 0 out_dim
+MOMETAL_FC_CONST FC_SEG_N1           = 48u;  // Fused multi-segment projection segment 1 out_dim
+MOMETAL_FC_CONST FC_SEG_N2           = 49u;  // Fused multi-segment projection segment 2 out_dim
+MOMETAL_FC_CONST FC_SEG_N3           = 50u;  // Fused multi-segment projection segment 3 out_dim
+MOMETAL_FC_CONST FC_IDX_HEADS        = 51u;  // QSA indexer head count (0 if QSA disabled)
+MOMETAL_FC_CONST FC_IDX_COMPRESS     = 52u;  // QSA block compression ratio (0 if QSA disabled)
+MOMETAL_FC_CONST FC_MAX_ID           = 53u;
 
 #ifndef __METAL_VERSION__
 } // namespace mi::fc

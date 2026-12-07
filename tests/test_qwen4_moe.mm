@@ -139,7 +139,7 @@ Out run(Ctx& c, const q4m::MoeWeights& w, id<MTLBuffer> x, uint32_t M, int path)
     cp(c.core.idx, static_cast<size_t>(M) * K, o.idx);
     cp(c.core.wt, static_cast<size_t>(M) * K, o.w);
     cp(c.core.sg, M, o.sg);
-    const bool prefill = (path >= 2) || (path == 0 && M > kgen::MOE_DECODE_MAX_ROWS);
+    const bool prefill = (path >= 2) || (path == 0 && M > q4m::MOE_DECODE_MAX_ROWS);
     if (prefill) {
         const _Float16* s = static_cast<const _Float16*>([c.core.slots contents]) + static_cast<size_t>(M) * K * D;
         o.shared.resize(static_cast<size_t>(M) * D);
@@ -291,7 +291,7 @@ int main(int argc, char** argv) {
         const auto t0 = std::chrono::steady_clock::now();
         c.core.init(c.dev, dims);
         const double init_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::printf("init (generate + compile %d kernels, allocate scratch): %.1f ms\n", kgen::MOE_COUNT, init_ms);
+        std::printf("init (specialize %d offline TFC kernels, allocate scratch): %.1f ms\n", q4m::MOE_COUNT, init_ms);
         std::printf("weights loaded with allow_unaligned_q4/bf16 = %d (the engine's setting is 1)\n", unaligned ? 1 : 0);
 
         std::unique_ptr<mi::SafetensorsStore> st;
