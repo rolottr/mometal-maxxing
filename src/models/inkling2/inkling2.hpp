@@ -23,6 +23,9 @@ public:
     int forward_greedy(int token, StepStats* stats = nullptr) override;
 
     bool has_mtp() const override { return mtp_loaded_; }
+    spec::SpecCapabilities spec_capabilities() const override {
+        return spec::SpecCapabilities{false, false, mtp_loaded_, false};
+    }
     int mtp_depth() const override { return mtp_loaded_ ? mtp_depth_ : 0; }
     void set_max_spec_tokens(int max_tokens) override { max_spec_tokens_ = max_tokens; }
     void forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;

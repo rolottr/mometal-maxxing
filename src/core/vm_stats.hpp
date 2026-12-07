@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -62,8 +63,15 @@ inline VmSnapshot capture_snapshot() noexcept {
 
     uint64_t wired_mb = 0;
     size_t wsz = sizeof(wired_mb);
-    if (sysctlbyname("iogpu.wired_limit_mb", &wired_mb, &wsz, nullptr, 0) == 0 && wired_mb > 0) {
-        out.iogpu_wired_limit_bytes = wired_mb * (1024ull * 1024ull);
+    if (sysctlbyname("iogpu.wired_limit_mb", &wired_mb, &wsz, nullptr, 0) == 0) {
+        if (wsz == sizeof(uint32_t)) {
+            uint32_t w32 = 0;
+            std::memcpy(&w32, &wired_mb, sizeof(w32));
+            wired_mb = static_cast<uint64_t>(w32);
+        }
+        if (wired_mb > 0) {
+            out.iogpu_wired_limit_bytes = wired_mb * (1024ull * 1024ull);
+        }
     }
 
     vm_size_t page_sz = 16384;
@@ -72,12 +80,17 @@ inline VmSnapshot capture_snapshot() noexcept {
     mach_msg_type_number_t hcount = HOST_VM_INFO64_COUNT;
     if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
                           reinterpret_cast<host_info64_t>(&hinfo), &hcount) == KERN_SUCCESS) {
+        // On XNU, free_count already includes speculative_count, and inactive_count includes dirty
+        // anonymous pages that require compression/swap to reclaim. Use free + file-backed external
+        // pages (capped by total RAM) as a non-double-counted swap-free headroom estimate.
         const uint64_t avail_pages =
             static_cast<uint64_t>(hinfo.free_count) +
-            static_cast<uint64_t>(hinfo.inactive_count) +
-            static_cast<uint64_t>(hinfo.speculative_count) +
-            static_cast<uint64_t>(hinfo.purgeable_count);
-        out.available_ram_bytes = avail_pages * static_cast<uint64_t>(page_sz);
+            static_cast<uint64_t>(hinfo.external_page_count);
+        uint64_t avail_bytes = avail_pages * static_cast<uint64_t>(page_sz);
+        if (out.total_ram_bytes > 0 && avail_bytes > out.total_ram_bytes) {
+            avail_bytes = out.total_ram_bytes;
+        }
+        out.available_ram_bytes = avail_bytes;
     }
 #endif
     return out;

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <fcntl.h>
@@ -107,10 +108,13 @@ public:
     }
 
     void unregister_shedder(uint64_t id) {
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::unique_lock<std::mutex> lk(mtx_);
         shedders_.erase(
             std::remove_if(shedders_.begin(), shedders_.end(), [id](const Entry& e) { return e.id == id; }),
             shedders_.end());
+        // Wait for any in-flight trigger_shed() invocation on an async GCD queue to finish before
+        // returning to the caller's destructor (prevents UAF on raw-`this` shedder captures).
+        shed_cv_.wait(lk, [this]() { return active_sheds_ == 0u; });
     }
 
     // Proactively runs registered shedders if live available RAM is below `bytes_needed + reserve`.
@@ -130,9 +134,18 @@ public:
         std::vector<ShedCallback> cbs;
         {
             std::lock_guard<std::mutex> lk(mtx_);
+            ++active_sheds_;
             cbs.reserve(shedders_.size());
             for (const auto& e : shedders_) cbs.push_back(e.cb);
         }
+        struct ActiveGuard {
+            MemoryGovernor* self;
+            ~ActiveGuard() {
+                std::lock_guard<std::mutex> lk(self->mtx_);
+                --self->active_sheds_;
+                if (self->active_sheds_ == 0u) self->shed_cv_.notify_all();
+            }
+        } guard{this};
         size_t freed = 0;
         for (const auto& cb : cbs) {
             if (cb) freed += cb(lvl);
@@ -171,6 +184,8 @@ private:
 
     std::atomic<uint8_t> pressure_{0};
     std::mutex mtx_;
+    std::condition_variable shed_cv_;
+    size_t active_sheds_ = 0;
     uint64_t next_id_ = 0;
     std::vector<Entry> shedders_;
 #if defined(__APPLE__)

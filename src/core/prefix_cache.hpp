@@ -798,25 +798,26 @@ private:
         if (!ifs) return false;
         if (std::memcmp(cached_ids.data(), tokens.data(), static_cast<size_t>(tok_bytes)) != 0) return false;
 
+        MultimodalCacheMeta meta{};
+        std::vector<uint64_t> cached_imgs;
         if (is_v2_meta) {
             if (fsz - cursor < sizeof(MultimodalCacheMeta)) return false;
-            MultimodalCacheMeta meta{};
             ifs.read(reinterpret_cast<char*>(&meta), sizeof(meta));
             cursor += sizeof(meta);
             if (!ifs || meta.num_images != image_hashes.size()) return false;
             uint64_t img_bytes = static_cast<uint64_t>(meta.num_images) * sizeof(uint64_t);
             if (fsz - cursor < img_bytes) return false;
             if (meta.num_images > 0) {
-                std::vector<uint64_t> cached_imgs(meta.num_images);
+                cached_imgs.resize(meta.num_images);
                 ifs.read(reinterpret_cast<char*>(cached_imgs.data()), static_cast<std::streamsize>(img_bytes));
                 if (!ifs) return false;
                 if (!std::equal(cached_imgs.begin(), cached_imgs.end(), image_hashes.begin())) return false;
             }
             cursor += img_bytes;
         }
+        MicacheV3Ext ext{};
         if (is_v3) {
             if (fsz - cursor < sizeof(MicacheV3Ext)) return false;
-            MicacheV3Ext ext{};
             ifs.read(reinterpret_cast<char*>(&ext), sizeof(ext));
             cursor += sizeof(ext);
             if (!ifs || (ext.flags & MICACHE_V3_FLAG_HAS_CHECKSUM) == 0u) return false;
@@ -826,7 +827,44 @@ private:
             if (cursor > fsz) return false;
         }
 
-        return hdr.state_bytes == (fsz - cursor);
+        if (hdr.state_bytes != (fsz - cursor)) return false;
+
+        // Verify MICACHE3 payload integrity so a corrupted on-disk checkpoint is overwritten rather than kept forever.
+        if (is_v3) {
+            ifs.close();
+            int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+            if (fd < 0) return false;
+            set_fd_nocache(fd);
+            const uint64_t seed = compute_micache_v3_header_seed(
+                hdr, ext,
+                cached_ids.data(), static_cast<size_t>(tok_bytes),
+                meta,
+                cached_imgs.empty() ? nullptr : cached_imgs.data(),
+                cached_imgs.size() * sizeof(uint64_t));
+            MicacheFastHasher hasher(seed);
+            std::vector<uint8_t> chunk(std::min<size_t>(4u << 20u, static_cast<size_t>(hdr.state_bytes)));
+            uint64_t off = cursor;
+            uint64_t rem = hdr.state_bytes;
+            bool ok = true;
+            while (rem > 0u) {
+                const size_t want = static_cast<size_t>(std::min<uint64_t>(rem, chunk.size()));
+                size_t got = 0;
+                while (got < want) {
+                    const ssize_t r = ::pread(fd, chunk.data() + got, want - got, static_cast<off_t>(off + got));
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) { ok = false; break; }
+                    got += static_cast<size_t>(r);
+                }
+                if (!ok) break;
+                hasher.update(chunk.data(), want);
+                off += want;
+                rem -= want;
+            }
+            ::close(fd);
+            if (!ok || hasher.finalize() != ext.payload_hash) return false;
+        }
+
+        return true;
     }
     static uint64_t estimate_checkpoint_bytes(const ModelInfo& info, size_t n_tokens, size_t n_images) {
         // Estimates the size of an incoming .micache, so evict_lru can free room before the write.

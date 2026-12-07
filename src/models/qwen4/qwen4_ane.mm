@@ -47,10 +47,13 @@ int pack_rows(const std::string& mlc) {
     return dims[3];
 }
 
-// Output channels O from "tensor<fp16, [1, O, 1, S]> y = conv(" in model.mil.
+// Output channels O from "tensor<fp16, [1, O, 1, S]> y = ..." in model.mil
+// (handles both single `conv(` and split K==4096 `add(x = y0, y = y1)` outputs).
 uint32_t pack_out_channels(const std::string& mlc) {
     const std::string head = read_mil_head(mlc);
-    const size_t yp = head.find("> y = conv(");
+    size_t yp = head.find("> y = conv(");
+    if (yp == std::string::npos) yp = head.find("> y = add(");
+    if (yp == std::string::npos) yp = head.find("> y = ");
     if (yp == std::string::npos) return 0;
     const size_t tp = head.rfind("tensor<fp16, [", yp);
     if (tp == std::string::npos) return 0;
@@ -58,6 +61,14 @@ uint32_t pack_out_channels(const std::string& mlc) {
     if (std::sscanf(head.c_str() + tp, "tensor<fp16, [%d, %d, %d, %d]>", &dims[0], &dims[1], &dims[2], &dims[3]) != 4 || dims[1] <= 0)
         return 0;
     return static_cast<uint32_t>(dims[1]);
+}
+
+bool same_backing_iosurface(CVPixelBufferRef got_pb, CVPixelBufferRef want_pb) {
+    if (got_pb == want_pb) return true;
+    if (!got_pb || !want_pb) return false;
+    IOSurfaceRef gs = CVPixelBufferGetIOSurface(got_pb);
+    IOSurfaceRef ws = CVPixelBufferGetIOSurface(want_pb);
+    return gs != nullptr && ws != nullptr && IOSurfaceGetID(gs) == IOSurfaceGetID(ws);
 }
 
 }  // namespace
@@ -93,6 +104,7 @@ struct AneProj::Impl {
     std::mutex ev_mtx;
     std::string err;
     std::atomic<int> in_flight{0};
+    std::atomic<bool> cancelled{false};
 
     Plane& plane(int p, int slot, int sub) { return planes[(size_t(p) * kSlots + size_t(slot)) * size_t(n_subs) + size_t(sub)]; }
     void fail(const std::string& e) {
@@ -315,7 +327,7 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
                             return;
                         }
                         MLMultiArray* got = [r featureValueForName:@"y"].multiArrayValue;
-                        if (got.pixelBuffer != I.plane(pk.out_plane, ws, wb).pb) {
+                        if (!same_backing_iosurface(got.pixelBuffer, I.plane(pk.out_plane, ws, wb).pb)) {
                             I.fail("CoreML did not write into the IOSurface output backing for " + pk.label);
                             return;
                         }
@@ -356,17 +368,26 @@ void AneProj::release_waits() {
 
 void AneProj::abandon() {
     Impl& I = *impl_;
+    // Set cancelled BEFORE raising gpu_ev so queued listeners short-circuit instead of firing
+    // concurrent CoreML predictions against the same per-slot IOSurfaces.
+    I.cancelled.store(true, std::memory_order_release);
     for (int s = 0; s < kSlots; ++s) I.raise(I.gpu_ev[s], gpu_val_[s]);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (I.in_flight.load() > 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    if (I.in_flight.load() > 0) std::fprintf(stderr, "[qwen4] ANE: %d pack runs still in flight after a failed prefill\n", I.in_flight.load());
+    while (I.in_flight.load(std::memory_order_acquire) > 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (I.in_flight.load(std::memory_order_acquire) > 0)
+        std::fprintf(stderr, "[qwen4] ANE: %d pack runs still in flight after a failed prefill\n",
+                     I.in_flight.load(std::memory_order_acquire));
     release_waits();
     take_error();
+    if (I.in_flight.load(std::memory_order_acquire) == 0) {
+        I.cancelled.store(false, std::memory_order_release);
+    }
 }
 
 void AneProj::ping() {
     Impl& I = *impl_;
-    if (I.packs_in.empty() || I.in_flight.load() > 0) return;
+    if (I.packs_in.empty() || I.in_flight.load(std::memory_order_acquire) > 0) return;
     @autoreleasepool {
         Impl::Pack& pk = I.packs_in[0];
         NSError* e = nil;
@@ -381,35 +402,50 @@ void AneProj::submit(int layer, int slot, int n_subs, uint64_t wait, uint64_t si
         throw std::out_of_range("AneProj::submit: bad layer, kind, slot or sub-block count");
     Impl::Pack* pk = &vec[size_t(layer)];
     id<MTLSharedEvent> done_ev = I->ane_ev[slot];
-    I->in_flight.fetch_add(1);
-    [I->gpu_ev[slot] notifyListener:I->listener atValue:wait block:^(id<MTLSharedEvent>, uint64_t) {
-        auto left = std::make_shared<std::atomic<int>>(n_subs);
-        auto finish_one = [I, left, done_ev, signal]() {
-            if (left->fetch_sub(1) == 1) {
+    I->in_flight.fetch_add(1, std::memory_order_acq_rel);
+    @try {
+        [I->gpu_ev[slot] notifyListener:I->listener atValue:wait block:^(id<MTLSharedEvent>, uint64_t) {
+            if (I->cancelled.load(std::memory_order_acquire)) {
                 I->raise(done_ev, signal);
-                I->in_flight.fetch_sub(1);
+                I->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+                return;
             }
-        };
-        for (int b = 0; b < n_subs; ++b) {
-            const Impl::Call& c = pk->calls[slot][b];
-            CVPixelBufferRef want = I->plane(pk->out_plane, slot, b).pb;
-            @try {
-                [pk->model predictionFromFeatures:c.prov options:c.opts completionHandler:^(id<MLFeatureProvider> r, NSError* e) {
-                    @try {
-                        if (r == nil) I->fail(pk->label + " pack: " + ns_err(e));
-                        else if ([r featureValueForName:@"y"].multiArrayValue.pixelBuffer != want)
-                            I->fail(pk->label + " pack: CoreML did not write into the output backing");
-                    } @catch (NSException* ex) {
-                        I->fail(pk->label + " pack exception: " + (ex.reason ? std::string([ex.reason UTF8String]) : "NSException"));
-                    }
+            auto left = std::make_shared<std::atomic<int>>(n_subs);
+            auto finish_one = [I, left, done_ev, signal]() {
+                if (left->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    I->raise(done_ev, signal);
+                    I->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            };
+            for (int b = 0; b < n_subs; ++b) {
+                if (I->cancelled.load(std::memory_order_acquire)) {
                     finish_one();
-                }];
-            } @catch (NSException* ex) {
-                I->fail(pk->label + " pack submit exception: " + (ex.reason ? std::string([ex.reason UTF8String]) : "NSException"));
-                finish_one();
+                    continue;
+                }
+                const Impl::Call& c = pk->calls[slot][b];
+                CVPixelBufferRef want = I->plane(pk->out_plane, slot, b).pb;
+                @try {
+                    [pk->model predictionFromFeatures:c.prov options:c.opts completionHandler:^(id<MLFeatureProvider> r, NSError* e) {
+                        @try {
+                            if (r == nil) I->fail(pk->label + " pack: " + ns_err(e));
+                            else if (!same_backing_iosurface([r featureValueForName:@"y"].multiArrayValue.pixelBuffer, want))
+                                I->fail(pk->label + " pack: CoreML did not write into the output backing");
+                        } @catch (NSException* ex) {
+                            I->fail(pk->label + " pack exception: " + (ex.reason ? std::string([ex.reason UTF8String]) : "NSException"));
+                        }
+                        finish_one();
+                    }];
+                } @catch (NSException* ex) {
+                    I->fail(pk->label + " pack submit exception: " + (ex.reason ? std::string([ex.reason UTF8String]) : "NSException"));
+                    finish_one();
+                }
             }
-        }
-    }];
+        }];
+    } @catch (NSException* ex) {
+        I->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+        throw std::runtime_error("AneProj::submit notifyListener exception: " +
+                                 (ex.reason ? std::string([ex.reason UTF8String]) : std::string("NSException")));
+    }
 }
 
 }  // namespace q4m

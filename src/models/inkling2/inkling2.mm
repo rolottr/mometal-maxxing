@@ -1742,6 +1742,14 @@ const float* Inkling2Model::forward(const int* tokens, int n_tokens, int* out_ar
     }
 
     auto t0 = std::chrono::steady_clock::now();
+    bool completed = false;
+    struct ForwardGuard {
+        Inkling2Model* self;
+        bool* ok;
+        ~ForwardGuard() {
+            if (!*ok) self->reset();
+        }
+    } guard{this, &completed};
     int offset = 0;
     while (offset < n_tokens) {
         int m = std::min(chunk_size_, n_tokens - offset);
@@ -1772,6 +1780,7 @@ const float* Inkling2Model::forward(const int* tokens, int n_tokens, int* out_ar
         if (mtp_loaded_) mtp_pos_ += m;
         offset += m;
     }
+    completed = true;
 
     auto t1 = std::chrono::steady_clock::now();
     if (stats) {
@@ -1840,22 +1849,32 @@ void Inkling2Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_t
         }
     }
 
-    // Greedy verification: accept drafts while each one equals the target model's argmax.
+    // Greedy verification: accept drafts while each one equals the target model's argmax, stopping at EOS.
+    auto is_eos = [this](int tok) -> bool {
+        return std::find(info_.eos_token_ids.begin(), info_.eos_token_ids.end(), tok) != info_.eos_token_ids.end();
+    };
     const uint32_t* preds = reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_argmax_out_ contents]);
     int accepted = 0;
+    bool hit_eos = false;
     for (int d = 0; d < K; ++d) {
         int draft_tok = static_cast<int>(ring[d + 1]);
         if (static_cast<int>(preds[d]) == draft_tok) {
             out_tokens.push_back(draft_tok);
             ++accepted;
+            if (is_eos(draft_tok)) {
+                hit_eos = true;
+                break;
+            }
         } else {
             break;
         }
     }
-    int bonus_tok = static_cast<int>(preds[accepted]);
-    out_tokens.push_back(bonus_tok);
+    if (!hit_eos) {
+        int bonus_tok = static_cast<int>(preds[accepted]);
+        out_tokens.push_back(bonus_tok);
+    }
 
-    int kept = accepted + 1;
+    int kept = hit_eos ? accepted : (accepted + 1);
     // The sliding KV ring has slack beyond the window (see sliding_ring_cap), so the rejected rows did not overwrite
     // slots inside it. Only the conv states need a rollback when kept < M. The drafter then observes the kept rows.
     if (kept < M) {

@@ -160,8 +160,9 @@ def main():
         fails.append("the default server is not alive after the last request")
     if not r_alive:
         fails.append("the reference server is not alive after the last request")
-    if not any((x["cached2"] or 0) > 0 for x in d):
-        fails.append("no turn 2 on the default server reused the live state")
+    if not all((x["cached2"] or 0) > 0 for x in d):
+        missed = [x["prompt"] for x in d if (x["cached2"] or 0) <= 0]
+        fails.append(f"turn 2 missed live state on default server for: {missed}")
     print("== turn 2, default vs reference")
     for x, y in zip(d, r):
         n = common_prefix(x["r2"], y["r2"])

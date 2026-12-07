@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <limits>
 #include <set>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -178,41 +179,32 @@ void test_canot2_analytical_exactness() {
               mode == 0 ? "canot2_qis_closed_form_L1_lt_1e-12_S0" : "canot2_qis_closed_form_L1_lt_1e-12_S1",
               max_qis_err);
 
-        // Now integrate exact emitted marginal P_emit(y) over all target tokens y:
+        // Exercise PRODUCTION Sampler::prepare_canot2_proposals + verify_tree_node_canot2 end-to-end
+        // and verify the empirical emitted marginal matches exact target p_map (no algebraic tautology).
         double p_map[V] = {};
         for (size_t i = 0; i < p_ids.size(); ++i) p_map[p_ids[i]] = p_vals[i];
-
-        double p_S = (mode == 1) ? p_map[0] : 0.0;
-        double acc_nonS = 0.0;
-        double res_unnorm[V] = {};
-        double res_sum = 0.0;
-        for (int y = 0; y < V; ++y) {
-            if (mode == 1 && y == 0) continue;
-            const double qis = m.lookup_q_is(y);
-            const double p_cond = p_map[y] / (1.0 - p_S);
-            acc_nonS += std::min(p_cond, qis);
-            res_unnorm[y] = std::max(0.0, p_cond - qis);
-            res_sum += res_unnorm[y];
+        constexpr int kTrials = 40000;
+        uint64_t counts[V] = {};
+        mi::Sampler mc_s(cfg);
+        mc_s.reset(mode == 0 ? 1001ull : 2002ull);
+        for (int t = 0; t < kTrials; ++t) {
+            int x1 = -1, x2 = -1;
+            float q1 = 0.0f, q2 = 0.0f;
+            const bool ok_pair = mc_s.prepare_canot2_proposals(q, x1, x2, q1, q2, excl, n_excl, /*reuse_sampled_for_x1=*/false);
+            if (!ok_pair) break;
+            int child_toks[3] = {x1, x2, 0};
+            const int n_children = (mode == 1) ? 3 : 2;
+            int chosen = -1;
+            const int emitted = mc_s.verify_tree_node_canot2(nullptr, 0, 0, logits, V, child_toks, n_children, &q, chosen);
+            if (emitted >= 0 && emitted < V) ++counts[emitted];
         }
-        double l1 = 0.0;
+        double l1_mc = 0.0;
         for (int y = 0; y < V; ++y) {
-            double p_emit = 0.0;
-            if (mode == 1 && y == 0) {
-                p_emit = p_S;
-            } else {
-                const double qis = m.lookup_q_is(y);
-                const double p_cond = p_map[y] / (1.0 - p_S);
-                const double p_acc_y = (1.0 - p_S) * std::min(p_cond, qis);
-                const double p_rej_y = (res_sum > 0.0)
-                    ? (1.0 - p_S) * (1.0 - acc_nonS) * (res_unnorm[y] / res_sum)
-                    : 0.0;
-                p_emit = p_acc_y + p_rej_y;
-            }
-            l1 += std::fabs(p_emit - p_map[y]);
+            l1_mc += std::fabs(static_cast<double>(counts[y]) / static_cast<double>(kTrials) - p_map[y]);
         }
-        check(l1 < 1e-12,
-              mode == 0 ? "canot2_exact_emitted_L1_lt_1e-12_S0" : "canot2_exact_emitted_L1_lt_1e-12_S1",
-              l1);
+        check(l1_mc < 0.025,
+              mode == 0 ? "canot2_prod_verify_emitted_L1_S0" : "canot2_prod_verify_emitted_L1_S1",
+              l1_mc);
     }
 }
 
@@ -267,42 +259,133 @@ void test_kh_and_reversible_penalties() {
     }
     check(same && max_diff < 1e-15, "reversible_penalty_exact_restore", max_diff);
 
-    // Analytical Kantorovich negative coupling (KH-3: S={0,1}, X_K ~ q(.|\notin S))
+    // Production Kantorovich negative coupling (KH-3): call prepare_kh_proposals + verify_tree_node_kantorovich
+    // and check empirical emitted marginal against exact p_map (no algebraic tautology).
     const auto q = make_draft({{0, 0.40f}, {1, 0.25f}, {2, 0.15f}, {3, 0.10f}, {6, 0.06f}, {7, 0.04f}});
     double p_map[V] = {};
     for (size_t i = 0; i < ids0.size(); ++i) p_map[ids0[i]] = p0[i];
-    const double p_S = p_map[0] + p_map[1];
-    double q_nonS_sum = 0.0;
-    double q_map[V] = {};
-    for (uint32_t i = 0; i < q.count; ++i) {
-        const int id = static_cast<int>(q.cands[i].id);
-        if (id != 0 && id != 1) {
-            q_map[id] = static_cast<double>(q.cands[i].val);
-            q_nonS_sum += q_map[id];
-        }
-    }
-    double acc_nonS = 0.0, res_sum = 0.0, res[V] = {};
-    for (int y = 0; y < V; ++y) {
-        if (y == 0 || y == 1) continue;
-        const double q_cond = q_map[y] / q_nonS_sum;
-        const double p_cond = p_map[y] / (1.0 - p_S);
-        acc_nonS += std::min(p_cond, q_cond);
-        res[y] = std::max(0.0, p_cond - q_cond);
-        res_sum += res[y];
+
+    constexpr int kKhTrials = 40000;
+    uint64_t kh_counts[V] = {};
+    mi::Sampler kh_s(cfg);
+    kh_s.reset(3003ull);
+    for (int t = 0; t < kKhTrials; ++t) {
+        int det_toks[4] = {};
+        int num_det = 0, stoch_tok = -1;
+        float stoch_q = 0.0f;
+        bool reused = false;
+        kh_s.prepare_kh_proposals(q, /*width_k=*/3, nullptr, 0, det_toks, num_det, stoch_tok, stoch_q, reused, false);
+        int child_toks[4] = {};
+        int nc = 0;
+        if (stoch_tok >= 0) child_toks[nc++] = stoch_tok;
+        for (int j = 0; j < num_det; ++j) child_toks[nc++] = det_toks[j];
+        int chosen = -1;
+        const int emitted = kh_s.verify_tree_node_kantorovich(nullptr, 0, 0, logits, V, child_toks, nc, &q, chosen);
+        if (emitted >= 0 && emitted < V) ++kh_counts[emitted];
     }
     double l1_kh = 0.0;
     for (int y = 0; y < V; ++y) {
-        double emit = 0.0;
-        if (y == 0 || y == 1) emit = p_map[y];
-        else {
-            const double q_cond = q_map[y] / q_nonS_sum;
-            const double p_cond = p_map[y] / (1.0 - p_S);
-            emit = (1.0 - p_S) * std::min(p_cond, q_cond) +
-                   ((res_sum > 0.0) ? (1.0 - p_S) * (1.0 - acc_nonS) * (res[y] / res_sum) : 0.0);
-        }
-        l1_kh += std::fabs(emit - p_map[y]);
+        l1_kh += std::fabs(static_cast<double>(kh_counts[y]) / static_cast<double>(kKhTrials) - p_map[y]);
     }
-    check(l1_kh < 1e-12, "kantorovich_kh3_exact_emitted_L1_lt_1e-12", l1_kh);
+    check(l1_kh < 0.025, "kantorovich_kh3_prod_verify_emitted_L1", l1_kh);
+
+    // Production Sampler::verify_linear_block losslessness (exact target distribution on full DraftDist)
+    // plus regression check that a truncated xi carrying sampled_q is accepted at min(1, p(xi)/q(xi))
+    // instead of silently degrading to deterministic q(xi) = 1.
+    {
+        mi::SamplerConfig lin_cfg{};
+        lin_cfg.temperature = 0.8f;
+        lin_cfg.top_k = 0;
+        lin_cfg.top_p = 1.0f;
+        lin_cfg.seed = 4004;
+        mi::Sampler ls(lin_cfg);
+        std::vector<int> lp_ids;
+        std::vector<double> lp_vals;
+        ls.extract_target_distribution(nullptr, 0, 0, logits, V, lp_ids, lp_vals);
+        double lp_map[V] = {};
+        for (size_t i = 0; i < lp_ids.size(); ++i) lp_map[lp_ids[i]] = lp_vals[i];
+
+        const double q_full[3] = {0.45, 0.35, 0.20};
+        const float* rows[2] = {logits, logits};
+        uint64_t lin_counts[V] = {};
+        constexpr int kLinTrials = 40000;
+        uint64_t rng_st = 0x9E3779B97F4A7C15ull;
+        auto next_u = [&]() -> double {
+            rng_st ^= rng_st >> 12; rng_st ^= rng_st << 25; rng_st ^= rng_st >> 27;
+            return static_cast<double>((rng_st * 0x2545F4914F6CDD1Dull) >> 11) * (1.0 / 9007199254740992.0);
+        };
+        for (int t = 0; t < kLinTrials; ++t) {
+            const double u = next_u();
+            const int xi = (u < q_full[0]) ? 0 : ((u < q_full[0] + q_full[1]) ? 1 : 2);
+            mi::DraftDist dd = make_draft({{0, 0.45f}, {1, 0.35f}, {2, 0.20f}});
+            dd.sampled_id = static_cast<uint32_t>(xi);
+            dd.sampled_q  = static_cast<float>(q_full[xi]);
+            auto res = ls.verify_linear_block(1, &xi, &dd, rows, V);
+            const int emitted = (res.accepted_count >= 1) ? xi : res.bonus_token;
+            if (emitted >= 0 && emitted < V) ++lin_counts[emitted];
+        }
+        double l1_lin = 0.0;
+        for (int y = 0; y < V; ++y) {
+            l1_lin += std::fabs(static_cast<double>(lin_counts[y]) / static_cast<double>(kLinTrials) - lp_map[y]);
+        }
+        check(l1_lin < 0.025, "verify_linear_block_prod_lossless_L1", l1_lin);
+
+        // Regression: when xi=2 is truncated from cands[] but sampled_id=2, sampled_q=0.05 (where p(2) > 0.05),
+        // verify_linear_block must honor sampled_q and accept with prob min(1, p(2)/0.05) == 1.0,
+        // NOT fall back to is_det=true (which would accept only with prob p(2) ~ 0.14).
+        int xi_trunc = 2;
+        mi::DraftDist dd_trunc = make_draft({{0, 0.50f}, {1, 0.45f}});
+        dd_trunc.sampled_id = 2u;
+        dd_trunc.sampled_q  = 0.05f;
+        int acc_trunc = 0;
+        for (int t = 0; t < 200; ++t) {
+            auto res = ls.verify_linear_block(1, &xi_trunc, &dd_trunc, rows, V);
+            acc_trunc += res.accepted_count;
+        }
+        check(lp_map[2] > 0.05 && acc_trunc == 200, "verify_linear_block_honors_truncated_sampled_q",
+              static_cast<double>(acc_trunc) / 200.0);
+    }
+
+    // Regression: Sampler copy ctor and copy assignment MUST mint unique instance_id().
+    {
+        mi::Sampler orig(cfg);
+        mi::Sampler copy_ctor(orig);
+        mi::Sampler copy_assign(cfg);
+        copy_assign = orig;
+        check(orig.instance_id() != copy_ctor.instance_id() &&
+              orig.instance_id() != copy_assign.instance_id() &&
+              copy_ctor.instance_id() != copy_assign.instance_id(),
+              "sampler_copy_mints_unique_instance_id");
+    }
+
+    // Regression: MemoryGovernor::unregister_shedder must synchronize with concurrent trigger_shed (zero UAF).
+    {
+        auto& gov = mi::MemoryGovernor::instance();
+        std::atomic<bool> stop{false};
+        std::atomic<bool> uaf_detected{false};
+        std::thread stressor([&]() {
+            while (!stop.load(std::memory_order_relaxed)) {
+                (void)gov.trigger_shed(mi::MemoryPressureLevel::WARN);
+            }
+        });
+        for (int iter = 0; iter < 200; ++iter) {
+            auto alive = std::make_unique<std::atomic<uint64_t>>(0xCAFEBABEull);
+            std::atomic<uint64_t>* raw = alive.get();
+            const uint64_t id = gov.register_shedder([raw, &uaf_detected](mi::MemoryPressureLevel) -> size_t {
+                if (raw->load(std::memory_order_acquire) != 0xCAFEBABEull) {
+                    uaf_detected.store(true, std::memory_order_release);
+                }
+                return 0u;
+            });
+            std::this_thread::yield();
+            gov.unregister_shedder(id);
+            alive->store(0xDEADDEADull, std::memory_order_release);
+            alive.reset();
+        }
+        stop.store(true, std::memory_order_release);
+        stressor.join();
+        check(!uaf_detected.load(std::memory_order_acquire), "memory_governor_unregister_sync_no_uaf");
+    }
 }
 
 void test_mach_vm_telemetry() {

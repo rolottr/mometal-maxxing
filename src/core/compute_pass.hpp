@@ -95,24 +95,37 @@ private:
     BarrierFn fn_barrier_ = nullptr;
 };
 
-// Low-jitter command-buffer completion wait: uses __builtin_arm_yield() for fast M=1 decode (<15ms)
-// or delegates to waitUntilCompleted when MOMETAL_POWER_SAVE_WAIT=1 is set.
+// Low-jitter command-buffer completion wait: polls status with __builtin_arm_yield() for fast
+// M=1 decode (<15ms) or delegates to waitUntilCompleted when MOMETAL_POWER_SAVE_WAIT=1 is set.
+// Safe to call on already-committed MTLCommandBuffers (never calls addCompletedHandler: post-commit).
 class CompletionSync {
 public:
+    static bool power_save_enabled() noexcept {
+        const char* v = std::getenv("MOMETAL_POWER_SAVE_WAIT");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }
+
     static void wait(id<MTLCommandBuffer> cb, bool low_latency_spin = false) {
         if (cb == nil) return;
-        if (!low_latency_spin || std::getenv("MOMETAL_POWER_SAVE_WAIT") != nullptr) {
+        if (!low_latency_spin || power_save_enabled()) {
             [cb waitUntilCompleted];
             return;
         }
-        auto done = std::make_shared<std::atomic<bool>>(false);
-        [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
-            done->store(true, std::memory_order_release);
-        }];
-        while (!done->load(std::memory_order_acquire)) {
+        // Cache IMP for -[MTLCommandBuffer status] to avoid repeated objc_msgSend during short spin.
+        using StatusFn = MTLCommandBufferStatus (*)(id, SEL);
+        NSObject* obj = (NSObject*)cb;
+        const StatusFn fn_status = reinterpret_cast<StatusFn>([obj methodForSelector:@selector(status)]);
+        uint32_t spins = 0;
+        while (fn_status(cb, @selector(status)) < MTLCommandBufferStatusCompleted) {
+            if (++spins < 65536u) {
 #if defined(__aarch64__)
-            __builtin_arm_yield();
+                __builtin_arm_yield();
 #endif
+            } else {
+                // Step took longer than expected (e.g. long prefill); hand back the P-core.
+                [cb waitUntilCompleted];
+                return;
+            }
         }
     }
 };

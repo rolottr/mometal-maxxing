@@ -1732,6 +1732,13 @@ struct Qwen4Model::Impl {
             MemoryGovernor::instance().unregister_shedder(mem_shedder_id);
             mem_shedder_id = 0;
         }
+        if (mtp.chain_cb != nil) {
+            id<MTLCommandBuffer> mcb = (id<MTLCommandBuffer>)mtp.chain_cb;
+            if (mcb.status >= MTLCommandBufferStatusCommitted && mcb.status < MTLCommandBufferStatusCompleted) {
+                [mcb waitUntilCompleted];
+            }
+            mtp.chain_cb = nil;
+        }
         wait_pending_save();
         for (auto& s : ram_snapshots) {
             if (s.save_cb != nil) {
@@ -6185,6 +6192,10 @@ std::string Qwen4Model::find_loop(const std::string& model_dir, int desired_dept
 int Qwen4Model::loop_passes() const { return impl_->loop.active() ? impl_->loop.config().num_passes : 1; }
 
 bool Qwen4Model::has_mtp() const { return impl_->mtp.on || impl_->df.on; }
+bool Qwen4Model::has_dflash() const { return impl_->df.on; }
+spec::SpecCapabilities Qwen4Model::spec_capabilities() const {
+    return spec::SpecCapabilities::qwen4_moe(impl_->df.on, impl_->mtp.on);
+}
 int Qwen4Model::mtp_depth() const {
     if (impl_->df.on && impl_->df.engine) return impl_->df.engine->config().block_size - 1;
     return impl_->mtp.on ? impl_->mtp.depth : 0;
@@ -6898,6 +6909,14 @@ bool Qwen4Model::save_ram_snapshot(const std::vector<int>& tokens, const std::ve
     I.flush_df_pending_commit();
     if (I.pos <= 0 || static_cast<int>(tokens.size()) != I.pos) return false;
 
+    // Service pending memory pressure & mark completed snapshots volatile BEFORE allocating/selecting slots.
+    I.service_snapshot_pressure_and_volatility();
+    const auto mem_budgets = MemoryGovernor::compute_budgets(I.ctx.recommended_max_working_set_size());
+    if (mem_budgets.snapshot_dirty_cap_bytes == 0u ||
+        MemoryGovernor::instance().pressure() >= MemoryPressureLevel::CRITICAL) {
+        return false;
+    }
+
     for (auto& s : I.ram_snapshots) {
         if (!s.valid) continue;
         if (s.save_cb != nil) {
@@ -6906,6 +6925,7 @@ bool Qwen4Model::save_ram_snapshot(const std::vector<int>& tokens, const std::ve
                 const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
                 s.save_cb = nil;
                 if (!ok) {
+                    mi::state_bank::discard_and_release_buffer(s.state_buf);
                     I.kv_pool.release_pages(s.page_slots);
                     I.mtp_pool.release_pages(s.mtp_page_slots);
                     s.valid = false;
@@ -6928,6 +6948,10 @@ bool Qwen4Model::save_ram_snapshot(const std::vector<int>& tokens, const std::ve
                         2ull * I.df.k_cache.size() * df_ring_bytes;
     for (const auto& p : I.ples) slot_bytes += p->conv_state_bytes();
 
+    const size_t max_slots_by_budget = (slot_bytes > 0)
+        ? std::clamp<size_t>(mem_budgets.snapshot_dirty_cap_bytes / slot_bytes, 1u, Impl::MAX_RAM_SNAPSHOTS)
+        : Impl::MAX_RAM_SNAPSHOTS;
+
     size_t target_idx = I.ram_snapshots.size();
     for (size_t i = 0; i < I.ram_snapshots.size(); ++i) {
         if (!I.ram_snapshots[i].valid) {
@@ -6936,7 +6960,7 @@ bool Qwen4Model::save_ram_snapshot(const std::vector<int>& tokens, const std::ve
         }
     }
     if (target_idx == I.ram_snapshots.size()) {
-        if (I.ram_snapshots.size() < Impl::MAX_RAM_SNAPSHOTS) {
+        if (I.ram_snapshots.size() < max_slots_by_budget) {
             I.ram_snapshots.emplace_back();
             target_idx = I.ram_snapshots.size() - 1u;
         } else {
@@ -6952,7 +6976,6 @@ bool Qwen4Model::save_ram_snapshot(const std::vector<int>& tokens, const std::ve
     }
 
     Impl::RamSnapshot& slot = I.ram_snapshots[target_idx];
-    I.service_snapshot_pressure_and_volatility();
     if (slot.save_cb != nil) {
         [(id<MTLCommandBuffer>)slot.save_cb waitUntilCompleted];
         slot.save_cb = nil;
@@ -7044,7 +7067,8 @@ int Qwen4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
     if (!target_image_hashes.empty() || target_tokens.size() <= 1u || I.ram_snapshots.empty()) return 0;
     I.service_snapshot_pressure_and_volatility();
 
-    int best_idx = -1;
+    std::vector<size_t> cands;
+    cands.reserve(I.ram_snapshots.size());
     for (size_t i = 0; i < I.ram_snapshots.size(); ++i) {
         auto& s = I.ram_snapshots[i];
         if (!s.valid) continue;
@@ -7054,6 +7078,7 @@ int Qwen4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
                 const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
                 s.save_cb = nil;
                 if (!ok) {
+                    mi::state_bank::discard_and_release_buffer(s.state_buf);
                     I.kv_pool.release_pages(s.page_slots);
                     I.mtp_pool.release_pages(s.mtp_page_slots);
                     s.valid = false;
@@ -7066,26 +7091,45 @@ int Qwen4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
         const size_t need_pages = (static_cast<size_t>(s.position) + RadixKvPool::PAGE_TOK - 1u) >> RadixKvPool::PAGE_SHIFT;
         if (!I.kv.empty() && s.page_slots.size() < need_pages) continue;
         if (!std::equal(s.tokens.begin(), s.tokens.end(), target_tokens.begin())) continue;
-        if (best_idx < 0 || s.position > I.ram_snapshots[static_cast<size_t>(best_idx)].position ||
-            (s.position == I.ram_snapshots[static_cast<size_t>(best_idx)].position &&
-             s.last_used_seq > I.ram_snapshots[static_cast<size_t>(best_idx)].last_used_seq))
-            best_idx = static_cast<int>(i);
+        cands.push_back(i);
+    }
+    if (cands.empty()) return 0;
+    std::sort(cands.begin(), cands.end(), [&](size_t a, size_t b) {
+        const auto& sa = I.ram_snapshots[a];
+        const auto& sb = I.ram_snapshots[b];
+        if (sa.position != sb.position) return sa.position > sb.position;
+        return sa.last_used_seq > sb.last_used_seq;
+    });
+
+    int best_idx = -1;
+    for (size_t idx : cands) {
+        auto& cand = I.ram_snapshots[idx];
+        if (cand.save_cb != nil) {
+            id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)cand.save_cb;
+            [scb waitUntilCompleted];
+            const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
+            cand.save_cb = nil;
+            if (!ok) {
+                mi::state_bank::discard_and_release_buffer(cand.state_buf);
+                I.kv_pool.release_pages(cand.page_slots);
+                I.mtp_pool.release_pages(cand.mtp_page_slots);
+                cand.valid = false;
+                continue;
+            }
+        }
+        if (cand.state_buf != nil && !mi::state_bank::pin_buffer_nonvolatile(cand.state_buf)) {
+            mi::state_bank::discard_and_release_buffer(cand.state_buf);
+            I.kv_pool.release_pages(cand.page_slots);
+            I.mtp_pool.release_pages(cand.mtp_page_slots);
+            cand.valid = false;
+            continue;
+        }
+        best_idx = static_cast<int>(idx);
+        break;
     }
     if (best_idx < 0) return 0;
 
     Impl::RamSnapshot& best = I.ram_snapshots[static_cast<size_t>(best_idx)];
-    if (best.save_cb != nil) {
-        id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)best.save_cb;
-        [scb waitUntilCompleted];
-        const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
-        best.save_cb = nil;
-        if (!ok) {
-            I.kv_pool.release_pages(best.page_slots);
-            I.mtp_pool.release_pages(best.mtp_page_slots);
-            best.valid = false;
-            return 0;
-        }
-    }
     I.wait_mtp_step();
     I.mtp.commit = false;
 
@@ -7094,13 +7138,6 @@ int Qwen4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
     const size_t mtp_h_bytes = I.mtp.on ? (size_t(I.dims.HC) * I.dims.D * sizeof(float)) : 0ull;
     const size_t df_ring_bytes = (I.df.on && best.df_on && !I.df.k_cache.empty()) ? [(id<MTLBuffer>)I.df.k_cache[0] length] : 0ull;
     if (best.state_buf != nil) {
-        if (!mi::state_bank::pin_buffer_nonvolatile(best.state_buf)) {
-            mi::state_bank::discard_and_release_buffer(best.state_buf);
-            I.kv_pool.release_pages(best.page_slots);
-            I.mtp_pool.release_pages(best.mtp_page_slots);
-            best.valid = false;
-            return 0;
-        }
         @autoreleasepool {
             id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_command_buffer();
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
@@ -7134,6 +7171,7 @@ int Qwen4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
             [cb commit];
             [cb waitUntilCompleted];
             if (cb.error || cb.status != MTLCommandBufferStatusCompleted) {
+                mi::state_bank::mark_buffer_volatile(best.state_buf);
                 reset();
                 return 0;
             }
@@ -7193,6 +7231,7 @@ void Qwen4Model::clear_ram_snapshots() {
             [(id<MTLCommandBuffer>)s.save_cb waitUntilCompleted];
             s.save_cb = nil;
         }
+        mi::state_bank::discard_and_release_buffer(s.state_buf);
         I.kv_pool.release_pages(s.page_slots);
         I.mtp_pool.release_pages(s.mtp_page_slots);
     }

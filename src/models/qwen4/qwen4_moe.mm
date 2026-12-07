@@ -124,6 +124,7 @@ struct Core {
         expect(shape.D % 1024u == 0u && shape.E % 64u == 0u && shape.E <= 256u && (1024u % shape.E) == 0u &&
                shape.K >= 1u && shape.K <= 16u && (shape.K % 4u) == 0u &&
                shape.I % 64u == 0u && shape.I <= 1024u && (32u % (shape.I / 32u)) == 0u &&
+               (shape.K + 1u) * shape.I <= 12288u &&
                uint64_t(shape.max_rows) * shape.K <= 16384ull, "moe: unsupported MoE dimensions for offline TFC");
         auto mk_pso = [&](id<MTLLibrary> lib_m, const std::string& domain, const std::string& n, uint32_t imm_mask = 0u) {
             return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_cached(
@@ -159,10 +160,16 @@ struct Core {
             const uint32_t k_cap = (shape.K <= 4u) ? 4u : ((shape.K <= 8u) ? 8u : 16u);
             const std::string topk_fn = "tfc_moe_topk_epl" + std::to_string(epl_cap) + "_k" + std::to_string(k_cap);
             const uint32_t lpr = shape.I / 32u, rpp = 32u / lpr;
-            const uint32_t np1 = std::max(1u, kgen::MOE_DN1_R / rpp);
-            const uint32_t npv = std::max(1u, kgen::MOE_DNV_R / rpp);
-            const std::string dn1_fn = "tfc_moe_dn1_np" + std::to_string(np1 <= 1u ? 1u : 2u);
-            const std::string dnv_fn = "tfc_moe_dnv_np" + std::to_string(npv <= 1u ? 1u : (npv <= 2u ? 2u : 4u));
+            const uint32_t dn1_r_eff = std::max(kgen::MOE_DN1_R, rpp);
+            const uint32_t dnv_r_eff = std::max(kgen::MOE_DNV_R, rpp);
+            const uint32_t np1 = dn1_r_eff / rpp;
+            const uint32_t npv = dnv_r_eff / rpp;
+            const bool dn1_small_smid = ((shape.K + 1u) * shape.I <= 4608u) && (np1 <= 1u);
+            const std::string dn1_fn = dn1_small_smid ? "tfc_moe_dn1_np1_s4608"
+                                                      : ("tfc_moe_dn1_np" + std::to_string(np1 <= 1u ? 1u : 2u));
+            const bool dnv_small_smid = (8u * shape.I <= 4096u) && (npv <= 2u);
+            const std::string dnv_fn = "tfc_moe_dnv_np" + std::to_string(npv <= 1u ? 1u : (npv <= 2u ? 2u : 4u)) +
+                                       (dnv_small_smid ? "_s4096" : "");
 
             for (int a = 0; a < 2; ++a) {
                 const bool al = (a == 0);
@@ -369,7 +376,9 @@ struct Core {
             q4(w.down, 0); q4(w.sh_down, 3);
             b(mid, 6); b(idx, 7); b(wt, 8); b(sg, 9); [enc setBuffer:(id<MTLBuffer>)y offset:0 atIndex:10];
             [enc setBytes:&rt length:4 atIndex:11];
-            [enc dispatchThreadgroups:MTLSizeMake(d.D / (4 * kgen::MOE_DN1_R), M, 1) threadsPerThreadgroup:t128];
+            const uint32_t rpp_dec = 32u / (d.I / 32u);
+            const uint32_t dn1_r_eff = std::max(kgen::MOE_DN1_R, rpp_dec);
+            [enc dispatchThreadgroups:MTLSizeMake(d.D / (4u * dn1_r_eff), M, 1) threadsPerThreadgroup:t128];
             return;
         }
         // Bucket the slots by expert (work items of up to 32 rows for the tiled path, 8 for the grouped GEMV path; for the
@@ -405,7 +414,9 @@ struct Core {
         q4(w.down, 0); q4(w.sh_down, 3);
         b(mid, 6); b(sorted, 7); b(items, 8); b(nitems, 9); b(slots, 10);
         [enc setBytes:&rt length:4 atIndex:11];
-        [enc dispatchThreadgroups:MTLSizeMake(gv ? d.D / (4 * kgen::MOE_DNV_R) : (t64 ? d.D / 64 : d.D / kgen::MOE_DN_BN), n_items, 1)
+        const uint32_t rpp_gv = 32u / (d.I / 32u);
+        const uint32_t dnv_r_eff = std::max(kgen::MOE_DNV_R, rpp_gv);
+        [enc dispatchThreadgroups:MTLSizeMake(gv ? d.D / (4u * dnv_r_eff) : (t64 ? d.D / 64 : d.D / kgen::MOE_DN_BN), n_items, 1)
             threadsPerThreadgroup:t128];
         if (t64) {
             pick(kgen::MOE_DNT_A16, dn_al);

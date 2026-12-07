@@ -1003,11 +1003,21 @@ TensorView SafetensorsStore::add_owned_tensor(id device_id, const std::string& n
     }
     auto prev = tensors_.find(name);
     if (prev != tensors_.end() && prev->second.buffer != nil) {
-        auto it = std::find(aligned_copies_.begin(), aligned_copies_.end(), prev->second.buffer);
-        if (it != aligned_copies_.end()) {
-            const size_t prev_len = [(id<MTLBuffer>)(*it) length];
-            total_mapped_bytes_ = (total_mapped_bytes_ >= prev_len) ? (total_mapped_bytes_ - prev_len) : 0u;
-            aligned_copies_.erase(it);
+        id prev_buf = prev->second.buffer;
+        bool shared_with_other = false;
+        for (const auto& kv : tensors_) {
+            if (kv.first != name && kv.second.buffer == prev_buf) {
+                shared_with_other = true;
+                break;
+            }
+        }
+        if (!shared_with_other) {
+            auto it = std::find(aligned_copies_.begin(), aligned_copies_.end(), prev_buf);
+            if (it != aligned_copies_.end()) {
+                const size_t prev_len = [(id<MTLBuffer>)(*it) length];
+                total_mapped_bytes_ = (total_mapped_bytes_ >= prev_len) ? (total_mapped_bytes_ - prev_len) : 0u;
+                aligned_copies_.erase(it);
+            }
         }
     }
     aligned_copies_.push_back(buf);

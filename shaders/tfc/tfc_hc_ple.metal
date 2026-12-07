@@ -1187,10 +1187,15 @@ kernel void tfc_hc_up_mm_s_impl(
         } \
         HC_UNROLL for (uint p = 0u; p < BP; ++p) { \
             const uint c = tid + p * 128u, r = c / CPR, w = c % CPR; \
-            const ulong row = ulong((r / BD) * D + d0 + (r % BD)); \
-            rq[p] = hc_w4(W + row * KB + ((KX) >> 1u) + w * 4u, FC_HP_ALIGNED16); \
-            rs[p] = hc_bf(S + (row * G + (((KX) + w * 8u) >> 6u)) * 2u); \
-            rb[p] = hc_bf(B + (row * G + (((KX) + w * 8u) >> 6u)) * 2u); \
+            const uint hc_r = r / BD; \
+            if (hc_r < HC) { \
+                const ulong row = ulong(hc_r * D + d0 + (r % BD)); \
+                rq[p] = hc_w4(W + row * KB + ((KX) >> 1u) + w * 4u, FC_HP_ALIGNED16); \
+                rs[p] = hc_bf(S + (row * G + (((KX) + w * 8u) >> 6u)) * 2u); \
+                rb[p] = hc_bf(B + (row * G + (((KX) + w * 8u) >> 6u)) * 2u); \
+            } else { \
+                rq[p] = 0u; rs[p] = 0.0f; rb[p] = 0.0f; \
+            } \
         } \
     } while (0)
 #define HC_UMS_STORE() do { \

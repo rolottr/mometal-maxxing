@@ -12,12 +12,18 @@
 
 namespace mi {
 
+namespace {
+uint64_t next_sampler_instance_id() noexcept {
+    static std::atomic<uint64_t> next_id{1};
+    return next_id.fetch_add(1, std::memory_order_relaxed);
+}
+} // namespace
+
 Sampler::Sampler(SamplerConfig cfg)
     : cfg_(cfg),
       rng_(cfg.seed),
-      gumbel_seed_(cfg.seed) {
-    static std::atomic<uint64_t> next_sampler_id{1};
-    instance_id_ = next_sampler_id.fetch_add(1, std::memory_order_relaxed);
+      gumbel_seed_(cfg.seed),
+      instance_id_(next_sampler_instance_id()) {
     if (!std::isfinite(cfg_.repeat_penalty) || cfg_.repeat_penalty <= 0.0f) cfg_.repeat_penalty = 1.0f;
     if (!std::isfinite(cfg_.presence_penalty)) cfg_.presence_penalty = 0.0f;
     if (!std::isfinite(cfg_.temperature) || cfg_.temperature < 0.0f) cfg_.temperature = 0.0f;
@@ -32,7 +38,7 @@ Sampler::Sampler(const Sampler& o)
     : cfg_(o.cfg_),
       rng_(o.rng_),
       gumbel_seed_(o.gumbel_seed_),
-      instance_id_(o.instance_id_),
+      instance_id_(next_sampler_instance_id()),
       seen_epoch_(o.seen_epoch_),
       seen_bits_(o.seen_bits_),
       seen_tokens_(o.seen_tokens_),
@@ -44,7 +50,7 @@ Sampler& Sampler::operator=(const Sampler& o) {
         cfg_ = o.cfg_;
         rng_ = o.rng_;
         gumbel_seed_ = o.gumbel_seed_;
-        instance_id_ = o.instance_id_;
+        instance_id_ = next_sampler_instance_id();
         seen_epoch_ = o.seen_epoch_;
         seen_bits_ = o.seen_bits_;
         seen_tokens_ = o.seen_tokens_;
@@ -1755,16 +1761,27 @@ LinearBlockVerifyResult Sampler::verify_linear_block(
         mq.is_det = true;
         if (draft_dists != nullptr && draft_dists[i].count > 0u && draft_dists[i].count <= 256u) {
             struct Item { int id; double w; };
-            Item tmp[256];
+            Item tmp[257];
             uint32_t raw_n = 0u;
             double q_sum = 0.0;
+            bool saw_xi = false;
             const uint32_t qn = draft_dists[i].count;
             for (uint32_t j = 0; j < qn; ++j) {
                 const double v = static_cast<double>(draft_dists[i].cands[j].val);
                 const int tok = static_cast<int>(draft_dists[i].cands[j].id);
                 if (tok < 0 || !std::isfinite(v) || !(v > 0.0)) continue;
+                if (tok == xi) saw_xi = true;
                 tmp[raw_n++] = Item{tok, v};
                 q_sum += v;
+            }
+            // Match DraftDistLookup::init: if xi was truncated from cands[] but carries a valid
+            // sampled_q, include it in the normalized distribution so accept & residual stay lossless.
+            if (!saw_xi && xi >= 0 &&
+                static_cast<int>(draft_dists[i].sampled_id) == xi &&
+                std::isfinite(draft_dists[i].sampled_q) && draft_dists[i].sampled_q > 0.0f) {
+                const double sq = static_cast<double>(draft_dists[i].sampled_q);
+                tmp[raw_n++] = Item{xi, sq};
+                q_sum += sq;
             }
             if (raw_n > 0u && q_sum > 1e-12) {
                 std::sort(tmp, tmp + raw_n, [](const Item& a, const Item& c) { return a.id < c.id; });
@@ -1773,12 +1790,13 @@ LinearBlockVerifyResult Sampler::verify_linear_block(
                     if (m > 0u && tmp[m - 1u].id == tmp[j].id) tmp[m - 1u].w += tmp[j].w;
                     else tmp[m++] = tmp[j];
                 }
+                const uint32_t cap_m = std::min<uint32_t>(m, 256u);
                 const double inv = 1.0 / q_sum;
-                for (uint32_t j = 0; j < m; ++j) {
+                for (uint32_t j = 0; j < cap_m; ++j) {
                     mq.ids[j] = tmp[j].id;
                     mq.probs[j] = tmp[j].w * inv;
                 }
-                mq.count = m;
+                mq.count = cap_m;
                 mq.is_det = false;
                 if (!(mq.lookup(xi) > 0.0)) {
                     mq.is_det = true;

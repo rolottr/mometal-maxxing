@@ -592,7 +592,18 @@ bool try_load_ane_share_meta(const std::string& mlmodelc_dir,
         hdr.wb_mtime_nsec != static_cast<int64_t>(st_wb.st_mtimespec.tv_nsec) ||
         hdr.expected_hid != expected_hid ||
         hdr.expected_inter != expected_inter ||
-        hdr.n_linears > 16u) {
+        hdr.hidden_size != expected_hid ||
+        hdr.intermediate_size != expected_inter ||
+        hdr.n_subblocks < 1u || hdr.n_subblocks > 4u ||
+        hdr.sub_size == 0u || hdr.dk_size == 0u ||
+        hdr.scales_count != hdr.offs_count ||
+        hdr.n_linears == 0u || hdr.n_linears > 16u) {
+        return false;
+    }
+    const uint64_t want_scale_count =
+        2ull * static_cast<uint64_t>(hdr.intermediate_size) +
+        2ull * static_cast<uint64_t>(hdr.n_subblocks) * static_cast<uint64_t>(hdr.hidden_size);
+    if (hdr.scales_count != 0u && static_cast<uint64_t>(hdr.scales_count) != want_scale_count) {
         return false;
     }
 
@@ -703,7 +714,9 @@ void save_ane_share_meta_best_effort(const std::string& mlmodelc_dir,
     std::memcpy(buf.data() + off, &h, sizeof(h));
 
     const std::string meta_path = mlmodelc_dir + "/.ane_share_meta";
-    const std::string tmp_path = meta_path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+    static std::atomic<uint64_t> meta_tmp_seq{0};
+    const uint64_t seq = meta_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::string tmp_path = meta_path + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." + std::to_string(seq);
     ScopedFd fd(::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644));
     if (!fd) return;
     mi::set_fd_nocache(fd.get());

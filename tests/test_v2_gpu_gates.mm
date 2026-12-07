@@ -7,6 +7,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "ane_policy.hpp"
 #include "ane_share.hpp"
 #include "compute_pass.hpp"
 #include "embedded_metallib.hpp"
@@ -100,10 +101,17 @@ void test_ane_share_sip_fallback() {
 
     setenv("MOMETAL_SIMULATE_SIP", "1", 1);
     {
+        const auto pol_sim = mi::probe_ane_host_policy();
+        check(pol_sim.simulate_sip && pol_sim.sip_fs_enabled && !pol_sim.allow_ane_share,
+              "ane_policy_simulate_sip_blocks_ane_share");
         mi::AneShareManager mgr(ctx, tmp_dir.string(), "r64-c4d", 2, 512, 1024, /*manifest_only=*/true);
-        check(mgr.shared_count() == 0 && !mgr.has_layer(0), "ane_share_graceful_empty_manifest_fallback");
+        check(mgr.shared_count() == 0 && !mgr.has_layer(0), "ane_share_graceful_sip_fallback");
     }
     unsetenv("MOMETAL_SIMULATE_SIP");
+    {
+        const auto pol_real = mi::probe_ane_host_policy();
+        check(!pol_real.simulate_sip, "ane_policy_unset_simulate_sip");
+    }
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
 }
@@ -174,8 +182,23 @@ kernel void v2_cp_muladd(device const float* x [[buffer(0)]],
     pass.barrier();
     [raw_enc endEncoding];
     [cb commit];
-    mi::CompletionSync::wait(cb, /*low_latency_spin=*/false);
+    mi::CompletionSync::wait(cb, /*low_latency_spin=*/true);
     mi::MetalContext::check_command_buffer(cb, "v2_cp_test");
+
+    // Also verify non-spin path works cleanly on a second committed CB.
+    {
+        id<MTLCommandBuffer> cb2 = (id<MTLCommandBuffer>)ctx.new_command_buffer(/*retained_references=*/false);
+        id<MTLComputeCommandEncoder> raw2 = [cb2 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        mi::ComputePass pass2(raw2, /*concurrent=*/true);
+        pass2.set_pipeline(pso);
+        pass2.bind_buffers({{bx, 0}, {by, 0}});
+        pass2.set_bytes(k, 2);
+        pass2.dispatch(MTLSizeMake(N / 32u, 1, 1), MTLSizeMake(32, 1, 1));
+        [raw2 endEncoding];
+        [cb2 commit];
+        mi::CompletionSync::wait(cb2, /*low_latency_spin=*/false);
+        mi::MetalContext::check_command_buffer(cb2, "v2_cp_test_nosleep");
+    }
 
     const float* out = static_cast<const float*>([by contents]);
     bool ok = true;

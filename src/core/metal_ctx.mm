@@ -711,15 +711,18 @@ id MetalContext::pipeline_cached(id dev_id, const std::string& domain_tag, id li
     if (dev == nil || lib == nil) throw std::invalid_argument("pipeline_cached: null device or library");
 
     auto& gcache = GlobalShaderCache::instance();
-    const std::string pso_key = std::to_string(reinterpret_cast<uintptr_t>((__bridge const void*)lib)) + "::" +
-                                func_name + format_hints_key(hints);
     std::shared_ptr<GlobalArchiveEntry> arch_state;
+    std::string pso_key;
     {
         std::lock_guard<std::mutex> lk(gcache.mtx);
-        auto pit = gcache.psos.find(pso_key);
-        if (pit != gcache.psos.end() && pit->second != nil) return pit->second;
         auto ait = gcache.by_lib.find((__bridge const void*)lib);
-        if (ait != gcache.by_lib.end()) arch_state = ait->second;
+        if (ait != gcache.by_lib.end() && ait->second && ait->second->lib == lib) {
+            arch_state = ait->second;
+            // Only cache in the global immortal PSO map when lib is retained by arch_state (prevents ABA pointer reuse).
+            pso_key = arch_state->final_path + "::" + domain_tag + "::" + func_name + format_hints_key(hints);
+            auto pit = gcache.psos.find(pso_key);
+            if (pit != gcache.psos.end() && pit->second != nil) return pit->second;
+        }
     }
 
     id<MTLComputePipelineState> pso = nil;
@@ -789,8 +792,11 @@ id MetalContext::pipeline_cached(id dev_id, const std::string& domain_tag, id li
         }
     }
 
-    std::lock_guard<std::mutex> lk(gcache.mtx);
-    return gcache.psos.emplace(pso_key, pso).first->second;
+    if (!pso_key.empty()) {
+        std::lock_guard<std::mutex> lk(gcache.mtx);
+        return gcache.psos.emplace(pso_key, pso).first->second;
+    }
+    return pso;
 }
 
 id MetalContext::new_command_buffer(bool retained_references) const {

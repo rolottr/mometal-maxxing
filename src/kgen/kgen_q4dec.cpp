@@ -482,7 +482,10 @@ std::string q4d_moe_topk(const std::string& name, const MoeShape& s) {
     constexpr uint KT = $u, E = $u, EPL = E / 32u;
     float v[EPL];
     $
-    for (uint j = 0u; j < EPL; ++j) v[j] = L[(ulong)m * E + j * 32u + lane];
+    for (uint j = 0u; j < EPL; ++j) {
+        const float lv = L[(ulong)m * E + j * 32u + lane];
+        v[j] = isfinite(lv) ? lv : -INFINITY;
+    }
     uint sel_i[KT];
     float sel_v[KT];
     $
@@ -496,6 +499,7 @@ std::string q4d_moe_topk(const std::string& name, const MoeShape& s) {
             const uint oi = simd_shuffle_xor(bi, off);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
+        if (bi == 0xFFFFFFFFu) { bi = t; bv = 0.0f; }
         sel_i[t] = bi;
         sel_v[t] = bv;
         $

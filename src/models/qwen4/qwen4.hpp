@@ -252,9 +252,8 @@ public:
     // MTP speculative decoding (greedy): drafts from the MTP head, verified in one main-model call of up to kVerifyRows
     // rows; the emitted tokens are the verify's argmax rows (the accepted drafts and the token after them).
     bool has_mtp() const override;
-    spec::SpecCapabilities spec_capabilities() const override {
-        return spec::SpecCapabilities::qwen4_moe(has_dflash(), has_mtp());
-    }
+    bool has_dflash() const override;
+    spec::SpecCapabilities spec_capabilities() const override;
     int mtp_depth() const override;
     void forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
     // Sampled speculative decoding: the same greedy drafts (a point-mass draft distribution), each verify row accepted

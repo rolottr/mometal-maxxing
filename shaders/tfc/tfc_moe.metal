@@ -476,7 +476,7 @@ kernel void tfc_moe_gu1(
     }
 }
 
-template <uint NP_CAP>
+template <uint NP_CAP, uint SMID_CAP>
 kernel void tfc_moe_dn1_impl(
     const device uchar* WD [[buffer(0)]], const device uchar* SD [[buffer(1)]], const device uchar* BD [[buffer(2)]],
     const device uchar* WSD [[buffer(3)]], const device uchar* SSD [[buffer(4)]], const device uchar* BSD [[buffer(5)]],
@@ -487,12 +487,11 @@ kernel void tfc_moe_dn1_impl(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint R = 2u;
     const uint D = FC_MOE_D, I = FC_MOE_I, KT = FC_MOE_K, KW = I >> 3u, G = I >> 6u;
-    const uint LPR = I >> 5u, RPP = 32u / LPR, NP = R / RPP;
+    const uint LPR = I >> 5u, RPP = 32u / LPR, R_EFF = max(2u, RPP), NP = R_EFF / RPP;
     const ulong EW = ulong(D) * KW * 4u, ES = ulong(D) * G * 2u;
     const uint m = tgid.y, S = rt.M * KT;
-    threadgroup half smid[12288];
+    threadgroup half smid[SMID_CAP];
     const uint i8 = I >> 3u;
     for (uint i = tid; i < (KT + 1u) * i8; i += 128u) {
         const uint j = i / i8, c = i % i8;
@@ -501,7 +500,7 @@ kernel void tfc_moe_dn1_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint hl = lane % LPR, sub = lane / LPR;
-    const uint ob = (tgid.x * 4u + sg) * R;
+    const uint ob = (tgid.x * 4u + sg) * R_EFF;
     float acc[NP_CAP];
     MOE_UNROLL for (uint p = 0u; p < NP_CAP; ++p) acc[p] = 0.0f;
     for (uint j = 0u; j <= KT; ++j) {
@@ -536,8 +535,9 @@ kernel void tfc_moe_dn1_impl(
     }
 }
 
-template [[host_name("tfc_moe_dn1_np1")]] kernel void tfc_moe_dn1_impl<1u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, const device uint*, const device float*, const device float*, device float*, constant TfcMoeRt&, uint2, uint, uint, uint);
-template [[host_name("tfc_moe_dn1_np2")]] kernel void tfc_moe_dn1_impl<2u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, const device uint*, const device float*, const device float*, device float*, constant TfcMoeRt&, uint2, uint, uint, uint);
+template [[host_name("tfc_moe_dn1_np1_s4608")]] kernel void tfc_moe_dn1_impl<1u, 4608u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, const device uint*, const device float*, const device float*, device float*, constant TfcMoeRt&, uint2, uint, uint, uint);
+template [[host_name("tfc_moe_dn1_np1")]] kernel void tfc_moe_dn1_impl<1u, 12288u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, const device uint*, const device float*, const device float*, device float*, constant TfcMoeRt&, uint2, uint, uint, uint);
+template [[host_name("tfc_moe_dn1_np2")]] kernel void tfc_moe_dn1_impl<2u, 12288u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, const device uint*, const device float*, const device float*, device float*, constant TfcMoeRt&, uint2, uint, uint, uint);
 
 // ============================================================================
 // 5. Grouped 32-Row Tiled GEMM (GUT & DNT)
@@ -1054,7 +1054,7 @@ kernel void tfc_moe_guv(
     }
 }
 
-template <uint NP_CAP>
+template <uint NP_CAP, uint SMID_CAP>
 kernel void tfc_moe_dnv_impl(
     const device uchar* WD [[buffer(0)]], const device uchar* SD [[buffer(1)]], const device uchar* BD [[buffer(2)]],
     const device uchar* WSD [[buffer(3)]], const device uchar* SSD [[buffer(4)]], const device uchar* BSD [[buffer(5)]],
@@ -1066,9 +1066,9 @@ kernel void tfc_moe_dnv_impl(
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
     (void)rt;
-    constexpr uint R = 4u, MR = 8u;
+    constexpr uint MR = 8u;
     const uint D = FC_MOE_D, I = FC_MOE_I, E = FC_MOE_E, KW = I >> 3u, G = I >> 6u;
-    const uint LPR = I >> 5u, RPP = 32u / LPR, NP = R / RPP;
+    const uint LPR = I >> 5u, RPP = 32u / LPR, R_EFF = max(4u, RPP), NP = R_EFF / RPP;
     const ulong EW = ulong(D) * KW * 4u, ES = ulong(D) * G * 2u;
     if (tgid.y >= NIT[0]) return;
     const uint4 item = ITEMS[tgid.y];
@@ -1078,12 +1078,12 @@ kernel void tfc_moe_dnv_impl(
     const device uchar* S_D = sh ? SSD : SD + ulong(e) * ES;
     const device uchar* B_D = sh ? BSD : BD + ulong(e) * ES;
 
-    threadgroup half smid[8192];
+    threadgroup half smid[SMID_CAP];
     for (uint i = tid; i < cnt * (I >> 3u); i += 128u)
         ((threadgroup uint4*)smid)[i] = *(const device uint4*)(MID + ulong(p0) * I + i * 8u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint hl = lane % LPR, sub = lane / LPR;
-    const uint ob = (tgid.x * 4u + sg) * R;
+    const uint ob = (tgid.x * 4u + sg) * R_EFF;
     float acc[NP_CAP][MR];
     MOE_UNROLL for (uint p = 0u; p < NP_CAP; ++p) {
         if (p < NP) {
@@ -1119,9 +1119,11 @@ kernel void tfc_moe_dnv_impl(
     }
 }
 
-template [[host_name("tfc_moe_dnv_np1")]] kernel void tfc_moe_dnv_impl<1u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, const device uint*, const device uint4*, const device uint*, device half*, constant TfcMoeRt&, uint2, uint, uint, uint);
-template [[host_name("tfc_moe_dnv_np2")]] kernel void tfc_moe_dnv_impl<2u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, const device uint*, const device uint4*, const device uint*, device half*, constant TfcMoeRt&, uint2, uint, uint, uint);
-template [[host_name("tfc_moe_dnv_np4")]] kernel void tfc_moe_dnv_impl<4u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, const device uint*, const device uint4*, const device uint*, device half*, constant TfcMoeRt&, uint2, uint, uint, uint);
+template [[host_name("tfc_moe_dnv_np1_s4096")]] kernel void tfc_moe_dnv_impl<1u, 4096u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, const device uint*, const device uint4*, const device uint*, device half*, constant TfcMoeRt&, uint2, uint, uint, uint);
+template [[host_name("tfc_moe_dnv_np2_s4096")]] kernel void tfc_moe_dnv_impl<2u, 4096u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, const device uint*, const device uint4*, const device uint*, device half*, constant TfcMoeRt&, uint2, uint, uint, uint);
+template [[host_name("tfc_moe_dnv_np1")]] kernel void tfc_moe_dnv_impl<1u, 8192u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, const device uint*, const device uint4*, const device uint*, device half*, constant TfcMoeRt&, uint2, uint, uint, uint);
+template [[host_name("tfc_moe_dnv_np2")]] kernel void tfc_moe_dnv_impl<2u, 8192u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, const device uint*, const device uint4*, const device uint*, device half*, constant TfcMoeRt&, uint2, uint, uint, uint);
+template [[host_name("tfc_moe_dnv_np4")]] kernel void tfc_moe_dnv_impl<4u, 8192u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, const device uint*, const device uint4*, const device uint*, device half*, constant TfcMoeRt&, uint2, uint, uint, uint);
 
 kernel void tfc_moe_reduce(
     const device half4* SO  [[buffer(0)]],

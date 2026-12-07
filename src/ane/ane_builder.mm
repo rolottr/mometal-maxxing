@@ -2942,6 +2942,7 @@ bool linear_bundle_sum(const std::string& mlc, std::string& out) {
     const std::string wpath = mlc + "/weights/weight.bin";
     const int fd = ::open(wpath.c_str(), O_RDONLY);
     if (fd < 0) return false;
+    mi::set_fd_nocache(fd);
     struct stat stw{};
     if (::fstat(fd, &stw) != 0 || !S_ISREG(stw.st_mode) || stw.st_size < 0) {
         ::close(fd);
@@ -2952,13 +2953,11 @@ bool linear_bundle_sum(const std::string& mlc, std::string& out) {
     constexpr uint64_t kSeg = 2ull << 20;
     const size_t nseg = static_cast<size_t>((size + kSeg - 1) / kSeg);
     std::vector<uint64_t> seg(nseg);
-    uint64_t* segp = seg.data();
-    std::atomic<bool> short_read{false};
-    std::atomic<bool>* bad = &short_read;
-    dispatch_apply(nseg, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+    std::vector<uint8_t> buf(static_cast<size_t>(std::min(kSeg, size)));
+    bool short_read = false;
+    for (size_t i = 0; i < nseg; ++i) {
         const uint64_t at = uint64_t(i) * kSeg;
         const size_t n = static_cast<size_t>(std::min(kSeg, size - at));
-        std::vector<uint8_t> buf(n);
         size_t got = 0;
         while (got < n) {
             const ssize_t r = ::pread(fd, buf.data() + got, n - got, static_cast<off_t>(at + got));
@@ -2966,11 +2965,14 @@ bool linear_bundle_sum(const std::string& mlc, std::string& out) {
             if (r <= 0) break;
             got += static_cast<size_t>(r);
         }
-        if (got != n) bad->store(true);
-        segp[i] = pack_hash64(buf.data(), n, i);
-    });
+        if (got != n) {
+            short_read = true;
+            break;
+        }
+        seg[i] = pack_hash64(buf.data(), n, i);
+    }
     ::close(fd);
-    if (short_read.load()) return false;
+    if (short_read) return false;
     parts.insert(parts.end(), seg.begin(), seg.end());
     char hex[17];
     std::snprintf(hex, sizeof(hex), "%016llx",

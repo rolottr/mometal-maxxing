@@ -2659,14 +2659,14 @@ void handle_connection(ServerState& st, int fd) {
                      route.c_str(), ex.what());
         {
             std::lock_guard<std::mutex> lk(st.infer_mtx);
-            try { st.model.reset(); } catch (...) {}
-            st.state_tokens.clear();
-            st.state_image_hashes.clear();
+            try { reset_model_state(st); } catch (...) {}
         }
-        if (fd >= 0) {
-            send_json_response(fd, 503, "Service Unavailable",
-                               make_openai_error_json(std::string("GPU inference fault: ") + ex.what(), "server_error"),
-                               cors);
+        // Only send an HTTP 503 response if headers were not already written (never corrupt an open SSE stream).
+        if (fd >= 0 && !gen.headers_sent) {
+            const std::string err_body = gen.is_anthropic
+                ? make_anthropic_error_json(std::string("GPU inference fault: ") + ex.what(), "overloaded_error")
+                : make_openai_error_json(std::string("GPU inference fault: ") + ex.what(), "server_error");
+            send_json_response(fd, 503, "Service Unavailable", err_body, cors);
             drain_and_halfclose_on_error(fd);
         }
         return;

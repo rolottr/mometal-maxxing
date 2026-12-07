@@ -316,6 +316,7 @@ public:
 
         int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
         if (fd < 0) return false;
+        set_fd_nocache(fd);
         struct stat st{};
         if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
             st.st_size < static_cast<off_t>(sizeof(PrefixCacheHeader))) {

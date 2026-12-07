@@ -599,8 +599,8 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
     // conv1d.weight is [C, taps, 1] (mlx) or [C, 1, taps] (torch): either way c * taps + j in memory.
     const std::vector<float> cw = read_f32(st.get(pre + "conv1d.weight"), static_cast<size_t>(I.C) * c.conv_kernel, "conv1d.weight");
 
-    if (d.D == 0u || d.HC == 0u || I.E == 0u || d.D % (4u * PLE_GATE_TG) != 0u || (I.C % PLE_CONV_TG) != 0u ||
-        I.E % 64u != 0u || d.D % 64u != 0u || c.conv_kernel < 1u || c.ngram_size < 1u)
+    if (d.D == 0u || d.HC == 0u || I.E == 0u || d.D % (4u * PLE_GATE_TG) != 0u || d.D > 4u * PLE_GATE_TG * 8u ||
+        (I.C % PLE_CONV_TG) != 0u || I.E % 64u != 0u || d.D % 64u != 0u || c.conv_kernel < 1u || c.ngram_size < 1u)
         throw std::runtime_error("Ple: unsupported PLE dimensions for offline TFC kernels");
     const bool key_a16 = (I.key.w.offset % 16u == 0u);
     const bool val_a16 = (I.val.w.offset % 16u == 0u);
