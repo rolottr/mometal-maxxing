@@ -259,9 +259,9 @@ INST_MOE_TOPK(8, 4); INST_MOE_TOPK(8, 8); INST_MOE_TOPK(8, 16);
 #undef INST_MOE_TOPK
 
 // ============================================================================
-// 3. Bucket Sort (1024 threads, BM=8, BM=32, BM=64+small32)
+// 3. Bucket Sort (1024-thread primary + 512-thread Apple7/8 fallback, BM=8/32/64)
 // ============================================================================
-template <uint BM>
+template <uint BM, uint TG>
 kernel void tfc_moe_sort_impl(
     const device uint* IDX [[buffer(0)]],
     device uint*  SORTED   [[buffer(1)]],
@@ -273,10 +273,10 @@ kernel void tfc_moe_sort_impl(
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint TG = 1024u, NSG = 32u;
+    constexpr uint NSG = TG / 32u;
     const uint E = FC_MOE_E, K = FC_MOE_K, Q = TG / E;
     threadgroup uint s_idx[4096];
-    threadgroup uint s_cq[1024];
+    threadgroup uint s_cq[TG];
     threadgroup uint s_t[NSG], s_c[NSG];
     threadgroup uint s_off[256];
     const uint M = rt.M, S = M * K, SW = S >> 2u;
@@ -333,10 +333,13 @@ kernel void tfc_moe_sort_impl(
     for (uint i = tid; i < M; i += TG) SORTED[S + i] = S + i;
 }
 
-template [[host_name("tfc_moe_sort_bm8")]]  kernel void tfc_moe_sort_impl<8u> (const device uint*, device uint*, device uint4*, device uint*, device uint*, constant TfcMoeRt&, uint, uint, uint);
-template [[host_name("tfc_moe_sort_bm32")]] kernel void tfc_moe_sort_impl<32u>(const device uint*, device uint*, device uint4*, device uint*, device uint*, constant TfcMoeRt&, uint, uint, uint);
+template [[host_name("tfc_moe_sort_bm8")]]        kernel void tfc_moe_sort_impl<8u,  1024u>(const device uint*, device uint*, device uint4*, device uint*, device uint*, constant TfcMoeRt&, uint, uint, uint);
+template [[host_name("tfc_moe_sort_bm32")]]       kernel void tfc_moe_sort_impl<32u, 1024u>(const device uint*, device uint*, device uint4*, device uint*, device uint*, constant TfcMoeRt&, uint, uint, uint);
+template [[host_name("tfc_moe_sort_bm8_tg512")]]  kernel void tfc_moe_sort_impl<8u,  512u> (const device uint*, device uint*, device uint4*, device uint*, device uint*, constant TfcMoeRt&, uint, uint, uint);
+template [[host_name("tfc_moe_sort_bm32_tg512")]] kernel void tfc_moe_sort_impl<32u, 512u> (const device uint*, device uint*, device uint4*, device uint*, device uint*, constant TfcMoeRt&, uint, uint, uint);
 
-kernel void tfc_moe_sort_bm64(
+template <uint TG>
+kernel void tfc_moe_sort_bm64_impl(
     const device uint* IDX [[buffer(0)]],
     device uint*  SORTED   [[buffer(1)]],
     device uint4* ITEMS    [[buffer(2)]],
@@ -348,10 +351,10 @@ kernel void tfc_moe_sort_bm64(
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint TG = 1024u, NSG = 32u, BM = 64u, SMALL = 32u;
+    constexpr uint NSG = TG / 32u, BM = 64u, SMALL = 32u;
     const uint E = FC_MOE_E, K = FC_MOE_K, Q = TG / E;
     threadgroup uint s_idx[4096];
-    threadgroup uint s_cq[1024];
+    threadgroup uint s_cq[TG];
     threadgroup uint s_t[NSG], s_c[NSG], s_s[NSG];
     threadgroup uint s_off[256];
     const uint M = rt.M, S = M * K, SW = S >> 2u;
@@ -414,6 +417,9 @@ kernel void tfc_moe_sort_bm64(
     }
     for (uint i = tid; i < M; i += TG) SORTED[S + i] = S + i;
 }
+
+template [[host_name("tfc_moe_sort_bm64")]]       kernel void tfc_moe_sort_bm64_impl<1024u>(const device uint*, device uint*, device uint4*, device uint*, device uint*, constant TfcMoeRt&, device uint4*, uint, uint, uint);
+template [[host_name("tfc_moe_sort_bm64_tg512")]] kernel void tfc_moe_sort_bm64_impl<512u> (const device uint*, device uint*, device uint4*, device uint*, device uint*, constant TfcMoeRt&, device uint4*, uint, uint, uint);
 
 // ============================================================================
 // 4. Decode Path (GU1 & DN1)

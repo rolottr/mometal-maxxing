@@ -42,20 +42,27 @@ inline half2 tfc_qsa_clamp_h2(float2 x) { return half2(clamp(x, float2(-65504.0f
 inline float tfc_qsa_sigmoid(float x) { if (x <= -80.0f) return 0.0f; if (x >= 80.0f) return 1.0f; return 1.0f / (1.0f + exp(-x)); }
 inline uint tfc_qsa_key(float s) { return s > 0.0f ? as_type<uint>(s) : 0u; }
 
+template <uint NSG>
 inline uint tfc_qsa_excl_scan(uint v, threadgroup uint* sW, uint lane, uint sg) {
     const uint incl = simd_prefix_inclusive_sum(v);
     if (lane == 31u) sW[sg] = incl;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) sW[lane] = simd_prefix_exclusive_sum(sW[lane]);
+    if (sg == 0u) {
+        const uint w = (lane < NSG) ? sW[lane] : 0u;
+        const uint e = simd_prefix_exclusive_sum(w);
+        if (lane < NSG) sW[lane] = e;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint r = sW[sg] + incl - v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return r;
 }
 
+template <uint NT>
 inline uint2 tfc_qsa_threshold(const device float* v, uint n, uint K, threadgroup atomic_uint* hist,
                                threadgroup uint* sW, threadgroup uint* sD, uint tid, uint lane, uint sg) {
-    constexpr uint NT = 1024u;
+    constexpr uint NSG = NT / 32u;
+    constexpr uint MAX_PER = 4096u / NT;
     uint prefix = 0u, pmask = 0u, remaining = K;
     for (uint pass = 0u; pass < 3u; ++pass) {
         const uint shift = pass == 0u ? 20u : (pass == 1u ? 10u : 0u);
@@ -68,13 +75,13 @@ inline uint2 tfc_qsa_threshold(const device float* v, uint n, uint K, threadgrou
             if ((key & pmask) == prefix) atomic_fetch_add_explicit(&hist[(key >> shift) & (nbins - 1u)], 1u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint c[4];
+        uint c[MAX_PER];
         uint tot = 0u;
         for (uint k = 0u; k < per; ++k) {
             c[k] = atomic_load_explicit(&hist[nbins - 1u - (tid * per + k)], memory_order_relaxed);
             tot += c[k];
         }
-        uint run = tfc_qsa_excl_scan(tot, sW, lane, sg);
+        uint run = tfc_qsa_excl_scan<NSG>(tot, sW, lane, sg);
         for (uint k = 0u; k < per; ++k) {
             if (run < remaining && remaining <= run + c[k]) {
                 sD[0] = nbins - 1u - (tid * per + k);
@@ -333,9 +340,10 @@ INST_QSA_SCORE_BOTH(8, 8);
 #undef INST_QSA_SCORE
 
 // ============================================================================
-// 3. QSA Radix Top-K Selection (Whole / Part / Merge, 1024 threads)
+// 3. QSA Radix Top-K Selection (Whole / Part / Merge, 1024-thread + 512-thread fallback)
 // ============================================================================
-kernel void tfc_qsa_topk_whole(
+template <uint NT>
+kernel void tfc_qsa_topk_whole_impl(
     const device float* scores [[buffer(0)]],
     device uint*        sel    [[buffer(1)]],
     device uint*        cnt    [[buffer(2)]],
@@ -346,9 +354,9 @@ kernel void tfc_qsa_topk_whole(
     uint sg   [[simdgroup_index_in_threadgroup]]
 ) {
     const uint CR = FC_QSA_CR;
-    constexpr uint NT = 1024u;
+    constexpr uint NSG = NT / 32u;
     threadgroup atomic_uint hist[4096];
-    threadgroup uint sW[32], sD[2];
+    threadgroup uint sW[NSG], sD[2];
     if (tg >= p.M) return;
     const uint row = p.row0 + tg;
     const uint tok = p.pos + row;
@@ -366,7 +374,7 @@ kernel void tfc_qsa_topk_whole(
     }
     const device float* sc = scores + ulong(tg) * p.stride;
     const uint n = nc;
-    const uint2 thr = tfc_qsa_threshold(sc, n, K, hist, sW, sD, tid, lane, sg);
+    const uint2 thr = tfc_qsa_threshold<NT>(sc, n, K, hist, sW, sD, tid, lane, sg);
     const uint T = thr.x, need_eq = thr.y;
     const uint chunk = (n + NT - 1u) / NT;
     const uint j0 = min(n, tid * chunk), j1 = min(n, j0 + chunk);
@@ -376,8 +384,8 @@ kernel void tfc_qsa_topk_whole(
         gt += key > T ? 1u : 0u;
         eq += key == T ? 1u : 0u;
     }
-    uint gt_b = tfc_qsa_excl_scan(gt, sW, lane, sg);
-    uint eq_b = tfc_qsa_excl_scan(eq, sW, lane, sg);
+    uint gt_b = tfc_qsa_excl_scan<NSG>(gt, sW, lane, sg);
+    uint eq_b = tfc_qsa_excl_scan<NSG>(eq, sW, lane, sg);
     for (uint j = j0; j < j1; ++j) {
         const uint key = tfc_qsa_key(sc[j]);
         if (key > T) {
@@ -398,7 +406,8 @@ kernel void tfc_qsa_topk_whole(
     }
 }
 
-kernel void tfc_qsa_topk_part(
+template <uint NT>
+kernel void tfc_qsa_topk_part_impl(
     const device float* scores [[buffer(0)]],
     device float*       cand_s [[buffer(1)]],
     device uint*        cand_i [[buffer(2)]],
@@ -409,9 +418,9 @@ kernel void tfc_qsa_topk_part(
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
     const uint CR = FC_QSA_CR;
-    constexpr uint NT = 1024u;
+    constexpr uint NSG = NT / 32u;
     threadgroup atomic_uint hist[4096];
-    threadgroup uint sW[32], sD[2];
+    threadgroup uint sW[NSG], sD[2];
     const uint part = tgp.x, tg = tgp.y;
     if (tg >= p.M) return;
     const uint nc = (p.pos + p.row0 + tg + 1u) / CR;
@@ -428,7 +437,7 @@ kernel void tfc_qsa_topk_part(
         }
         return;
     }
-    const uint2 thr = tfc_qsa_threshold(sc, n, K, hist, sW, sD, tid, lane, sg);
+    const uint2 thr = tfc_qsa_threshold<NT>(sc, n, K, hist, sW, sD, tid, lane, sg);
     const uint T = thr.x, need_eq = thr.y;
     const uint chunk = (n + NT - 1u) / NT;
     const uint j0 = min(n, tid * chunk), j1 = min(n, j0 + chunk);
@@ -438,8 +447,8 @@ kernel void tfc_qsa_topk_part(
         gt += key > T ? 1u : 0u;
         eq += key == T ? 1u : 0u;
     }
-    uint gt_b = tfc_qsa_excl_scan(gt, sW, lane, sg);
-    uint eq_b = tfc_qsa_excl_scan(eq, sW, lane, sg);
+    uint gt_b = tfc_qsa_excl_scan<NSG>(gt, sW, lane, sg);
+    uint eq_b = tfc_qsa_excl_scan<NSG>(eq, sW, lane, sg);
     for (uint j = j0; j < j1; ++j) {
         const uint key = tfc_qsa_key(sc[j]);
         if (key > T) {
@@ -456,7 +465,8 @@ kernel void tfc_qsa_topk_part(
     }
 }
 
-kernel void tfc_qsa_topk_merge(
+template <uint NT>
+kernel void tfc_qsa_topk_merge_impl(
     const device float* cand_s [[buffer(0)]],
     const device uint*  cand_i [[buffer(1)]],
     device uint*        sel    [[buffer(2)]],
@@ -468,9 +478,9 @@ kernel void tfc_qsa_topk_merge(
     uint sg   [[simdgroup_index_in_threadgroup]]
 ) {
     const uint CR = FC_QSA_CR;
-    constexpr uint NT = 1024u;
+    constexpr uint NSG = NT / 32u;
     threadgroup atomic_uint hist[4096];
-    threadgroup uint sW[32], sD[2];
+    threadgroup uint sW[NSG], sD[2];
     if (tg >= p.M) return;
     const uint row = p.row0 + tg;
     const uint tok = p.pos + row;
@@ -490,7 +500,7 @@ kernel void tfc_qsa_topk_merge(
     const uint n = last * K + min(K, nc - last * p.slice);
     const device float* sc = cand_s + ulong(tg) * p.cand_stride;
     const device uint*  ci = cand_i + ulong(tg) * p.cand_stride;
-    const uint2 thr = tfc_qsa_threshold(sc, n, K, hist, sW, sD, tid, lane, sg);
+    const uint2 thr = tfc_qsa_threshold<NT>(sc, n, K, hist, sW, sD, tid, lane, sg);
     const uint T = thr.x, need_eq = thr.y;
     const uint chunk = (n + NT - 1u) / NT;
     const uint j0 = min(n, tid * chunk), j1 = min(n, j0 + chunk);
@@ -500,8 +510,8 @@ kernel void tfc_qsa_topk_merge(
         gt += key > T ? 1u : 0u;
         eq += key == T ? 1u : 0u;
     }
-    uint gt_b = tfc_qsa_excl_scan(gt, sW, lane, sg);
-    uint eq_b = tfc_qsa_excl_scan(eq, sW, lane, sg);
+    uint gt_b = tfc_qsa_excl_scan<NSG>(gt, sW, lane, sg);
+    uint eq_b = tfc_qsa_excl_scan<NSG>(eq, sW, lane, sg);
     for (uint j = j0; j < j1; ++j) {
         const uint key = tfc_qsa_key(sc[j]);
         if (key > T) {
@@ -521,6 +531,13 @@ kernel void tfc_qsa_topk_merge(
         cnt[row] = K + own;
     }
 }
+
+template [[host_name("tfc_qsa_topk_whole")]]       kernel void tfc_qsa_topk_whole_impl<1024u>(const device float*, device uint*, device uint*, constant TfcQsaParams&, uint, uint, uint, uint);
+template [[host_name("tfc_qsa_topk_whole_tg512")]] kernel void tfc_qsa_topk_whole_impl<512u> (const device float*, device uint*, device uint*, constant TfcQsaParams&, uint, uint, uint, uint);
+template [[host_name("tfc_qsa_topk_part")]]        kernel void tfc_qsa_topk_part_impl<1024u> (const device float*, device float*, device uint*, constant TfcQsaParams&, uint2, uint, uint, uint);
+template [[host_name("tfc_qsa_topk_part_tg512")]]  kernel void tfc_qsa_topk_part_impl<512u>  (const device float*, device float*, device uint*, constant TfcQsaParams&, uint2, uint, uint, uint);
+template [[host_name("tfc_qsa_topk_merge")]]       kernel void tfc_qsa_topk_merge_impl<1024u>(const device float*, const device uint*, device uint*, device uint*, constant TfcQsaParams&, uint, uint, uint, uint);
+template [[host_name("tfc_qsa_topk_merge_tg512")]] kernel void tfc_qsa_topk_merge_impl<512u> (const device float*, const device uint*, device uint*, device uint*, constant TfcQsaParams&, uint, uint, uint, uint);
 
 // ============================================================================
 // 4. QSA Register-Direct Sparse Attention (BK=16 / BK=32, Flat/Paged, 16/8/4b)

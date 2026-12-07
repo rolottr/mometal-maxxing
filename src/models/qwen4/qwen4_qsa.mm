@@ -136,6 +136,7 @@ struct Qsa::Impl {
     id<MTLComputePipelineState> prep = nil, score2 = nil, score8 = nil, topk = nil, attn = nil, attn32 = nil, topk_part = nil, topk_merge = nil;
     id<MTLBuffer> proj = nil, q = nil, sel = nil, cnt = nil, scores = nil, cand_s = nil, cand_i = nil;
     uint32_t sel_stride = 0;
+    uint32_t topk_tg = 1024u;
 
     id<MTLBuffer> buffer(size_t bytes, bool zero = true) {
         id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
@@ -199,9 +200,20 @@ void Qsa::init(id<MTLDevice> dev, const QsaDims& d) {
         I.score8 = qsa_tfc_pipeline(
             dev, lib, "tfc_qsa_score_" + mode_tag + "_tq8_nq" + std::to_string(nq8),
             {{mi::fc::FC_DIM_N, d.IH}, {mi::fc::FC_DIM_K, d.compress}}, {}, d.paged ? 0x10u : 0u);
+        const bool force_tg512 = (std::getenv("MOMETAL_QWEN4_TG512") != nullptr);
+        I.topk_tg = 1024u;
         I.topk = qsa_tfc_pipeline(dev, lib, "tfc_qsa_topk_whole", {{mi::fc::FC_DIM_K, d.compress}});
         I.topk_part = qsa_tfc_pipeline(dev, lib, "tfc_qsa_topk_part", {{mi::fc::FC_DIM_K, d.compress}});
         I.topk_merge = qsa_tfc_pipeline(dev, lib, "tfc_qsa_topk_merge", {{mi::fc::FC_DIM_K, d.compress}});
+        if (force_tg512 ||
+            [I.topk maxTotalThreadsPerThreadgroup] < 1024u ||
+            [I.topk_part maxTotalThreadsPerThreadgroup] < 1024u ||
+            [I.topk_merge maxTotalThreadsPerThreadgroup] < 1024u) {
+            I.topk_tg = 512u;
+            I.topk = qsa_tfc_pipeline(dev, lib, "tfc_qsa_topk_whole_tg512", {{mi::fc::FC_DIM_K, d.compress}});
+            I.topk_part = qsa_tfc_pipeline(dev, lib, "tfc_qsa_topk_part_tg512", {{mi::fc::FC_DIM_K, d.compress}});
+            I.topk_merge = qsa_tfc_pipeline(dev, lib, "tfc_qsa_topk_merge_tg512", {{mi::fc::FC_DIM_K, d.compress}});
+        }
         const std::vector<std::pair<uint32_t, uint32_t>> attn_u32 = {
             {mi::fc::FC_NUM_Q_HEADS, d.Hq}, {mi::fc::FC_NUM_KV_HEADS, d.Hkv},
             {mi::fc::FC_KV_BITS, d.kv_bits}, {mi::fc::FC_DIM_K, d.compress}};
@@ -210,7 +222,8 @@ void Qsa::init(id<MTLDevice> dev, const QsaDims& d) {
         I.attn32 = qsa_tfc_pipeline(dev, lib, "tfc_qsa_attn_bk32", attn_u32, attn_b, 0u);
     }
     for (id<MTLComputePipelineState> ps : {I.topk, I.topk_part, I.topk_merge})
-        if ([ps maxTotalThreadsPerThreadgroup] < 1024u) throw std::runtime_error("qwen4 QSA: the top-k kernels need 1024 threads");
+        if ([ps maxTotalThreadsPerThreadgroup] < I.topk_tg)
+            throw std::runtime_error("qwen4 QSA: the top-k kernels need " + std::to_string(I.topk_tg) + " threads");
     if (d.topk2_slice != 0u && d.topk2_slice <= d.topk) throw std::runtime_error("qwen4 QSA: topk2_slice must exceed topk");
     I.sel_stride = (d.topk + 1u + 7u) & ~7u;
     const size_t R = d.max_rows;
@@ -321,17 +334,17 @@ void Qsa::encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uin
             [enc setComputePipelineState:I.topk_part];
             bind_buffers(enc, {I.scores, I.cand_s, I.cand_i});
             [enc setBytes:&p length:sizeof(p) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(parts, mp, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(parts, mp, 1) threadsPerThreadgroup:MTLSizeMake(I.topk_tg, 1, 1)];
             barrier(enc);
             [enc setComputePipelineState:I.topk_merge];
             bind_buffers(enc, {I.cand_s, I.cand_i, I.sel, I.cnt});
             [enc setBytes:&p length:sizeof(p) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(mp, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(mp, 1, 1) threadsPerThreadgroup:MTLSizeMake(I.topk_tg, 1, 1)];
         } else if (steps & 2) {
             [enc setComputePipelineState:I.topk];
             bind_buffers(enc, {I.scores, I.sel, I.cnt});
             [enc setBytes:&p length:sizeof(p) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(mp, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(mp, 1, 1) threadsPerThreadgroup:MTLSizeMake(I.topk_tg, 1, 1)];
         }
     }
 }

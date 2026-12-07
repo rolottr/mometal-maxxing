@@ -446,6 +446,134 @@ void test_embedded_metallibs_and_tfc_ops() {
         check(pso_bsel != nil && pso_bsel.maxTotalThreadsPerThreadgroup >= 256u, "tfc_bs_select_occupancy_256");
         check(pso_btop != nil && pso_btop.maxTotalThreadsPerThreadgroup >= 256u, "tfc_df_bs_topk_occupancy_256");
     }
+
+    // 5. Verify Apple7/8 512-thread fallbacks for tfc_moe_sort and tfc_qsa_topk match 1024-thread primary bit-for-bit
+    id<MTLLibrary> moe_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_moe_m30.metallib");
+    check(moe_lib != nil, "embedded_tfc_moe_m30_loaded");
+    if (moe_lib) {
+        MTLFunctionConstantValues* fcv_m = [[MTLFunctionConstantValues alloc] init];
+        uint32_t md = 2048u, me = 256u, mk = 8u, mi_dim = 512u;
+        [fcv_m setConstantValue:&md type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_D];
+        [fcv_m setConstantValue:&me type:MTLDataTypeUInt atIndex:mi::fc::FC_NUM_EXPERTS];
+        [fcv_m setConstantValue:&mk type:MTLDataTypeUInt atIndex:mi::fc::FC_TOP_K];
+        [fcv_m setConstantValue:&mi_dim type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_INTER];
+        auto mk_moe = [&](NSString* fn_name) -> id<MTLComputePipelineState> {
+            id<MTLFunction> fn = [moe_lib newFunctionWithName:fn_name constantValues:fcv_m error:&err];
+            return fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+        };
+        id<MTLComputePipelineState> p_s32_1k  = mk_moe(@"tfc_moe_sort_bm32");
+        id<MTLComputePipelineState> p_s32_512 = mk_moe(@"tfc_moe_sort_bm32_tg512");
+        id<MTLComputePipelineState> p_s64_1k  = mk_moe(@"tfc_moe_sort_bm64");
+        id<MTLComputePipelineState> p_s64_512 = mk_moe(@"tfc_moe_sort_bm64_tg512");
+        check(p_s32_512 != nil && p_s32_512.maxTotalThreadsPerThreadgroup >= 512u, "tfc_moe_sort_bm32_tg512_occ");
+        check(p_s64_512 != nil && p_s64_512.maxTotalThreadsPerThreadgroup >= 512u, "tfc_moe_sort_bm64_tg512_occ");
+        if (p_s32_1k && p_s32_512 && p_s64_1k && p_s64_512 &&
+            p_s32_1k.maxTotalThreadsPerThreadgroup >= 1024u && p_s64_1k.maxTotalThreadsPerThreadgroup >= 1024u) {
+            constexpr uint32_t M = 96u, S = M * 8u, SLOTS = M * 9u;
+            std::vector<uint32_t> h_idx(S);
+            for (uint32_t m = 0; m < M; ++m)
+                for (uint32_t k = 0; k < 8u; ++k) h_idx[m * 8u + k] = (m * 13u + k * 31u) & 255u;
+            id<MTLBuffer> b_idx = (id<MTLBuffer>)ctx.alloc_shared_copy(h_idx.data(), h_idx.size() * 4u);
+            auto run_sort = [&](id<MTLComputePipelineState> pso, uint32_t tg, bool bm64,
+                                std::vector<uint32_t>& out_sorted, std::vector<uint32_t>& out_cnt,
+                                std::vector<uint32_t>& out_nit, std::vector<uint32_t>& out_items,
+                                std::vector<uint32_t>& out_items_s) {
+                id<MTLBuffer> b_sorted  = (id<MTLBuffer>)ctx.alloc_shared(SLOTS * 4u);
+                id<MTLBuffer> b_items   = (id<MTLBuffer>)ctx.alloc_shared(1024u * 16u);
+                id<MTLBuffer> b_items_s = (id<MTLBuffer>)ctx.alloc_shared(512u * 16u);
+                id<MTLBuffer> b_nit     = (id<MTLBuffer>)ctx.alloc_shared(16u);
+                id<MTLBuffer> b_cnt     = (id<MTLBuffer>)ctx.alloc_shared(2u * 257u * 4u);
+                std::memset([b_nit contents], 0, 16u);
+                uint32_t rt = M;
+                id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:b_idx offset:0 atIndex:0];
+                [enc setBuffer:b_sorted offset:0 atIndex:1];
+                [enc setBuffer:b_items offset:0 atIndex:2];
+                [enc setBuffer:b_nit offset:0 atIndex:3];
+                [enc setBuffer:b_cnt offset:0 atIndex:4];
+                [enc setBytes:&rt length:4 atIndex:5];
+                if (bm64) [enc setBuffer:b_items_s offset:0 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                out_sorted.assign((uint32_t*)[b_sorted contents], (uint32_t*)[b_sorted contents] + SLOTS);
+                out_cnt.assign((uint32_t*)[b_cnt contents], (uint32_t*)[b_cnt contents] + 2u * 257u);
+                out_nit.assign((uint32_t*)[b_nit contents], (uint32_t*)[b_nit contents] + 2u);
+                out_items.assign((uint32_t*)[b_items contents], (uint32_t*)[b_items contents] + out_nit[0] * 4u);
+                if (bm64) out_items_s.assign((uint32_t*)[b_items_s contents], (uint32_t*)[b_items_s contents] + out_nit[1] * 4u);
+            };
+            std::vector<uint32_t> s1, c1, n1, i1, is1, s2, c2, n2, i2, is2;
+            run_sort(p_s32_1k, 1024u, false, s1, c1, n1, i1, is1);
+            run_sort(p_s32_512, 512u, false, s2, c2, n2, i2, is2);
+            check(s1 == s2 && c1 == c2 && n1 == n2 && i1 == i2, "tfc_moe_sort_bm32_tg512_exact_parity");
+            run_sort(p_s64_1k, 1024u, true, s1, c1, n1, i1, is1);
+            run_sort(p_s64_512, 512u, true, s2, c2, n2, i2, is2);
+            check(s1 == s2 && c1 == c2 && n1 == n2 && i1 == i2 && is1 == is2, "tfc_moe_sort_bm64_tg512_exact_parity");
+        }
+    }
+
+    id<MTLLibrary> qsa_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_qsa_m30.metallib");
+    check(qsa_lib != nil, "embedded_tfc_qsa_m30_loaded");
+    if (qsa_lib) {
+        MTLFunctionConstantValues* fcv_q = [[MTLFunctionConstantValues alloc] init];
+        uint32_t qcr = 16u;
+        [fcv_q setConstantValue:&qcr type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_K];
+        auto mk_qsa = [&](NSString* fn_name) -> id<MTLComputePipelineState> {
+            id<MTLFunction> fn = [qsa_lib newFunctionWithName:fn_name constantValues:fcv_q error:&err];
+            return fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+        };
+        id<MTLComputePipelineState> p_q1k  = mk_qsa(@"tfc_qsa_topk_whole");
+        id<MTLComputePipelineState> p_q512 = mk_qsa(@"tfc_qsa_topk_whole_tg512");
+        id<MTLComputePipelineState> p_qp512 = mk_qsa(@"tfc_qsa_topk_part_tg512");
+        id<MTLComputePipelineState> p_qm512 = mk_qsa(@"tfc_qsa_topk_merge_tg512");
+        check(p_q512 != nil && p_q512.maxTotalThreadsPerThreadgroup >= 512u, "tfc_qsa_topk_whole_tg512_occ");
+        check(p_qp512 != nil && p_qp512.maxTotalThreadsPerThreadgroup >= 512u, "tfc_qsa_topk_part_tg512_occ");
+        check(p_qm512 != nil && p_qm512.maxTotalThreadsPerThreadgroup >= 512u, "tfc_qsa_topk_merge_tg512_occ");
+        if (p_q1k && p_q512 && p_q1k.maxTotalThreadsPerThreadgroup >= 1024u) {
+            constexpr uint32_t M = 2u, NB = 2048u, K = 64u, SEL_S = 72u;
+            std::vector<float> h_sc(M * NB);
+            for (uint32_t r = 0; r < M; ++r) {
+                for (uint32_t j = 0; j < NB; ++j) {
+                    const uint32_t h = (j * 2654435761u ^ (r * 0x9E3779B9u)) & 0xFFFFu;
+                    h_sc[r * NB + j] = (j % 17u == 0u) ? -0.5f : (j % 13u == 0u ? 1.25f : float(h) * 1e-4f);
+                }
+            }
+            id<MTLBuffer> b_sc = (id<MTLBuffer>)ctx.alloc_shared_copy(h_sc.data(), h_sc.size() * 4u);
+            struct QsaP {
+                uint32_t M, pos, row0, n_blocks, stride, ring_mask, topk, sel_stride;
+                uint32_t num_splits, proj_stride, k_off, do_q, rotary_dim;
+                float rope_theta, eps, score_div, scale_log2;
+                uint32_t slice, cand_stride, pad2;
+            };
+            QsaP qp{};
+            qp.M = M; qp.pos = NB * qcr; qp.n_blocks = NB; qp.stride = NB; qp.topk = K; qp.sel_stride = SEL_S;
+            auto run_topk = [&](id<MTLComputePipelineState> pso, uint32_t tg,
+                                std::vector<uint32_t>& out_sel, std::vector<uint32_t>& out_cnt) {
+                id<MTLBuffer> b_sel = (id<MTLBuffer>)ctx.alloc_shared(M * SEL_S * 4u);
+                id<MTLBuffer> b_cnt = (id<MTLBuffer>)ctx.alloc_shared(M * 4u);
+                id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:b_sc offset:0 atIndex:0];
+                [enc setBuffer:b_sel offset:0 atIndex:1];
+                [enc setBuffer:b_cnt offset:0 atIndex:2];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                out_sel.assign((uint32_t*)[b_sel contents], (uint32_t*)[b_sel contents] + M * SEL_S);
+                out_cnt.assign((uint32_t*)[b_cnt contents], (uint32_t*)[b_cnt contents] + M);
+            };
+            std::vector<uint32_t> sel1, cnt1, sel2, cnt2;
+            run_topk(p_q1k, 1024u, sel1, cnt1);
+            run_topk(p_q512, 512u, sel2, cnt2);
+            check(cnt1 == cnt2 && sel1 == sel2, "tfc_qsa_topk_whole_tg512_exact_parity");
+        }
+    }
 }
 
 } // namespace

@@ -59,6 +59,16 @@
 
 namespace q4m {
 
+static inline double cb_gpu_ms(id<MTLCommandBuffer> cb) noexcept {
+    const double s = cb.GPUStartTime, e = cb.GPUEndTime;
+    return (e > s && s > 0.0) ? (e - s) * 1000.0 : 0.0;
+}
+
+static inline double cb_span_ms(id<MTLCommandBuffer> first, id<MTLCommandBuffer> last) noexcept {
+    const double s = first.GPUStartTime, e = last.GPUEndTime;
+    return (e > s && s > 0.0) ? (e - s) * 1000.0 : 0.0;
+}
+
 namespace {
 
 // Parameter structs, with the layouts the generated kernels declare (prelude(), gdn_rest_helpers(), attn_structs()).
@@ -463,13 +473,13 @@ struct Branches::Impl {
     mutable Qsa qsa;   // keeps scratch and pipelines; encode_* run from const paths
     bool has_qsa = false;
 
-    // LM head on M <= kVerifyRows rows (head_mma_max for M = 3..8, gemv_rows otherwise, then argmax2 per row).
+    // LM head on M <= kVerifyRows rows (head_mma_max for M = 2..8, gemv_rows otherwise, then argmax2 per row).
     void head_rows_impl(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, size_t x_off, id logits, size_t logits_off,
                         id argmax_out, size_t argmax_off, uint32_t M, uint32_t parts_row0, bool write_logits) const {
         if (head_rows_m[0] == nil || head.out != head_n || head.in != head_k)
             throw std::runtime_error("qwen4: the LM head kernels were not generated for this weight");
         if (parts_row0 + M > kVerifyRows) throw std::runtime_error("qwen4: LM head rows past the argmax scratch");
-        const bool use_mma8 = (M >= 3u && M <= 8u && head_mma8 != nil);
+        const bool use_mma8 = (M >= 2u && M <= 8u && head_mma8 != nil);
         const uint32_t n_tg = use_mma8 ? (head.out / 32u) : ceil_div(head.out, 8u);
         const size_t parts_off = size_t(parts_row0) * ceil_div(head.out, 8u) * 8u;   // ArgmaxOut is 8 bytes
         const QmmParams qp{M, head.out, head.in, write_logits ? 0u : 1u};
@@ -3545,12 +3555,12 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     for (id<MTLCommandBuffer> c : committed) MetalContext::check_command_buffer(c, "qwen4 forward");
     if (gpu_ms != nullptr) {
         if (fast_verify) {   // decode / verify: the span from the first start to the last end
-            *gpu_ms += (cb.GPUEndTime - committed.front().GPUStartTime) * 1000.0;
+            *gpu_ms += q4m::cb_span_ms(committed.front(), cb);
         } else {        // prefill: the sum of the command buffers' GPU times
-            for (id<MTLCommandBuffer> c : committed) *gpu_ms += (c.GPUEndTime - c.GPUStartTime) * 1000.0;
+            for (id<MTLCommandBuffer> c : committed) *gpu_ms += q4m::cb_gpu_ms(c);
         }
     }
-    if (profiling) prof_ms[(mtp.on || (df.on && !verify && df_cap_n > 0u)) ? kProfMtp : kProfHead] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    if (profiling) prof_ms[(mtp.on || (df.on && !verify && df_cap_n > 0u)) ? kProfMtp : kProfHead] += q4m::cb_gpu_ms(cb);
     mtp_after(last, verify);
     if (dumping) dump_files(tokens, M);
 }
@@ -5780,10 +5790,12 @@ void Qwen4Model::Impl::encode_mtp_sync(id<MTLComputeCommandEncoder> enc, const i
     q4m::barrier(enc);
     if (verify) {   // row n: n = the leading drafts equal to the verify's argmax rows
         const uint32_t k = M - 1u;
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)T.p_pick];
+        id<MTLComputePipelineState> pick_pso = (id<MTLComputePipelineState>)T.p_pick;
+        const NSUInteger pick_tg = std::max<NSUInteger>(32u, std::min<NSUInteger>(1024u, [pick_pso maxTotalThreadsPerThreadgroup]) & ~NSUInteger(31u));
+        [enc setComputePipelineState:pick_pso];
         bind_buffers(enc, {T.dtok, T.vargmax, T.h, hm, T.hlast, T.hpend, T.nacc});
         [enc setBytes:&k length:sizeof(k) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(pick_tg, 1, 1)];
     } else {
         if (gpu_last) br.encode_copy_f32(enc, T.h, size_t(rows - 1u) * row * 4u, T.hlast, 0, row);
         br.encode_copy_f32(enc, hm, size_t(M - 1u) * row * 4u, T.hpend, 0, row);
@@ -5819,7 +5831,7 @@ double Qwen4Model::Impl::run_mtp_step(uint32_t pos0, int token, bool from_pend, 
     }
     while (cb.status < MTLCommandBufferStatusCompleted) {}
     MetalContext::check_command_buffer(cb, "qwen4 MTP draft");
-    return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    return q4m::cb_gpu_ms(cb);
 }
 
 double Qwen4Model::Impl::wait_mtp_step() {
@@ -5828,7 +5840,7 @@ double Qwen4Model::Impl::wait_mtp_step() {
     if (cb == nil) return 0.0;
     while (cb.status < MTLCommandBufferStatusCompleted) {}
     MetalContext::check_command_buffer(cb, "qwen4 MTP draft");
-    return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    return q4m::cb_gpu_ms(cb);
 }
 
 // After a sampled verify call at pos (before its advance): the MTP layer again on verify rows [h_row0, h_row0 + rows)
@@ -5956,7 +5968,7 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
     OnUnwind on_fail([&]() { I.fail_reset(); });
     I.prepare_kv_write(old_pos, n_tokens, /*is_mtp=*/false);
     if (I.mtp.on) I.prepare_kv_write(mtp_start, old_pos + n_tokens - mtp_start, /*is_mtp=*/true);
-    const char* prof_env = std::getenv("MOMETAL_QWEN4_PROFILE");
+    static const char* const prof_env = std::getenv("MOMETAL_QWEN4_PROFILE");
     I.prof_on = prof_env != nullptr;
     I.prof_verify = prof_env != nullptr && std::string(prof_env) == "2";
     std::fill(std::begin(I.prof_ms), std::end(I.prof_ms), 0.0);
@@ -5971,7 +5983,7 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
             break;
         }
         const int rem = n_tokens - done;
-        if (use_ane && I.ane->has_out() && rem >= 3072) {
+        if (use_ane && I.ane->has_out() && rem > 2 * chunk) {
             const int R = I.ane->rows();
             const int max_sub = std::max(1, chunk / R);
             const int max_c = std::min(chunk, max_sub * R);
@@ -6233,9 +6245,9 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     vt.push_back(anchor_token);
 
     if (I.pld_enabled && spec_cap_k >= 2 && I.token_history.size() >= 2u) {
-        const int pld_cap = is_greedy
-                                ? (I.suffix_streak >= 2 ? 31 : (I.suffix_streak >= 1 ? 15 : 7))
-                                : 7;
+        // Keep MoE verify within the fused M <= 8 decode fast path (M=16 crosses into the
+        // 7-dispatch grouped-GEMV path, which is slower per token than M=8 even at 100% accept).
+        const int pld_cap = 7;
         const int pld_max_k = std::min(spec_cap_k, pld_cap);
         if (D.suffix_pos < D.suffix_len && anchor_token == D.suffix_expect_anchor &&
             (D.suffix_len - D.suffix_pos) >= 2) {
@@ -6269,8 +6281,11 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
                                        top.best_pos >= I.suffix_cursor - 8 && top.best_pos <= I.suffix_cursor + 96);
                 const bool unambiguous = (sr0.n_branches == 1) || cur_near ||
                                          (top.match_len >= 6 && top.match_len >= sr0.b[1].match_len + 2);
-                const int min_match = top.from_session ? 4 : 8;
-                const int min_cont  = (top.match_len >= 6) ? 3 : 4;
+                // When DFlash 2 is active (already ~60-73% accept), only preempt it for high-confidence
+                // verbatim continuations (match_len >= 8, cont_len >= 5) so accidental short n-grams do not
+                // hijack DFlash rounds.
+                const int min_match = 8;
+                const int min_cont  = 5;
                 if (unambiguous && top.match_len >= min_match && top.cont_len >= min_cont) {
                     D.suffix_len = std::min(top.cont_len, SuffixBranch::MAX_CONT);
                     std::memcpy(D.suffix_buf, top.cont, static_cast<size_t>(D.suffix_len) * sizeof(int));
@@ -6315,7 +6330,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
             [cb commit];
             while (cb.status < MTLCommandBufferStatusCompleted) {}
             MetalContext::check_command_buffer(cb, "qwen4 DFlash draft");
-            ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            ms += q4m::cb_gpu_ms(cb);
         }
 
         vt.resize(static_cast<size_t>(df_max_k + 1));
@@ -6384,7 +6399,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     const int k = static_cast<int>(vt.size()) - 1;
     const uint32_t M = static_cast<uint32_t>(k + 1);
     I.prepare_kv_write(old_pos, static_cast<int>(M), /*is_mtp=*/false);
-    const char* prof_env = std::getenv("MOMETAL_QWEN4_PROFILE");
+    static const char* const prof_env = std::getenv("MOMETAL_QWEN4_PROFILE");
     I.prof_on = prof_env != nullptr;
     I.prof_verify = prof_env != nullptr && std::string(prof_env) == "2";
     if (I.prof_verify) std::fill(std::begin(I.prof_ms), std::end(I.prof_ms), 0.0);
@@ -6703,7 +6718,7 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
     if (!overlap) I.prepare_kv_write(old_pos, static_cast<int>(M), /*is_mtp=*/true);
     const double draft_gpu = ms;
     const auto w1 = std::chrono::steady_clock::now();
-    const char* prof_env = std::getenv("MOMETAL_QWEN4_PROFILE");
+    static const char* const prof_env = std::getenv("MOMETAL_QWEN4_PROFILE");
     I.prof_on = prof_env != nullptr;
     I.prof_verify = prof_env != nullptr && std::string(prof_env) == "2";
     if (I.prof_verify) std::fill(std::begin(I.prof_ms), std::end(I.prof_ms), 0.0);

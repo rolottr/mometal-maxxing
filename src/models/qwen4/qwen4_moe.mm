@@ -84,7 +84,8 @@ struct Core {
     Dims d;
     kgen::MoeShape shape;
     id<MTLComputePipelineState> pso[kgen::MOE_COUNT] = {};
-    id<MTLComputePipelineState> f_router1 = nil, f_gu = nil, f_dn = nil;   // M=1 decode path
+    id<MTLComputePipelineState> f_router1 = nil, f_gu = nil, f_dn = nil;   // M=1..8 decode path
+    id<MTLComputePipelineState> f_gu1 = nil, f_dn1 = nil;                  // M=1 tuned decode pipelines
     // M = 2..8 multi-row router + shared-expert gate/up, specialized for MR in {2, 3, 4, 8}.
     static constexpr uint32_t kRouterMBuckets = 4;
     static constexpr uint32_t kRouterMMr[kRouterMBuckets] = {2, 3, 4, 8};
@@ -92,6 +93,7 @@ struct Core {
     id<MTLComputePipelineState> f_router_nb = nil;   // M = 3..8 register-direct MMA router + shared gate/up
     // Its gate/up and down kernels: output rows per simdgroup and simdgroups per threadgroup.
     uint32_t gu_r = 1, gu_nsg = 8, dn_r = 4, dn_nsg = 2;
+    uint32_t gu1_r = 1, gu1_nsg = 4, dn1_r = 2, dn1_nsg = 2;
     // Scratch (shared storage, sized for d.max_rows rows).
     id<MTLBuffer> logits = nil;   // float [M, E]
     id<MTLBuffer> idx = nil;      // uint [M, K], ascending expert id per token
@@ -109,6 +111,7 @@ struct Core {
     id<MTLBuffer> sh_items = nil, sh_nit = nil;
     std::vector<uint32_t> sh_off;
     uint32_t max_items = 0, small_items = 0;
+    uint32_t sort_tg = kgen::MOE_SORT_TG;
     int force_path = 0;           // 0: by M; 1: decode path (M <= 8); 2: tiled prefill path; 3: grouped GEMV path;
                                   // 4: tiled prefill path on 64-row work items
     int stop_after = 0;           // > 0: record only the first stop_after dispatches (stage timing in tests)
@@ -175,23 +178,38 @@ struct Core {
                 pso[al ? kgen::MOE_GUT64_A16   : kgen::MOE_GUT64_U]   = mk_tfc("tfc_moe_gut64",   al, true);
                 pso[al ? kgen::MOE_DNT64_A16   : kgen::MOE_DNT64_U]   = mk_tfc("tfc_moe_dnt64",   al, true);
             }
+            const bool force_tg512 = (std::getenv("MOMETAL_QWEN4_TG512") != nullptr);
+            sort_tg = kgen::MOE_SORT_TG;
             pso[kgen::MOE_SORT]   = mk_tfc("tfc_moe_sort_bm32", false, false);
             pso[kgen::MOE_SORT8]  = mk_tfc("tfc_moe_sort_bm8",  false, false);
             pso[kgen::MOE_SORT64] = mk_tfc("tfc_moe_sort_bm64", false, false);
+            if (force_tg512 ||
+                pso[kgen::MOE_SORT].maxTotalThreadsPerThreadgroup < sort_tg ||
+                pso[kgen::MOE_SORT8].maxTotalThreadsPerThreadgroup < sort_tg ||
+                pso[kgen::MOE_SORT64].maxTotalThreadsPerThreadgroup < sort_tg) {
+                sort_tg = 512u;
+                pso[kgen::MOE_SORT]   = mk_tfc("tfc_moe_sort_bm32_tg512", false, false);
+                pso[kgen::MOE_SORT8]  = mk_tfc("tfc_moe_sort_bm8_tg512",  false, false);
+                pso[kgen::MOE_SORT64] = mk_tfc("tfc_moe_sort_bm64_tg512", false, false);
+            }
             pso[kgen::MOE_REDUCE] = mk_tfc("tfc_moe_reduce",    false, false);
         }
         for (int r = 0; r < kgen::MOE_COUNT; ++r) {
-            const NSUInteger need = (r == kgen::MOE_SORT || r == kgen::MOE_SORT8 || r == kgen::MOE_SORT64) ? kgen::MOE_SORT_TG
+            const NSUInteger need = (r == kgen::MOE_SORT || r == kgen::MOE_SORT8 || r == kgen::MOE_SORT64) ? sort_tg
                                                                                                            : (r == kgen::MOE_REDUCE ? kgen::MOE_RED_TG : 128);
             expect(pso[r].maxTotalThreadsPerThreadgroup >= need, "TFC MoE pipeline role " + std::to_string(r) + " allows fewer than " + std::to_string(need) + " threads");
         }
         {   // decode path (M=1..8)
-            const std::string nr1 = "q4d_router1", ng = "q4d_gu", nd = "q4d_dn";
+            const uint32_t rpp = 32u / (shape.I / 32u);
+            dn1_r = std::max(2u, rpp);
+            const std::string nr1 = "q4d_router1", ng = "q4d_gu", nd = "q4d_dn", ng1 = "q4d_gu1", nd1 = "q4d_dn1";
             std::string src = kgen::prelude() + "\n" + kgen::gemv_helpers() + "\n" + kgen::moe_helpers() + "\n" +
                               kgen::q4d_helpers() + "\n" +
                               kgen::q4d_moe_router1(nr1, shape) + "\n\n" +
                               kgen::q4d_moe_gu(ng, shape, gu_r, gu_nsg) + "\n\n" +
-                              kgen::q4d_moe_dn(nd, shape, d.HC, dn_r, dn_nsg) + "\n";
+                              kgen::q4d_moe_dn(nd, shape, d.HC, dn_r, dn_nsg) + "\n\n" +
+                              kgen::q4d_moe_gu(ng1, shape, gu1_r, gu1_nsg) + "\n\n" +
+                              kgen::q4d_moe_dn(nd1, shape, d.HC, dn1_r, dn1_nsg) + "\n";
             for (uint32_t bi = 0; bi < kRouterMBuckets; ++bi)
                 src += "\n" + kgen::q4d_moe_router_m("q4d_router_m" + std::to_string(kRouterMMr[bi]), shape, kRouterMMr[bi]) + "\n";
             const bool has_router_nb = (shape.D % 512u == 0u && shape.E % 8u == 0u && shape.SI % 8u == 0u);
@@ -205,6 +223,8 @@ struct Core {
             f_router1 = mk(nr1, 0x3F39u, 128);
             f_gu = mk(ng, 0x3Fu, 32 * gu_nsg);
             f_dn = mk(nd, 0x3Fu, 32 * dn_nsg);
+            f_gu1 = mk(ng1, 0x3Fu, 32 * gu1_nsg);
+            f_dn1 = mk(nd1, 0x3Fu, 32 * dn1_nsg);
             for (uint32_t bi = 0; bi < kRouterMBuckets; ++bi)
                 f_router_m[bi] = mk("q4d_router_m" + std::to_string(kRouterMMr[bi]), 0x3F39u, 128);
             if (has_router_nb) {
@@ -357,7 +377,7 @@ struct Core {
         b(idx, 0); b(sorted, 1); b(items, 2); b(nitems, 3); b(counts, 4);
         [enc setBytes:&rt length:4 atIndex:5];
         if (t64) [enc setBuffer:items offset:small_items * 16 atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kgen::MOE_SORT_TG, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(sort_tg, 1, 1)];
         if (sh_early) shared_dn();
         if (done()) return;
         barrier();
@@ -434,7 +454,7 @@ struct Core {
         b(idx, 0); b(sorted, 1); b(items, 2); b(nitems, 3); b(counts, 4);
         [enc setBytes:&rt length:4 atIndex:5];
         [enc setBuffer:items offset:small_items * 16 atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kgen::MOE_SORT_TG, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(sort_tg, 1, 1)];
         barrier();
 
         // Routed gate/up (64-row + 32-row small list).
@@ -489,16 +509,16 @@ struct Core {
             bind_buffers(enc, {w.sh_gate.w, w.sh_gate.s, w.sh_gate.b, w.sh_up.w, w.sh_up.s, w.sh_up.b, mid}, 8);
             [enc dispatchThreadgroups:MTLSizeMake(d.E / 4u + 1u + d.SI / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             barrier();
-            [enc setComputePipelineState:f_gu];
+            [enc setComputePipelineState:f_gu1];
             bind_buffers(enc, {w.gate.w, w.gate.s, w.gate.b, w.up.w, w.up.s, w.up.b, x, logits, idx, wt, mid});
             [enc setBytes:&rt length:4 atIndex:11];
-            [enc dispatchThreadgroups:MTLSizeMake(d.I / (gu_nsg * gu_r), K, 1) threadsPerThreadgroup:MTLSizeMake(32 * gu_nsg, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(d.I / (gu1_nsg * gu1_r), K, 1) threadsPerThreadgroup:MTLSizeMake(32 * gu1_nsg, 1, 1)];
             barrier();
-            [enc setComputePipelineState:f_dn];
+            [enc setComputePipelineState:f_dn1];
             bind_buffers(enc, {w.down.w, w.down.s, w.down.b, w.sh_down.w, w.sh_down.s, w.sh_down.b, mid, idx, wt, sg, y});
             [enc setBytes:&rt length:4 atIndex:11];
             bind_buffers(enc, {h, inject}, 12);
-            [enc dispatchThreadgroups:MTLSizeMake(d.D / (dn_nsg * dn_r), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * dn_nsg, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(d.D / (dn1_nsg * dn1_r), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * dn1_nsg, 1, 1)];
             return true;
         }
         if (M >= 3u && f_router_nb != nil) {
