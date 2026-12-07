@@ -254,7 +254,8 @@ public:
     //   pso_select: pipeline("dflash", "dflash_candidate_select")
     void encode_candidate_select(id enc,
                                  id pso_select,
-                                 const DFlashGpuSelectArgs& args) const;
+                                 const DFlashGpuSelectArgs& args,
+                                 bool trailing_barrier = true) const;
 
     // Greedy CandidateSelector on the CPU (NEON). Reads the codebooks through the checkpoint mmap.
     //   n_pos = config().block_size - 1 (7 proposal positions), topk = cand_k, or config().selector_top_k if 0.

@@ -353,8 +353,7 @@ id make_tfc_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& n
 
 // The KV split count of an attention pass: a roofline model of the pass and the combine (qwen38.mm choose_split_kv).
 uint32_t choose_splits(uint32_t kv_len, uint32_t Q_batch, uint32_t Hq, uint32_t Hkv, uint32_t D, uint32_t gpu_cores, double bw_gbs,
-                       uint32_t max_split_slots, uint32_t BQ, uint32_t kv_bits = 16u) {
-    const uint32_t BK = 16u;
+                       uint32_t max_split_slots, uint32_t BQ, uint32_t kv_bits = 16u, uint32_t BK = 16u) {
     const uint32_t gqa = std::max(1u, Hq / std::max(1u, Hkv));
     const uint32_t G_q = Hkv * ((Q_batch * gqa + BQ - 1u) / BQ);
     const uint32_t T = (kv_len + BK - 1u) / BK;
@@ -2103,6 +2102,7 @@ struct Qwen4Model::Impl {
         mi::spec::DynHorizon dyn;
         float last_confs[8] = {};
         bool last_have_confs = false;
+        std::vector<float> mask_embed;   // cached dequantized embedding of c.mask_token_id [H]
     } df;
 
     // Runtime exact-FP32 rank-R output projection (e.g. OpenUncensored edit.safetensors).
@@ -3313,7 +3313,6 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         encode_df_context_commit(enc, 0u, static_cast<uint32_t>(df.pending_commit), static_cast<uint32_t>(df.pending_pos));
         df.kv_len = df.pending_pos + df.pending_commit;
         df.pending_commit = 0;
-        q4m::barrier(enc);
         cut(kProfCommit);
     }
     // DFlash 2 hidden-state capture window for this chunk: all M rows during verify, or the overlap with the
@@ -5102,6 +5101,11 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     df.buf_dummy       = buf(std::max<size_t>(256u, sizeof(DraftDist)), false);
     df.buf_seen_mask   = buf(static_cast<size_t>(vocab), true);
     std::memset([(id<MTLBuffer>)df.buf_seen_mask contents], 0, static_cast<size_t>(vocab));
+    df.mask_embed.resize(H);
+    {
+        const int mid = c.mask_token_id;
+        embed.gather_f32(&mid, 1, df.mask_embed.data());
+    }
 
     // Adaptive draft vocabulary: exact Q4 MMA over small_vocab (98,304 + special tokens) for 100% top-16 recall,
     // switching to 1-bit BitScreen for full-vocab (248k) multilingual contexts (-0.4 ms/round). Target verify always uses full vocab.
@@ -5401,7 +5405,7 @@ void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, in
     const uint32_t gqa = Hq / std::max(1u, Hkv);
     uint32_t num_splits = q4m::choose_splits(
         eff_ctx + B, B, Hq, Hkv, Dh, static_cast<uint32_t>(std::max(1, ctx.estimated_gpu_cores())),
-        ctx.estimated_bandwidth_gbs(), Df::kMaxSplitSlots, 16u, 16u);
+        ctx.estimated_bandwidth_gbs(), Df::kMaxSplitSlots, 16u, 16u, 32u);
     num_splits = std::clamp(num_splits, 1u, std::min(Df::kMaxSplitSlots / (B * Hq), std::max(1u, (eff_ctx + B + 31u) / 32u)));
 
     const q4m::DFlashNormParams np_b{B, H, eps};
@@ -5587,7 +5591,7 @@ void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, in
                 sa.seen_mask_len = static_cast<uint32_t>(info.vocab_size);
             }
         }
-        df.engine->encode_candidate_select(enc, df.pso_dfr[kgen::DFR_CAND_SELECT], sa);
+        df.engine->encode_candidate_select(enc, df.pso_dfr[kgen::DFR_CAND_SELECT], sa, /*trailing_barrier=*/false);
     }
 }
 
@@ -6317,11 +6321,12 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     }
 
     if (!used_pld) {
-        // 1b. Gather [anchor, MASK, ..., MASK] on CPU and run the DFlash 2 draft + candidate selection in one CB.
-        int df_in[32];
-        df_in[0] = anchor_token;
-        for (int j = 1; j < B; ++j) df_in[j] = c.mask_token_id;
-        I.embed.gather_f32(df_in, B, static_cast<float*>([(id<MTLBuffer>)D.buf_h contents]));
+        // 1b. Gather anchor + cached MASK embeddings on CPU and run the DFlash 2 draft + candidate selection in one CB.
+        float* h_dst = static_cast<float*>([(id<MTLBuffer>)D.buf_h contents]);
+        I.embed.gather_f32(&anchor_token, 1, h_dst);
+        const size_t H_sz = D.mask_embed.size();
+        for (int j = 1; j < B; ++j)
+            std::memcpy(h_dst + static_cast<size_t>(j) * H_sz, D.mask_embed.data(), H_sz * sizeof(float));
         @autoreleasepool {
             id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_unretained_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];

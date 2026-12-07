@@ -1701,16 +1701,16 @@ std::string q4d_gdn_core(const std::string& name, const GdnRestShape& s, bool ga
     const device float* qkv_prev [[buffer(14)]], const device float* tape_prev [[buffer(15)]], device float* tape_out [[buffer(16)]],
     uint hv [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr uint HK = $u, DK = $u, HV = $u, DV = $u, C = $u, KEY = HK * DK, GQ = HV / HK, NV = DV / 32u;
+    constexpr uint HK = $u, DK = $u, HV = $u, DV = $u, C = $u, KEY = HK * DK, GQ = HV / HK, NV = DV / 32u, CHUNK = 8u;
     constexpr uint TAPE_ROW = KEY + HV * DV + 2u * HV;
     const bool write_tape = (p.flags & 1u) != 0u;
     const bool write_final = (p.flags & 2u) != 0u;
-    threadgroup float s_q[DK], s_k[DK], s_v[DV], s_y[DV];
-    threadgroup float s_sq[8];
-    threadgroup float s_gb[2];
+    threadgroup float s_q[CHUNK][DK], s_k[CHUNK][DK], s_v[CHUNK][DV], s_y[CHUNK][DV];
+    threadgroup float s_sq[CHUNK][8];
+    threadgroup float s_gb[CHUNK][2];
     const uint hk = hv / GQ;
-    // This simdgroup's four rows of the delta-rule state, loaded first so the reads overlap the conv and the norms; they
-    // stay in registers across any tape replay and across the current call's tokens.
+    // Issue this simdgroup's 4 rows of s.ssm DRAM reads FIRST, before conv/norm and even before flush_keep replay,
+    // so the 2 MB/layer state load overlaps the entire batched Phase 1 conv + Q/K norm on every verify round.
     const uint base_k = lane * 4u, dv0 = sg * 4u;
     const ulong st_base = ((ulong)hv * DV + dv0) * DK + base_k;
     float4 s0 = *((const device float4*)(state + st_base));
@@ -1721,44 +1721,47 @@ std::string q4d_gdn_core(const std::string& name, const GdnRestShape& s, bool ga
     const uint c = (part == 0u) ? hk * DK + i : ((part == 1u) ? KEY + hk * DK + i : 2u * KEY + hv * DV + i);
     float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f, t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
     if (p.flush_keep > 0u) {
-        // Replay the previous verify call's accepted rows straight from the compact FP32 tape in registers (zero barriers).
-        for (uint fr = 0u; fr < p.flush_keep; ++fr) {
-            const ulong tb = (ulong)fr * TAPE_ROW;
-            const float4 kv = *((const device float4*)(tape_prev + tb + hk * DK + base_k));
-            const float4 vv = *((const device float4*)(tape_prev + tb + KEY + hv * DV + dv0));
-            const float g = tape_prev[tb + KEY + HV * DV + hv];
-            const float beta = tape_prev[tb + KEY + HV * DV + HV + hv];
-            s0 *= g; s1 *= g; s2 *= g; s3 *= g;
-            const float d0 = simd_sum(dot(s0, kv)), d1 = simd_sum(dot(s1, kv)), d2 = simd_sum(dot(s2, kv)), d3 = simd_sum(dot(s3, kv));
-            const float del0 = (vv.x - d0) * beta, del1 = (vv.y - d1) * beta, del2 = (vv.z - d2) * beta, del3 = (vv.w - d3) * beta;
-            s0 = fma(kv, float4(del0), s0); s1 = fma(kv, float4(del1), s1); s2 = fma(kv, float4(del2), s2); s3 = fma(kv, float4(del3), s3);
-        }
         if (tid < 3u * 128u) {
             const int fk = int(p.flush_keep);
             const int i0 = fk - 3, i1 = fk - 2, i2 = fk - 1;
             t0 = (i0 < 0) ? conv_state_in[(uint)(i0 + 3) * C + c] : qkv_prev[(ulong)i0 * C + c];
             t1 = (i1 < 0) ? conv_state_in[(uint)(i1 + 3) * C + c] : qkv_prev[(ulong)i1 * C + c];
             t2 = (i2 < 0) ? conv_state_in[(uint)(i2 + 3) * C + c] : qkv_prev[(ulong)i2 * C + c];
-        }
-        if (!write_final) {
-            *((device float4*)(state_out + st_base))           = s0;
-            *((device float4*)(state_out + st_base + DK))      = s1;
-            *((device float4*)(state_out + st_base + 2u * DK)) = s2;
-            *((device float4*)(state_out + st_base + 3u * DK)) = s3;
-            if (tid < 3u * 128u && (part == 2u || hv % GQ == 0u)) {
+            if (!write_final && (part == 2u || hv % GQ == 0u)) {
                 conv_state_out[c] = t0;
                 conv_state_out[C + c] = t1;
                 conv_state_out[2u * C + c] = t2;
             }
         }
-        if (p.M == 0u) return;
+        if (p.M == 0u) {
+            for (uint fr = 0u; fr < p.flush_keep; ++fr) {
+                const ulong tb = (ulong)fr * TAPE_ROW;
+                const float4 kv = *((const device float4*)(tape_prev + tb + hk * DK + base_k));
+                const float4 vv = *((const device float4*)(tape_prev + tb + KEY + hv * DV + dv0));
+                const float g = tape_prev[tb + KEY + HV * DV + hv];
+                const float beta = tape_prev[tb + KEY + HV * DV + HV + hv];
+                s0 *= g; s1 *= g; s2 *= g; s3 *= g;
+                const float d0 = simd_sum(dot(s0, kv)), d1 = simd_sum(dot(s1, kv)), d2 = simd_sum(dot(s2, kv)), d3 = simd_sum(dot(s3, kv));
+                const float del0 = (vv.x - d0) * beta, del1 = (vv.y - d1) * beta, del2 = (vv.z - d2) * beta, del3 = (vv.w - d3) * beta;
+                s0 = fma(kv, float4(del0), s0); s1 = fma(kv, float4(del1), s1); s2 = fma(kv, float4(del2), s2); s3 = fma(kv, float4(del3), s3);
+            }
+            if (!write_final) {
+                *((device float4*)(state_out + st_base))           = s0;
+                *((device float4*)(state_out + st_base + DK))      = s1;
+                *((device float4*)(state_out + st_base + 2u * DK)) = s2;
+                *((device float4*)(state_out + st_base + 3u * DK)) = s3;
+            }
+            return;
+        }
         if (tid < 3u * 128u) {
-            w0 = bf16f(conv_w[c * 4u + 0u]); w1 = bf16f(conv_w[c * 4u + 1u]); w2 = bf16f(conv_w[c * 4u + 2u]); w3 = bf16f(conv_w[c * 4u + 3u]);
+            const ushort4 cw = ushort4(*(const device packed_ushort4*)(conv_w + c * 4u));
+            w0 = bf16f(cw.x); w1 = bf16f(cw.y); w2 = bf16f(cw.z); w3 = bf16f(cw.w);
         }
     } else {
         if (p.M == 0u) return;
         if (tid < 3u * 128u) {
-            w0 = bf16f(conv_w[c * 4u + 0u]); w1 = bf16f(conv_w[c * 4u + 1u]); w2 = bf16f(conv_w[c * 4u + 2u]); w3 = bf16f(conv_w[c * 4u + 3u]);
+            const ushort4 cw = ushort4(*(const device packed_ushort4*)(conv_w + c * 4u));
+            w0 = bf16f(cw.x); w1 = bf16f(cw.y); w2 = bf16f(cw.z); w3 = bf16f(cw.w);
             t0 = conv_state_in[c]; t1 = conv_state_in[C + c]; t2 = conv_state_in[2u * C + c];
         }
     }
@@ -1767,73 +1770,113 @@ std::string q4d_gdn_core(const std::string& name, const GdnRestShape& s, bool ga
         neg_ea = -exp(bf16f(A_log[hv]));
         dtb = bf16f(dt_bias[hv]);
     }
-    for (uint t = 0u; t < p.M; ++t) {
-        float sv = 0.0f;
+    const float inv_scale = rsqrt(float(p.Dk));
+    const float qk_scale = (part == 1u) ? inv_scale : (inv_scale * inv_scale);
+    for (uint t0_blk = 0u; t0_blk < p.M; t0_blk += CHUNK) {
+        const uint mb = min(CHUNK, p.M - t0_blk);
+        // Phase 1a (zero barriers): conv1d + SiLU + s_sq + g/beta for all mb <= 8 tokens in this chunk.
         if (tid < 3u * 128u) {
-            const float x = qkv_in[(ulong)t * C + c];
-            sv = silu(fma(t0, w0, fma(t1, w1, fma(t2, w2, x * w3))));
-            t0 = t1; t1 = t2; t2 = x;
-            if (part < 2u) {
-                const float sq = simd_sum(sv * sv);
-                if (lane == 0u) s_sq[sg] = sq;
-            } else {
-                s_v[i] = sv;
-                if (write_tape) tape_out[(ulong)t * TAPE_ROW + KEY + hv * DV + i] = sv;
+            for (uint lt = 0u; lt < mb; ++lt) {
+                const uint t = t0_blk + lt;
+                const float x = qkv_in[(ulong)t * C + c];
+                const float sv = silu(fma(t0, w0, fma(t1, w1, fma(t2, w2, x * w3))));
+                t0 = t1; t1 = t2; t2 = x;
+                if (part == 0u) {
+                    s_q[lt][i] = sv;
+                    const float sq = simd_sum(sv * sv);
+                    if (lane == 0u) s_sq[lt][sg] = sq;
+                } else if (part == 1u) {
+                    s_k[lt][i] = sv;
+                    const float sq = simd_sum(sv * sv);
+                    if (lane == 0u) s_sq[lt][sg] = sq;
+                } else {
+                    s_v[lt][i] = sv;
+                    if (write_tape) tape_out[(ulong)t * TAPE_ROW + KEY + hv * DV + i] = sv;
+                }
             }
-        } else if (tid == 3u * 128u) {   // g = exp(-exp(A_log) softplus(a + dt_bias)), beta = sigmoid(b)
-            const float gv = exp(neg_ea * softplus(a_in[t * HV + hv] + dtb));
-            const float bv = sigmoid(b_in[t * HV + hv]);
-            s_gb[0] = gv;
-            s_gb[1] = bv;
-            if (write_tape) {
-                tape_out[(ulong)t * TAPE_ROW + KEY + HV * DV + hv] = gv;
-                tape_out[(ulong)t * TAPE_ROW + KEY + HV * DV + HV + hv] = bv;
+        } else if (tid == 3u * 128u) {
+            for (uint lt = 0u; lt < mb; ++lt) {
+                const uint t = t0_blk + lt;
+                const float gv = exp(neg_ea * softplus(a_in[t * HV + hv] + dtb));
+                const float bv = sigmoid(b_in[t * HV + hv]);
+                s_gb[lt][0] = gv;
+                s_gb[lt][1] = bv;
+                if (write_tape) {
+                    tape_out[(ulong)t * TAPE_ROW + KEY + HV * DV + hv] = gv;
+                    tape_out[(ulong)t * TAPE_ROW + KEY + HV * DV + HV + hv] = bv;
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 2u * 128u) {   // q times 1/Dk, k times 1/sqrt(Dk), each over its RMS (eps 1e-6 / Dk)
+        // Phase 1b (zero barriers): Q/K L2 normalization for all mb tokens.
+        if (tid < 2u * 128u) {
             const uint b = part * 4u;
-            const float inv_scale = rsqrt(float(p.Dk));
-            const float qk_scale = (part == 1u) ? inv_scale : (inv_scale * inv_scale);
-            const float tot = (s_sq[b] + s_sq[b + 1u]) + (s_sq[b + 2u] + s_sq[b + 3u]);
-            const float mul = rsqrt(tot / float(p.Dk) + p.eps_qk) * qk_scale;
-            const float qkv_n = sv * mul;
-            if (part == 0u) {
-                s_q[i] = qkv_n;
-            } else {
-                s_k[i] = qkv_n;
-                if (write_tape && (hv % GQ == 0u)) tape_out[(ulong)t * TAPE_ROW + hk * DK + i] = qkv_n;
+            for (uint lt = 0u; lt < mb; ++lt) {
+                const float tot = (s_sq[lt][b] + s_sq[lt][b + 1u]) + (s_sq[lt][b + 2u] + s_sq[lt][b + 3u]);
+                const float mul = rsqrt(tot / float(p.Dk) + p.eps_qk) * qk_scale;
+                if (part == 0u) {
+                    s_q[lt][i] = s_q[lt][i] * mul;
+                } else {
+                    const float qkv_n = s_k[lt][i] * mul;
+                    s_k[lt][i] = qkv_n;
+                    if (write_tape && (hv % GQ == 0u)) tape_out[(ulong)(t0_blk + lt) * TAPE_ROW + hk * DK + i] = qkv_n;
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        {   // S = g S; delta = beta (v - S k); S += k delta^T; y = S q. Four value rows per simdgroup, FP32 state.
-            const float g = s_gb[0], beta = s_gb[1];
-            const float4 kv = float4(s_k[base_k], s_k[base_k + 1u], s_k[base_k + 2u], s_k[base_k + 3u]);
-            const float4 qv = float4(s_q[base_k], s_q[base_k + 1u], s_q[base_k + 2u], s_q[base_k + 3u]);
-            const float4 vv = float4(s_v[dv0], s_v[dv0 + 1u], s_v[dv0 + 2u], s_v[dv0 + 3u]);
+        // Phase 2 (zero barriers): deferred flush_keep tape replay (chunk 0) + all mb delta-rule recurrence steps.
+        if (t0_blk == 0u && p.flush_keep > 0u) {
+            for (uint fr = 0u; fr < p.flush_keep; ++fr) {
+                const ulong tb = (ulong)fr * TAPE_ROW;
+                const float4 kv = *((const device float4*)(tape_prev + tb + hk * DK + base_k));
+                const float4 vv = *((const device float4*)(tape_prev + tb + KEY + hv * DV + dv0));
+                const float g = tape_prev[tb + KEY + HV * DV + hv];
+                const float beta = tape_prev[tb + KEY + HV * DV + HV + hv];
+                s0 *= g; s1 *= g; s2 *= g; s3 *= g;
+                const float d0 = simd_sum(dot(s0, kv)), d1 = simd_sum(dot(s1, kv)), d2 = simd_sum(dot(s2, kv)), d3 = simd_sum(dot(s3, kv));
+                const float del0 = (vv.x - d0) * beta, del1 = (vv.y - d1) * beta, del2 = (vv.z - d2) * beta, del3 = (vv.w - d3) * beta;
+                s0 = fma(kv, float4(del0), s0); s1 = fma(kv, float4(del1), s1); s2 = fma(kv, float4(del2), s2); s3 = fma(kv, float4(del3), s3);
+            }
+            if (!write_final) {
+                *((device float4*)(state_out + st_base))           = s0;
+                *((device float4*)(state_out + st_base + DK))      = s1;
+                *((device float4*)(state_out + st_base + 2u * DK)) = s2;
+                *((device float4*)(state_out + st_base + 3u * DK)) = s3;
+            }
+        }
+        for (uint lt = 0u; lt < mb; ++lt) {
+            const float g = s_gb[lt][0], beta = s_gb[lt][1];
+            const float4 kv = *((const threadgroup float4*)(s_k[lt] + base_k));
+            const float4 qv = *((const threadgroup float4*)(s_q[lt] + base_k));
+            const float4 vv = *((const threadgroup float4*)(s_v[lt] + dv0));
             s0 *= g; s1 *= g; s2 *= g; s3 *= g;
             const float d0 = simd_sum(dot(s0, kv)), d1 = simd_sum(dot(s1, kv)), d2 = simd_sum(dot(s2, kv)), d3 = simd_sum(dot(s3, kv));
             const float del0 = (vv.x - d0) * beta, del1 = (vv.y - d1) * beta, del2 = (vv.z - d2) * beta, del3 = (vv.w - d3) * beta;
             s0 = fma(kv, float4(del0), s0); s1 = fma(kv, float4(del1), s1); s2 = fma(kv, float4(del2), s2); s3 = fma(kv, float4(del3), s3);
             if (p.eps_norm >= 0.0f) {
                 const float o0 = simd_sum(dot(s0, qv)), o1 = simd_sum(dot(s1, qv)), o2 = simd_sum(dot(s2, qv)), o3 = simd_sum(dot(s3, qv));
-                if (lane == 0u) { s_y[dv0] = o0; s_y[dv0 + 1u] = o1; s_y[dv0 + 2u] = o2; s_y[dv0 + 3u] = o3; }
+                if (lane == 0u) { s_y[lt][dv0] = o0; s_y[lt][dv0 + 1u] = o1; s_y[lt][dv0 + 2u] = o2; s_y[lt][dv0 + 3u] = o3; }
             }
         }
-        if (p.eps_norm >= 0.0f || t + 1u < p.M) threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (p.eps_norm >= 0.0f && sg == 0u) {   // RMSNorm(y) * norm.weight * gate(z), as half
-            const ulong off = (ulong)t * HV * DV + (ulong)hv * DV;
-            float yv[NV];
-            float sq = 0.0f;
-            #pragma clang loop unroll(full)
-            for (uint j = 0u; j < NV; ++j) { yv[j] = s_y[j * 32u + lane]; sq = fma(yv[j], yv[j], sq); }
-            const float inv_rms = rsqrt(simd_sum(sq) / float(p.Dv) + p.eps_norm);
-            #pragma clang loop unroll(full)
-            for (uint j = 0u; j < NV; ++j) {
-                const uint idx = j * 32u + lane;
-                out[off + idx] = clamp_h(yv[j] * inv_rms * bf16f(weight[idx]) * $(z_in[off + idx]));
+        // Phase 3: mb-way parallel RMSNorm(y) * norm.weight * gate(z) as half (one simdgroup per token).
+        if (p.eps_norm >= 0.0f) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg < mb) {
+                const uint t = t0_blk + sg;
+                const ulong off = (ulong)t * HV * DV + (ulong)hv * DV;
+                float yv[NV];
+                float sq = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < NV; ++j) { yv[j] = s_y[sg][j * 32u + lane]; sq = fma(yv[j], yv[j], sq); }
+                const float inv_rms = rsqrt(simd_sum(sq) / float(p.Dv) + p.eps_norm);
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < NV; ++j) {
+                    const uint idx = j * 32u + lane;
+                    out[off + idx] = clamp_h(yv[j] * inv_rms * bf16f(weight[idx]) * $(z_in[off + idx]));
+                }
             }
         }
+        if (t0_blk + mb < p.M) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (write_final) {
         *((device float4*)(state_out + st_base))           = s0;

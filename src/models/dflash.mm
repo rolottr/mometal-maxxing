@@ -2600,7 +2600,8 @@ void DFlashEngine::encode_lmhead_topk(id enc_id,
 
 void DFlashEngine::encode_candidate_select(id enc_id,
                                            id pso_select,
-                                           const DFlashGpuSelectArgs& args) const {
+                                           const DFlashGpuSelectArgs& args,
+                                           bool trailing_barrier) const {
     if (!enc_id || !pso_select ||
         !args.topk_cands_buf || !args.sel_h_f16_buf || !args.out_token_ids_buf) {
         throw std::runtime_error("DFlashEngine::encode_candidate_select: null encoder, pipeline, or required buffer");
@@ -2656,7 +2657,7 @@ void DFlashEngine::encode_candidate_select(id enc_id,
             offset:args.out_draft_dists_buf ? args.out_draft_dists_off : 0u atIndex:6];
     [enc setBytes:&sp length:sizeof(sp) atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
-    if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (trailing_barrier && enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 } // namespace mi
