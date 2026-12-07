@@ -2,7 +2,6 @@
 
 #include "kgen.hpp"
 #include "kgen_attn_rest.hpp"
-#include "kgen_dflash.hpp"
 
 #include "ane_mlp.hpp"
 #include "ane_share.hpp"
@@ -619,8 +618,7 @@ private:
     id pso_mtp_unified_attn_p1_2d_bq48_ = nil;
     id pso_mtp_unified_attn_p1_m1_reg_ = nil;
     id pso_mtp_unified_attn_p2_ = nil;
-    id pso_df_unified_attn_p1_ = nil;
-    id pso_df_unified_attn_p2_ = nil;
+    DFlashPipelines df_pso_;
     // Quest block-sparse decode pipelines, loaded only when sparse_kv_budget_ > 0
     id pso_quest_score_pages_ = nil;
     id pso_quest_select_topk_ = nil;
@@ -661,27 +659,6 @@ private:
     id pso_bs_score_b3_ = nil;
     id pso_bs_select_cands_ = nil;
     id pso_bs_rescore_q4_ = nil;
-    // DFlash 2 drafter pipelines, loaded only when the drafter is active
-    id pso_df_rmsnorm_f16_ = nil;
-    id pso_df_sk_reduce_rmsnorm_f16_ = nil;
-    id pso_df_conv_prep_f16_ = nil;
-    id pso_df_conv_fin_norm_f16_ = nil;
-    id pso_df_sk_reduce_conv_fin_norm_f16_ = nil;
-    id pso_df_kp_conv_prep_ = nil;
-    id pso_df_qkv_fused_ = nil;
-    id pso_df_oproj_conv_fin_add_ = nil;
-    id pso_df_sk_conv_fin_add_p1_ = nil;
-    id pso_df_sk_reduce_sq_p1_ = nil;
-    id pso_df_rmsnorm_apply_f16_ = nil;
-    id pso_df_kv_write_ = nil;
-    id pso_df_qkv_prep_ = nil;
-    id pso_df_topk16_p2_ = nil;
-    id pso_df_lmhead_q4_ = nil;
-    id pso_df_lmhead_q4_topk16_p1_ = nil;
-    id pso_df_topk16_p1_idx_ = nil;
-    id pso_df_cand_select_ = nil;
-    id pso_df_capture_hidden_ = nil;
-    id pso_df_hidden_proj_f16_ = nil;
     // Wide-DAG (M <= 192): heavy-light tree GDN, wide replay and compaction, Quest per block of 8 rows
     id pso_gdn_prework_tree_wide_ = nil;
     id pso_gdn_rec_tree_hl_bf16_s4_ = nil;
@@ -748,7 +725,7 @@ private:
     void init_kv_pool(size_t& kv_bytes);
     // Loads the DFlash 2 drafter with its pipelines and buffers when want_dflash is set. A failure is logged and
     // leaves the drafter off. Runs before load_mtp, which loads nothing when dflash_loaded_ is set.
-    void load_dflash(bool want_dflash, const std::string& resolved_dflash, const std::string& shader_dir,
+    void load_dflash(bool want_dflash, const std::string& resolved_dflash,
                      size_t C_attn, size_t& kv_bytes);
     // Loads the MTP drafter with its pipelines, flat KV cache and buffers, unless DFlash is loaded. Runs after
     // compile_attn_pipelines, whose pipelines it reuses.
@@ -860,10 +837,6 @@ private:
     void init_gen_attn_rest();
     bool need_gdn_wy_ = false;
     void init_gen_gdn_rest();
-    // Generated DFlash drafter kernels (kgen::DflashRole order); pso_df_kv_fused_gen_ is the K+V-only form of the fused QKV.
-    id pso_gen_df_[kgen::DF_COUNT] = {};
-    id pso_df_kv_fused_gen_ = nil;
-    void init_gen_dflash();
     // Generated MLP kernels for 1..4 rows.
     // 0/1 one-row gate+up and split-K down, 2 one-row reduce + norm; 3..5 gate+up for 2, 3, 4 rows; 6/7 split-K down for 2, 3
     // rows; 8/9 reduce + sum of squares for 2, 3 rows; 10 reduce + sum of squares for the 8-row layout; 11 norm apply;

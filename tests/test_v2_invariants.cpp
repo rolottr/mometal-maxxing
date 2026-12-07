@@ -75,7 +75,7 @@ void test_fc_registry_unique() {
         FC_MOE_HAS_SHARED, FC_LOOP_PASSES, FC_CONV_WIDTH,
         FC_HAS_PENALTIES, FC_SKIP_LOGITS, FC_HAS_LOGIT_MASK, FC_ANE_GROUP_ROWS,
         FC_ANE_IS_LUT4, FC_BITSCREEN_B,
-        FC_RESERVED_44, FC_RESERVED_45, FC_RESERVED_46, FC_MAX_ID
+        FC_SPLIT_K, FC_RING_WINDOW, FC_DF_TARGETS, FC_MAX_ID
     };
     std::set<uint32_t> seen;
     bool ok = true;

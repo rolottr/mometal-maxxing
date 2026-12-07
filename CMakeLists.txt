@@ -60,8 +60,6 @@ add_library(mometal_host STATIC
     src/kgen/kgen_attn.cpp
     src/kgen/kgen_attn_kv.cpp
     src/kgen/kgen_attn_rest.cpp
-    src/kgen/kgen_dflash.cpp
-    src/kgen/kgen_dflash_rest.cpp
     src/kgen/kgen_gdn.cpp
     src/kgen/kgen_gdn_rest.cpp
     src/kgen/kgen_q4dec.cpp
@@ -399,7 +397,7 @@ if(BUILD_TESTING)
 
     # Kernel tests: compile the shaders from source and compare kernels with CPU references. No model weights.
     foreach(_test IN ITEMS test_kernels_core test_kernels_parity)
-        add_executable(${_test} tests/${_test}.mm src/kgen/kgen.cpp src/kgen/kgen_dflash.cpp src/kgen/kgen_gdn_rest.cpp)
+        add_executable(${_test} tests/${_test}.mm src/kgen/kgen.cpp src/kgen/kgen_gdn_rest.cpp)
         target_include_directories(${_test} PRIVATE ${MOMETAL_INCLUDE_DIRS})
         target_link_libraries(${_test} PRIVATE "-framework Metal" "-framework Foundation")
         mometal_target_defaults(${_test})

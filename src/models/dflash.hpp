@@ -110,6 +110,39 @@ struct DFlashGpuSelectArgs {
     uint32_t cand_k              = 0u;  // candidates per row in topk_cands_buf; 0 -> cfg.selector_top_k
 };
 
+// Specialized offline Metal pipelines for a loaded DFlashEngine (from embedded dflash_m30.metallib).
+struct DFlashPipelines {
+    uint32_t fc_sk = 2u;
+    uint32_t down_sk = 2u;
+
+    id rmsnorm          = nil; // dflash_rmsnorm_f16
+    id rms_apply        = nil; // dflash_rmsnorm_apply_f16
+    id sk_sq_fc         = nil; // dflash_sk_reduce_sq_p1 (SK = fc_sk)
+    id sk_sq_2          = nil; // dflash_sk_reduce_sq_p1 (SK = 2)
+    id sk_conv_add      = nil; // dflash_sk_reduce_conv_fin_add_p1 (SK = down_sk)
+    id sk_rmsnorm_fc    = nil; // dflash_sk_reduce_rmsnorm_f16 (SK = fc_sk)
+    id sk_rmsnorm_2     = nil; // dflash_sk_reduce_rmsnorm_f16 (SK = 2)
+    id conv_prep        = nil; // dflash_conv_prepare_f16
+    id conv_fin_norm    = nil; // dflash_conv_finish_add_rmsnorm_f16
+    id sk_conv_fin_norm = nil; // dflash_sk_reduce_conv_fin_norm_f16 (SK = down_sk)
+    id qkv_prep         = nil; // dflash_qkv_prep
+    id kv_write         = nil; // dflash_context_kv_write
+    id capture          = nil; // dflash_capture_hidden (FP32 -> FP16)
+    id capture_f16      = nil; // dflash_capture_hidden_f16 (FP16 -> FP16)
+    id hidden_proj      = nil; // dflash_hidden_proj_f16
+    id topk_p2          = nil; // dflash_lmhead_topk16_p2
+    id kp_conv          = nil; // dflash_kernel_proj_conv_prep_f16
+    id qkv_fused        = nil; // dflash_qkv_fused_q4_f16x (Q+K+V)
+    id kv_fused         = nil; // dflash_qkv_fused_q4_f16x (K+V only)
+    id oproj_conv       = nil; // dflash_o_proj_conv_fin_add_f16x
+    id lmh_topk_p1      = nil; // dflash_lmhead_q4_topk16_p1
+    id attn_p1          = nil; // dflash_attn_p1 (bidir or causal)
+    id attn_p2          = nil; // dflash_attn_p2
+    id lmh_q4           = nil; // dflash_lmhead_q4_f16x
+    id topk_p1_idx      = nil; // dflash_lmhead_topk16_p1_indexed
+    id cand_select      = nil; // dflash_candidate_select
+};
+
 class DFlashEngine {
 public:
     DFlashEngine(MetalContext& ctx, const std::string& dflash_dir);
@@ -140,6 +173,14 @@ public:
     size_t gpu_weight_bytes() const { return gpu_weight_bytes_; }
     double load_time_ms() const { return load_time_ms_; }
     uint64_t fingerprint() const { return fingerprint_; }
+
+    // Builds all AIR-specialized pipelines from the embedded dflash_m30.metallib (backed by MTLBinaryArchive).
+    // sel_top_k == 0 uses cfg.selector_top_k (clamped to 1..32).
+    DFlashPipelines build_pipelines(MetalContext& ctx,
+                                    const TensorView& lm_head_w,
+                                    const TensorView& lm_head_s,
+                                    const TensorView& lm_head_b,
+                                    uint32_t sel_top_k = 0u) const;
 
     // GPU encode helpers. Each appends dispatches to the caller's compute encoder and does not wait on the GPU.
     static uint32_t recommended_lmhead_tgs(uint32_t v_eff, uint32_t top_k,

@@ -2,6 +2,7 @@
 #include <metal_simdgroup_matrix>
 #include "mometal_math.h"
 #include "mometal_abi.h"
+#include "core/kv_codec.h"
 using namespace metal;
 
 // ============================================================================
@@ -30,18 +31,7 @@ enum UnifiedAttnFlags : uint {
     UATTN_FLAG_QUEST_PER_QBLOCK = 1u << 5 // Quest page lists per block of 8 Q tokens: slot = (qt >> 3) * Hkv + kv_h
 };
 
-// Slab pointer table of the copy-on-write radix KV cache, 32-token pages (512 bytes, 8-byte aligned).
-// Must match KvSlabTableHost in src/qwen38.hpp.
-// Physical page-major layout inside each slab s:
-//   k_slab[s],  v_slab[s] : [pages_in_slab, Hkv, 32, D_bytes]  (D_bytes = 2*D | D | D/2)
-//   ks_slab[s], vs_slab[s]: [pages_in_slab, Hkv, 32, D/64]     half2(scale, min) for KV8/KV4
-// phys_page_table[logical_pg] = (slab_idx << 16) | page_in_slab
-struct KvSlabTableRO {
-    const device uchar* k_slab[32];
-    const device uchar* v_slab[32];
-    const device half2* ks_slab[32];
-    const device half2* vs_slab[32];
-};
+// KvSlabTableRO is defined in core/kv_codec.h (32 slabs, 1024 bytes, lockstep with KvSlabTableHost).
 
 // UnifiedAttnParams is defined in mometal_abi.h
 
@@ -824,7 +814,7 @@ inline void unified_attn_p1_impl(
             uint paged_toff = 0u;
             if (is_paged_slabs) {
                 const uint entry = phys_pt[kv_base_tok >> 5];
-                paged_sidx = (entry >> 16) & 31u;
+                paged_sidx = kv_slab_idx(entry);
                 paged_pg   = entry & 0xFFFFu;
                 paged_toff = kv_base_tok & 31u;
             }
@@ -1402,7 +1392,7 @@ kernel void mometal_unified_attn_p1_2d(
             uint paged_sidx = 0u, paged_pg = 0u, paged_toff = 0u;
             if (is_paged_slabs) {
                 const uint entry = phys_pt[kv_base_tok >> 5];
-                paged_sidx = (entry >> 16) & 31u;
+                paged_sidx = kv_slab_idx(entry);
                 paged_pg   = entry & 0xFFFFu;
                 paged_toff = kv_base_tok & 31u;
             }
@@ -2057,7 +2047,7 @@ inline void unified_attn_p1_2d_bq48_impl(
             for (; v_cur < v_fast_end; ++v_cur) {
                 const uint kv_base_tok = v_cur * BK;
                 const uint entry       = phys_pt[kv_base_tok >> 5];
-                const uint paged_sidx  = (entry >> 16) & 31u;
+                const uint paged_sidx  = kv_slab_idx(entry);
                 const uint paged_pg    = entry & 0xFFFFu;
                 const uint paged_toff  = kv_base_tok & 31u;
                 const ulong row_base   = ((ulong)paged_pg * p.num_kv_heads + kv_h) * 32ul + paged_toff;
@@ -2263,7 +2253,7 @@ inline void unified_attn_p1_2d_bq48_impl(
             uint paged_sidx = 0u, paged_pg = 0u, paged_toff = 0u;
             if (is_paged_slabs) {
                 const uint entry = phys_pt[kv_base_tok >> 5];
-                paged_sidx = (entry >> 16) & 31u;
+                paged_sidx = kv_slab_idx(entry);
                 paged_pg   = entry & 0xFFFFu;
                 paged_toff = kv_base_tok & 31u;
             }
@@ -2844,7 +2834,7 @@ inline void unified_attn_p1_m1_reg_impl(
             for (; v_cur < v_fast_end; ++v_cur) {
                 const uint kv_base_tok = v_cur * BK;
                 const uint entry       = phys_pt[kv_base_tok >> 5];
-                const uint paged_sidx  = (entry >> 16) & 31u;
+                const uint paged_sidx  = kv_slab_idx(entry);
                 const uint paged_pg    = entry & 0xFFFFu;
                 const uint paged_toff  = kv_base_tok & 31u;
                 const ulong row_base   = ((ulong)paged_pg * p.num_kv_heads + kv_h) * 32ul + paged_toff;
@@ -2971,7 +2961,7 @@ inline void unified_attn_p1_m1_reg_impl(
             uint paged_sidx = 0u, paged_pg = 0u, paged_toff = 0u;
             if (is_paged_slabs) {
                 const uint entry = phys_pt[kv_base_tok >> 5];
-                paged_sidx = (entry >> 16) & 31u;
+                paged_sidx = kv_slab_idx(entry);
                 paged_pg   = entry & 0xFFFFu;
                 paged_toff = kv_base_tok & 31u;
             }
@@ -3412,7 +3402,7 @@ inline void unified_attn_p1_reg4d_impl(
         for (uint vt = v_start; vt < interior_end; ++vt) {
             const uint kv_base_tok = vt * BK;
             const uint entry       = phys_pt[kv_base_tok >> 5];
-            const uint paged_sidx  = (entry >> 16) & 31u;
+            const uint paged_sidx  = kv_slab_idx(entry);
             const uint paged_pg    = entry & 0xFFFFu;
             const uint paged_toff  = kv_base_tok & 31u;
             const ulong row_base   = ((ulong)paged_pg * p.num_kv_heads + kv_h) * 32ul + paged_toff;
@@ -3510,13 +3500,13 @@ inline void unified_attn_p1_reg4d_impl(
             kv_base_tok  = page_id * 32u + paged_toff;
             tile_valid_k = (kv_base_tok < p.kv_len) ? min(BK, p.kv_len - kv_base_tok) : 0u;
             const uint entry = phys_pt[page_id];
-            paged_sidx   = (entry >> 16) & 31u;
+            paged_sidx   = kv_slab_idx(entry);
             paged_pg     = entry & 0xFFFFu;
         } else {
             kv_base_tok  = vt * BK;
             tile_valid_k = (kv_base_tok < eff_kv_len) ? min(BK, eff_kv_len - kv_base_tok) : 0u;
             const uint entry = phys_pt[kv_base_tok >> 5];
-            paged_sidx   = (entry >> 16) & 31u;
+            paged_sidx   = kv_slab_idx(entry);
             paged_pg     = entry & 0xFFFFu;
             paged_toff   = kv_base_tok & 31u;
         }

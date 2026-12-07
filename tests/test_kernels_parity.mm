@@ -5,10 +5,10 @@
 #import <Metal/Metal.h>
 
 #include "kgen.hpp"
-#include "kgen_dflash.hpp"
 #include "kgen_gdn_rest.hpp"
 #include "metal_bind.hpp"
 #include "metal_include.hpp"
+#include "mometal_fc.h"
 
 #include <algorithm>
 #include <chrono>
@@ -181,17 +181,6 @@ id<MTLLibrary> compile_gdn_rest(id<MTLDevice> dev, const kgen::GdnRestShape& s) 
     const kgen::Library lib = kgen::gdn_rest_library(s, true, &why);
     if (lib.source.empty()) {
         std::fprintf(stderr, "  [FAIL] gdn_rest_library rejected the shape: %s\n", why.c_str());
-        return nil;
-    }
-    return compile_kgen(dev, lib.source);
-}
-
-// The generated DFlash drafter kernels (src/kgen/kgen_dflash.cpp) for one drafter shape.
-id<MTLLibrary> compile_dflash(id<MTLDevice> dev, const kgen::DflashShapes& s) {
-    std::string why;
-    const kgen::Library lib = kgen::dflash_library(s, &why);
-    if (lib.source.empty()) {
-        std::fprintf(stderr, "  [FAIL] dflash_library rejected the shape: %s\n", why.c_str());
         return nil;
     }
     return compile_kgen(dev, lib.source);
@@ -1522,18 +1511,10 @@ bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q
 // ============================================================================
 // qwen_ane_add_rmsnorm_conv4d_buf + generated DFlash kernel-proj conv prep and fused Q/K/V GEMM
 // ============================================================================
-bool test_ane_buf_and_dflash_fused_parity(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_qwen38) {
+bool test_ane_buf_and_dflash_fused_parity(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_qwen38, id<MTLLibrary> lib_dflash) {
     std::mt19937 rng(606601u);
     std::normal_distribution<float> nd(0.0f, 0.7f);
-
-    // The generated drafter kernels for hidden size 512, conv groups of 16 and one Q and one KV head of 128 (the fused
-    // GEMM bakes N_q = Hq * 128 and N_k = N_v = Hkv * 128). DF_KP_CONV_* replaced dflash_kernel_proj_conv_prep_f16 and
-    // DF_QKV_* / DF_KV_* replaced dflash_qkv_fused_q4_f16x, with the same bindings, parameters and grids; the hand
-    // kernels' run-time aligned_q4 / aligned_mask choice is now the A16 (8-byte W loads) or U (byte loads) variant.
-    const kgen::DflashShapes df_shape{.H = 512u, .I = 1536u, .Hq = 1u, .Hkv = 1u, .Dh = 128u, .gs = 16u,
-                                      .window = 64u, .n_targets = 5u, .R = 64u};
-    id<MTLLibrary> lib_df = compile_dflash(dev, df_shape);
-    CHECK(lib_df != nil, "Failed to build the generated DFlash library");
+    CHECK(lib_dflash != nil, "dflash library is nil");
 
     // --- qwen_ane_add_rmsnorm_conv4d_buf (vec8 path and scalar path) ---
     {
@@ -1627,13 +1608,18 @@ bool test_ane_buf_and_dflash_fused_parity(id<MTLDevice> dev, id<MTLCommandQueue>
                     worst_hid_err, worst_norm_rmse);
     }
 
-    // --- generated kernel-proj conv prep (A16 and U weight loads; aligned_q4 = 1 and 0) ---
+    // --- offline specialized dflash kernel-proj conv prep (U and A16) ---
     {
-        id<MTLComputePipelineState> pso_kp_al[2] = {
-            make_pso(dev, lib_df, kgen::df_name(kgen::DF_KP_CONV_U, df_shape).c_str()),
-            make_pso(dev, lib_df, kgen::df_name(kgen::DF_KP_CONV_A16, df_shape).c_str()),
+        auto mk_kp = [&](bool aligned) {
+            MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+            uint32_t D_fc = 512u, GS_fc = 16u;
+            [fcv setConstantValue:&D_fc type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_D];
+            [fcv setConstantValue:&GS_fc type:MTLDataTypeUInt atIndex:mi::fc::FC_CONV_WIDTH];
+            [fcv setConstantValue:&aligned type:MTLDataTypeBool atIndex:mi::fc::FC_ALIGNED16];
+            return make_pso(dev, lib_dflash, "dflash_kernel_proj_conv_prep_f16", fcv);
         };
-        CHECK(pso_kp_al[0] != nil && pso_kp_al[1] != nil, "Failed to build the generated kernel-proj conv prep PSOs");
+        id<MTLComputePipelineState> pso_kp_al[2] = { mk_kp(false), mk_kp(true) };
+        CHECK(pso_kp_al[0] != nil && pso_kp_al[1] != nil, "Failed to build offline dflash kernel-proj conv prep PSOs");
 
         constexpr uint32_t M = 8u;
         constexpr uint32_t D = 512u;
@@ -1714,16 +1700,24 @@ bool test_ane_buf_and_dflash_fused_parity(id<MTLDevice> dev, id<MTLCommandQueue>
                     worst_dyn_rmse, worst_y_rmse);
     }
 
-    // --- generated fused Q/K/V GEMM (full QKV A16 and U, KV-only A16; aligned_mask = 7 and 0) ---
+    // --- offline specialized dflash fused Q/K/V GEMM (full QKV A16 and U, KV-only A16) ---
     {
-        // One per mode below: full QKV A16, full QKV U, KV only A16.
+        auto mk_qkv = [&](uint32_t nq, bool aligned) {
+            MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+            uint32_t K_fc = 512u, Nkv_fc = 128u;
+            [fcv setConstantValue:&K_fc type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_K];
+            [fcv setConstantValue:&nq type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_N];
+            [fcv setConstantValue:&Nkv_fc type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_INTER];
+            [fcv setConstantValue:&aligned type:MTLDataTypeBool atIndex:mi::fc::FC_ALIGNED16];
+            return make_pso(dev, lib_dflash, "dflash_qkv_fused_q4_f16x", fcv);
+        };
         id<MTLComputePipelineState> pso_qkv_mode[3] = {
-            make_pso(dev, lib_df, kgen::df_name(kgen::DF_QKV_A16, df_shape).c_str()),
-            make_pso(dev, lib_df, kgen::df_name(kgen::DF_QKV_U, df_shape).c_str()),
-            make_pso(dev, lib_df, kgen::df_name(kgen::DF_KV_A16, df_shape).c_str()),
+            mk_qkv(128u, true),
+            mk_qkv(128u, false),
+            mk_qkv(0u, true),
         };
         CHECK(pso_qkv_mode[0] != nil && pso_qkv_mode[1] != nil && pso_qkv_mode[2] != nil,
-              "Failed to build the generated fused Q/K/V PSOs");
+              "Failed to build offline dflash fused Q/K/V PSOs");
 
         // N_k = N_v = 128 (was 64): the generator only takes head_dim 128, so one KV head is 128 wide.
         constexpr uint32_t M = 7u;
@@ -2642,8 +2636,8 @@ int main(int argc, char** argv) {
             run_test("5. qwen_gdn_tree_wy_verify_m8 + generated commit (non-DFS tree + g=0 + in-place)", [&]() {
                 return test_gdn_tree_wy_verify_and_commit(dev, q, lib_qwen38);
             });
-            run_test("6. qwen_ane_add_rmsnorm_conv4d_buf + generated dflash kp_conv_prep + qkv_fused parity", [&]() {
-                return test_ane_buf_and_dflash_fused_parity(dev, q, lib_qwen38);
+            run_test("6. qwen_ane_add_rmsnorm_conv4d_buf + offline dflash kp_conv_prep + qkv_fused parity", [&]() {
+                return test_ane_buf_and_dflash_fused_parity(dev, q, lib_qwen38, lib_dflash);
             });
             run_test("7. Apple7/Apple8 clamped-TG parity (sk_reduce_rmsnorm, sk_reduce_dual_norm, rmsnorm_dual)", [&]() {
                 return test_clamped_tg_sk_reduce_and_dual_norm(dev, q, lib_common);

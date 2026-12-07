@@ -4,6 +4,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 #include "../mometal_fc.h"
+#include "../core/kv_codec.h"
 #include "../core/mometal_load.h"
 
 using namespace metal;
@@ -20,22 +21,6 @@ struct TfcQsaParams {
     uint M; uint pos; uint row0; uint n_blocks; uint stride; uint ring_mask; uint topk; uint sel_stride;
     uint num_splits; uint proj_stride; uint k_off; uint do_q; uint rotary_dim; float rope_theta; float eps;
     float score_div; float scale_log2; uint slice; uint cand_stride; uint pad2;
-};
-
-struct TfcQ4KvSlabTableRW {
-    device uchar* k_slab[32];
-    device uchar* v_slab[32];
-    device half2* ks_slab[32];
-    device half2* vs_slab[32];
-    device uchar* bk_slab[32];
-};
-
-struct TfcQ4KvSlabTableRO {
-    const device uchar* k_slab[32];
-    const device uchar* v_slab[32];
-    const device half2* ks_slab[32];
-    const device half2* vs_slab[32];
-    const device uchar* bk_slab[32];
 };
 
 inline half2 tfc_qsa_clamp_h2(float2 x) { return half2(clamp(x, float2(-65504.0f), float2(65504.0f))); }
@@ -223,7 +208,7 @@ kernel void tfc_qsa_prep_paged(
     if (do_k) {
         const uint blk = tok / CR;
         const uint entry = phys_pt[blk >> 3u];
-        const uint sidx = (entry >> 16u) & 31u, pg_s = entry & 0xFFFFu, bk_in_pg = blk & 7u;
+        const uint sidx = kv_slab_idx(entry), pg_s = kv_slot_idx(entry), bk_in_pg = blk & 7u;
         const ulong elem_b = FC_QSA_BKEYS_F16 ? 2ul : 4ul;
         bdst = slabs.bk_slab[sidx] + (ulong(pg_s) * 8ul + bk_in_pg) * ID * elem_b;
     }
@@ -314,7 +299,7 @@ kernel void tfc_qsa_score_paged_impl(
     const uint m_last = min(m0 + TQ, p.M) - 1u;
     if (j0 >= (p.pos + p.row0 + m_last + 1u) / CR) return;
     const uint entry = phys_pt[j0 >> 3u];
-    const uint sidx = (entry >> 16u) & 31u, pg_s = entry & 0xFFFFu;
+    const uint sidx = kv_slab_idx(entry), pg_s = kv_slot_idx(entry);
     const device ElemT* kb = (const device ElemT*)(slabs->bk_slab[sidx]) + ulong(pg_s) * 8ul * ID;
     tfc_qsa_score_core<ElemT, MatT, TQ, NQ8>(q, kb, scores, p, sS, m0, j0, lane, sg);
 }
@@ -698,7 +683,7 @@ kernel void tfc_qsa_attn_impl(
                     ok = true;
                     if (FC_QSA_PAGED) {
                         const uint entry = phys_pt[t >> 5u];
-                        sidx = (entry >> 16u) & 31u;
+                        sidx = kv_slab_idx(entry);
                         kv_row = (ulong(entry & 0xFFFFu) * HKV + kv_h) * 32ul + (t & 31u);
                     } else {
                         tokv = t;

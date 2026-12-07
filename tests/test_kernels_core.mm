@@ -5,10 +5,10 @@
 #import <Metal/Metal.h>
 
 #include "kgen.hpp"
-#include "kgen_dflash.hpp"
 #include "kgen_gdn_rest.hpp"
 #include "metal_bind.hpp"
 #include "metal_include.hpp"
+#include "mometal_fc.h"
 
 #include <algorithm>
 #include <chrono>
@@ -220,17 +220,6 @@ id<MTLLibrary> compile_gdn_rest(id<MTLDevice> dev, const kgen::GdnRestShape& s) 
     const kgen::Library lib = kgen::gdn_rest_library(s, true, &why);
     if (lib.source.empty()) {
         std::fprintf(stderr, "  [FAIL] gdn_rest_library rejected the shape: %s\n", why.c_str());
-        return nil;
-    }
-    return compile_kgen(dev, lib.source);
-}
-
-// The generated DFlash drafter kernels (src/kgen/kgen_dflash.cpp) for one drafter shape.
-id<MTLLibrary> compile_dflash(id<MTLDevice> dev, const kgen::DflashShapes& s) {
-    std::string why;
-    const kgen::Library lib = kgen::dflash_library(s, &why);
-    if (lib.source.empty()) {
-        std::fprintf(stderr, "  [FAIL] dflash_library rejected the shape: %s\n", why.c_str());
         return nil;
     }
     return compile_kgen(dev, lib.source);
@@ -1160,20 +1149,16 @@ bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
                     cnt, cds[0]);
     }
 
-    // The generated capture kernel (DF_CAPTURE; it replaced `dflash_capture_hidden`) clamps to the FP16 range: values
+    // Unified offline dflash_capture_hidden (with function constants) clamps to FP16 range: values
     // beyond +/-65504 become +/-65504 and NaN becomes 0.0.
     {
-        // D and the target count are baked in, so each D gets its own library. The generator needs D to be a multiple
-        // of 64, so the hand kernel's scalar-tail case D = 258 became D = 320.
         for (uint32_t D : {256u, 320u}) {
             constexpr uint32_t M = 4u, num_targets = 5u, slot_idx = 2u;
-            const kgen::DflashShapes shape{.H = D, .I = 4u * D, .Hq = 2u, .Hkv = 1u, .Dh = 128u, .gs = 16u,
-                                           .window = 64u, .n_targets = num_targets, .R = 64u};
-            id<MTLLibrary> gen_lib = compile_dflash(g.dev, shape);
-            CHECK(gen_lib != nil, "failed to build the generated DFlash library (D=%u)", D);
-            const std::string cap_name = kgen::df_name(kgen::DF_CAPTURE, shape);
-            id<MTLComputePipelineState> pso_cap = make_pso(g.dev, gen_lib, cap_name.c_str());
-            CHECK(pso_cap != nil, "failed to create %s PSO", cap_name.c_str());
+            MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+            [fcv setConstantValue:&D type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_D];
+            [fcv setConstantValue:&num_targets type:MTLDataTypeUInt atIndex:mi::fc::FC_DF_TARGETS];
+            id<MTLComputePipelineState> pso_cap = make_pso(g.dev, g.lib_dflash, "dflash_capture_hidden", fcv);
+            CHECK(pso_cap != nil, "failed to create dflash_capture_hidden PSO (D=%u)", D);
 
             std::vector<float> src(M * D, 1.5f);
             for (uint32_t r = 0; r < M; ++r) {

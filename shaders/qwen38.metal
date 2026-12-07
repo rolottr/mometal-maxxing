@@ -2,6 +2,7 @@
 #include <metal_simdgroup_matrix>
 #include "mometal_math.h"
 #include "mometal_abi.h"
+#include "core/kv_codec.h"
 using namespace metal;
 
 inline uint q4_load_u32(const device uchar* base, ulong word_idx) {
@@ -61,19 +62,7 @@ struct TreeParams {
     int  gdn_save[16];
 };
 
-struct KvSlabTableRO {
-    const device uchar* k_slab[32];
-    const device uchar* v_slab[32];
-    const device half2* ks_slab[32];
-    const device half2* vs_slab[32];
-};
-
-struct KvSlabTableRW {
-    device uchar* k_slab[32];
-    device uchar* v_slab[32];
-    device half2* ks_slab[32];
-    device half2* vs_slab[32];
-};
+// KvSlabTableRO / KvSlabTableRW are defined in core/kv_codec.h (32 slabs, lockstep with RadixKvPool).
 
 // 400 bytes, under the 4 KiB setBytes: limit. depth[192] has the type and length of WideDag::depth.
 struct WideTreeRoPEParams {
@@ -652,7 +641,7 @@ kernel void qwen_full_attn_kv_prep_unified(
     if (FC_QWEN_KV_PAGED) {
         const uint log_tok = p.pos + t;
         const uint entry   = phys_page_table[log_tok >> 5];
-        const uint sidx    = (entry >> 16) & 31u;
+        const uint sidx    = kv_slab_idx(entry);
         const uint pg_s    = entry & 0xFFFFu;
         const uint tok_pg  = log_tok & 31u;
         const ulong row    = ((ulong)pg_s * p.Hkv + h) * 32ul + tok_pg;
@@ -2605,7 +2594,7 @@ kernel void qwen_gqa_prefill_flash_hier_unified(
             // Phase 1: load the K tile into sKV.
             if (FC_QWEN_KV_PAGED) {
                 uint pt_entry = phys_page_table[kb >> 5];
-                sidx = (pt_entry >> 16) & 31u;
+                sidx = kv_slab_idx(pt_entry);
                 pg_s = pt_entry & 0xFFFFu;
                 if (FC_QWEN_KV_BITS == 16u) {
                     qwen_hier_ld256_paged<16>(sKV, slabs.k_slab[sidx], nullptr, pg_s, tile_k, kr, ch, p.Hkv, hkv);
@@ -2830,7 +2819,7 @@ kernel void qwen_quest_build_bounds_unified(
     ulong row_stride = 1ul;
     if (FC_QWEN_KV_PAGED) {
         uint entry = phys_page_table[pg];
-        uint sidx  = (entry >> 16) & 31u;
+        uint sidx  = kv_slab_idx(entry);
         uint pg_s  = entry & 0xFFFFu;
         kc         = slabs.k_slab[sidx];
         if (FC_QWEN_KV_BITS != 16u) ksb = slabs.ks_slab[sidx];
@@ -3291,9 +3280,9 @@ kernel void qwen_kv_copy_page(
     const uint tok = tgid.y;
     if (hkv >= p.Hkv || tok >= p.num_tokens || tok >= 32u || p.src_entry == p.dst_entry) return;
 
-    const uint src_sidx = (p.src_entry >> 16) & 31u;
+    const uint src_sidx = kv_slab_idx(p.src_entry);
     const uint src_pg   = p.src_entry & 0xFFFFu;
-    const uint dst_sidx = (p.dst_entry >> 16) & 31u;
+    const uint dst_sidx = kv_slab_idx(p.dst_entry);
     const uint dst_pg   = p.dst_entry & 0xFFFFu;
 
     const ulong src_row = ((ulong)src_pg * p.Hkv + hkv) * 32ul + tok;
@@ -3358,8 +3347,8 @@ kernel void qwen_kv_compact_paged_unified(
         const uint s_tok   = pre_pos + src;
         const uint d_entry = phys_page_table[d_tok >> 5];
         const uint s_entry = phys_page_table[s_tok >> 5];
-        const uint d_sidx  = (d_entry >> 16) & 31u;
-        const uint s_sidx  = (s_entry >> 16) & 31u;
+        const uint d_sidx  = kv_slab_idx(d_entry);
+        const uint s_sidx  = kv_slab_idx(s_entry);
         const ulong d_row  = ((ulong)(d_entry & 0xFFFFu) * Hkv + hkv) * 32ul + (d_tok & 31u);
         const ulong s_row  = ((ulong)(s_entry & 0xFFFFu) * Hkv + hkv) * 32ul + (s_tok & 31u);
 

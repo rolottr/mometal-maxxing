@@ -3,6 +3,7 @@
 
 #include "dflash.hpp"
 #include "metal_bind.hpp"
+#include "mometal_fc.h"
 #include "json.hpp"
 
 #include <algorithm>
@@ -2658,6 +2659,119 @@ void DFlashEngine::encode_candidate_select(id enc_id,
     [enc setBytes:&sp length:sizeof(sp) atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
     if (trailing_barrier && enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+DFlashPipelines DFlashEngine::build_pipelines(MetalContext& ctx,
+                                              const TensorView& lm_head_w,
+                                              const TensorView& lm_head_s,
+                                              const TensorView& lm_head_b,
+                                              uint32_t sel_top_k) const {
+    if (!ready_) {
+        throw std::runtime_error("DFlashEngine::build_pipelines: engine not ready");
+    }
+    const uint32_t H     = static_cast<uint32_t>(cfg_.hidden_size);
+    const uint32_t I     = static_cast<uint32_t>(cfg_.intermediate_size);
+    const uint32_t Hq    = static_cast<uint32_t>(cfg_.num_heads);
+    const uint32_t Hkv   = static_cast<uint32_t>(cfg_.num_kv_heads);
+    const uint32_t Dh    = static_cast<uint32_t>(cfg_.head_dim);
+    const uint32_t gs    = static_cast<uint32_t>(cfg_.conv_group_size);
+    const uint32_t win   = static_cast<uint32_t>(cfg_.sliding_window);
+    const uint32_t ntgt  = static_cast<uint32_t>(cfg_.target_layer_ids.size());
+    const uint32_t R     = static_cast<uint32_t>(cfg_.selector_rank);
+    const uint32_t top_k = std::clamp<uint32_t>(
+        sel_top_k ? sel_top_k : static_cast<uint32_t>(cfg_.selector_top_k), 1u, 32u);
+
+    if (H == 0u || (H & 63u) != 0u || H > 8192u || gs == 0u || (gs & 3u) != 0u || (H % gs) != 0u ||
+        Dh != 128u || Hq == 0u || Hkv == 0u || (Hq % Hkv) != 0u || ((Hq * Dh) & 63u) != 0u ||
+        win == 0u || ntgt == 0u || R == 0u) {
+        throw std::runtime_error("DFlashEngine::build_pipelines: unsupported drafter dimensions");
+    }
+
+    auto a8 = [](const DFlashQ4Weight& w) {
+        return (w.w.offset & 7u) == 0u && (w.s.offset & 1u) == 0u && (w.b.offset & 1u) == 0u;
+    };
+    bool kp_a8 = true, qkv_a8 = true, kv_a8 = true, o_a8 = true;
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        const DFlashLayerWeights& dl = layers_[static_cast<size_t>(l)];
+        kp_a8  = kp_a8  && a8(dl.attn_kernel_proj) && a8(dl.mlp_kernel_proj);
+        kv_a8  = kv_a8  && a8(dl.k_proj) && a8(dl.v_proj);
+        qkv_a8 = qkv_a8 && a8(dl.q_proj) && a8(dl.k_proj) && a8(dl.v_proj);
+        o_a8   = o_a8   && a8(dl.o_proj);
+    }
+    const bool lmh_a8 = (lm_head_w.offset & 7u) == 0u && (lm_head_s.offset & 1u) == 0u && (lm_head_b.offset & 1u) == 0u;
+
+    DFlashPipelines p{};
+    p.fc_sk   = (ntgt * H >= 12288u) ? 8u : 2u;
+    p.down_sk = (I >= 12288u) ? 8u : 2u;
+
+    const uint32_t Nq  = Hq * Dh;
+    const uint32_t Nkv = Hkv * Dh;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    @autoreleasepool {
+        id<MTLDevice> dev = (id<MTLDevice>)ctx.device();
+        id<MTLLibrary> lib = (id<MTLLibrary>)MetalContext::load_embedded_library(dev, "dflash_m30.metallib");
+        if (!lib) {
+            throw std::runtime_error("DFlashEngine::build_pipelines: failed to load dflash_m30.metallib");
+        }
+        auto mk = [&](const char* fn,
+                      const std::vector<std::pair<uint32_t, uint32_t>>& u32s,
+                      const std::vector<std::pair<uint32_t, bool>>& bools = {},
+                      PipelineHints hints = PipelineHints{true, 0u, 0u}) -> id {
+            return MetalContext::pipeline_fc_cached(dev, "dflash", lib, fn, u32s, bools, hints);
+        };
+
+        const PipelineHints h_tg32{true, 0u, 0u};
+        const PipelineHints h_threads{false, 0u, 0u};
+        const PipelineHints h_q4 = PipelineHints::q4_weights(/*tg_mult32=*/true);
+        const PipelineHints h_qkv = PipelineHints::immutable_buffers(0x1FFu, /*tg_mult32=*/true);
+
+        p.rmsnorm       = mk("dflash_rmsnorm_f16", {{fc::FC_DIM_D, H}}, {}, h_tg32);
+        p.rms_apply     = mk("dflash_rmsnorm_apply_f16", {{fc::FC_DIM_D, H}}, {}, h_tg32);
+        p.sk_sq_2       = mk("dflash_sk_reduce_sq_p1", {{fc::FC_DIM_D, H}, {fc::FC_SPLIT_K, 2u}}, {}, h_tg32);
+        p.sk_sq_fc      = (p.fc_sk == 2u) ? p.sk_sq_2
+                                          : mk("dflash_sk_reduce_sq_p1", {{fc::FC_DIM_D, H}, {fc::FC_SPLIT_K, p.fc_sk}}, {}, h_tg32);
+        p.sk_conv_add   = mk("dflash_sk_reduce_conv_fin_add_p1",
+                             {{fc::FC_DIM_D, H}, {fc::FC_CONV_WIDTH, gs}, {fc::FC_SPLIT_K, p.down_sk}}, {}, h_tg32);
+        p.sk_rmsnorm_2  = mk("dflash_sk_reduce_rmsnorm_f16", {{fc::FC_DIM_D, H}, {fc::FC_SPLIT_K, 2u}}, {}, h_tg32);
+        p.sk_rmsnorm_fc = (p.fc_sk == 2u) ? p.sk_rmsnorm_2
+                                          : mk("dflash_sk_reduce_rmsnorm_f16", {{fc::FC_DIM_D, H}, {fc::FC_SPLIT_K, p.fc_sk}}, {}, h_tg32);
+        p.conv_prep     = mk("dflash_conv_prepare_f16", {{fc::FC_DIM_D, H}, {fc::FC_CONV_WIDTH, gs}}, {}, h_threads);
+        p.conv_fin_norm = mk("dflash_conv_finish_add_rmsnorm_f16", {{fc::FC_DIM_D, H}, {fc::FC_CONV_WIDTH, gs}}, {}, h_tg32);
+        p.sk_conv_fin_norm = mk("dflash_sk_reduce_conv_fin_norm_f16",
+                                {{fc::FC_DIM_D, H}, {fc::FC_CONV_WIDTH, gs}, {fc::FC_SPLIT_K, p.down_sk}}, {}, h_tg32);
+        p.qkv_prep      = mk("dflash_qkv_prep", {{fc::FC_NUM_Q_HEADS, Hq}, {fc::FC_NUM_KV_HEADS, Hkv}}, {}, h_tg32);
+        p.kv_write      = mk("dflash_context_kv_write", {{fc::FC_NUM_KV_HEADS, Hkv}, {fc::FC_RING_WINDOW, win}}, {}, h_tg32);
+        p.capture       = mk("dflash_capture_hidden", {{fc::FC_DIM_D, H}, {fc::FC_DF_TARGETS, ntgt}}, {}, h_threads);
+        p.capture_f16   = mk("dflash_capture_hidden_f16", {{fc::FC_DIM_D, H}, {fc::FC_DF_TARGETS, ntgt}}, {}, h_threads);
+        p.hidden_proj   = mk("dflash_hidden_proj_f16", {{fc::FC_DIM_N, R}, {fc::FC_DIM_D, H}}, {}, h_tg32);
+        p.topk_p2       = mk("dflash_lmhead_topk16_p2", {{fc::FC_TOP_K, top_k}}, {}, h_tg32);
+        p.kp_conv       = mk("dflash_kernel_proj_conv_prep_f16",
+                             {{fc::FC_DIM_D, H}, {fc::FC_CONV_WIDTH, gs}}, {{fc::FC_ALIGNED16, kp_a8}}, h_q4);
+        p.qkv_fused     = mk("dflash_qkv_fused_q4_f16x",
+                             {{fc::FC_DIM_K, H}, {fc::FC_DIM_N, Nq}, {fc::FC_DIM_INTER, Nkv}},
+                             {{fc::FC_ALIGNED16, qkv_a8}}, h_qkv);
+        p.kv_fused      = mk("dflash_qkv_fused_q4_f16x",
+                             {{fc::FC_DIM_K, H}, {fc::FC_DIM_N, 0u}, {fc::FC_DIM_INTER, Nkv}},
+                             {{fc::FC_ALIGNED16, kv_a8}}, h_qkv);
+        p.oproj_conv    = mk("dflash_o_proj_conv_fin_add_f16x",
+                             {{fc::FC_DIM_D, H}, {fc::FC_DIM_K, Nq}, {fc::FC_CONV_WIDTH, gs}},
+                             {{fc::FC_ALIGNED16, o_a8}}, h_q4);
+        p.lmh_topk_p1   = mk("dflash_lmhead_q4_topk16_p1",
+                             {{fc::FC_DIM_K, H}, {fc::FC_TOP_K, top_k}}, {{fc::FC_ALIGNED16, lmh_a8}}, h_q4);
+        p.attn_p1       = mk("dflash_attn_p1",
+                             {{fc::FC_NUM_Q_HEADS, Hq}, {fc::FC_NUM_KV_HEADS, Hkv},
+                              {fc::FC_RING_WINDOW, win}, {fc::FC_MASK_MODE, cfg_.is_causal ? 1u : 0u}}, {}, h_tg32);
+        p.attn_p2       = mk("dflash_attn_p2", {{fc::FC_NUM_Q_HEADS, Hq}, {fc::FC_HEAD_DIM, Dh}}, {}, h_tg32);
+        p.lmh_q4        = mk("dflash_lmhead_q4_f16x", {{fc::FC_DIM_K, H}}, {{fc::FC_ALIGNED16, lmh_a8}}, h_q4);
+        p.topk_p1_idx   = mk("dflash_lmhead_topk16_p1_indexed", {{fc::FC_TOP_K, top_k}}, {}, h_tg32);
+        p.cand_select   = mk("dflash_candidate_select", {{fc::FC_DIM_N, R}, {fc::FC_TOP_K, top_k}}, {}, h_tg32);
+    }
+
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[dflash] Specialized 26 offline TFC pipelines (H=%u, Hq=%u/%u, win=%u, causal=%d, topk=%u) in %.1f ms\n",
+                 H, Hq, Hkv, win, cfg_.is_causal ? 1 : 0, top_k, ms);
+    return p;
 }
 
 } // namespace mi

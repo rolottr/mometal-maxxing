@@ -5,7 +5,6 @@
 #include "kgen.hpp"
 #include "kgen_attn.hpp"
 #include "kgen_attn_rest.hpp"
-#include "kgen_dflash.hpp"
 #include "kgen_gdn.hpp"
 #include "kgen_gdn_rest.hpp"
 #include "metal_bind.hpp"
@@ -551,7 +550,7 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         : std::max<size_t>(C_mlp, 512u);
     c_attn_ = C_attn;
 
-    load_dflash(want_dflash, resolved_dflash, shader_dir, C_attn, kv_bytes);
+    load_dflash(want_dflash, resolved_dflash, C_attn, kv_bytes);
     load_mtp(model_dir, mtp_dir, C_attn, kv_bytes);
     compile_weight_pipelines();
     init_kgen_mlp();
@@ -560,7 +559,6 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     init_gen_attn();
     init_gen_attn_rest();
     init_gen_gdn_rest();
-    init_gen_dflash();
     init_gen_proj();
     init_gen_d1();
     alloc_verify_buffers(kv_bytes);
@@ -1184,7 +1182,7 @@ void Qwen38Model::init_kv_pool(size_t& kv_bytes) {
     kv_bytes += static_cast<size_t>(n_fa) * (2 * slab0_kv + 2 * slab0_sb);
 }
 
-void Qwen38Model::load_dflash(bool want_dflash, const std::string& resolved_dflash, const std::string& shader_dir,
+void Qwen38Model::load_dflash(bool want_dflash, const std::string& resolved_dflash,
                               size_t C_attn, size_t& kv_bytes) {
     // DFlash 2 block-diffusion drafter. When it loads, the MTP drafter and BitScreen are not loaded.
     if (want_dflash) {
@@ -1236,20 +1234,7 @@ void Qwen38Model::load_dflash(bool want_dflash, const std::string& resolved_dfla
                 throw std::runtime_error("DFlash 2 fc.weight shape mismatch with target_layer_ids x hidden_size");
             }
 
-            ctx_.load_shader_file("dflash", shader_dir + "/dflash.metal");
-            {
-                const uint32_t df_gqa = static_cast<uint32_t>(dcfg.num_heads / std::max(1, dcfg.num_kv_heads));
-                const std::string df_key = "d" + std::to_string(dcfg.head_dim) + "_g" + std::to_string(df_gqa) + "_q0";
-                pso_df_unified_attn_p1_ = ctx_.pipeline_u32_constants(
-                    "unified_attn", "mometal_unified_attn_p1", df_key,
-                    {{20u, static_cast<uint32_t>(dcfg.head_dim)}, {21u, df_gqa}, {22u, 0u}});
-                pso_df_unified_attn_p2_ = ctx_.pipeline_u32_constants(
-                    "unified_attn", "mometal_unified_attn_combine_p2", "d" + std::to_string(dcfg.head_dim),
-                    {{20u, static_cast<uint32_t>(dcfg.head_dim)}});
-            }
-            pso_df_lmhead_q4_          = ctx_.pipeline("dflash", "dflash_lmhead_q4_f16x");
-            pso_df_topk16_p1_idx_      = ctx_.pipeline("dflash", "dflash_lmhead_topk16_p1_indexed");
-            pso_df_cand_select_        = ctx_.pipeline("dflash", "dflash_candidate_select");
+            df_pso_ = dflash_->build_pipelines(ctx_, lm_head_.w, lm_head_.s, lm_head_.b, df_sel_top_k_);
 
             // Sliding-window ring KV cache: FP16 [Hkv, sliding_window, D] for K and for V, per layer.
             df_k_cache_.resize(static_cast<size_t>(dcfg.num_layers), nil);
@@ -3499,60 +3484,6 @@ void Qwen38Model::init_gen_gdn_rest() {
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "[kgen] recurrent layer (prefill, 1..8-row, commit): %zu kernels in %.0f ms\n", gen.kernels.size(), ms);
-}
-
-// Generated DFlash drafter kernels (bitwise-equal to dflash.metal under strict math). Kernels with one form replace the
-// hand-written pipelines in place; split-K and weight-layout variants are picked here from the loaded drafter, and the
-// two split factors of the fc reduce are chosen at their call site.
-void Qwen38Model::init_gen_dflash() {
-    if (!dflash_loaded_) return;
-    const DFlashConfig& c = dflash_->config();
-    kgen::DflashShapes s;
-    s.H = static_cast<uint32_t>(c.hidden_size); s.I = static_cast<uint32_t>(c.intermediate_size);
-    s.Hq = static_cast<uint32_t>(c.num_heads); s.Hkv = static_cast<uint32_t>(c.num_kv_heads); s.Dh = static_cast<uint32_t>(c.head_dim);
-    s.gs = static_cast<uint32_t>(c.conv_group_size); s.window = static_cast<uint32_t>(c.sliding_window);
-    s.n_targets = static_cast<uint32_t>(c.target_layer_ids.size()); s.R = static_cast<uint32_t>(c.selector_rank); s.top_k = df_sel_top_k_;
-    std::string why;
-    const kgen::Library gen = kgen::dflash_library(s, &why);
-    if (gen.source.empty()) throw std::runtime_error("kgen: DFlash drafter shape not supported by the generator: " + why);
-    auto aligned = [](const DFlashQ4Weight& w) { return (w.w.offset & 7u) == 0u && (w.s.offset & 1u) == 0u && (w.b.offset & 1u) == 0u; };
-    bool kp_a16 = true, qkv_a16 = true, kv_a16 = true, o_a16 = true;
-    for (int l = 0; l < c.num_layers; ++l) {
-        const DFlashLayerWeights& dl = dflash_->layer(l);
-        kp_a16 = kp_a16 && aligned(dl.attn_kernel_proj) && aligned(dl.mlp_kernel_proj);
-        kv_a16 = kv_a16 && aligned(dl.k_proj) && aligned(dl.v_proj);
-        qkv_a16 = qkv_a16 && aligned(dl.q_proj) && aligned(dl.k_proj) && aligned(dl.v_proj);
-        o_a16 = o_a16 && aligned(dl.o_proj);
-    }
-    const bool lmh_a16 = (lm_head_.w.offset & 7u) == 0u && (lm_head_.s.offset & 1u) == 0u && (lm_head_.b.offset & 1u) == 0u;
-    const auto t0 = std::chrono::steady_clock::now();
-    @autoreleasepool {
-        id<MTLDevice> dev = (id<MTLDevice>)ctx_.device();
-        id<MTLLibrary> lib = kgen_compile(dev, gen.source, "drafter");
-        for (int r = 0; r < kgen::DF_COUNT; ++r) pso_gen_df_[r] = kgen_pipeline(dev, lib, gen.kernels[r]);
-        auto swap = [&](__strong id& slot, int role) { slot = pso_gen_df_[role]; };
-        swap(pso_df_rmsnorm_f16_, kgen::DF_RMSNORM);
-        swap(pso_df_rmsnorm_apply_f16_, kgen::DF_RMS_APPLY);
-        swap(pso_df_conv_prep_f16_, kgen::DF_CONV_PREP);
-        swap(pso_df_conv_fin_norm_f16_, kgen::DF_CONV_FIN_NORM);
-        swap(pso_df_qkv_prep_, kgen::DF_QKV_PREP);
-        swap(pso_df_kv_write_, kgen::DF_KV_WRITE);
-        swap(pso_df_capture_hidden_, kgen::DF_CAPTURE);
-        swap(pso_df_hidden_proj_f16_, kgen::DF_HIDDEN_PROJ);
-        swap(pso_df_topk16_p2_, kgen::DF_TOPK_P2);
-        swap(pso_df_sk_conv_fin_add_p1_, kgen::DF_SK_CONV_ADD);              // down_proj split factor, from I
-        swap(pso_df_sk_reduce_conv_fin_norm_f16_, kgen::DF_SK_CONV_FIN_NORM);
-        // Byte-wise (U) kernels read any layout and give the same values, so they cover mixed layouts.
-        swap(pso_df_kp_conv_prep_, kp_a16 ? kgen::DF_KP_CONV_A16 : kgen::DF_KP_CONV_U);
-        swap(pso_df_oproj_conv_fin_add_, o_a16 ? kgen::DF_OPROJ_A16 : kgen::DF_OPROJ_U);
-        swap(pso_df_lmhead_q4_topk16_p1_, lmh_a16 ? kgen::DF_LMH_TOPK_A16 : kgen::DF_LMH_TOPK_U);
-        pso_df_kv_fused_gen_ = pso_gen_df_[kv_a16 ? kgen::DF_KV_A16 : kgen::DF_KV_U];   // K+V only (context commit)
-        pso_df_qkv_fused_ = pso_gen_df_[qkv_a16 ? kgen::DF_QKV_A16 : kgen::DF_QKV_U];      // Q+K+V (draft step)
-        swap(pso_df_sk_reduce_sq_p1_, kgen::DF_SK_SQ_FC);          // the fc call site picks the 2-split form for 1 row
-        swap(pso_df_sk_reduce_rmsnorm_f16_, kgen::DF_SK_RMSNORM_FC);
-    }
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[kgen] drafter: %zu kernels in %.0f ms\n", gen.kernels.size(), ms);
 }
 
 void Qwen38Model::init_gen_attn_rest() {
@@ -8809,7 +8740,7 @@ void Qwen38Model::encode_dflash_capture(
         static_cast<uint32_t>(src_row_off),
         static_cast<uint32_t>(dst_row_off)
     };
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_df_capture_hidden_];
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.capture];
     bind_buffers(enc, {src_hid_buf, buf_df_capture_});
     [enc setBytes:&cp length:sizeof(cp) atIndex:2];
     [enc dispatchThreads:MTLSizeMake(ceil_div(cp.D, 4u), cp.M, 1)
@@ -8841,11 +8772,11 @@ void Qwen38Model::encode_dflash_context_commit(id enc_id, int cap_row_off, int n
         // For sub <= 8 the fc runs split-K. Its reduce and norm (dflash_sk_reduce_sq_p1 and
         // dflash_rmsnorm_apply_f16) use buf_qkv_ and buf_df_o_ as scratch and leave buf_df_h_ untouched.
         const bool can_df_sk_mt =
-            (pso_df_sk_reduce_sq_p1_ != nil && pso_df_rmsnorm_apply_f16_ != nil &&
+            (df_pso_.sk_sq_fc != nil && df_pso_.rms_apply != nil &&
              [(id<MTLBuffer>)buf_qkv_ length] >= static_cast<size_t>(sub_u) * H * sizeof(float) &&
              [(id<MTLBuffer>)buf_df_o_ length] >= DFlashEngine::part_sq_bytes(sub_u, H));
         if (sub_u <= 8u && fc_w.out_dim == static_cast<uint32_t>(hidden_size_) && fc_w.in_dim >= 6144u &&
-            (can_df_sk_mt || pso_df_sk_reduce_rmsnorm_f16_ != nil)) {
+            (can_df_sk_mt || df_pso_.sk_rmsnorm_fc != nil)) {
             const uint32_t sk = (sub_u == 1u) ? 2u : ((fc_w.in_dim >= 12288u) ? 8u : 2u);
             QmmSkParams sp{sub_u, fc_w.out_dim, fc_w.in_dim, 0u, sk};
             if (sub_u == 1u) {
@@ -8867,12 +8798,12 @@ void Qwen38Model::encode_dflash_context_commit(id enc_id, int cap_row_off, int n
 
             if (can_df_sk_mt) {
                 dflash_->encode_sk_reduce_rmsnorm(
-                    enc, pso_gen_df_[sk == 2u ? kgen::DF_SK_SQ_2 : kgen::DF_SK_SQ_FC],
-                    pso_df_rmsnorm_apply_f16_,
+                    enc, (sk == 2u ? df_pso_.sk_sq_2 : df_pso_.sk_sq_fc),
+                    df_pso_.rms_apply,
                     hnorm, buf_sk_part_, 0, buf_qkv_, 0, buf_df_o_, 0, buf_normed_, 0, sub_u, sk);
             } else {
                 DFlashSkNormParams snp{sub_u, H, sk, dcfg.rms_eps};
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_df_[sk == 2u ? kgen::DF_SK_RMSNORM_2 : kgen::DF_SK_RMSNORM_FC]];
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)(sk == 2u ? df_pso_.sk_rmsnorm_2 : df_pso_.sk_rmsnorm_fc)];
                 bind_buffers(enc, {buf_sk_part_, hnorm, buf_normed_});
                 [enc setBytes:&snp length:sizeof(snp) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(sub_u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -8883,7 +8814,7 @@ void Qwen38Model::encode_dflash_context_commit(id enc_id, int cap_row_off, int n
             barrier();
 
             DFlashNormParams np{sub_u, H, dcfg.rms_eps};
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_df_rmsnorm_f16_];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.rmsnorm];
             bind_buffers(enc, {buf_qkv_, hnorm, buf_normed_});
             [enc setBytes:&np length:sizeof(np) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(sub_u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -8911,7 +8842,7 @@ void Qwen38Model::encode_dflash_context_commit(id enc_id, int cap_row_off, int n
             }
             barrier();
 
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_df_kv_write_];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.kv_write];
             [enc setBytes:&kp length:sizeof(kp) atIndex:5];
             for (int l = 0; l < dcfg.num_layers; ++l) {
                 const DFlashLayerWeights& dl = dflash_->layer(l);
@@ -8923,9 +8854,9 @@ void Qwen38Model::encode_dflash_context_commit(id enc_id, int cap_row_off, int n
         } else {
             for (int l = 0; l < dcfg.num_layers; ++l) {
                 const DFlashLayerWeights& dl = dflash_->layer(l);
-                if (sub_u <= 8u && pso_df_qkv_fused_ != nil &&
+                if (sub_u <= 8u && df_pso_.kv_fused != nil &&
                     dl.k_proj.in_dim > 0u && (dl.k_proj.in_dim & 63u) == 0u && dl.v_proj.in_dim == dl.k_proj.in_dim) {
-                    dflash_->encode_qkv_fused(enc, pso_df_kv_fused_gen_, nullptr, dl.k_proj, dl.v_proj,
+                    dflash_->encode_qkv_fused(enc, df_pso_.kv_fused, nullptr, dl.k_proj, dl.v_proj,
                                               buf_normed_, 0, nil, 0, buf_k_, 0, buf_v_, 0, sub_u);
                 } else {
                     encode_qmm_q4_f16x(enc, as_q4(dl.k_proj), buf_normed_, 0, buf_k_, 0, sub_u, false);
@@ -8933,7 +8864,7 @@ void Qwen38Model::encode_dflash_context_commit(id enc_id, int cap_row_off, int n
                     barrier();
                 }
 
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_df_kv_write_];
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.kv_write];
                 bind_buffers(enc, {buf_k_, buf_v_, dl.k_norm, df_k_cache_[l], df_v_cache_[l]});
                 [enc setBytes:&kp length:sizeof(kp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(Hkv, sub_u, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -9062,7 +8993,7 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
     //    the later input norms and the final norm are fused into the conv-finish kernels.
     if (dcfg.num_layers > 0) {
         const DFlashLayerWeights& dl0 = dflash_->layer(0);
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_df_rmsnorm_f16_];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.rmsnorm];
         bind_buffers(enc, {buf_df_h_, dl0.input_layernorm, buf_df_x_});
         [enc setBytes:&np_b length:sizeof(np_b) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -9071,15 +9002,15 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
 
     const uint32_t conv_G = (gs > 0u) ? (H / gs) : 0u;
     const bool can_df_kp_conv =
-        (pso_df_kp_conv_prep_ != nil && B >= 1u && B <= 8u &&
+        (df_pso_.kp_conv != nil && B >= 1u && B <= 8u &&
          dcfg.conv_kernel_size == 2 && conv_G > 0u && (H % gs) == 0u);
-    const bool can_df_qkv = (pso_df_qkv_fused_ != nil);
+    const bool can_df_qkv = (df_pso_.qkv_fused != nil);
     const bool can_df_oproj_conv =
-        (pso_df_oproj_conv_fin_add_ != nil && pso_df_rmsnorm_apply_f16_ != nil &&
+        (df_pso_.oproj_conv != nil && df_pso_.rms_apply != nil &&
          B >= 1u && B <= 8u && dcfg.conv_kernel_size == 2 &&
          [(id<MTLBuffer>)buf_df_o_ length] >= DFlashEngine::part_sq_bytes(B, H));
     const bool can_df_sk_conv =
-        (pso_df_sk_conv_fin_add_p1_ != nil && pso_df_rmsnorm_apply_f16_ != nil &&
+        (df_pso_.sk_conv_add != nil && df_pso_.rms_apply != nil &&
          B >= 1u && B <= 8u && dcfg.conv_kernel_size == 2 &&
          [(id<MTLBuffer>)buf_df_o_ length] >= DFlashEngine::part_sq_bytes(B, H));
 
@@ -9089,13 +9020,13 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
         // 2a. attn_conv kernel projection and conv prepare, into buf_df_dyn_ and buf_df_x2_.
         if (can_df_kp_conv && dl.attn_kernel_proj.out_dim == 4u * conv_G && dl.attn_kernel_proj.in_dim == H) {
             dflash_->encode_kernel_proj_conv_prep(
-                enc, pso_df_kp_conv_prep_, dl.attn_kernel_proj, dl.attn_base_kernel,
+                enc, df_pso_.kp_conv, dl.attn_kernel_proj, dl.attn_base_kernel,
                 buf_df_x_, 0, buf_df_dyn_, 0, buf_df_x2_, 0, B);
         } else {
             encode_qmm_q4_f16x(enc, as_q4(dl.attn_kernel_proj), buf_df_x_, 0, buf_df_dyn_, 0, B, false);
             barrier();
 
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_df_conv_prep_f16_];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.conv_prep];
             bind_buffers(enc, {buf_df_x_, buf_df_dyn_, dl.attn_base_kernel, buf_df_x2_});
             [enc setBytes:&cp_prep length:sizeof(cp_prep) atIndex:4];
             [enc dispatchThreads:MTLSizeMake(conv_prep_x, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -9106,7 +9037,7 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
         if (can_df_qkv && dl.k_proj.in_dim > 0u && (dl.k_proj.in_dim & 63u) == 0u &&
             dl.q_proj.in_dim == dl.k_proj.in_dim && dl.v_proj.in_dim == dl.k_proj.in_dim) {
             dflash_->encode_qkv_fused(
-                enc, pso_df_qkv_fused_, &dl.q_proj, dl.k_proj, dl.v_proj,
+                enc, df_pso_.qkv_fused, &dl.q_proj, dl.k_proj, dl.v_proj,
                 buf_df_x2_, 0, buf_q_, 0, buf_k_, 0, buf_v_, 0, B);
         } else {
             encode_qmm_q4_f16x(enc, as_q4(dl.q_proj), buf_df_x2_, 0, buf_q_, 0, B, false);
@@ -9115,7 +9046,7 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
             barrier();
         }
 
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_df_qkv_prep_];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.qkv_prep];
         bind_buffers(enc, {buf_q_, buf_k_, buf_v_, dl.q_norm, dl.k_norm, buf_df_q_h_, buf_df_kn_, buf_df_vn_});
         [enc setBytes:&qkvp length:sizeof(qkvp) atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -9125,7 +9056,7 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
         //     from buf_df_kn_ and buf_df_vn_ and are not written to the ring.
         {
             const uint32_t df_n_qtiles = ceil_div(B * df_gqa, 16u);
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_df_unified_attn_p1_];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.attn_p1];
             bind_buffers(enc, {buf_df_q_h_, df_k_cache_[l], df_v_cache_[l], buf_dummy_, buf_dummy_, buf_dummy_});
             [enc setBuffer:(id<MTLBuffer>)((num_splits == 1u) ? buf_df_attn_out_ : buf_split_o_) offset:0 atIndex:6];
             [enc setBuffer:(id<MTLBuffer>)((num_splits == 1u) ? buf_dummy_ : buf_split_m_) offset:0 atIndex:7];
@@ -9135,7 +9066,7 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
             barrier();
 
             if (num_splits > 1u) {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_df_unified_attn_p2_];
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.attn_p2];
                 bind_buffers(enc, {buf_split_o_, buf_split_m_, buf_dummy_, buf_df_attn_out_});
                 [enc setBytes:&df_up length:sizeof(df_up) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -9146,7 +9077,7 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
         // 2d. o_proj, attn_conv finish, residual add into buf_df_h_, then post_attention_layernorm into buf_df_x_.
         if (can_df_oproj_conv && dl.o_proj.out_dim == H && dl.o_proj.in_dim > 0u && (dl.o_proj.in_dim & 63u) == 0u) {
             dflash_->encode_o_proj_conv_fin_norm(
-                enc, pso_df_oproj_conv_fin_add_, pso_df_rmsnorm_apply_f16_,
+                enc, df_pso_.oproj_conv, df_pso_.rms_apply,
                 dl.o_proj, dl.attn_base_kernel, dl.post_attention_layernorm,
                 buf_df_attn_out_, 0, buf_df_dyn_, 0, buf_df_h_, 0,
                 buf_df_o_, 0, buf_df_x_, 0, B, 0u);
@@ -9154,7 +9085,7 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
             encode_qmm_q4_f16x(enc, as_q4(dl.o_proj), buf_df_attn_out_, 0, buf_df_o_, 0, B, false);
             barrier();
 
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_df_conv_fin_norm_f16_];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.conv_fin_norm];
             bind_buffers(enc, {buf_df_o_, buf_df_dyn_, dl.attn_base_kernel, buf_df_h_, dl.post_attention_layernorm,
                                buf_df_x_});
             [enc setBytes:&cnp_mid length:sizeof(cnp_mid) atIndex:6];
@@ -9165,13 +9096,13 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
         // 2e. mlp_conv kernel projection and conv prepare, into buf_df_dyn_ and buf_df_x2_.
         if (can_df_kp_conv && dl.mlp_kernel_proj.out_dim == 4u * conv_G && dl.mlp_kernel_proj.in_dim == H) {
             dflash_->encode_kernel_proj_conv_prep(
-                enc, pso_df_kp_conv_prep_, dl.mlp_kernel_proj, dl.mlp_base_kernel,
+                enc, df_pso_.kp_conv, dl.mlp_kernel_proj, dl.mlp_base_kernel,
                 buf_df_x_, 0, buf_df_dyn_, 0, buf_df_x2_, 0, B);
         } else {
             encode_qmm_q4_f16x(enc, as_q4(dl.mlp_kernel_proj), buf_df_x_, 0, buf_df_dyn_, 0, B, false);
             barrier();
 
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_df_conv_prep_f16_];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.conv_prep];
             bind_buffers(enc, {buf_df_x_, buf_df_dyn_, dl.mlp_base_kernel, buf_df_x2_});
             [enc setBytes:&cp_prep length:sizeof(cp_prep) atIndex:4];
             [enc dispatchThreads:MTLSizeMake(conv_prep_x, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -9185,7 +9116,7 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
         const bool is_last_df = (l + 1 == dcfg.num_layers);
         const TensorView& next_norm_w = is_last_df ? dflash_->norm() : dflash_->layer(l + 1).input_layernorm;
         if (B >= 2u && B <= 8u && dl.down_proj.out_dim == static_cast<uint32_t>(hidden_size_) &&
-            dl.down_proj.in_dim >= 6144u && (can_df_sk_conv || pso_df_sk_reduce_conv_fin_norm_f16_ != nil)) {
+            dl.down_proj.in_dim >= 6144u && (can_df_sk_conv || df_pso_.sk_conv_fin_norm != nil)) {
             const uint32_t sk = (dl.down_proj.in_dim >= 12288u) ? 8u : 2u;
             QmmSkParams sp{B, dl.down_proj.out_dim, dl.down_proj.in_dim, 0u, sk};
             id dn_sk_pso = lin_pso(as_q4(dl.down_proj), sk == 8u ? kgen::LIN8_P8 : kgen::LIN8_P);
@@ -9198,13 +9129,13 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
 
             if (can_df_sk_conv) {
                 dflash_->encode_sk_reduce_conv_fin_norm(
-                    enc, pso_df_sk_conv_fin_add_p1_, pso_df_rmsnorm_apply_f16_,
+                    enc, df_pso_.sk_conv_add, df_pso_.rms_apply,
                     dl.mlp_base_kernel, next_norm_w,
                     buf_sk_part_, 0, buf_df_dyn_, 0, buf_df_h_, 0,
                     buf_df_o_, 0, buf_df_x_, 0, B, sk, is_last_df ? 1u : 0u);
             } else {
                 DFlashSkConvNormParams scnp{B, H, gs, 1u, is_last_df ? 1u : 0u, sk, eps};
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_df_sk_reduce_conv_fin_norm_f16_];
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.sk_conv_fin_norm];
                 bind_buffers(enc, {buf_sk_part_, buf_df_dyn_, dl.mlp_base_kernel, buf_df_h_, next_norm_w, buf_df_x_});
                 [enc setBytes:&scnp length:sizeof(scnp) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -9215,7 +9146,7 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
             barrier();
 
             const DFlashConvNormParams& cnp_use = is_last_df ? cnp_fin : cnp_mid;
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_df_conv_fin_norm_f16_];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.conv_fin_norm];
             bind_buffers(enc, {buf_df_o_, buf_df_dyn_, dl.mlp_base_kernel, buf_df_h_, next_norm_w, buf_df_x_});
             [enc setBytes:&cnp_use length:sizeof(cnp_use) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -9227,7 +9158,7 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
     if (dcfg.num_layers == 0) {
         const TensorView& fnorm = dflash_->norm();
         DFlashNormParams np_p{P, H, eps};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_df_rmsnorm_f16_];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.rmsnorm];
         bind_buffers(enc, {{buf_df_h_, static_cast<size_t>(H) * sizeof(float)}, fnorm, buf_df_x_});
         [enc setBytes:&np_p length:sizeof(np_p) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -9237,7 +9168,7 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
     {
         const TensorView& hp = dflash_->selector_hidden_proj();
         DFlashHiddenProjParams hpp{P, static_cast<uint32_t>(dcfg.selector_rank), H};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_df_hidden_proj_f16_];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.hidden_proj];
         bind_buffers(enc, {buf_df_x_, hp, buf_df_sel_h_});
         [enc setBytes:&hpp length:sizeof(hpp) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(hpp.R, 4u), ceil_div(P, 8u), 1)
@@ -9266,11 +9197,11 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
         : std::min<uint32_t>(draft_vocab_size_, static_cast<uint32_t>(vocab_size_));
     lha.max_part_chunks = std::max<uint32_t>(256u, ceil_div(static_cast<uint32_t>(vocab_size_), 2048u));
     lha.top_k           = df_sel_top_k_;
-    if (pso_df_lmhead_q4_topk16_p1_ != nil) {
-        dflash_->encode_lmhead_topk(enc, pso_df_lmhead_q4_topk16_p1_, pso_df_topk16_p2_,
+    if (df_pso_.lmh_topk_p1 != nil) {
+        dflash_->encode_lmhead_topk(enc, df_pso_.lmh_topk_p1, df_pso_.topk_p2,
                                     lm_head_.w, lm_head_.s, lm_head_.b, lha, ctx_.estimated_gpu_cores());
     } else {
-        dflash_->encode_lmhead_topk_fast(enc, pso_df_lmhead_q4_, pso_df_topk16_p1_idx_, pso_df_topk16_p2_,
+        dflash_->encode_lmhead_topk_fast(enc, df_pso_.lmh_q4, df_pso_.topk_p1_idx, df_pso_.topk_p2,
                                          lm_head_.w, lm_head_.s, lm_head_.b, lha);
     }
 }
@@ -11391,7 +11322,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encode_cow_page_copies(enc, cow_ops);
             encode_dflash_draft_step(enc, pre_pos);
-            dflash_->encode_candidate_select(enc, pso_df_cand_select_, sargs);
+            dflash_->encode_candidate_select(enc, df_pso_.cand_select, sargs);
             encode_chunk(enc, verify_B, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/false,
                          /*df_cap_src_row=*/0, /*df_cap_n_rows=*/verify_B, v_rp);
             [enc endEncoding];

@@ -73,9 +73,9 @@ MOMETAL_FC_CONST FC_HAS_LOGIT_MASK   = 40u;  // bool: optional bitmask hook for 
 MOMETAL_FC_CONST FC_ANE_GROUP_ROWS   = 41u;  // ANE-Share G (8 or 32)
 MOMETAL_FC_CONST FC_ANE_IS_LUT4      = 42u;  // bool: ANE-Share 16-entry FP16 LUT (lut4/nf4)
 MOMETAL_FC_CONST FC_BITSCREEN_B      = 43u;  // BitScreen batch size P in [1..8]
-MOMETAL_FC_CONST FC_RESERVED_44      = 44u;
-MOMETAL_FC_CONST FC_RESERVED_45      = 45u;
-MOMETAL_FC_CONST FC_RESERVED_46      = 46u;
+MOMETAL_FC_CONST FC_SPLIT_K          = 44u;  // Split-K factor (0 = single buffer, >=1 = SK partials)
+MOMETAL_FC_CONST FC_RING_WINDOW      = 45u;  // Sliding-window ring capacity (e.g. DFlash window)
+MOMETAL_FC_CONST FC_DF_TARGETS       = 46u;  // DFlash captured target layer count
 MOMETAL_FC_CONST FC_MAX_ID           = 47u;
 
 #ifndef __METAL_VERSION__
