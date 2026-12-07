@@ -5,6 +5,23 @@
 namespace kgen {
 using namespace kgen::util;
 
+std::string moe_helpers() {
+    return R"K(struct MoeRt { uint M; };
+inline uint4 moe_ld16u(const device uchar* p) {
+    return uint4(as_type<uint>(uchar4(*(const device packed_uchar4*)p)), as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 4))),
+                 as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 8))), as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 12))));
+}
+inline float moe_bf(const device uchar* p) { return bf16f(as_type<ushort>(uchar2(*(const device packed_uchar2*)p))); }
+inline float4 moe_bf4(uint2 w) {
+    return float4(as_type<float>(w.x << 16), as_type<float>(w.x & 0xFFFF0000u), as_type<float>(w.y << 16), as_type<float>(w.y & 0xFFFF0000u));
+}
+inline float moe_dot8bf(uint4 w, uint4 xu) {
+    const float4 p = fma(moe_bf4(w.xy), float4(as_type<half4>(xu.xy)), moe_bf4(w.zw) * float4(as_type<half4>(xu.zw)));
+    return (p.x + p.y) + (p.z + p.w);
+}
+)K";
+}
+
 std::string q4d_helpers() {
     return R"K(struct Q4GdnCoreRt { float eps_qk; float eps_norm; uint Dk; uint Dv; uint M; uint flush_keep; uint flags; uint _pad; };
 struct Q4AttnPrepRt {

@@ -5,7 +5,6 @@
 #include "kgen.hpp"
 #include "kgen_attn.hpp"
 #include "kgen_attn_rest.hpp"
-#include "kgen_d1.hpp"
 #include "kgen_dflash.hpp"
 #include "kgen_gdn.hpp"
 #include "kgen_gdn_rest.hpp"
@@ -3719,7 +3718,58 @@ void Qwen38Model::init_gen_d1() {
                                    "g_d1_prework", "g_d1_recurrence", "g_d1_gnorm", "g_d1_attn_bq8"};
     const auto t0 = std::chrono::steady_clock::now();
     std::string why;
-    const kgen::Library gen = kgen::d1_library(d, a, &why);
+    auto build_d1 = [&](const kgen::GdnShape& g, const kgen::AttnShapes& at, std::string* why_not) -> kgen::Library {
+        const uint32_t H0 = g.hidden;
+        const char* bad = nullptr;
+        if (H0 == 0 || g.Hk == 0 || g.Hv == 0 || at.Hq == 0 || at.Hkv == 0 || at.vocab == 0) bad = "zero shape";
+        else if (at.hidden != H0) bad = "recurrent and attention layers have different hidden sizes";
+        else if (g.Dk != 128 || g.Dv != 128) bad = "recurrent heads need Dk == Dv == 128";
+        else if (g.Hv % g.Hk != 0) bad = "value heads must be a multiple of key heads";
+        else if (g.Hv % 8 != 0) bad = "value heads must be a multiple of 8 (a/b projection)";
+        else if (at.D != 256) bad = "attention needs head_dim 256";
+        else if (at.Hq % at.Hkv != 0) bad = "query heads must be a multiple of KV heads";
+        else if (H0 % 64 != 0) bad = "hidden size must be a multiple of 64";
+        else if (H0 > 8192) bad = "hidden size above 8192 (one-row reduce)";
+        else if (at.vocab % 8 != 0) bad = "vocabulary size must be a multiple of 8";
+        if (bad != nullptr) { if (why_not) *why_not = bad; return {}; }
+        const uint32_t Z0 = g.Hv * g.Dv;
+        std::string att = kgen::attn_structs();
+        if (size_t pos = att.find("struct TreeParams {"); pos != std::string::npos)
+            att.replace(pos, std::strlen("struct TreeParams {"), "struct TreeParams_att {");
+        kgen::Library out;
+        std::vector<std::string> parts = {kgen::prelude(), kgen::gemv_helpers(), kgen::gdn_structs(), att};
+        std::unordered_set<std::string> seen;
+        auto add = [&](const std::string& nm, std::string code) {
+            if (!seen.insert(nm).second) return;
+            parts.push_back(std::move(code));
+            out.kernels.push_back(nm);
+        };
+        for (uint32_t N : {g.C(), Z0, 2u * at.Hq * at.D, at.Hkv * at.D}) {
+            const std::string nm = "g_d1_store_n" + std::to_string(N);
+            add(nm, kgen::gemv1(nm, N, H0, 1, 1, "store"));
+        }
+        kgen::GemmQ4 ab;
+        ab.name = "g_d1_ab"; ab.M = 8; ab.K = H0; ab.NW = 1; ab.TN = 1; ab.KS = 4; ab.SK = 1; ab.epi = "store"; ab.aligned = false;
+        ab.segs = {g.Hv, g.Hv}; ab.red_sum = "direct"; ab.row_guard = 9;
+        add(ab.name, kgen::gemm_q4(ab));
+        const std::string pn = "g_d1_part_n" + std::to_string(H0) + "_k" + std::to_string(Z0) + "_sk2";
+        add(pn, kgen::gemv1(pn, H0, Z0, 1, 2, "partial"));
+        const std::string rn = "g_d1_reduce_norm_n" + std::to_string(H0) + "_sk2";
+        add(rn, kgen::reduce1_norm(rn, H0, 2, 1024));
+        add("g_d1_lmhead_max", kgen::gemv1("g_d1_lmhead_max", at.vocab, H0, 1, 1, "argmax"));
+        add("g_d1_argmax2", kgen::argmax2("g_d1_argmax2"));
+        add("g_d1_prework", kgen::prework_linear("g_d1_prework", g));
+        add("g_d1_recurrence", kgen::recurrence_seq("g_d1_recurrence", g));
+        add("g_d1_gnorm", kgen::gated_norm("g_d1_gnorm", g));
+        add("g_d1_attn_bq8", kgen::attn_bq("g_d1_attn_bq8", at.D, at.Hq / at.Hkv, 1));
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (i > 0) out.source += "\n\n";
+            out.source += parts[i];
+        }
+        out.source += "\n";
+        return out;
+    };
+    const kgen::Library gen = build_d1(d, a, &why);
     if (gen.source.empty()) {
         std::fprintf(stderr, "[kgen] 1-row decode: %s; using the hand-written path\n", why.c_str());
         return;

@@ -60,12 +60,10 @@ add_library(mometal_host STATIC
     src/kgen/kgen_attn.cpp
     src/kgen/kgen_attn_kv.cpp
     src/kgen/kgen_attn_rest.cpp
-    src/kgen/kgen_d1.cpp
     src/kgen/kgen_dflash.cpp
     src/kgen/kgen_dflash_rest.cpp
     src/kgen/kgen_gdn.cpp
     src/kgen/kgen_gdn_rest.cpp
-    src/kgen/kgen_moe.cpp
     src/kgen/kgen_q4dec.cpp
 )
 
@@ -267,6 +265,7 @@ if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
     mometal_add_metallib("tfc_loop"     "tfc/tfc_loop.metal" "metal3.1" "m31")
     mometal_add_metallib("tfc_qsa"      "tfc/tfc_qsa.metal"    "metal3.0" "m30")
     mometal_add_metallib("tfc_hc_ple"   "tfc/tfc_hc_ple.metal" "metal3.0" "m30")
+    mometal_add_metallib("tfc_moe"      "tfc/tfc_moe.metal"    "metal3.0" "m30")
 
     # Probe offline Metal 4.0 support (Xcode 26+ SDK) to precompile m4_matmul_m40.metallib when available.
     set(_MOMETAL_M4_PROBE_SRC "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/_mometal_m4_probe.metal")
@@ -417,7 +416,7 @@ if(BUILD_TESTING)
     endforeach()
     target_compile_definitions(test_qwen4_layers PRIVATE QWEN4_TEST_LINK_PARTS)
     # The MoE test compiles src/models/qwen4/qwen4_moe.mm into itself to read the block's intermediate buffers.
-    add_executable(test_qwen4_moe tests/test_qwen4_moe.mm src/kgen/kgen_moe.cpp src/kgen/kgen_q4dec.cpp src/kgen/kgen.cpp src/core/safetensors.mm src/core/metal_ctx.mm)
+    add_executable(test_qwen4_moe tests/test_qwen4_moe.mm src/kgen/kgen_q4dec.cpp src/kgen/kgen.cpp src/core/safetensors.mm src/core/metal_ctx.mm)
     target_include_directories(test_qwen4_moe PRIVATE ${MOMETAL_INCLUDE_DIRS})
     target_link_libraries(test_qwen4_moe PRIVATE mometal_embedded_shaders "-framework Metal" "-framework Foundation")
     mometal_target_defaults(test_qwen4_moe)

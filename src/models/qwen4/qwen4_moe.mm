@@ -16,10 +16,10 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "kgen_moe.hpp"
 #include "kgen_q4dec.hpp"
 #include "metal_bind.hpp"
 #include "metal_ctx.hpp"
+#include "mometal_fc.h"
 #include "qwen4_parts.hpp"
 
 #include <algorithm>
@@ -117,17 +117,73 @@ struct Core {
         dev = device;
         d = dims;
         shape = kgen::MoeShape{d.D, d.E, d.K, d.I, d.SI, d.max_rows};
-        const kgen::Library lib = kgen::moe_library(shape);
-        id<MTLLibrary> ml = (id<MTLLibrary>)mi::MetalContext::compile_source_cached(dev, "qwen4_moe", lib.source);
+        expect(shape.SI == shape.I && shape.max_rows >= kgen::MOE_DECODE_MAX_ROWS, "moe: SI must equal I and max_rows >= 8");
+        expect(shape.D % 1024u == 0u && shape.E % 64u == 0u && shape.E <= 256u && (1024u % shape.E) == 0u &&
+               shape.K >= 1u && shape.K <= 16u && (shape.K % 4u) == 0u &&
+               shape.I % 64u == 0u && shape.I <= 1024u && (32u % (shape.I / 32u)) == 0u &&
+               uint64_t(shape.max_rows) * shape.K <= 16384ull, "moe: unsupported MoE dimensions for offline TFC");
         auto mk_pso = [&](id<MTLLibrary> lib_m, const std::string& domain, const std::string& n, uint32_t imm_mask = 0u) {
             return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_cached(
                 dev, domain, lib_m, n, mi::PipelineHints::immutable_buffers(imm_mask, /*tg_mult32=*/true));
         };
+        @autoreleasepool {
+            id<MTLLibrary> moe_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_moe_m30.metallib");
+            expect(moe_lib != nil, "embedded tfc_moe_m30.metallib unavailable");
+            auto mk_tfc = [&](const std::string& fn_name, bool a16_v, bool with_a16) -> id<MTLComputePipelineState> {
+                MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
+                uint32_t fd = shape.D, fe = shape.E, fk = shape.K, fi = shape.I;
+                [fcv setConstantValue:&fd type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_D];
+                [fcv setConstantValue:&fe type:MTLDataTypeUInt atIndex:mi::fc::FC_NUM_EXPERTS];
+                [fcv setConstantValue:&fk type:MTLDataTypeUInt atIndex:mi::fc::FC_TOP_K];
+                [fcv setConstantValue:&fi type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_INTER];
+                if (with_a16) {
+                    bool ba = a16_v;
+                    [fcv setConstantValue:&ba type:MTLDataTypeBool atIndex:mi::fc::FC_ALIGNED16];
+                }
+                NSError* err = nil;
+                NSString* ns = [NSString stringWithUTF8String:fn_name.c_str()];
+                id<MTLFunction> fn = [moe_lib newFunctionWithName:ns constantValues:fcv error:&err];
+                expect(fn != nil, "failed to specialize TFC kernel " + fn_name);
+                MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+                desc.computeFunction = fn;
+                desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+                id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
+                expect(p != nil, "failed to create TFC PSO " + fn_name);
+                return p;
+            };
+            const uint32_t epl = shape.E / 32u;
+            const uint32_t epl_cap = (epl <= 2u) ? 2u : ((epl <= 4u) ? 4u : 8u);
+            const uint32_t k_cap = (shape.K <= 4u) ? 4u : ((shape.K <= 8u) ? 8u : 16u);
+            const std::string topk_fn = "tfc_moe_topk_epl" + std::to_string(epl_cap) + "_k" + std::to_string(k_cap);
+            const uint32_t lpr = shape.I / 32u, rpp = 32u / lpr;
+            const uint32_t np1 = std::max(1u, kgen::MOE_DN1_R / rpp);
+            const uint32_t npv = std::max(1u, kgen::MOE_DNV_R / rpp);
+            const std::string dn1_fn = "tfc_moe_dn1_np" + std::to_string(np1 <= 1u ? 1u : 2u);
+            const std::string dnv_fn = "tfc_moe_dnv_np" + std::to_string(npv <= 1u ? 1u : (npv <= 2u ? 2u : 4u));
+
+            for (int a = 0; a < 2; ++a) {
+                const bool al = (a == 0);
+                pso[al ? kgen::MOE_ROUTER1_A16 : kgen::MOE_ROUTER1_U] = mk_tfc("tfc_moe_router1", al, true);
+                pso[al ? kgen::MOE_ROUTERT_A16 : kgen::MOE_ROUTERT_U] = mk_tfc("tfc_moe_routert", al, true);
+                pso[al ? kgen::MOE_TOPK_A16    : kgen::MOE_TOPK_U]    = mk_tfc(topk_fn,           al, true);
+                pso[al ? kgen::MOE_GU1_A16     : kgen::MOE_GU1_U]     = mk_tfc("tfc_moe_gu1",     al, true);
+                pso[al ? kgen::MOE_DN1_A16     : kgen::MOE_DN1_U]     = mk_tfc(dn1_fn,            al, true);
+                pso[al ? kgen::MOE_GUT_A16     : kgen::MOE_GUT_U]     = mk_tfc("tfc_moe_gut",     al, true);
+                pso[al ? kgen::MOE_DNT_A16     : kgen::MOE_DNT_U]     = mk_tfc("tfc_moe_dnt",     al, true);
+                pso[al ? kgen::MOE_GUV_A16     : kgen::MOE_GUV_U]     = mk_tfc("tfc_moe_guv",     al, true);
+                pso[al ? kgen::MOE_DNV_A16     : kgen::MOE_DNV_U]     = mk_tfc(dnv_fn,            al, true);
+                pso[al ? kgen::MOE_GUT64_A16   : kgen::MOE_GUT64_U]   = mk_tfc("tfc_moe_gut64",   al, true);
+                pso[al ? kgen::MOE_DNT64_A16   : kgen::MOE_DNT64_U]   = mk_tfc("tfc_moe_dnt64",   al, true);
+            }
+            pso[kgen::MOE_SORT]   = mk_tfc("tfc_moe_sort_bm32", false, false);
+            pso[kgen::MOE_SORT8]  = mk_tfc("tfc_moe_sort_bm8",  false, false);
+            pso[kgen::MOE_SORT64] = mk_tfc("tfc_moe_sort_bm64", false, false);
+            pso[kgen::MOE_REDUCE] = mk_tfc("tfc_moe_reduce",    false, false);
+        }
         for (int r = 0; r < kgen::MOE_COUNT; ++r) {
-            pso[r] = mk_pso(ml, "qwen4_moe", lib.kernels[r]);
             const NSUInteger need = (r == kgen::MOE_SORT || r == kgen::MOE_SORT8 || r == kgen::MOE_SORT64) ? kgen::MOE_SORT_TG
                                                                                                            : (r == kgen::MOE_REDUCE ? kgen::MOE_RED_TG : 128);
-            expect(pso[r].maxTotalThreadsPerThreadgroup >= need, "pipeline " + lib.kernels[r] + " allows fewer than " + std::to_string(need) + " threads");
+            expect(pso[r].maxTotalThreadsPerThreadgroup >= need, "TFC MoE pipeline role " + std::to_string(r) + " allows fewer than " + std::to_string(need) + " threads");
         }
         {   // decode path (M=1..8)
             const std::string nr1 = "q4d_router1", ng = "q4d_gu", nd = "q4d_dn";
