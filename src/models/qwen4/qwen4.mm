@@ -3233,7 +3233,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     const bool late_ple = dsplit && !(verify && before_commit);   // run PLE gather after layer 0 is committed to the GPU
     bool ple_ready = !psplit || ples.empty() || verify;
 
-    const bool serial_dec = (M <= 2u && !profiling);
+    const bool serial_dec = (small && !profiling);
     const MTLDispatchType enc_type = serial_dec ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent;
     auto new_cb = [&]() {
         return (id<MTLCommandBuffer>)(fast_verify ? ctx.new_unretained_command_buffer() : ctx.new_command_buffer());
