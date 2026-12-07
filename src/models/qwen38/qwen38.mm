@@ -2754,7 +2754,7 @@ void Qwen38Model::reset() {
     cur_mrope_buf_ = nil;
     cur_vis_count_ = 0;
     mtp_alpha_ema_ = 0.72f;
-    draft_vocab_size_ = std::min<uint32_t>(FAST_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
+    draft_vocab_size_ = std::min<uint32_t>(dflash_loaded_ ? 98304u : FAST_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
     draft_miss_mask_ = 0u;
     reset_draft_row_map();
     token_history_.clear();
@@ -10736,8 +10736,8 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                                        top.best_pos >= last_suffix_src_pos_ - 8 && top.best_pos <= last_suffix_src_pos_ + 96);
                 const bool unambiguous = (sr0.n_branches == 1) || cur_near ||
                                          (top.match_len >= 6 && top.match_len >= sr0.b[1].match_len + 2);
-                const int min_match = top.from_session ? 4 : 8;
-                const int min_cont = (top.match_len >= 6) ? 3 : 4;
+                const int min_match = 8;
+                const int min_cont = 5;
                 if (unambiguous && top.match_len >= min_match && top.cont_len >= min_cont) {
                     df_suffix_len_ = std::min(top.cont_len, SuffixBranch::MAX_CONT);
                     std::memcpy(df_suffix_buf_, top.cont, static_cast<size_t>(df_suffix_len_) * sizeof(int));
@@ -12795,7 +12795,7 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
     push_history_tokens_batch(out_tokens.data(), out_tokens.size(), /*deduplicate_suffix=*/true);
     turn_boundary_pending_ = true;
     draft_miss_mask_ = 0u;
-    draft_vocab_size_ = std::min<uint32_t>(FAST_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
+    draft_vocab_size_ = std::min<uint32_t>(dflash_loaded_ ? 98304u : FAST_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
     if (out_tokens.size() >= 16) {
         int n_reg = 0, n_gt32 = 0, n_gt64 = 0, n_gt152 = 0;
         for (int tk : out_tokens) {
@@ -12807,11 +12807,11 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
         }
         if (n_reg >= 16) {
             if (n_gt152 * 10 > n_reg) draft_vocab_size_ = static_cast<uint32_t>(vocab_size_);
-            else if (n_gt64 * 10 > n_reg) draft_vocab_size_ = std::min<uint32_t>(HI_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
-            else if (n_gt32 * 10 > n_reg) draft_vocab_size_ = std::min<uint32_t>(MED_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
+            else if (n_gt64 * 10 > n_reg && draft_vocab_size_ < HI_DRAFT_VOCAB) draft_vocab_size_ = std::min<uint32_t>(HI_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
+            else if (n_gt32 * 10 > n_reg && draft_vocab_size_ < MED_DRAFT_VOCAB) draft_vocab_size_ = std::min<uint32_t>(MED_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
         }
     }
-    if (draft_vocab_size_ == MED_DRAFT_VOCAB) {
+    if (draft_vocab_size_ > draft_vbase_ && draft_vocab_size_ < static_cast<uint32_t>(vocab_size_)) {
         rebuild_draft_row_map_for_vocab(draft_vocab_size_);
     }
     return best.position;
@@ -13127,7 +13127,7 @@ bool Qwen38Model::load_state_from_file(const std::string& path, std::vector<int>
     turn_boundary_pending_ = true;
     draft_miss_mask_ = 0u;
     // Size the draft vocabulary from the restored tokens, as forward() does for a prompt.
-    draft_vocab_size_ = std::min<uint32_t>(FAST_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
+    draft_vocab_size_ = std::min<uint32_t>(dflash_loaded_ ? 98304u : FAST_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
     if (out_tokens.size() >= 16) {
         int n_reg = 0, n_gt32 = 0, n_gt64 = 0, n_gt152 = 0;
         for (int tk : out_tokens) {
@@ -13139,11 +13139,11 @@ bool Qwen38Model::load_state_from_file(const std::string& path, std::vector<int>
         }
         if (n_reg >= 16) {
             if (n_gt152 * 10 > n_reg) draft_vocab_size_ = static_cast<uint32_t>(vocab_size_);
-            else if (n_gt64 * 10 > n_reg) draft_vocab_size_ = std::min<uint32_t>(HI_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
-            else if (n_gt32 * 10 > n_reg) draft_vocab_size_ = std::min<uint32_t>(MED_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
+            else if (n_gt64 * 10 > n_reg && draft_vocab_size_ < HI_DRAFT_VOCAB) draft_vocab_size_ = std::min<uint32_t>(HI_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
+            else if (n_gt32 * 10 > n_reg && draft_vocab_size_ < MED_DRAFT_VOCAB) draft_vocab_size_ = std::min<uint32_t>(MED_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
         }
     }
-    if (draft_vocab_size_ == MED_DRAFT_VOCAB) {
+    if (draft_vocab_size_ > draft_vbase_ && draft_vocab_size_ < static_cast<uint32_t>(vocab_size_)) {
         rebuild_draft_row_map_for_vocab(draft_vocab_size_);
     }
     return true;
