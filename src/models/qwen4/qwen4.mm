@@ -31,6 +31,7 @@
 #include "prefix_cache.hpp"
 #include "spec_engine.hpp"
 #include "state_bank.hpp"
+#include "state_io.hpp"
 #include "qwen4_ane.hpp"
 #include "radix_kv.hpp"
 #include "sampler.hpp"
@@ -7258,12 +7259,7 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
     total_state += I.kv.size() * (2ull * kv_active + 2ull * sb_active + bk_active);
     if (I.mtp.on) total_state += 2ull * mtp_h_bytes + 2ull * mtp_kv_active + 2ull * mtp_sb_active + mtp_bk_active;
 
-    const auto mem_budgets = MemoryGovernor::compute_budgets(I.ctx.recommended_max_working_set_size());
-    size_t staging_cap = mem_budgets.micache_staging_bytes;
-    if (const char* ov = std::getenv("MOMETAL_MICACHE_STREAM_THRESHOLD_BYTES")) {
-        const unsigned long long v = std::strtoull(ov, nullptr, 10);
-        if (v >= 65536ull) staging_cap = static_cast<size_t>(v);
-    }
+    const size_t staging_cap = state_io::micache_staging_threshold_bytes(I.ctx.recommended_max_working_set_size());
 
     if (total_state > staging_cap) {
         // Bounded <=64 MiB (16 MiB <=24 GiB) F_NOCACHE streaming MICACHE3 save — 100% wire-compatible,
@@ -7277,41 +7273,11 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
         MultimodalCacheMeta meta{0, 0u};
         MicacheV3Ext v3_ext{};
         v3_ext.flags = MICACHE_V3_FLAG_HAS_CHECKSUM;
-
-        const size_t tok_bytes = tokens.size() * sizeof(int);
-        const uint64_t v3_ext_off = sizeof(hdr) + tok_bytes + sizeof(meta);
-        const uint64_t pre_pad_off = v3_ext_off + sizeof(v3_ext);
-        const uint64_t state_base_off = micache_align16(pre_pad_off);
-        const size_t pad_bytes = static_cast<size_t>(state_base_off - pre_pad_off);
+        static const std::vector<uint64_t> kNoImages;
 
         const uint64_t tmp_seq = I.save_tmp_seq.fetch_add(1ull, std::memory_order_relaxed);
-        const std::string tmp_path = path + "." + std::to_string(static_cast<long>(::getpid())) + "." +
-                                     std::to_string(tmp_seq) + ".tmp";
-        int fd = ::open(tmp_path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
-        if (fd < 0) return false;
-        set_fd_nocache(fd);
-
-        auto pwrite_all = [&](const void* buf, size_t nbytes, uint64_t file_off) -> bool {
-            const uint8_t* p = static_cast<const uint8_t*>(buf);
-            size_t done = 0;
-            while (done < nbytes) {
-                const size_t chunk = std::min<size_t>(nbytes - done, 16ull << 20);
-                ssize_t w = ::pwrite(fd, p + done, chunk, static_cast<off_t>(file_off + done));
-                if (w < 0) {
-                    if (errno == EINTR) continue;
-                    return false;
-                }
-                if (w == 0) return false;
-                done += static_cast<size_t>(w);
-            }
-            return true;
-        };
-        auto cleanup_fail = [&]() -> bool {
-            ::close(fd);
-            std::error_code ec;
-            std::filesystem::remove(tmp_path, ec);
-            return false;
-        };
+        state_io::MicacheStreamWriter writer;
+        if (!writer.open(path, tmp_seq)) return false;
 
         std::vector<uint8_t> host_prefix(meta_sz + ple_meta_sz + ring_sz, 0u);
         Q4DiskStateMeta dm{};
@@ -7345,14 +7311,10 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
             std::memcpy(host_prefix.data() + hoff, ring_tails.data(), ring_tails.size() * sizeof(float));
         }
 
-        static constexpr char kZeroPad[16] = {};
-        bool ok = pwrite_all(&hdr, sizeof(hdr), 0) &&
-                  pwrite_all(tokens.data(), tok_bytes, sizeof(hdr)) &&
-                  pwrite_all(&meta, sizeof(meta), sizeof(hdr) + tok_bytes) &&
-                  pwrite_all(&v3_ext, sizeof(v3_ext), v3_ext_off) &&
-                  (pad_bytes == 0 || pwrite_all(kZeroPad, pad_bytes, pre_pad_off)) &&
-                  pwrite_all(host_prefix.data(), host_prefix.size(), state_base_off);
-        if (!ok) return cleanup_fail();
+        uint64_t v3_ext_off = 0, state_base_off = 0;
+        bool ok = writer.write_v3_prefix(hdr, tokens, meta, kNoImages, v3_ext, v3_ext_off, state_base_off) &&
+                  writer.pwrite_all(host_prefix.data(), host_prefix.size(), state_base_off);
+        if (!ok) return false;
 
         const size_t per_tok_kv = (static_cast<size_t>(I.bd.Hkv) * I.bd.Dh * sizeof(uint16_t)) / elem_div;
         const size_t per_tok_sb = (I.bd.kv_bits < 16u)
@@ -7371,24 +7333,8 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
             const uint8_t* sp = static_cast<const uint8_t*>([stage contents]);
 
             auto blit_buf_stream = [&](id src_buf, size_t nbytes, size_t pad_to, uint64_t dst_file_off) -> bool {
-                size_t done = 0;
-                while (done < nbytes) {
-                    const size_t chunk = std::min<size_t>(nbytes - done, stage_sz);
-                    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_command_buffer();
-                    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                    [blit copyFromBuffer:(id<MTLBuffer>)src_buf sourceOffset:done toBuffer:stage destinationOffset:0 size:chunk];
-                    [blit endEncoding];
-                    [cb commit];
-                    [cb waitUntilCompleted];
-                    if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return false;
-                    if (!pwrite_all(sp, chunk, dst_file_off + done)) return false;
-                    done += chunk;
-                }
-                if (pad_to > nbytes) {
-                    const size_t zp = pad_to - nbytes;
-                    if (!pwrite_all(kZeroPad, zp, dst_file_off + nbytes)) return false;
-                }
-                return true;
+                return state_io::blit_buffer_stream_to_writer(
+                    I.ctx, stage, sp, stage_sz, src_buf, nbytes, pad_to, writer, dst_file_off);
             };
 
             auto stream_kv_cache = [&](const q4m::KvCache& c, const RadixKvPool& pool, id pt_buf,
@@ -7423,11 +7369,11 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
                     [cb waitUntilCompleted];
                     if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return false;
 
-                    if (!pwrite_all(sp + sk_off, k_sl, k_base + static_cast<size_t>(t0) * per_tok_kv) ||
-                        !pwrite_all(sp + sv_off, k_sl, v_base + static_cast<size_t>(t0) * per_tok_kv) ||
-                        (sb_sl > 0 && !pwrite_all(sp + sks_off, sb_sl, ks_base + static_cast<size_t>(t0) * per_tok_sb)) ||
-                        (sb_sl > 0 && !pwrite_all(sp + svs_off, sb_sl, vs_base + static_cast<size_t>(t0) * per_tok_sb)) ||
-                        (bk_sl > 0 && !pwrite_all(sp + sbk_off, bk_sl, bk_base + static_cast<size_t>(t0 / cr) * bk_row_bytes))) {
+                    if (!writer.pwrite_all(sp + sk_off, k_sl, k_base + static_cast<size_t>(t0) * per_tok_kv) ||
+                        !writer.pwrite_all(sp + sv_off, k_sl, v_base + static_cast<size_t>(t0) * per_tok_kv) ||
+                        (sb_sl > 0 && !writer.pwrite_all(sp + sks_off, sb_sl, ks_base + static_cast<size_t>(t0) * per_tok_sb)) ||
+                        (sb_sl > 0 && !writer.pwrite_all(sp + svs_off, sb_sl, vs_base + static_cast<size_t>(t0) * per_tok_sb)) ||
+                        (bk_sl > 0 && !writer.pwrite_all(sp + sbk_off, bk_sl, bk_base + static_cast<size_t>(t0 / cr) * bk_row_bytes))) {
                         return false;
                     }
                     t0 += nt;
@@ -7465,39 +7411,8 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
                 }
             }
         }
-        if (!ok) return cleanup_fail();
-
-        const uint64_t seed = compute_micache_v3_header_seed(hdr, v3_ext, tokens.data(), tok_bytes, meta, nullptr, 0);
-        MicacheFastHasher hasher(seed);
-        std::vector<uint8_t> rbuf(std::min<size_t>(4ull << 20, total_state));
-        size_t hashed = 0;
-        while (hashed < total_state) {
-            const size_t want = std::min<size_t>(rbuf.size(), total_state - hashed);
-            ssize_t nr = ::pread(fd, rbuf.data(), want, static_cast<off_t>(state_base_off + hashed));
-            if (nr < 0) {
-                if (errno == EINTR) continue;
-                return cleanup_fail();
-            }
-            if (nr == 0) return cleanup_fail();
-            hasher.update(rbuf.data(), static_cast<size_t>(nr));
-            hashed += static_cast<size_t>(nr);
-        }
-        v3_ext.payload_hash = hasher.finalize();
-        if (!pwrite_all(&v3_ext, sizeof(v3_ext), v3_ext_off)) return cleanup_fail();
-        if (::fsync(fd) != 0) return cleanup_fail();
-        if (::close(fd) != 0) {
-            std::error_code ec;
-            std::filesystem::remove(tmp_path, ec);
-            return false;
-        }
-        std::error_code ec;
-        std::filesystem::rename(tmp_path, path, ec);
-        if (ec) {
-            std::error_code rec;
-            std::filesystem::remove(tmp_path, rec);
-            return false;
-        }
-        return true;
+        if (!ok) return false;
+        return writer.finalize_and_rename(hdr, tokens, meta, kNoImages, v3_ext, v3_ext_off, state_base_off, total_state);
     }
 
     @autoreleasepool {
@@ -7601,60 +7516,19 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
         std::vector<int> toks_copy = tokens;
         std::string path_copy = path;
         const uint64_t tmp_seq = I.save_tmp_seq.fetch_add(1ull, std::memory_order_relaxed);
-        const uint64_t pre_pad_off = sizeof(hdr) + static_cast<uint64_t>(toks_copy.size()) * sizeof(int) + sizeof(meta) + sizeof(v3_ext);
-        const size_t pad_bytes = static_cast<size_t>(micache_align16(pre_pad_off) - pre_pad_off);
 
         try {
             I.save_in_flight.store(true, std::memory_order_release);
-            I.save_thread = std::thread([&I, stage_owner = std::move(stage_owner), stage_ptr, hdr, meta, v3_ext, pad_bytes, tmp_seq,
+            I.save_thread = std::thread([&I, stage_owner = std::move(stage_owner), stage_ptr, hdr, meta, v3_ext, tmp_seq,
                                          toks_copy = std::move(toks_copy), path_copy = std::move(path_copy), total_state]() mutable {
                 struct SaveFlagGuard {
                     std::atomic<bool>& flag;
                     ~SaveFlagGuard() { flag.store(false, std::memory_order_release); }
                 } flag_guard{I.save_in_flight};
 
-                v3_ext.payload_hash = compute_micache_v3_hash(hdr, v3_ext, toks_copy.data(), toks_copy.size() * sizeof(int),
-                                                              meta, nullptr, 0, stage_ptr, total_state);
-                const std::string tmp_path = path_copy + "." + std::to_string(static_cast<long>(::getpid())) + "." +
-                                             std::to_string(tmp_seq) + ".tmp";
-                int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
-                if (fd < 0) return;
-                set_fd_nocache(fd);
-                auto write_all = [&](const void* buf, size_t nbytes) -> bool {
-                    const uint8_t* p = static_cast<const uint8_t*>(buf);
-                    size_t done = 0;
-                    while (done < nbytes) {
-                        const size_t chunk = std::min<size_t>(nbytes - done, 16ull * 1024ull * 1024ull);
-                        ssize_t w = ::write(fd, p + done, chunk);
-                        if (w < 0) {
-                            if (errno == EINTR) continue;
-                            return false;
-                        }
-                        if (w == 0) return false;
-                        done += static_cast<size_t>(w);
-                    }
-                    return true;
-                };
-                static constexpr char kZeroPad[16] = {};
-                bool ok = write_all(&hdr, sizeof(hdr)) &&
-                          write_all(toks_copy.data(), toks_copy.size() * sizeof(int)) &&
-                          write_all(&meta, sizeof(meta)) &&
-                          write_all(&v3_ext, sizeof(v3_ext)) &&
-                          (pad_bytes == 0 || write_all(kZeroPad, pad_bytes)) &&
-                          write_all(stage_ptr, total_state);
-                if (ok && ::fsync(fd) != 0) ok = false;
-                if (::close(fd) != 0) ok = false;
-                if (ok) {
-                    std::error_code ec;
-                    std::filesystem::rename(tmp_path, path_copy, ec);
-                    if (ec) {
-                        std::error_code rec;
-                        std::filesystem::remove(tmp_path, rec);
-                    }
-                } else {
-                    std::error_code ec;
-                    std::filesystem::remove(tmp_path, ec);
-                }
+                static const std::vector<uint64_t> kNoImages;
+                (void)state_io::write_micache_v3_atomic(
+                    path_copy, tmp_seq, hdr, toks_copy, meta, kNoImages, v3_ext, stage_ptr, total_state, /*log_errors=*/false);
             });
             return true;
         } catch (...) {
@@ -7670,56 +7544,18 @@ bool Qwen4Model::load_state_from_file(const std::string& path, std::vector<int>&
     out_image_hashes.clear();
     I.wait_pending_save();
 
-    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) return false;
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(sizeof(PrefixCacheHeader))) {
-        ::close(fd);
+    state_io::MicacheMmapReader reader;
+    state_io::ParsedMicacheFile pf;
+    if (!reader.open_and_parse(path, compute_model_hash(I.info), static_cast<uint32_t>(I.ctx_limit),
+                               /*require_v3=*/true, /*allow_images=*/false, /*log_errors=*/false, pf)) {
         return false;
     }
-    const size_t file_size = static_cast<size_t>(st.st_size);
-    const size_t page_sz = static_cast<size_t>(::getpagesize());
-    const size_t map_len = ((file_size + page_sz - 1u) / page_sz) * page_sz;
-    void* mapped = ::mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
-    ::close(fd);
-    if (mapped == MAP_FAILED) return false;
-    struct MmapGuard {
-        void* ptr;
-        size_t len;
-        ~MmapGuard() {
-            if (ptr && ptr != MAP_FAILED) {
-                (void)::madvise(ptr, len, MADV_DONTNEED);
-                ::munmap(ptr, len);
-            }
-        }
-    } map_guard{mapped, map_len};
-
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(mapped);
-    PrefixCacheHeader hdr{};
-    std::memcpy(&hdr, base, sizeof(hdr));
-    bool is_v2 = false, is_aligned16 = false;
-    if (!parse_micache_header(hdr, is_v2, is_aligned16) || !is_micache_v3(hdr) ||
-        hdr.model_hash != compute_model_hash(I.info) || hdr.pos < 1u || hdr.pos > static_cast<uint32_t>(I.ctx_limit))
-        return false;
-
-    const size_t tok_bytes = static_cast<size_t>(hdr.pos) * sizeof(int);
-    if (tok_bytes > file_size - sizeof(PrefixCacheHeader)) return false;
-    size_t cursor = sizeof(PrefixCacheHeader) + tok_bytes;
-    if (sizeof(MultimodalCacheMeta) > file_size - cursor) return false;
-    MultimodalCacheMeta meta{};
-    std::memcpy(&meta, base + cursor, sizeof(meta));
-    cursor += sizeof(meta);
-    if (meta.num_images != 0u) return false;
-    if (sizeof(MicacheV3Ext) > file_size - cursor) return false;
-    MicacheV3Ext v3_ext{};
-    std::memcpy(&v3_ext, base + cursor, sizeof(v3_ext));
-    cursor += sizeof(v3_ext);
-    const size_t data_off = static_cast<size_t>(micache_align16(cursor));
-    if (data_off > file_size || hdr.state_bytes != file_size - data_off) return false;
-    if ((v3_ext.flags & MICACHE_V3_FLAG_HAS_CHECKSUM) == 0u) return false;
-    const uint64_t ph = compute_micache_v3_hash(hdr, v3_ext, base + sizeof(PrefixCacheHeader), tok_bytes,
-                                                meta, nullptr, 0, base + data_off, static_cast<size_t>(hdr.state_bytes));
-    if (ph != v3_ext.payload_hash) return false;
+    const uint8_t* base = reader.data();
+    void* mapped = reader.raw_mapped();
+    const size_t map_len = reader.map_len();
+    const PrefixCacheHeader& hdr = pf.hdr;
+    const size_t tok_bytes = pf.tok_bytes;
+    const size_t data_off = pf.data_off;
 
     auto align16 = [](size_t v) -> size_t { return (v + 15ull) & ~15ull; };
     const size_t meta_sz = align16(sizeof(Q4DiskStateMeta));
