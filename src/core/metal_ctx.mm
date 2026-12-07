@@ -3,6 +3,7 @@
 
 #include "metal_ctx.hpp"
 #include "embedded_metallib.hpp"
+#include "memory_governor.hpp"
 #include "metal_include.hpp"
 #include "safetensors.hpp"
 
@@ -469,6 +470,11 @@ MetalContext::~MetalContext() {
             }
             residency_set_ = nil;
         }
+        {
+            std::lock_guard<std::mutex> lk(residency_mtx_);
+            resident_alloc_sizes_.clear();
+            resident_bytes_ = 0;
+        }
         archives_.clear();
         pipelines_.clear();
         libraries_.clear();
@@ -477,18 +483,73 @@ MetalContext::~MetalContext() {
     }
 }
 
-void MetalContext::add_resident_allocations(const std::vector<id>& allocs, bool commit_now) {
+size_t MetalContext::resident_bytes() const {
+    std::lock_guard<std::mutex> lk(residency_mtx_);
+    return resident_bytes_;
+}
+
+size_t MetalContext::residency_cap_bytes() const {
+    return MemoryGovernor::compute_budgets(recommended_max_working_set_size()).residency_cap_bytes;
+}
+
+void MetalContext::add_resident_allocations(const std::vector<id>& allocs, bool commit_now, bool required) {
     if (allocs.empty() || !residency_set_) return;
     if (@available(macOS 15.0, *)) {
-        std::vector<__unsafe_unretained id<MTLAllocation>> valid;
-        valid.reserve(allocs.size());
+        struct Cand {
+            __unsafe_unretained id<MTLAllocation> alloc;
+            uintptr_t key;
+            size_t bytes;
+        };
+        std::vector<Cand> cands;
+        cands.reserve(allocs.size());
         for (id a : allocs) {
-            if (a != nil) valid.push_back((id<MTLAllocation>)a);
+            if (a == nil) continue;
+            id<MTLAllocation> al = (id<MTLAllocation>)a;
+            cands.push_back(Cand{al, reinterpret_cast<uintptr_t>((__bridge void*)al),
+                                 static_cast<size_t>([al allocatedSize])});
         }
-        if (valid.empty()) return;
+        if (cands.empty()) return;
+
+        const size_t cap = residency_cap_bytes();
+        size_t need_headroom = 0;
+        if (!required && cap > 0u) {
+            std::lock_guard<std::mutex> lk(residency_mtx_);
+            size_t projected = resident_bytes_;
+            for (const auto& c : cands) {
+                if (resident_alloc_sizes_.find(c.key) == resident_alloc_sizes_.end()) {
+                    projected += c.bytes;
+                }
+            }
+            if (projected > cap) {
+                need_headroom = projected - cap;
+            }
+        }
+        if (need_headroom > 0u) {
+            (void)MemoryGovernor::instance().ensure_headroom(need_headroom);
+        }
+
+        std::vector<__unsafe_unretained id<MTLAllocation>> to_add;
+        to_add.reserve(cands.size());
         std::lock_guard<std::mutex> lk(residency_mtx_);
+        for (const auto& c : cands) {
+            if (resident_alloc_sizes_.find(c.key) != resident_alloc_sizes_.end()) continue;
+            if (!required && cap > 0u && resident_bytes_ + c.bytes > cap) {
+                if (!residency_cap_warned_) {
+                    residency_cap_warned_ = true;
+                    std::fprintf(stderr,
+                                 "[mometal] Residency cap reached (%.1f / %.1f MiB); leaving remaining direct-bound weights unpinned\n",
+                                 static_cast<double>(resident_bytes_) / (1024.0 * 1024.0),
+                                 static_cast<double>(cap) / (1024.0 * 1024.0));
+                }
+                continue;
+            }
+            resident_alloc_sizes_.emplace(c.key, c.bytes);
+            resident_bytes_ += c.bytes;
+            to_add.push_back(c.alloc);
+        }
+        if (to_add.empty()) return;
         id<MTLResidencySet> rset = (id<MTLResidencySet>)residency_set_;
-        [rset addAllocations:valid.data() count:valid.size()];
+        [rset addAllocations:to_add.data() count:to_add.size()];
         if (commit_now) {
             [rset commit];
         }
@@ -498,15 +559,22 @@ void MetalContext::add_resident_allocations(const std::vector<id>& allocs, bool 
 void MetalContext::remove_resident_allocations(const std::vector<id>& allocs, bool commit_now) {
     if (allocs.empty() || !residency_set_) return;
     if (@available(macOS 15.0, *)) {
-        std::vector<__unsafe_unretained id<MTLAllocation>> valid;
-        valid.reserve(allocs.size());
-        for (id a : allocs) {
-            if (a != nil) valid.push_back((id<MTLAllocation>)a);
-        }
-        if (valid.empty()) return;
+        std::vector<__unsafe_unretained id<MTLAllocation>> to_remove;
+        to_remove.reserve(allocs.size());
         std::lock_guard<std::mutex> lk(residency_mtx_);
+        for (id a : allocs) {
+            if (a == nil) continue;
+            id<MTLAllocation> al = (id<MTLAllocation>)a;
+            const uintptr_t key = reinterpret_cast<uintptr_t>((__bridge void*)al);
+            auto it = resident_alloc_sizes_.find(key);
+            if (it == resident_alloc_sizes_.end()) continue;
+            resident_bytes_ = (resident_bytes_ >= it->second) ? (resident_bytes_ - it->second) : 0u;
+            resident_alloc_sizes_.erase(it);
+            to_remove.push_back(al);
+        }
+        if (to_remove.empty()) return;
         id<MTLResidencySet> rset = (id<MTLResidencySet>)residency_set_;
-        [rset removeAllocations:valid.data() count:valid.size()];
+        [rset removeAllocations:to_remove.data() count:to_remove.size()];
         if (commit_now) {
             [rset commit];
         }

@@ -126,11 +126,14 @@ public:
     static void flush_global_pso_cache();
 
     // Queue-level MTLResidencySet (macOS 15+). When it is unavailable, add and remove do nothing.
-    // Weight buffers, KV slabs and scratch heaps added to it stay resident without per-encoder useResource: calls.
+    // Indirect-address allocations (KV slabs, slab tables, scratch heaps) pass required=true;
+    // direct-bound weight buffers pass required=false and obey MemoryGovernor::residency_cap_bytes.
     bool supports_residency_set() const { return residency_set_ != nil; }
     id residency_set() const { return residency_set_; }
-    void add_resident_allocations(const std::vector<id>& allocs, bool commit_now = true);
+    void add_resident_allocations(const std::vector<id>& allocs, bool commit_now = true, bool required = true);
     void remove_resident_allocations(const std::vector<id>& allocs, bool commit_now = true);
+    size_t resident_bytes() const;
+    size_t residency_cap_bytes() const;
 
     // GPU buffer allocation
     id alloc_private(size_t bytes);
@@ -157,6 +160,9 @@ private:
     std::string gpu_slug_;
     mutable std::mutex mtx_;
     mutable std::mutex residency_mtx_;
+    std::unordered_map<uintptr_t, size_t> resident_alloc_sizes_;
+    size_t resident_bytes_ = 0;
+    bool residency_cap_warned_ = false;
     std::unordered_map<std::string, id> libraries_;
     std::unordered_map<std::string, id> pipelines_;
     std::unordered_map<std::string, std::shared_ptr<BinaryArchiveState>> archives_;

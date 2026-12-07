@@ -2049,6 +2049,12 @@ bool Qwen38Model::alloc_kv_slab(uint32_t slab_idx, uint32_t num_pages) {
     const size_t slab_sb_sz = (kv_bits_ < 16)
         ? (static_cast<size_t>(num_pages) * RadixKvPool::PAGE_TOK * num_kv_heads_ * (head_dim_ / 64) * 2 * sizeof(uint16_t))
         : 0ull;
+    size_t n_full_attn = 0;
+    for (int i = 0; i < num_layers_; ++i) {
+        if (!layers_[i].is_linear) ++n_full_attn;
+    }
+    const size_t slab_total_bytes = n_full_attn * (2ull * slab_kv_sz + 2ull * slab_sb_sz);
+    (void)MemoryGovernor::instance().ensure_headroom(slab_total_bytes);
 
     int cur_layer = -1;
     try {
@@ -2261,22 +2267,10 @@ bool Qwen38Model::evict_lru_ram_snapshot_for_kv() {
         }
         return false;
     };
-    size_t victim = ram_snapshots_.size();
-    bool victim_reclaimable = false;
-    for (size_t i = 0; i < ram_snapshots_.size(); ++i) {
-        const auto& s = ram_snapshots_[i];
-        if (!s.kv_valid || s.page_slots.empty()) continue;
-        const bool excl = has_exclusive_page(s);
-        if (victim == ram_snapshots_.size() ||
-            (excl != victim_reclaimable && excl) ||
-            (excl == victim_reclaimable &&
-             (s.pin_priority < ram_snapshots_[victim].pin_priority ||
-              (s.pin_priority == ram_snapshots_[victim].pin_priority &&
-               s.last_used_seq < ram_snapshots_[victim].last_used_seq)))) {
-            victim = i;
-            victim_reclaimable = excl;
-        }
-    }
+    const size_t victim = mi::state_bank::select_kv_eviction_victim(
+        ram_snapshots_,
+        [](const RamSnapshot& s) { return s.kv_valid && !s.page_slots.empty(); },
+        has_exclusive_page);
     if (victim == ram_snapshots_.size()) return false;
     if (ram_snapshots_[victim].save_cb != nil) {
         [(id<MTLCommandBuffer>)ram_snapshots_[victim].save_cb waitUntilCompleted];
@@ -2317,7 +2311,10 @@ void Qwen38Model::prepare_kv_write(int start_pos, int n_tokens, std::vector<Radi
             }
             return alloc_kv_slab(s_idx, n_pages);
         };
-        return kv_pool_.ensure_writable_range(active_kv_pages_, start_pos, n_tokens, out_cow_ops, slab_cb);
+        auto trim_cb = [this](uint32_t min_keep) {
+            trim_empty_kv_slabs(min_keep);
+        };
+        return kv_pool_.ensure_writable_range(active_kv_pages_, start_pos, n_tokens, out_cow_ops, slab_cb, trim_cb);
     };
 
     bool ok = try_ensure(/*allow_over_cap=*/false);
@@ -11746,20 +11743,17 @@ bool Qwen38Model::save_state_to_file(const std::string& path, const std::vector<
         @autoreleasepool {
             id<MTLBuffer> stage = ctx_.alloc_shared_uninit(stage_sz);
             const uint8_t* sp = static_cast<const uint8_t*>([stage contents]);
-
-            auto blit_buf_stream = [&](id src_buf, size_t nbytes, uint64_t dst_file_off) -> bool {
-                return state_io::blit_buffer_stream_to_writer(
-                    ctx_, stage, sp, stage_sz, src_buf, nbytes, nbytes, writer, dst_file_off);
-            };
+            state_io::BlitStreamBatcher batcher(ctx_, stage, sp, stage_sz, writer);
 
             size_t off = 0;
             for (int i = 0; i < num_layers_ && ok; ++i) {
                 if (layers_[i].is_linear) {
-                    ok = blit_buf_stream(states_[i].conv_state, cs_bytes, state_base_off + off);
+                    ok = batcher.enqueue(states_[i].conv_state, cs_bytes, cs_bytes, state_base_off + off);
                     off += cs_bytes;
-                    if (ok) ok = blit_buf_stream(states_[i].ssm_state, ss_bytes, state_base_off + off);
+                    if (ok) ok = batcher.enqueue(states_[i].ssm_state, ss_bytes, ss_bytes, state_base_off + off);
                     off += ss_bytes;
                 } else {
+                    if (!batcher.flush()) { ok = false; break; }
                     const size_t k_base = state_base_off + off;
                     const size_t v_base = k_base + kv_active;
                     const size_t ks_base = v_base + kv_active;
@@ -11806,28 +11800,29 @@ bool Qwen38Model::save_state_to_file(const std::string& path, const std::vector<
             }
             if (ok && mtp_loaded_) {
                 if (mtp_kv_active > 0) {
-                    ok = blit_buf_stream(mtp_k_cache_, mtp_kv_active, state_base_off + off);
+                    ok = batcher.enqueue(mtp_k_cache_, mtp_kv_active, mtp_kv_active, state_base_off + off);
                     off += mtp_kv_active;
-                    if (ok) ok = blit_buf_stream(mtp_v_cache_, mtp_kv_active, state_base_off + off);
+                    if (ok) ok = batcher.enqueue(mtp_v_cache_, mtp_kv_active, mtp_kv_active, state_base_off + off);
                     off += mtp_kv_active;
                     if (ok && mtp_sb_active > 0) {
-                        ok = blit_buf_stream(mtp_k_sb_, mtp_sb_active, state_base_off + off);
+                        ok = batcher.enqueue(mtp_k_sb_, mtp_sb_active, mtp_sb_active, state_base_off + off);
                         off += mtp_sb_active;
-                        if (ok) ok = blit_buf_stream(mtp_v_sb_, mtp_sb_active, state_base_off + off);
+                        if (ok) ok = batcher.enqueue(mtp_v_sb_, mtp_sb_active, mtp_sb_active, state_base_off + off);
                         off += mtp_sb_active;
                     }
                 }
-                if (ok) ok = blit_buf_stream(buf_mtp_last_hid_, mtp_hid_bytes, state_base_off + off);
+                if (ok) ok = batcher.enqueue(buf_mtp_last_hid_, mtp_hid_bytes, mtp_hid_bytes, state_base_off + off);
                 off += mtp_hid_bytes;
             }
             if (ok && dflash_loaded_) {
                 for (int l = 0; l < dflash_->config().num_layers && ok; ++l) {
-                    ok = blit_buf_stream(df_k_cache_[l], df_ring_sz, state_base_off + off);
+                    ok = batcher.enqueue(df_k_cache_[l], df_ring_sz, df_ring_sz, state_base_off + off);
                     off += df_ring_sz;
-                    if (ok) ok = blit_buf_stream(df_v_cache_[l], df_ring_sz, state_base_off + off);
+                    if (ok) ok = batcher.enqueue(df_v_cache_[l], df_ring_sz, df_ring_sz, state_base_off + off);
                     off += df_ring_sz;
                 }
             }
+            if (ok) ok = batcher.flush();
         }
         if (!ok) return false;
         return writer.finalize_and_rename(hdr, tokens, meta, image_hashes, v3_ext, v3_ext_off, state_base_off, total_state);
@@ -12124,9 +12119,16 @@ void Qwen38Model::collect_keep_warm_buffers() {
     add_buf(buf_kv_page_table_);
     add_buf(buf_sk_part_sq_);
     if (ctx_.supports_residency_set()) {
-        std::vector<id> res_allocs = keep_warm_bufs_;
-        if (scratch_heap_ != nil) res_allocs.push_back(scratch_heap_);
-        ctx_.add_resident_allocations(res_allocs, /*commit_now=*/true);
+        std::vector<id> required_allocs;
+        if (scratch_heap_ != nil) required_allocs.push_back(scratch_heap_);
+        for (const auto& st : states_) {
+            if (st.buf_slab_table != nil) required_allocs.push_back(st.buf_slab_table);
+        }
+        if (buf_kv_page_table_ != nil) required_allocs.push_back(buf_kv_page_table_);
+        if (!required_allocs.empty()) {
+            ctx_.add_resident_allocations(required_allocs, /*commit_now=*/false, /*required=*/true);
+        }
+        ctx_.add_resident_allocations(keep_warm_bufs_, /*commit_now=*/true, /*required=*/false);
     }
 }
 
@@ -12138,41 +12140,11 @@ bool Qwen38Model::save_ram_snapshot(const std::vector<int>& tokens,
 
     // Service pending memory pressure & mark completed snapshots volatile BEFORE allocating/selecting slots.
     service_snapshot_pressure_and_volatility();
-    const auto mem_budgets = MemoryGovernor::compute_budgets(ctx_.recommended_max_working_set_size());
-    if (mem_budgets.snapshot_dirty_cap_bytes == 0u ||
-        MemoryGovernor::instance().pressure() >= MemoryPressureLevel::CRITICAL) {
-        return false;
-    }
-
-    // An identical snapshot already exists: refresh its priority and LRU sequence, with no GPU blit.
-    for (auto& s : ram_snapshots_) {
-        if (!s.kv_valid) continue;
-        if (s.save_cb != nil) {
-            id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)s.save_cb;
-            if (scb.status >= MTLCommandBufferStatusCompleted) {
-                const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
-                s.save_cb = nil;
-                if (!ok) {
-                    mi::state_bank::discard_and_release_buffer(s.gdn_buf);
-                    kv_pool_.release_pages(s.page_slots);
-                    s.kv_valid = false;
-                    continue;
-                }
-            }
-        }
-        if (s.position == pos_ && s.rope_delta == rope_delta_ &&
-            s.tokens == tokens && s.image_hashes == image_hashes) {
-            s.pin_priority = std::max(s.pin_priority, pin_priority);
-            s.last_used_seq = ++ram_snap_seq_;
-            s.mtp_pos = mtp_loaded_ ? mtp_pos_ : 0;
-            if (!s.has_df_ring) {
-                s.df_kv_len = dflash_loaded_ ? df_kv_len_ : 0;
-                s.df_ring_valid_from = dflash_loaded_ ? df_ring_valid_from_ : 0;
-                s.df_ring_epoch = df_ring_epoch_;
-            }
-            return true;
-        }
-    }
+    auto invalidate_slot = [this](RamSnapshot& s) {
+        mi::state_bank::discard_and_release_buffer(s.gdn_buf);
+        kv_pool_.release_pages(s.page_slots);
+        s.kv_valid = false;
+    };
 
     const size_t cs_bytes = 3ull * lin_conv_dim_ * sizeof(float);
     const size_t ss_bytes = static_cast<size_t>(lin_num_v_heads_) * lin_head_v_dim_ * lin_head_k_dim_ * sizeof(uint16_t);
@@ -12188,37 +12160,30 @@ bool Qwen38Model::save_ram_snapshot(const std::vector<int>& tokens,
         if (layers_[i].is_linear) slot_bytes += cs_bytes + ss_bytes;
     }
 
-    const size_t max_slots_by_budget = (slot_bytes > 0)
-        ? std::clamp<size_t>(mem_budgets.snapshot_dirty_cap_bytes / slot_bytes, 1u, MAX_RAM_SNAPSHOTS)
-        : MAX_RAM_SNAPSHOTS;
+    const size_t max_slots_by_budget = mi::state_bank::max_snapshot_slots(
+        ctx_.recommended_max_working_set_size(), slot_bytes, MAX_RAM_SNAPSHOTS);
+    if (max_slots_by_budget == 0u) return false;
 
-    // Choose a slot: an invalidated one first, then a new one up to max_slots_by_budget, then evict the least
-    // recently used slot of the lowest pin_priority.
-    size_t target_idx = ram_snapshots_.size();
-    for (size_t i = 0; i < ram_snapshots_.size(); ++i) {
-        if (!ram_snapshots_[i].kv_valid) {
-            if (target_idx == ram_snapshots_.size() ||
-                ram_snapshots_[i].last_used_seq < ram_snapshots_[target_idx].last_used_seq) {
-                target_idx = i;
+    // An identical snapshot already exists: refresh its priority and LRU sequence, with no GPU blit.
+    for (auto& s : ram_snapshots_) {
+        if (!s.kv_valid) continue;
+        if (!mi::state_bank::poll_capture_cb(s.save_cb, [&]() { invalidate_slot(s); })) continue;
+        if (s.position == pos_ && s.rope_delta == rope_delta_ &&
+            s.tokens == tokens && s.image_hashes == image_hashes) {
+            s.pin_priority = std::max(s.pin_priority, pin_priority);
+            s.last_used_seq = ++ram_snap_seq_;
+            s.mtp_pos = mtp_loaded_ ? mtp_pos_ : 0;
+            if (!s.has_df_ring) {
+                s.df_kv_len = dflash_loaded_ ? df_kv_len_ : 0;
+                s.df_ring_valid_from = dflash_loaded_ ? df_ring_valid_from_ : 0;
+                s.df_ring_epoch = df_ring_epoch_;
             }
+            return true;
         }
     }
-    if (target_idx == ram_snapshots_.size()) {
-        if (ram_snapshots_.size() < max_slots_by_budget) {
-            ram_snapshots_.emplace_back();
-            target_idx = ram_snapshots_.size() - 1;
-        } else {
-            target_idx = 0;
-            for (size_t i = 1; i < ram_snapshots_.size(); ++i) {
-                const auto& cur = ram_snapshots_[i];
-                const auto& best = ram_snapshots_[target_idx];
-                if (cur.pin_priority < best.pin_priority ||
-                    (cur.pin_priority == best.pin_priority && cur.last_used_seq < best.last_used_seq)) {
-                    target_idx = i;
-                }
-            }
-        }
-    }
+
+    const size_t target_idx = mi::state_bank::select_capture_slot(
+        ram_snapshots_, max_slots_by_budget, [](const RamSnapshot& s) { return s.kv_valid; });
 
     RamSnapshot& slot = ram_snapshots_[target_idx];
     if (slot.save_cb != nil) {
@@ -12297,24 +12262,18 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
     if (target_tokens.size() <= 1 || ram_snapshots_.empty()) return 0;
     service_snapshot_pressure_and_volatility();
 
+    auto invalidate_slot = [this](RamSnapshot& s) {
+        mi::state_bank::discard_and_release_buffer(s.gdn_buf);
+        kv_pool_.release_pages(s.page_slots);
+        s.kv_valid = false;
+    };
+
     std::vector<size_t> cands;
     cands.reserve(ram_snapshots_.size());
     for (size_t i = 0; i < ram_snapshots_.size(); ++i) {
         RamSnapshot& s = ram_snapshots_[i];
         if (!s.kv_valid) continue;
-        if (s.save_cb != nil) {
-            id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)s.save_cb;
-            if (scb.status >= MTLCommandBufferStatusCompleted) {
-                const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
-                s.save_cb = nil;
-                if (!ok) {
-                    mi::state_bank::discard_and_release_buffer(s.gdn_buf);
-                    kv_pool_.release_pages(s.page_slots);
-                    s.kv_valid = false;
-                    continue;
-                }
-            }
-        }
+        if (!mi::state_bank::poll_capture_cb(s.save_cb, [&]() { invalidate_slot(s); })) continue;
         if (s.position <= 0 || s.position >= static_cast<int>(target_tokens.size())) continue;
         if (mtp_loaded_ && s.mtp_pos > kv_cap_) continue;
         if (s.tokens.size() != static_cast<size_t>(s.position)) continue;
@@ -12323,51 +12282,19 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
         if (s.image_hashes.size() > target_image_hashes.size()) continue;
         if (!std::equal(s.image_hashes.begin(), s.image_hashes.end(), target_image_hashes.begin())) continue;
         if (!std::equal(s.tokens.begin(), s.tokens.end(), target_tokens.begin())) continue;
-        if (image_token_id_ >= 0 && (!target_image_hashes.empty() || !s.image_hashes.empty())) {
-            if (target_tokens[static_cast<size_t>(s.position) - 1] == image_token_id_ &&
-                target_tokens[static_cast<size_t>(s.position)] == image_token_id_) {
-                continue;
-            }
-            size_t spans = 0;
-            for (int k = 0; k < s.position; ++k) {
-                if (target_tokens[static_cast<size_t>(k)] == image_token_id_ &&
-                    (k == 0 || target_tokens[static_cast<size_t>(k - 1)] != image_token_id_)) {
-                    ++spans;
-                }
-            }
-            if (spans != s.image_hashes.size()) {
-                continue;
-            }
+        if ((!target_image_hashes.empty() || !s.image_hashes.empty()) &&
+            !mi::state_bank::prefix_image_spans_match(target_tokens, s.position, image_token_id_, s.image_hashes.size())) {
+            continue;
         }
         cands.push_back(i);
     }
     if (cands.empty()) return 0;
-    std::sort(cands.begin(), cands.end(), [&](size_t a, size_t b) {
-        const auto& sa = ram_snapshots_[a];
-        const auto& sb = ram_snapshots_[b];
-        if (sa.position != sb.position) return sa.position > sb.position;
-        return sa.last_used_seq > sb.last_used_seq;
-    });
+    mi::state_bank::sort_restore_candidates(ram_snapshots_, cands);
 
     int best_idx = -1;
     for (size_t idx : cands) {
         RamSnapshot& cand = ram_snapshots_[idx];
-        if (cand.save_cb != nil) {
-            id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)cand.save_cb;
-            [scb waitUntilCompleted];
-            const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
-            cand.save_cb = nil;
-            if (!ok) {
-                mi::state_bank::discard_and_release_buffer(cand.gdn_buf);
-                kv_pool_.release_pages(cand.page_slots);
-                cand.kv_valid = false;
-                continue;
-            }
-        }
-        if (cand.gdn_buf != nil && !mi::state_bank::pin_buffer_nonvolatile(cand.gdn_buf)) {
-            mi::state_bank::discard_and_release_buffer(cand.gdn_buf);
-            kv_pool_.release_pages(cand.page_slots);
-            cand.kv_valid = false;
+        if (!mi::state_bank::wait_and_pin_candidate(cand.save_cb, cand.gdn_buf, [&]() { invalidate_slot(cand); })) {
             continue;
         }
         best_idx = static_cast<int>(idx);

@@ -13,6 +13,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -351,11 +352,16 @@ inline uint64_t compute_model_hash(const ModelInfo& info) {
         if (te != std::string::npos) ane_tag = qd.substr(ts, te - ts);
     }
     uint64_t scanned_bytes = 0ull;
-    const uint64_t weight_fp = compute_safetensors_dir_fingerprint(info.model_dir, &scanned_bytes);
+    std::error_code ec_canon;
+    const std::filesystem::path canon_p = info.model_dir.empty()
+        ? std::filesystem::path{}
+        : std::filesystem::weakly_canonical(std::filesystem::path(info.model_dir), ec_canon);
+    const std::string model_dir_key = (!ec_canon && !canon_p.empty()) ? canon_p.string() : info.model_dir;
+    const uint64_t weight_fp = compute_safetensors_dir_fingerprint(model_dir_key, &scanned_bytes);
     uint64_t weight_bytes = static_cast<uint64_t>(info.mapped_weight_bytes);
     if (weight_bytes == 0) weight_bytes = scanned_bytes;
     uint64_t h = fnv1a_64(info.arch.data(), info.arch.size());
-    h = fnv1a_64(info.model_dir.data(), info.model_dir.size(), h);
+    h = fnv1a_64(model_dir_key.data(), model_dir_key.size(), h);
     h = fnv1a_64(qd.data(), qd.size(), h);
     h = fnv1a_64(&info.num_layers, sizeof(info.num_layers), h);
     h = fnv1a_64(&info.num_visits, sizeof(info.num_visits), h);
@@ -627,6 +633,10 @@ public:
         bool ok = model.save_state_to_file(path, tokens, image_hashes);
         if (ok) {
             record_saved_ckpt(mhash, tokens, image_hashes, path);
+            // If save completed synchronously (no pending background writer), prune now using actual size.
+            if (max_bytes_ > 0 && !model.has_pending_save()) {
+                evict_lru(max_bytes_, 0ull);
+            }
         }
         return ok;
     }
@@ -895,8 +905,34 @@ private:
         return p.extension() == ".tmp" || fn.find(".tmp.", at) != std::string::npos;
     }
 
+    struct DirFlock {
+        int fd = -1;
+        explicit DirFlock(const std::string& dir) {
+            if (dir.empty()) return;
+            const std::string lock_path = dir + "/.micache.lock";
+            fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+            if (fd >= 0) {
+                while (::flock(fd, LOCK_EX) != 0) {
+                    if (errno == EINTR) continue;
+                    ::close(fd);
+                    fd = -1;
+                    break;
+                }
+            }
+        }
+        ~DirFlock() {
+            if (fd >= 0) {
+                ::flock(fd, LOCK_UN);
+                ::close(fd);
+            }
+        }
+        DirFlock(const DirFlock&) = delete;
+        DirFlock& operator=(const DirFlock&) = delete;
+    };
+
     void reap_stale_tmp(std::chrono::seconds min_age) const {
         if (dir_.empty()) return;
+        DirFlock lock(dir_);
         std::error_code ec;
         const auto now = std::filesystem::file_time_type::clock::now();
         for (const auto& e : std::filesystem::directory_iterator(dir_, ec)) {
@@ -912,6 +948,8 @@ private:
     }
 
     void evict_lru(uint64_t max_bytes, uint64_t incoming_bytes = 0ull) const {
+        if (dir_.empty()) return;
+        DirFlock lock(dir_);
         std::error_code ec;
         const auto now = std::filesystem::file_time_type::clock::now();
         constexpr auto kStaleTmpAge = std::chrono::seconds(60);

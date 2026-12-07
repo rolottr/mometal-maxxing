@@ -1,14 +1,18 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <functional>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace mi {
 
-// Copy-on-write (COW) pool of 32-token KV pages, allocated in slabs with per-slab free lists.
+// Copy-on-write (COW) pool of 32-token KV pages, allocated in slabs with per-slab free lists
+// and an exact 128-bit chained radix prefix index over sealed 32-token blocks.
 //
 // Contract shared with the GPU backend:
 //   - Page size: 32 tokens (PAGE_TOK = 32, PAGE_SHIFT = 5).
@@ -36,6 +40,18 @@ public:
         1536u, 1536u, 1536u, 1536u
     };
 
+    struct RadixKey {
+        uint64_t lo = 0ull;
+        uint64_t hi = 0ull;
+        bool operator==(const RadixKey& o) const noexcept { return lo == o.lo && hi == o.hi; }
+    };
+
+    struct RadixKeyHash {
+        size_t operator()(const RadixKey& k) const noexcept {
+            return static_cast<size_t>(k.lo ^ (k.hi * 0x9E3779B97F4A7C15ull));
+        }
+    };
+
     struct CowCopyOp {
         uint32_t src_packed_id = INVALID_PAGE;
         uint32_t dst_packed_id = INVALID_PAGE;
@@ -46,22 +62,24 @@ public:
     };
 
     struct PageMeta {
-        uint32_t packed_id       = INVALID_PAGE; // (slab_idx << 16) | page_in_slab
-        uint32_t slab_idx        = 0u;
-        uint32_t page_in_slab    = 0u;
-        uint32_t refcnt          = 0u;
-        uint64_t img_sig         = 0u;
-        uint64_t last_img_sig    = 0u;
-        int32_t  rope_delta      = 0;
-        int32_t  last_rope_delta = 0;
-        uint8_t  filled          = 0u;           // 0..32 valid tokens written
-        bool     sealed          = false;        // true once filled == 32
-        bool     in_free         = false;
+        uint32_t packed_id    = INVALID_PAGE; // (slab_idx << 16) | page_in_slab
+        uint32_t slab_idx     = 0u;
+        uint32_t page_in_slab = 0u;
+        uint32_t refcnt       = 0u;
+        uint8_t  filled       = 0u;           // 0..32 valid tokens written
+        bool     sealed       = false;        // true once filled == 32
+        bool     in_free      = false;
+        bool     radix_indexed = false;       // true when registered in radix_index_
+        RadixKey radix_key{};                 // chained 128-bit prefix hash when radix_indexed
+        uint64_t ctx_sig      = 0ull;         // context signature (rope_delta + image hashes) when radix_indexed
+        std::array<int, PAGE_TOK> block_tokens{}; // exact 32 tokens stored in this page for collision-free verification
     };
 
     // Called when the pool needs the GPU backend to allocate slab `slab_idx` with
     // `num_pages` physical pages. Returns true on success.
     using SlabAllocFn = std::function<bool(uint32_t slab_idx, uint32_t num_pages)>;
+    // Optional callback invoked when a partial multi-slab ensure_writable_range() rolls back newly created empty slabs.
+    using SlabTrimFn  = std::function<void(uint32_t new_slab_count)>;
 
     RadixKvPool() = default;
 
@@ -86,12 +104,28 @@ public:
         return h;
     }
 
+    static inline uint64_t make_ctx_sig(int rope_delta, uint64_t img_sig) noexcept {
+        return splitmix64(img_sig ^ (static_cast<uint64_t>(static_cast<uint32_t>(rope_delta)) << 32) ^ 0xA0761D6478BD642Full);
+    }
+
+    static inline RadixKey step_radix_key(const RadixKey& prev, const int* block32, uint64_t ctx_sig) noexcept {
+        uint64_t lo = prev.lo ^ splitmix64(ctx_sig ^ 0x9E3779B97F4A7C15ull);
+        uint64_t hi = prev.hi ^ splitmix64(ctx_sig ^ 0xBF58476D1CE4E5B9ull);
+        for (uint32_t i = 0u; i < PAGE_TOK; ++i) {
+            const uint64_t t = static_cast<uint64_t>(static_cast<uint32_t>(block32[i]));
+            lo = splitmix64(lo ^ (t + (static_cast<uint64_t>(i) << 32)));
+            hi = splitmix64(hi ^ ((t * 0x9E3779B185EBCA87ull) ^ static_cast<uint64_t>(i)));
+        }
+        return RadixKey{lo, hi};
+    }
+
     uint32_t num_slabs() const { return num_slabs_; }
     uint32_t total_pages() const { return static_cast<uint32_t>(pages_.size()); }
     uint32_t total_token_capacity() const { return total_pages() * PAGE_TOK; }
     uint32_t slab_page_count(uint32_t s) const { return (s < num_slabs_) ? slab_pages_[s] : 0u; }
     uint32_t slab_live_count(uint32_t s) const { return (s < num_slabs_) ? slab_live_[s] : 0u; }
     uint32_t live_pages() const { return live_pages_; }
+    size_t   radix_indexed_pages() const { return radix_index_.size(); }
     uint32_t free_pages() const {
         uint32_t n = 0u;
         for (uint32_t s = 0u; s < num_slabs_; ++s) {
@@ -126,6 +160,7 @@ public:
             m.filled = 0u;
             m.sealed = false;
             m.in_free = true;
+            m.radix_indexed = false;
             fl.push_back(slot);
         }
         ++num_slabs_;
@@ -147,6 +182,7 @@ public:
         if (m.refcnt == 0u) {
             --live_pages_;
             --slab_live_[m.slab_idx];
+            unindex_radix(slot);
             if (!m.in_free) {
                 m.in_free = true;
                 slab_free_[m.slab_idx].push_back(slot);
@@ -196,12 +232,14 @@ public:
     // [start_pos, start_pos + n_tokens). If the partial tail page at `start_pos` (start_pos % 32 != 0)
     // is shared (refcnt > 1) or sealed, allocates a private page, replaces `seq_pages[tail_pg]`,
     // and appends a CowCopyOp to `out_cow_ops`.
-    // If allocation fails, returns false and leaves `seq_pages` and `out_cow_ops` unchanged.
+    // If allocation fails or throws, rolls back all newly allocated pages AND trims any trailing
+    // empty slabs newly registered during this call (invoking optional `trim_cb`).
     bool ensure_writable_range(std::vector<uint32_t>& seq_pages,
                                int start_pos,
                                int n_tokens,
                                std::vector<CowCopyOp>& out_cow_ops,
-                               const SlabAllocFn& alloc_cb) {
+                               const SlabAllocFn& alloc_cb,
+                               const SlabTrimFn& trim_cb = {}) {
         if (start_pos < 0) return false;
         if (n_tokens <= 0) return true;
         const uint64_t start_u = static_cast<uint64_t>(start_pos);
@@ -213,20 +251,29 @@ public:
         const uint32_t first_pg = static_cast<uint32_t>(first_pg_u);
         const uint32_t first_off = static_cast<uint32_t>(start_u) & (PAGE_TOK - 1u);
         const uint32_t need_pages = static_cast<uint32_t>(last_pg_u) + 1u;
+        const uint32_t slabs_before = num_slabs_;
 
         // Allocation phase: acquire every new slot before mutating `seq_pages` or `out_cow_ops`.
-        // The guard releases them if an allocation fails or `alloc_cb` throws.
+        // The guard releases them AND trims newly registered empty slabs if allocation fails or throws.
         std::vector<uint32_t> newly_alloc;
         struct AllocRollbackGuard {
             RadixKvPool* pool;
             std::vector<uint32_t>& slots;
+            uint32_t orig_slabs;
+            const SlabTrimFn& trim_fn;
             bool armed = true;
             ~AllocRollbackGuard() {
                 if (armed) {
                     for (uint32_t s : slots) pool->release(s);
+                    if (pool->num_slabs_ > orig_slabs) {
+                        if (trim_fn) trim_fn(orig_slabs);
+                        if (pool->num_slabs_ > orig_slabs) {
+                            (void)pool->trim_trailing_empty_slabs(orig_slabs);
+                        }
+                    }
                 }
             }
-        } alloc_guard{this, newly_alloc, true};
+        } alloc_guard{this, newly_alloc, slabs_before, trim_cb, true};
 
         uint32_t cow_first_slot = INVALID_SLOT;
         if (first_off > 0u && first_pg < seq_pages.size()) {
@@ -280,10 +327,7 @@ public:
             const PageMeta src_copy = pages_[old_slot];
             PageMeta& dst_m = pages_[cow_first_slot];
             dst_m.filled = static_cast<uint8_t>(first_off);
-            dst_m.rope_delta = src_copy.rope_delta;
-            dst_m.img_sig = src_copy.img_sig;
-            dst_m.last_rope_delta = src_copy.last_rope_delta;
-            dst_m.last_img_sig = src_copy.last_img_sig;
+            std::memcpy(dst_m.block_tokens.data(), src_copy.block_tokens.data(), first_off * sizeof(int));
 
             // The CowCopyOp takes over the reference on `old_slot` until the GPU copy finishes or is rolled back.
             out_cow_ops.push_back(CowCopyOp{
@@ -308,11 +352,8 @@ public:
         for (uint32_t pg = excl_from; pg < overlap_end; ++pg) {
             PageMeta& m = pages_[seq_pages[pg]];
             if (!m.sealed && m.refcnt == 1u) {
+                unindex_radix(seq_pages[pg]);
                 m.filled = 0u;
-                m.rope_delta = 0;
-                m.img_sig = 0ull;
-                m.last_rope_delta = 0;
-                m.last_img_sig = 0ull;
             }
         }
         while (seq_pages.size() > need_pages) {
@@ -356,13 +397,14 @@ public:
     }
 
     // Commit `n_tokens` written at `[start_pos, start_pos + n_tokens)` into `seq_pages`.
-    // Updates `filled`, seals every completed 32-token page, and releases unused speculative tail pages.
+    // Stores exact per-page tokens, seals every completed 32-token page, indexes sealed pages
+    // into the radix prefix table, and releases unused speculative tail pages.
     void commit_tokens(std::vector<uint32_t>& seq_pages,
                        int start_pos,
                        const int* tokens,
                        int n_tokens,
-                       int rope_delta,
-                       uint64_t img_sig) {
+                       int rope_delta = 0,
+                       uint64_t img_sig = 0ull) {
         if (start_pos < 0 || n_tokens <= 0 || !tokens) return;
         const uint64_t end_pos_u = static_cast<uint64_t>(start_pos) + static_cast<uint64_t>(n_tokens);
         const uint32_t keep_pages = static_cast<uint32_t>((end_pos_u + PAGE_TOK - 1ull) >> PAGE_SHIFT);
@@ -373,6 +415,7 @@ public:
             seq_pages.pop_back();
         }
 
+        const uint64_t ctx_sig = make_ctx_sig(rope_delta, img_sig);
         uint64_t pos = static_cast<uint64_t>(start_pos);
         while (pos < end_pos_u) {
             const uint32_t pg = static_cast<uint32_t>(pos >> PAGE_SHIFT);
@@ -382,26 +425,22 @@ public:
                 std::min<uint64_t>(PAGE_TOK - off, end_pos_u - pos));
             const uint32_t end_off = off + span;
 
-            PageMeta& m = pages_[seq_pages[pg]];
+            const uint32_t slot = seq_pages[pg];
+            PageMeta& m = pages_[slot];
             if (!m.sealed) {
-                if (off == 0u) {
-                    m.rope_delta = rope_delta;
-                    m.img_sig = img_sig;
-                    m.last_rope_delta = rope_delta;
-                    m.last_img_sig = img_sig;
-                } else if (img_sig != m.last_img_sig || rope_delta != m.last_rope_delta) {
-                    const uint64_t trans_mix = splitmix64(
-                        static_cast<uint64_t>(off) ^
-                        (static_cast<uint64_t>(static_cast<uint32_t>(rope_delta)) << 32) ^
-                        0xD1B54A32D192ED03ull);
-                    m.img_sig = splitmix64(m.img_sig ^ trans_mix ^ splitmix64(img_sig));
-                    m.last_rope_delta = rope_delta;
-                    m.last_img_sig = img_sig;
-                }
+                const uint64_t tok_off = pos - static_cast<uint64_t>(start_pos);
+                std::memcpy(m.block_tokens.data() + off, tokens + tok_off, span * sizeof(int));
                 if (end_off > m.filled) m.filled = static_cast<uint8_t>(end_off);
                 if (end_off == PAGE_TOK) {
                     m.filled = PAGE_TOK;
                     m.sealed = true;
+                    // Register in the chained radix index if page 0 or predecessor page is indexed.
+                    const bool prev_ok = (pg == 0u) || (pages_[seq_pages[pg - 1u]].radix_indexed);
+                    if (prev_ok) {
+                        const RadixKey prev_k = (pg == 0u) ? RadixKey{} : pages_[seq_pages[pg - 1u]].radix_key;
+                        const RadixKey key = step_radix_key(prev_k, m.block_tokens.data(), ctx_sig);
+                        index_radix(slot, key, ctx_sig);
+                    }
                 }
             }
             pos += span;
@@ -414,7 +453,35 @@ public:
         }
     }
 
-    // Release trailing pages beyond `ceil(valid_pos / 32)` (e.g. after error rollback).
+    // Longest-prefix radix lookup over sealed 32-token blocks matching `(tokens, rope_delta, img_sig)`.
+    // Verifies exact 32-token block equality on every matched page (zero hash-collision risk).
+    // Returns the number of matched full 32-token pages (caller must call retain_pages() if adopting them).
+    size_t match_radix_prefix(const int* tokens,
+                              size_t n_tokens,
+                              std::vector<uint32_t>& out_slots,
+                              int rope_delta = 0,
+                              uint64_t img_sig = 0ull) const {
+        out_slots.clear();
+        if (!tokens || n_tokens < PAGE_TOK || radix_index_.empty()) return 0u;
+        const size_t max_blocks = n_tokens >> PAGE_SHIFT;
+        const uint64_t ctx_sig = make_ctx_sig(rope_delta, img_sig);
+        RadixKey cur{};
+        for (size_t b = 0u; b < max_blocks; ++b) {
+            const int* blk = tokens + b * PAGE_TOK;
+            cur = step_radix_key(cur, blk, ctx_sig);
+            auto it = radix_index_.find(cur);
+            if (it == radix_index_.end()) break;
+            const uint32_t slot = it->second;
+            if (slot >= pages_.size()) break;
+            const PageMeta& m = pages_[slot];
+            if (!m.sealed || !m.radix_indexed || m.refcnt == 0u || m.ctx_sig != ctx_sig) break;
+            if (std::memcmp(m.block_tokens.data(), blk, PAGE_TOK * sizeof(int)) != 0) break;
+            out_slots.push_back(slot);
+        }
+        return out_slots.size();
+    }
+
+    // Release trailing pages beyond `ceil(valid_pos / 32)` (e.g. after error rollback or rewind_to).
     void truncate_seq(std::vector<uint32_t>& seq_pages, int valid_pos) {
         const uint32_t keep_pages = (valid_pos > 0)
             ? ((static_cast<uint32_t>(valid_pos) + PAGE_TOK - 1u) >> PAGE_SHIFT)
@@ -438,6 +505,9 @@ public:
         while (num_slabs_ > min_keep_slabs && slab_live_[num_slabs_ - 1u] == 0u) {
             const uint32_t s = num_slabs_ - 1u;
             const uint32_t base = slab_base_slot_[s];
+            for (uint32_t slot = base; slot < pages_.size(); ++slot) {
+                unindex_radix(slot);
+            }
             pages_.resize(base);
             slab_pages_[s] = 0u;
             slab_base_slot_[s] = 0u;
@@ -449,16 +519,34 @@ public:
     }
 
 private:
+    void index_radix(uint32_t slot, const RadixKey& key, uint64_t ctx_sig) {
+        unindex_radix(slot);
+        PageMeta& m = pages_[slot];
+        m.radix_key = key;
+        m.ctx_sig = ctx_sig;
+        m.radix_indexed = true;
+        radix_index_[key] = slot;
+    }
+
+    void unindex_radix(uint32_t slot) {
+        PageMeta& m = pages_[slot];
+        if (!m.radix_indexed) return;
+        auto it = radix_index_.find(m.radix_key);
+        if (it != radix_index_.end() && it->second == slot) {
+            radix_index_.erase(it);
+        }
+        m.radix_indexed = false;
+        m.radix_key = RadixKey{};
+        m.ctx_sig = 0ull;
+    }
+
     void reset_for_alloc(uint32_t slot) {
+        unindex_radix(slot);
         PageMeta& m = pages_[slot];
         m.refcnt = 1u;
         m.filled = 0u;
         m.sealed = false;
         m.in_free = false;
-        m.img_sig = 0ull;
-        m.rope_delta = 0;
-        m.last_img_sig = 0ull;
-        m.last_rope_delta = 0;
         ++live_pages_;
         ++slab_live_[m.slab_idx];
     }
@@ -471,6 +559,7 @@ private:
 
     std::vector<PageMeta> pages_;
     std::vector<uint32_t> slab_free_[MAX_SLABS];
+    std::unordered_map<RadixKey, uint32_t, RadixKeyHash> radix_index_;
 };
 
 } // namespace mi

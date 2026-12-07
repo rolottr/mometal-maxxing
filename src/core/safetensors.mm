@@ -3,6 +3,7 @@
 
 #include "safetensors.hpp"
 #include "json.hpp"
+#include "memory_governor.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -349,10 +350,15 @@ void advise_fd_readahead(int fd, size_t offset, size_t length, std::atomic<size_
 }
 
 size_t default_working_set_prefetch_budget(id<MTLDevice> device) {
-    uint64_t ws = device ? [device recommendedMaxWorkingSetSize] : 0ull;
-    if (ws == 0ull) return 8ull * 1024ull * 1024ull * 1024ull;
-    // Cap read-ahead at 75% of the recommended GPU working set, so a large model does not cause paging.
-    return static_cast<size_t>((ws / 4ull) * 3ull);
+    const uint64_t ws = device ? [device recommendedMaxWorkingSetSize] : 0ull;
+    const auto budgets = MemoryGovernor::compute_budgets(ws);
+    // Cap read-ahead by BOTH 65% of live available RAM and 72% of GPU recommended working set,
+    // preventing UBC thrashing or swap on 16-36 GiB Macs when loading large checkpoints.
+    size_t cap = budgets.prefetch_cap_bytes;
+    if (budgets.residency_cap_bytes > 0u) {
+        cap = (cap > 0u) ? std::min(cap, budgets.residency_cap_bytes) : budgets.residency_cap_bytes;
+    }
+    return cap > 0u ? cap : (8ull << 30u);
 }
 
 ShardLoadResult load_shard_isolated(id device_id, const std::string& path,

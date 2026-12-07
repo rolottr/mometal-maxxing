@@ -1,11 +1,12 @@
 #pragma once
 
-// Shared MICACHE3 file I/O primitives for Qwen3.8 and Qwen4 models:
-// - Bounded F_NOCACHE streaming writer (RAII temp file + 4 MiB pread checksum + fsync + atomic rename)
+// Shared MICACHE3 file I/O primitives for Qwen3.8, Qwen4, and Inkling2 models:
+// - Bounded F_NOCACHE streaming writer (RAII temp file + single-pass sequential hash when writes are
+//   in-order, falling back to 4 MiB pread hash only for out-of-order sliced writes + fsync + atomic rename)
+// - Batched GPU->staging->disk BlitStreamBatcher (packs small GDN/PLE/conv blits into 1 CB per flush)
 // - Atomic monolithic async writer (used by background save_thread)
 // - RAII page-aligned mmap reader with MICACHE1/2/3 header parsing and integrity checksum verification
 // - MemoryGovernor staging-cap lookup (with MOMETAL_MICACHE_STREAM_THRESHOLD_BYTES override)
-// - Metal blit-stream helper (#ifdef __OBJC__)
 
 #include "memory_governor.hpp"
 #include "prefix_cache.hpp"
@@ -82,7 +83,7 @@ inline bool pwrite_all_fd(int fd, const void* buf, size_t nbytes, uint64_t file_
     return true;
 }
 
-// Atomic monolithic MICACHE3 writer used inside the background save_thread.
+// Atomic monolithic MICACHE3 writer used inside background save threads or small checkpoints.
 inline bool write_micache_v3_atomic(
     const std::string& path,
     uint64_t tmp_seq,
@@ -142,7 +143,11 @@ inline bool write_micache_v3_atomic(
     return false;
 }
 
-// RAII F_NOCACHE streaming MICACHE3 writer: automatically cleans up temp file on any early return.
+// RAII F_NOCACHE streaming MICACHE3 writer:
+// - Automatically feeds an in-flight MicacheFastHasher whenever payload writes land sequentially at
+//   `state_base_off + seq_hashed_` (zero second SSD read pass for sequential checkpoints!).
+// - Falls back seamlessly to a bounded 4 MiB pread pass ONLY for any trailing bytes written out of order.
+// - Automatically removes the temp file on any early return / exception.
 class MicacheStreamWriter {
 public:
     MicacheStreamWriter() = default;
@@ -162,11 +167,32 @@ public:
         }
         set_fd_nocache(fd_);
         committed_ = false;
+        has_seq_hasher_ = false;
+        seq_hash_broken_ = false;
+        state_base_off_ = 0;
+        seq_hashed_bytes_ = 0;
         return true;
     }
 
-    bool pwrite_all(const void* buf, size_t nbytes, uint64_t file_off) const noexcept {
-        return fd_ >= 0 && pwrite_all_fd(fd_, buf, nbytes, file_off);
+    bool pwrite_all(const void* buf, size_t nbytes, uint64_t file_off) noexcept {
+        if (fd_ < 0) return false;
+        if (!pwrite_all_fd(fd_, buf, nbytes, file_off)) return false;
+        if (has_seq_hasher_ && !seq_hash_broken_ && nbytes > 0) {
+            if (file_off == state_base_off_ + seq_hashed_bytes_) {
+                seq_hasher_.update(buf, nbytes);
+                seq_hashed_bytes_ += nbytes;
+            } else if (file_off >= state_base_off_) {
+                // Out-of-order write into payload region; remaining bytes after seq_hashed_bytes_
+                // will be hashed via bounded pread in finalize_and_rename().
+                if (file_off < state_base_off_ + seq_hashed_bytes_) {
+                    // Overwrite of already-hashed bytes: must re-hash from scratch in finalize.
+                    seq_hashed_bytes_ = 0;
+                    seq_hasher_ = MicacheFastHasher(seq_seed_);
+                }
+                seq_hash_broken_ = true;
+            }
+        }
+        return true;
     }
 
     bool write_v3_prefix(
@@ -176,7 +202,7 @@ public:
         const std::vector<uint64_t>& image_hashes,
         const MicacheV3Ext& v3_ext,
         uint64_t& out_v3_ext_off,
-        uint64_t& out_state_base_off) const noexcept
+        uint64_t& out_state_base_off) noexcept
     {
         const size_t tok_bytes = tokens.size() * sizeof(int);
         const size_t img_bytes = image_hashes.size() * sizeof(uint64_t);
@@ -185,15 +211,32 @@ public:
         out_state_base_off = micache_align16(pre_pad_off);
         const size_t pad_bytes = static_cast<size_t>(out_state_base_off - pre_pad_off);
 
-        return pwrite_all(&hdr, sizeof(hdr), 0) &&
-               pwrite_all(tokens.data(), tok_bytes, sizeof(hdr)) &&
-               pwrite_all(&meta, sizeof(meta), sizeof(hdr) + tok_bytes) &&
-               (img_bytes == 0 || pwrite_all(image_hashes.data(), img_bytes, sizeof(hdr) + tok_bytes + sizeof(meta))) &&
-               pwrite_all(&v3_ext, sizeof(v3_ext), out_v3_ext_off) &&
-               (pad_bytes == 0 || pwrite_all(kZeroPad16, pad_bytes, pre_pad_off));
+        const bool ok =
+            pwrite_all_fd(fd_, &hdr, sizeof(hdr), 0) &&
+            pwrite_all_fd(fd_, tokens.data(), tok_bytes, sizeof(hdr)) &&
+            pwrite_all_fd(fd_, &meta, sizeof(meta), sizeof(hdr) + tok_bytes) &&
+            (img_bytes == 0 || pwrite_all_fd(fd_, image_hashes.data(), img_bytes, sizeof(hdr) + tok_bytes + sizeof(meta))) &&
+            pwrite_all_fd(fd_, &v3_ext, sizeof(v3_ext), out_v3_ext_off) &&
+            (pad_bytes == 0 || pwrite_all_fd(fd_, kZeroPad16, pad_bytes, pre_pad_off));
+        if (ok) {
+            state_base_off_ = out_state_base_off;
+            seq_seed_ = compute_micache_v3_header_seed(
+                hdr, v3_ext,
+                tokens.data(), tok_bytes,
+                meta,
+                image_hashes.empty() ? nullptr : image_hashes.data(), img_bytes);
+            seq_hasher_ = MicacheFastHasher(seq_seed_);
+            seq_hashed_bytes_ = 0;
+            seq_hash_broken_ = false;
+            has_seq_hasher_ = true;
+        }
+        return ok;
     }
 
-    // Computes bit-exact MICACHE3 payload_hash via bounded 4 MiB F_NOCACHE pread pass, patches v3_ext,
+    size_t sequentially_hashed_bytes() const noexcept { return seq_hashed_bytes_; }
+
+    // Finalizes bit-exact MICACHE3 payload_hash (0 bytes pread if written sequentially, otherwise
+    // hashes only the suffix past `seq_hashed_bytes_` in bounded 4 MiB chunks), patches v3_ext,
     // fsyncs, closes, and atomically renames the temp file into place.
     bool finalize_and_rename(
         const PrefixCacheHeader& hdr,
@@ -206,29 +249,38 @@ public:
         size_t total_state)
     {
         if (fd_ < 0) return false;
-        const size_t tok_bytes = tokens.size() * sizeof(int);
-        const size_t img_bytes = image_hashes.size() * sizeof(uint64_t);
-        const uint64_t seed = compute_micache_v3_header_seed(
-            hdr, v3_ext,
-            tokens.data(), tok_bytes,
-            meta,
-            image_hashes.empty() ? nullptr : image_hashes.data(), img_bytes);
-        MicacheFastHasher hasher(seed);
-        std::vector<uint8_t> rbuf(std::min<size_t>(4ull << 20, total_state));
+        MicacheFastHasher hasher;
         size_t hashed = 0;
-        while (hashed < total_state) {
-            const size_t want = std::min<size_t>(rbuf.size(), total_state - hashed);
-            ssize_t nr = ::pread(fd_, rbuf.data(), want, static_cast<off_t>(state_base_off + hashed));
-            if (nr < 0) {
-                if (errno == EINTR) continue;
-                return false;
+        if (has_seq_hasher_ && state_base_off == state_base_off_ && seq_hashed_bytes_ <= total_state) {
+            hasher = seq_hasher_;
+            hashed = seq_hashed_bytes_;
+        } else {
+            const size_t tok_bytes = tokens.size() * sizeof(int);
+            const size_t img_bytes = image_hashes.size() * sizeof(uint64_t);
+            const uint64_t seed = compute_micache_v3_header_seed(
+                hdr, v3_ext,
+                tokens.data(), tok_bytes,
+                meta,
+                image_hashes.empty() ? nullptr : image_hashes.data(), img_bytes);
+            hasher = MicacheFastHasher(seed);
+            hashed = 0;
+        }
+        if (hashed < total_state) {
+            std::vector<uint8_t> rbuf(std::min<size_t>(4ull << 20, total_state - hashed));
+            while (hashed < total_state) {
+                const size_t want = std::min<size_t>(rbuf.size(), total_state - hashed);
+                ssize_t nr = ::pread(fd_, rbuf.data(), want, static_cast<off_t>(state_base_off + hashed));
+                if (nr < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (nr == 0) return false;
+                hasher.update(rbuf.data(), static_cast<size_t>(nr));
+                hashed += static_cast<size_t>(nr);
             }
-            if (nr == 0) return false;
-            hasher.update(rbuf.data(), static_cast<size_t>(nr));
-            hashed += static_cast<size_t>(nr);
         }
         v3_ext.payload_hash = hasher.finalize();
-        if (!pwrite_all(&v3_ext, sizeof(v3_ext), v3_ext_off)) return false;
+        if (!pwrite_all_fd(fd_, &v3_ext, sizeof(v3_ext), v3_ext_off)) return false;
         if (::fsync(fd_) != 0) return false;
 
         int close_rc = ::close(fd_);
@@ -259,6 +311,12 @@ public:
 private:
     int fd_ = -1;
     bool committed_ = false;
+    bool has_seq_hasher_ = false;
+    bool seq_hash_broken_ = false;
+    uint64_t state_base_off_ = 0;
+    uint64_t seq_seed_ = 0;
+    size_t seq_hashed_bytes_ = 0;
+    MicacheFastHasher seq_hasher_{};
     std::string final_path_;
     std::string tmp_path_;
 };
@@ -405,7 +463,88 @@ private:
 };
 
 #ifdef __OBJC__
-// Streams a GPU MTLBuffer in <=stage_sz chunks through a shared staging buffer into MicacheStreamWriter.
+// Batches many small GPU buffer->staging copies into ONE MTLCommandBuffer per staging flush,
+// avoiding dozens of synchronous GPU round-trips when streaming GDN / PLE / MTP / Inkling2 states.
+class BlitStreamBatcher {
+public:
+    BlitStreamBatcher(MetalContext& ctx, id<MTLBuffer> stage, const uint8_t* sp, size_t stage_sz,
+                      MicacheStreamWriter& writer)
+        : ctx_(ctx), stage_(stage), sp_(sp), stage_sz_(stage_sz), writer_(writer) {}
+
+    bool enqueue(id src_buf, size_t nbytes, size_t pad_to, uint64_t dst_file_off) {
+        if (pad_to < nbytes || (pad_to - nbytes) > sizeof(kZeroPad16)) return false;
+        size_t src_off = 0;
+        while (src_off < nbytes) {
+            if (used_ == stage_sz_ && !flush()) return false;
+            const size_t avail = stage_sz_ - used_;
+            const size_t chunk = std::min<size_t>(nbytes - src_off, avail);
+            ops_.push_back(CopyOp{src_buf, src_off, used_, chunk, dst_file_off + src_off, 0u});
+            used_ += chunk;
+            src_off += chunk;
+            if (used_ == stage_sz_ && !flush()) return false;
+        }
+        const size_t pad = pad_to - nbytes;
+        if (pad > 0) {
+            if (!ops_.empty() && ops_.back().file_off + ops_.back().size == dst_file_off + nbytes) {
+                ops_.back().zero_pad_after = pad;
+            } else {
+                if (!flush()) return false;
+                if (!writer_.pwrite_all(kZeroPad16, pad, dst_file_off + nbytes)) return false;
+            }
+        }
+        return true;
+    }
+
+    bool flush() {
+        if (ops_.empty()) return true;
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        for (const auto& op : ops_) {
+            [blit copyFromBuffer:(id<MTLBuffer>)op.src sourceOffset:op.src_off
+                        toBuffer:stage_ destinationOffset:op.stage_off size:op.size];
+        }
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error || cb.status != MTLCommandBufferStatusCompleted) {
+            ops_.clear();
+            used_ = 0;
+            return false;
+        }
+        bool ok = true;
+        for (const auto& op : ops_) {
+            if (!writer_.pwrite_all(sp_ + op.stage_off, op.size, op.file_off)) { ok = false; break; }
+            if (op.zero_pad_after > 0 &&
+                !writer_.pwrite_all(kZeroPad16, op.zero_pad_after, op.file_off + op.size)) {
+                ok = false;
+                break;
+            }
+        }
+        ops_.clear();
+        used_ = 0;
+        return ok;
+    }
+
+private:
+    struct CopyOp {
+        id src = nil;
+        size_t src_off = 0;
+        size_t stage_off = 0;
+        size_t size = 0;
+        uint64_t file_off = 0;
+        size_t zero_pad_after = 0;
+    };
+
+    MetalContext& ctx_;
+    id<MTLBuffer> stage_ = nil;
+    const uint8_t* sp_ = nullptr;
+    size_t stage_sz_ = 0;
+    size_t used_ = 0;
+    MicacheStreamWriter& writer_;
+    std::vector<CopyOp> ops_;
+};
+
+// Convenience wrapper for a single buffer stream.
 inline bool blit_buffer_stream_to_writer(
     MetalContext& ctx,
     id<MTLBuffer> stage,
@@ -414,28 +553,11 @@ inline bool blit_buffer_stream_to_writer(
     id src_buf,
     size_t nbytes,
     size_t pad_to,
-    const MicacheStreamWriter& writer,
+    MicacheStreamWriter& writer,
     uint64_t dst_file_off)
 {
-    size_t done = 0;
-    while (done < nbytes) {
-        const size_t chunk = std::min<size_t>(nbytes - done, stage_sz);
-        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        [blit copyFromBuffer:(id<MTLBuffer>)src_buf sourceOffset:done toBuffer:stage destinationOffset:0 size:chunk];
-        [blit endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return false;
-        if (!writer.pwrite_all(sp, chunk, dst_file_off + done)) return false;
-        done += chunk;
-    }
-    if (pad_to > nbytes) {
-        const size_t zp = pad_to - nbytes;
-        if (zp > sizeof(kZeroPad16)) return false;
-        if (!writer.pwrite_all(kZeroPad16, zp, dst_file_off + nbytes)) return false;
-    }
-    return true;
+    BlitStreamBatcher batcher(ctx, stage, sp, stage_sz, writer);
+    return batcher.enqueue(src_buf, nbytes, pad_to, dst_file_off) && batcher.flush();
 }
 #endif
 

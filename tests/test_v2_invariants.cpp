@@ -18,6 +18,7 @@
 #include <fstream>
 #include <sstream>
 #include "state_bank.hpp"
+#include "state_io.hpp"
 #include "vm_stats.hpp"
 
 #include <array>
@@ -605,6 +606,140 @@ void test_32slab_mask_invariant() {
     check(shaders_clean, "offline_shaders_use_canonical_32slab_kv_codec");
 }
 
+void test_wave5a_state_radix_and_io() {
+    // 1. RadixKvPool collision-free 128-bit prefix index: commit, exact hit, context isolation, release unindex.
+    {
+        mi::RadixKvPool pool;
+        auto alloc_ok = [](uint32_t, uint32_t) { return true; };
+        std::vector<uint32_t> seq;
+        std::vector<mi::RadixKvPool::CowCopyOp> cows;
+        check(pool.ensure_writable_range(seq, 0, 96, cows, alloc_ok), "radix_index_alloc_96");
+        std::vector<int> toks(96);
+        for (int i = 0; i < 96; ++i) toks[static_cast<size_t>(i)] = 1000 + i;
+        pool.commit_tokens(seq, 0, toks.data(), 96, /*rope_delta=*/7, /*img_sig=*/0x1234ull);
+        check(pool.radix_indexed_pages() == 3u, "radix_index_3_full_blocks");
+
+        // Query with matching prefix + different 4th block -> must match 3 full blocks (3 pages = 96 tokens).
+        std::vector<int> query = toks;
+        for (int i = 0; i < 32; ++i) query.push_back(9999 - i);
+        std::vector<uint32_t> matched;
+        const size_t hit = pool.match_radix_prefix(query.data(), query.size(), matched, 7, 0x1234ull);
+        check(hit == 3u && matched == seq, "radix_index_exact_prefix_hit");
+
+        // Context isolation: different rope_delta or img_sig must NOT falsely match.
+        std::vector<uint32_t> bad_ctx;
+        check(pool.match_radix_prefix(query.data(), query.size(), bad_ctx, 8, 0x1234ull) == 0u &&
+              pool.match_radix_prefix(query.data(), query.size(), bad_ctx, 7, 0x9999ull) == 0u,
+              "radix_index_context_isolation");
+
+        // Release pages -> radix index entries must be automatically removed.
+        pool.release_pages(seq);
+        std::vector<uint32_t> after_rel;
+        check(pool.radix_indexed_pages() == 0u &&
+              pool.match_radix_prefix(query.data(), query.size(), after_rel, 7, 0x1234ull) == 0u,
+              "radix_index_unindex_on_release");
+    }
+
+    // 2. RadixKvPool partial OOM rollback trims newly registered trailing empty slabs and calls trim_cb.
+    {
+        mi::RadixKvPool pool;
+        const int slab0_toks = static_cast<int>(mi::RadixKvPool::SLAB_SCHEDULE[0] * mi::RadixKvPool::PAGE_TOK);
+        const int slab1_toks = static_cast<int>(mi::RadixKvPool::SLAB_SCHEDULE[1] * mi::RadixKvPool::PAGE_TOK);
+        // Allow slabs 0 and 1, fail slab 2!
+        auto alloc_fail_on_2 = [](uint32_t s_idx, uint32_t) {
+            return s_idx < 2u;
+        };
+        std::vector<uint32_t> seq;
+        std::vector<mi::RadixKvPool::CowCopyOp> cows;
+        check(pool.ensure_writable_range(seq, 0, slab0_toks, cows, alloc_fail_on_2), "radix_oom_seed_slab0");
+        check(pool.num_slabs() == 1u, "radix_oom_starts_with_1_slab");
+
+        uint32_t trim_min_keep = 999u;
+        auto trim_cb = [&](uint32_t min_keep) {
+            trim_min_keep = min_keep;
+            (void)pool.trim_trailing_empty_slabs(min_keep);
+        };
+        // Requesting slab1_toks + 32 more tokens needs slabs 1 AND 2 -> slab 1 allocates, slab 2 fails -> rollback trims slab 1!
+        const bool ok = pool.ensure_writable_range(seq, slab0_toks, slab1_toks + 32, cows, alloc_fail_on_2, trim_cb);
+        check(!ok && pool.num_slabs() == 1u && trim_min_keep == 1u, "radix_oom_rollback_trims_trailing_slab");
+    }
+
+    // 3. MicacheStreamWriter single-pass sequential hashing matches MicacheMmapReader bit-for-bit with 0 preads.
+    {
+        namespace fs = std::filesystem;
+        const fs::path tmp_path = fs::temp_directory_path() /
+            ("mometal_wave5a_io_" + std::to_string(::getpid()) + ".micache");
+        std::error_code ec;
+        fs::remove(tmp_path, ec);
+
+        std::vector<int> tokens = {11, 22, 33, 44, 55, 66, 77, 88};
+        std::vector<uint8_t> payload(65536u);
+        for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+
+        mi::PrefixCacheHeader hdr{};
+        std::memcpy(hdr.magic, "MICACHE3", 8);
+        hdr.model_hash = 0xCAFEBABE12345678ull;
+        hdr.pos = static_cast<uint32_t>(tokens.size());
+        hdr.reserved = 0u;
+        hdr.state_bytes = payload.size();
+        const mi::MultimodalCacheMeta meta{0, 0u};
+        const std::vector<uint64_t> imgs;
+        mi::MicacheV3Ext v3_ext{};
+        v3_ext.flags = mi::MICACHE_V3_FLAG_HAS_CHECKSUM;
+
+        mi::state_io::MicacheStreamWriter writer;
+        uint64_t v3_ext_off = 0, state_base_off = 0;
+        bool wrote = writer.open(tmp_path.string(), /*tmp_seq=*/1u) &&
+                     writer.write_v3_prefix(hdr, tokens, meta, imgs, v3_ext, v3_ext_off, state_base_off);
+        // Write sequentially in 3 uneven chunks to verify in-flight streaming hasher.
+        if (wrote) wrote = writer.pwrite_all(payload.data(), 10000u, state_base_off);
+        if (wrote) wrote = writer.pwrite_all(payload.data() + 10000u, 25000u, state_base_off + 10000u);
+        if (wrote) wrote = writer.pwrite_all(payload.data() + 35000u, payload.size() - 35000u, state_base_off + 35000u);
+        const size_t seq_hashed = writer.sequentially_hashed_bytes();
+        if (wrote) wrote = writer.finalize_and_rename(hdr, tokens, meta, imgs, v3_ext, v3_ext_off, state_base_off, payload.size());
+        check(wrote && seq_hashed == payload.size(), "micache_stream_writer_single_pass_sequential_hash");
+
+        mi::state_io::MicacheMmapReader reader;
+        mi::state_io::ParsedMicacheFile pf{};
+        const bool loaded = reader.open_and_parse(tmp_path.string(), hdr.model_hash, 1024u,
+                                                  /*require_v3=*/true, /*allow_images=*/false, /*log_errors=*/false, pf);
+        const bool payload_match = loaded && pf.is_v3 && pf.hdr.state_bytes == payload.size() &&
+            std::memcmp(reader.data() + pf.data_off, payload.data(), payload.size()) == 0;
+        check(payload_match, "micache_stream_writer_verified_by_mmap_reader");
+        reader.reset();
+        fs::remove(tmp_path, ec);
+    }
+
+    // 4. PrefixCacheManager canonical model_dir hashing: "dir" vs "dir/." produce identical hashes.
+    {
+        namespace fs = std::filesystem;
+        const fs::path tmp_dir = fs::temp_directory_path() /
+            ("mometal_wave5a_model_" + std::to_string(::getpid()));
+        std::error_code ec;
+        fs::create_directories(tmp_dir, ec);
+        mi::ModelInfo a{};
+        a.arch = "qwen3.8";
+        a.model_dir = tmp_dir.string();
+        a.hidden_size = 5120;
+        a.num_layers = 64;
+        a.vocab_size = 248320;
+        a.quant_desc = "q4_kv8";
+        mi::ModelInfo b = a;
+        b.model_dir = (tmp_dir / ".").string();
+        check(mi::compute_model_hash(a) == mi::compute_model_hash(b), "prefix_cache_canonical_model_dir_hash");
+        fs::remove_all(tmp_dir, ec);
+    }
+
+    // 5. state_bank::prefix_image_spans_match rejects splits inside an image span and validates exact span count.
+    {
+        const std::vector<int> toks = {1, 2, 99, 99, 99, 3, 99, 99, 4};
+        check(!mi::state_bank::prefix_image_spans_match(toks, 4, 99, 1u), "state_bank_rejects_mid_image_split");
+        check(mi::state_bank::prefix_image_spans_match(toks, 5, 99, 1u), "state_bank_accepts_complete_image_span");
+        check(!mi::state_bank::prefix_image_spans_match(toks, 5, 99, 2u), "state_bank_rejects_wrong_image_count");
+        check(mi::state_bank::prefix_image_spans_match(toks, 8, 99, 2u), "state_bank_accepts_two_image_spans");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -618,6 +753,7 @@ int main() {
     test_phase3_spec_and_verify_arena();
     test_phase5_output_fsm_and_runtime_config();
     test_32slab_mask_invariant();
+    test_wave5a_state_radix_and_io();
     std::printf("test_v2_invariants: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

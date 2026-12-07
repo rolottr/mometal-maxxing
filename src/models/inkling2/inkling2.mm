@@ -5,7 +5,9 @@
 #include "metal_bind.hpp"
 #include "mometal_abi.h"
 #include "json.hpp"
+#include "memory_governor.hpp"
 #include "prefix_cache.hpp"
+#include "state_io.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1972,31 +1974,92 @@ void Inkling2Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_t
 bool Inkling2Model::save_state_to_file(const std::string& path, const std::vector<int>& tokens) {
     if (pos_ <= 0 || static_cast<int>(tokens.size()) != pos_) return false;
 
-    size_t kv_dim = static_cast<size_t>(num_kv_heads_) * head_dim_;
-    size_t conv_kv_bytes = 3ull * kv_dim * sizeof(float);
-    size_t conv_d_bytes  = 3ull * hidden_size_ * sizeof(float);
+    const size_t kv_dim = static_cast<size_t>(num_kv_heads_) * head_dim_;
+    const size_t conv_kv_bytes = 3ull * kv_dim * sizeof(float);
+    const size_t conv_d_bytes  = 3ull * hidden_size_ * sizeof(float);
+    const size_t mctx_sz = static_cast<size_t>(hidden_size_) * sizeof(float);
 
     size_t total_state = 0;
     for (const auto& vs : visit_states_) {
-        size_t kv_rows = (vs.is_sliding && pos_ >= vs.kv_cap) ? static_cast<size_t>(vs.kv_cap) : static_cast<size_t>(pos_);
-        total_state += 2 * kv_rows * kv_dim * sizeof(uint16_t) + 2 * conv_kv_bytes + 2 * conv_d_bytes;
+        const size_t kv_rows = (vs.is_sliding && pos_ >= vs.kv_cap) ? static_cast<size_t>(vs.kv_cap) : static_cast<size_t>(pos_);
+        total_state += 2ull * kv_rows * kv_dim * sizeof(uint16_t) + 2ull * conv_kv_bytes + 2ull * conv_d_bytes;
     }
     if (mtp_loaded_) {
         for (const auto& bs : mtp_states_) {
-            size_t kv_rows = (bs.is_sliding && mtp_pos_ >= bs.kv_cap) ? static_cast<size_t>(bs.kv_cap) : static_cast<size_t>(mtp_pos_);
-            total_state += 2 * kv_rows * kv_dim * sizeof(uint16_t);
+            const size_t kv_rows = (bs.is_sliding && mtp_pos_ >= bs.kv_cap) ? static_cast<size_t>(bs.kv_cap) : static_cast<size_t>(mtp_pos_);
+            total_state += 2ull * kv_rows * kv_dim * sizeof(uint16_t);
         }
-        total_state += static_cast<size_t>(hidden_size_) * sizeof(float); // buf_mtp_markov_ctx_
+        total_state += mctx_sz; // buf_mtp_markov_ctx_
+    }
+
+    PrefixCacheHeader hdr{};
+    std::memcpy(hdr.magic, "MICACHE3", 8);
+    hdr.model_hash = compute_model_hash(info_);
+    hdr.pos = static_cast<uint32_t>(pos_);
+    hdr.reserved = mtp_loaded_ ? (0x80000000u | static_cast<uint32_t>(mtp_pos_)) : 0u;
+    hdr.state_bytes = total_state;
+    const MultimodalCacheMeta meta{0, 0u};
+    const std::vector<uint64_t> no_images;
+    MicacheV3Ext v3_ext{};
+    v3_ext.flags = MICACHE_V3_FLAG_HAS_CHECKSUM;
+
+    const auto mem_budgets = MemoryGovernor::compute_budgets(ctx_.recommended_max_working_set_size());
+    const size_t staging_cap = std::max<size_t>(mem_budgets.micache_staging_bytes, 4ull << 20u);
+
+    static std::atomic<uint64_t> ink_tmp_seq{0};
+    const uint64_t tmp_seq = ink_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
+
+    if (total_state > staging_cap) {
+        state_io::MicacheStreamWriter writer;
+        if (!writer.open(path, tmp_seq)) return false;
+        uint64_t v3_ext_off = 0, state_base_off = 0;
+        if (!writer.write_v3_prefix(hdr, tokens, meta, no_images, v3_ext, v3_ext_off, state_base_off)) return false;
+
+        bool ok = true;
+        const size_t stage_sz = std::min<size_t>(staging_cap, total_state);
+        @autoreleasepool {
+            id<MTLBuffer> stage = ctx_.alloc_shared_uninit(stage_sz);
+            const uint8_t* sp = static_cast<const uint8_t*>([stage contents]);
+            state_io::BlitStreamBatcher batcher(ctx_, stage, sp, stage_sz, writer);
+
+            size_t off = 0;
+            for (const auto& vs : visit_states_) {
+                if (!ok) break;
+                const size_t kv_rows = (vs.is_sliding && pos_ >= vs.kv_cap) ? static_cast<size_t>(vs.kv_cap) : static_cast<size_t>(pos_);
+                const size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
+                ok = batcher.enqueue(vs.k_cache,   kv_sz,         kv_sz,         state_base_off + off); off += kv_sz;
+                if (ok) ok = batcher.enqueue(vs.v_cache,   kv_sz,         kv_sz,         state_base_off + off); off += kv_sz;
+                if (ok) ok = batcher.enqueue(vs.conv_k,    conv_kv_bytes, conv_kv_bytes, state_base_off + off); off += conv_kv_bytes;
+                if (ok) ok = batcher.enqueue(vs.conv_v,    conv_kv_bytes, conv_kv_bytes, state_base_off + off); off += conv_kv_bytes;
+                if (ok) ok = batcher.enqueue(vs.conv_attn, conv_d_bytes,  conv_d_bytes,  state_base_off + off); off += conv_d_bytes;
+                if (ok) ok = batcher.enqueue(vs.conv_mlp,  conv_d_bytes,  conv_d_bytes,  state_base_off + off); off += conv_d_bytes;
+            }
+            if (ok && mtp_loaded_) {
+                for (const auto& bs : mtp_states_) {
+                    if (!ok) break;
+                    const size_t kv_rows = (bs.is_sliding && mtp_pos_ >= bs.kv_cap) ? static_cast<size_t>(bs.kv_cap) : static_cast<size_t>(mtp_pos_);
+                    const size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
+                    if (kv_sz > 0) {
+                        ok = batcher.enqueue(bs.k_cache, kv_sz, kv_sz, state_base_off + off); off += kv_sz;
+                        if (ok) ok = batcher.enqueue(bs.v_cache, kv_sz, kv_sz, state_base_off + off); off += kv_sz;
+                    }
+                }
+                if (ok) ok = batcher.enqueue(buf_mtp_markov_ctx_, mctx_sz, mctx_sz, state_base_off + off);
+            }
+            if (ok) ok = batcher.flush();
+        }
+        if (!ok) return false;
+        return writer.finalize_and_rename(hdr, tokens, meta, no_images, v3_ext, v3_ext_off, state_base_off, total_state);
     }
 
     @autoreleasepool {
-        id<MTLBuffer> stage = ctx_.alloc_shared(total_state);
+        id<MTLBuffer> stage = ctx_.alloc_shared_uninit(total_state);
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         size_t off = 0;
         for (const auto& vs : visit_states_) {
-            size_t kv_rows = (vs.is_sliding && pos_ >= vs.kv_cap) ? static_cast<size_t>(vs.kv_cap) : static_cast<size_t>(pos_);
-            size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
+            const size_t kv_rows = (vs.is_sliding && pos_ >= vs.kv_cap) ? static_cast<size_t>(vs.kv_cap) : static_cast<size_t>(pos_);
+            const size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
             [blit copyFromBuffer:(id<MTLBuffer>)vs.k_cache   sourceOffset:0 toBuffer:stage destinationOffset:off size:kv_sz]; off += kv_sz;
             [blit copyFromBuffer:(id<MTLBuffer>)vs.v_cache   sourceOffset:0 toBuffer:stage destinationOffset:off size:kv_sz]; off += kv_sz;
             [blit copyFromBuffer:(id<MTLBuffer>)vs.conv_k    sourceOffset:0 toBuffer:stage destinationOffset:off size:conv_kv_bytes]; off += conv_kv_bytes;
@@ -2006,14 +2069,13 @@ bool Inkling2Model::save_state_to_file(const std::string& path, const std::vecto
         }
         if (mtp_loaded_) {
             for (const auto& bs : mtp_states_) {
-                size_t kv_rows = (bs.is_sliding && mtp_pos_ >= bs.kv_cap) ? static_cast<size_t>(bs.kv_cap) : static_cast<size_t>(mtp_pos_);
-                size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
+                const size_t kv_rows = (bs.is_sliding && mtp_pos_ >= bs.kv_cap) ? static_cast<size_t>(bs.kv_cap) : static_cast<size_t>(mtp_pos_);
+                const size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
                 if (kv_sz > 0) {
                     [blit copyFromBuffer:(id<MTLBuffer>)bs.k_cache sourceOffset:0 toBuffer:stage destinationOffset:off size:kv_sz]; off += kv_sz;
                     [blit copyFromBuffer:(id<MTLBuffer>)bs.v_cache sourceOffset:0 toBuffer:stage destinationOffset:off size:kv_sz]; off += kv_sz;
                 }
             }
-            size_t mctx_sz = static_cast<size_t>(hidden_size_) * sizeof(float);
             [blit copyFromBuffer:(id<MTLBuffer>)buf_mtp_markov_ctx_ sourceOffset:0 toBuffer:stage destinationOffset:off size:mctx_sz]; off += mctx_sz;
         }
         [blit endEncoding];
@@ -2021,127 +2083,72 @@ bool Inkling2Model::save_state_to_file(const std::string& path, const std::vecto
         [cb waitUntilCompleted];
         if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return false;
 
-        namespace fs = std::filesystem;
-        std::string tmp_path = path + ".tmp." + std::to_string(getpid());
-        // The file holds prompt tokens: create it readable by the owner only and write directly to the fd.
-        ::unlink(tmp_path.c_str());
-        int tmp_fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-        if (tmp_fd < 0) return false;
-        auto write_all_fd = [](int fd, const void* buf, size_t n) -> bool {
-            const uint8_t* p = static_cast<const uint8_t*>(buf);
-            size_t off = 0;
-            while (off < n) {
-                const ssize_t w = ::write(fd, p + off, n - off);
-                if (w < 0 && errno == EINTR) continue;
-                if (w <= 0) return false;
-                off += static_cast<size_t>(w);
-            }
-            return true;
-        };
-        PrefixCacheHeader hdr{};
-        std::memcpy(hdr.magic, "MICACHE1", 8);
-        hdr.model_hash = compute_model_hash(info_);
-        hdr.pos = static_cast<uint32_t>(pos_);
-        hdr.reserved = mtp_loaded_ ? (0x80000000u | static_cast<uint32_t>(mtp_pos_)) : 0u;
-        hdr.state_bytes = total_state;
-        const bool wrote_ok =
-            write_all_fd(tmp_fd, &hdr, sizeof(hdr)) &&
-            write_all_fd(tmp_fd, tokens.data(), tokens.size() * sizeof(int)) &&
-            write_all_fd(tmp_fd, [stage contents], total_state);
-        const int close_rc = ::close(tmp_fd);
-        if (!wrote_ok || close_rc != 0) {
-            std::error_code ec_rm;
-            fs::remove(tmp_path, ec_rm);
-            return false;
-        }
-        std::error_code ec_rn;
-        fs::rename(tmp_path, path, ec_rn);
-        if (ec_rn) {
-            std::error_code ec_rm;
-            fs::remove(tmp_path, ec_rm);
-            return false;
-        }
-        return true;
+        return state_io::write_micache_v3_atomic(
+            path, tmp_seq, hdr, tokens, meta, no_images, v3_ext, [stage contents], total_state, /*log_errors=*/true);
     }
 }
 
 bool Inkling2Model::load_state_from_file(const std::string& path, std::vector<int>& out_tokens) {
-    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) return false;
-    struct FdGuard {
-        int fd;
-        ~FdGuard() { if (fd >= 0) ::close(fd); }
-    } fd_guard{fd};
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(sizeof(PrefixCacheHeader))) {
+    state_io::MicacheMmapReader reader;
+    state_io::ParsedMicacheFile pf{};
+    if (!reader.open_and_parse(path, compute_model_hash(info_), static_cast<uint32_t>(max_seq_len_),
+                               /*require_v3=*/false, /*allow_images=*/false, /*log_errors=*/true, pf)) {
         return false;
     }
-    const uint64_t file_sz = static_cast<uint64_t>(st.st_size);
-    auto read_all = [&](void* dst, size_t nbytes) -> bool {
-        uint8_t* p = static_cast<uint8_t*>(dst);
-        size_t done = 0;
-        while (done < nbytes) {
-            ssize_t r = ::read(fd, p + done, nbytes - done);
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                return false;
-            }
-            if (r == 0) return false;
-            done += static_cast<size_t>(r);
-        }
-        return true;
-    };
 
-    PrefixCacheHeader hdr{};
-    if (!read_all(&hdr, sizeof(hdr)) || std::memcmp(hdr.magic, "MICACHE1", 8) != 0) return false;
-    if (hdr.model_hash != compute_model_hash(info_)) return false;
-    if (hdr.pos == 0u || hdr.pos > static_cast<uint32_t>(max_seq_len_)) return false;
-
+    const PrefixCacheHeader& hdr = pf.hdr;
     const bool has_mtp_payload = (hdr.reserved & 0x80000000u) != 0u;
     const uint32_t saved_mtp_pos_u = hdr.reserved & 0x7FFFFFFFu;
     if (has_mtp_payload != mtp_loaded_) return false;
     if (has_mtp_payload && saved_mtp_pos_u != hdr.pos) return false;
     const int saved_mtp_pos = static_cast<int>(saved_mtp_pos_u);
 
-    size_t kv_dim = static_cast<size_t>(num_kv_heads_) * head_dim_;
-    size_t conv_kv_bytes = 3ull * kv_dim * sizeof(float);
-    size_t conv_d_bytes  = 3ull * hidden_size_ * sizeof(float);
+    const size_t kv_dim = static_cast<size_t>(num_kv_heads_) * head_dim_;
+    const size_t conv_kv_bytes = 3ull * kv_dim * sizeof(float);
+    const size_t conv_d_bytes  = 3ull * hidden_size_ * sizeof(float);
+    const size_t mctx_sz = static_cast<size_t>(hidden_size_) * sizeof(float);
     size_t expected_state = 0;
     for (const auto& vs : visit_states_) {
         if (!vs.is_sliding && hdr.pos > static_cast<uint32_t>(vs.kv_cap)) return false;
-        size_t kv_rows = (vs.is_sliding && static_cast<int>(hdr.pos) >= vs.kv_cap)
+        const size_t kv_rows = (vs.is_sliding && static_cast<int>(hdr.pos) >= vs.kv_cap)
             ? static_cast<size_t>(vs.kv_cap) : static_cast<size_t>(hdr.pos);
-        expected_state += 2 * kv_rows * kv_dim * sizeof(uint16_t) + 2 * conv_kv_bytes + 2 * conv_d_bytes;
+        expected_state += 2ull * kv_rows * kv_dim * sizeof(uint16_t) + 2ull * conv_kv_bytes + 2ull * conv_d_bytes;
     }
     if (has_mtp_payload) {
         for (const auto& bs : mtp_states_) {
             if (!bs.is_sliding && saved_mtp_pos_u > static_cast<uint32_t>(bs.kv_cap)) return false;
-            size_t kv_rows = (bs.is_sliding && saved_mtp_pos >= bs.kv_cap)
+            const size_t kv_rows = (bs.is_sliding && saved_mtp_pos >= bs.kv_cap)
                 ? static_cast<size_t>(bs.kv_cap) : static_cast<size_t>(saved_mtp_pos);
-            expected_state += 2 * kv_rows * kv_dim * sizeof(uint16_t);
+            expected_state += 2ull * kv_rows * kv_dim * sizeof(uint16_t);
         }
-        expected_state += static_cast<size_t>(hidden_size_) * sizeof(float);
+        expected_state += mctx_sz;
     }
-
     if (expected_state == 0 || hdr.state_bytes != expected_state) return false;
-    const uint64_t tok_bytes = static_cast<uint64_t>(hdr.pos) * sizeof(int);
-    const uint64_t rem_after_hdr = file_sz - sizeof(PrefixCacheHeader);
-    if (tok_bytes > rem_after_hdr || hdr.state_bytes != rem_after_hdr - tok_bytes) return false;
 
+    const uint8_t* base = reader.data();
     std::vector<int> loaded_tokens(hdr.pos);
-    if (!read_all(loaded_tokens.data(), static_cast<size_t>(tok_bytes))) return false;
+    std::memcpy(loaded_tokens.data(), base + sizeof(PrefixCacheHeader), pf.tok_bytes);
 
     @autoreleasepool {
-        id<MTLBuffer> stage = ctx_.alloc_shared(hdr.state_bytes);
-        if (!read_all([stage contents], static_cast<size_t>(hdr.state_bytes))) return false;
+        id<MTLBuffer> stage = (pf.data_off % 16u == 0u)
+            ? [(id<MTLDevice>)ctx_.device() newBufferWithBytesNoCopy:reader.raw_mapped()
+                                                              length:reader.map_len()
+                                                             options:MTLResourceStorageModeShared
+                                                         deallocator:nil]
+            : nil;
+        size_t off = pf.data_off;
+        if (!stage) {
+            stage = ctx_.alloc_shared_uninit(hdr.state_bytes);
+            std::memcpy([stage contents], base + pf.data_off, hdr.state_bytes);
+            off = 0;
+        }
 
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        size_t off = 0;
         for (const auto& vs : visit_states_) {
-            size_t kv_rows = (vs.is_sliding && static_cast<int>(hdr.pos) >= vs.kv_cap)
+            const size_t kv_rows = (vs.is_sliding && static_cast<int>(hdr.pos) >= vs.kv_cap)
                 ? static_cast<size_t>(vs.kv_cap) : static_cast<size_t>(hdr.pos);
-            size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
+            const size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
             [blit copyFromBuffer:stage sourceOffset:off toBuffer:(id<MTLBuffer>)vs.k_cache   destinationOffset:0 size:kv_sz]; off += kv_sz;
             [blit copyFromBuffer:stage sourceOffset:off toBuffer:(id<MTLBuffer>)vs.v_cache   destinationOffset:0 size:kv_sz]; off += kv_sz;
             [blit copyFromBuffer:stage sourceOffset:off toBuffer:(id<MTLBuffer>)vs.conv_k    destinationOffset:0 size:conv_kv_bytes]; off += conv_kv_bytes;
@@ -2151,15 +2158,14 @@ bool Inkling2Model::load_state_from_file(const std::string& path, std::vector<in
         }
         if (has_mtp_payload && mtp_loaded_) {
             for (const auto& bs : mtp_states_) {
-                size_t kv_rows = (bs.is_sliding && saved_mtp_pos >= bs.kv_cap)
+                const size_t kv_rows = (bs.is_sliding && saved_mtp_pos >= bs.kv_cap)
                     ? static_cast<size_t>(bs.kv_cap) : static_cast<size_t>(saved_mtp_pos);
-                size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
+                const size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
                 if (kv_sz > 0) {
                     [blit copyFromBuffer:stage sourceOffset:off toBuffer:(id<MTLBuffer>)bs.k_cache destinationOffset:0 size:kv_sz]; off += kv_sz;
                     [blit copyFromBuffer:stage sourceOffset:off toBuffer:(id<MTLBuffer>)bs.v_cache destinationOffset:0 size:kv_sz]; off += kv_sz;
                 }
             }
-            size_t mctx_sz = static_cast<size_t>(hidden_size_) * sizeof(float);
             [blit copyFromBuffer:stage sourceOffset:off toBuffer:(id<MTLBuffer>)buf_mtp_markov_ctx_ destinationOffset:0 size:mctx_sz]; off += mctx_sz;
         }
         [blit endEncoding];
