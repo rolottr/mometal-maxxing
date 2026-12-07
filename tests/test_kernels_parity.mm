@@ -5,7 +5,6 @@
 #import <Metal/Metal.h>
 
 #include "kgen.hpp"
-#include "kgen_gdn_rest.hpp"
 #include "metal_bind.hpp"
 #include "metal_include.hpp"
 #include "mometal_fc.h"
@@ -163,27 +162,13 @@ id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, cons
     return pso;
 }
 
-// Compiles a generated library the way the engine does: relaxed math with fast functions, Metal 3.0.
-id<MTLLibrary> compile_kgen(id<MTLDevice> dev, const std::string& src) {
-    MTLCompileOptions* opts = [MTLCompileOptions new];
-    opts.mathMode = MTLMathModeRelaxed;
-    opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
-    opts.languageVersion = MTLLanguageVersion3_0;
-    NSError* err = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opts error:&err];
-    if (lib == nil) std::fprintf(stderr, "kgen compile: %s\n", err ? [[err localizedDescription] UTF8String] : "?");
-    return lib;
-}
-
-// The generated recurrent-layer kernels (src/kgen/kgen_gdn_rest.cpp) for one layer shape.
-id<MTLLibrary> compile_gdn_rest(id<MTLDevice> dev, const kgen::GdnRestShape& s) {
-    std::string why;
-    const kgen::Library lib = kgen::gdn_rest_library(s, true, &why);
-    if (lib.source.empty()) {
-        std::fprintf(stderr, "  [FAIL] gdn_rest_library rejected the shape: %s\n", why.c_str());
-        return nil;
-    }
-    return compile_kgen(dev, lib.source);
+// Function constant values for offline tfc/tfc_gdn.metal kernels.
+MTLFunctionConstantValues* make_gdn_fcv(uint32_t Hk, uint32_t Hv, uint32_t Dv) {
+    MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+    [fcv setConstantValue:&Hk type:MTLDataTypeUInt atIndex:mi::fc::FC_GDN_HK];
+    [fcv setConstantValue:&Hv type:MTLDataTypeUInt atIndex:mi::fc::FC_GDN_HV];
+    [fcv setConstantValue:&Dv type:MTLDataTypeUInt atIndex:mi::fc::FC_HEAD_DIM];
+    return fcv;
 }
 
 MTLFunctionConstantValues* make_uattn_fcv(uint32_t head_dim, uint32_t gqa_ratio, uint32_t kv_quant) {
@@ -562,14 +547,15 @@ bool test_compile_all_and_binary_archive(
     __strong id<MTLLibrary>& lib_ane_mlp,
     __strong id<MTLLibrary>& lib_uattn,
     __strong id<MTLLibrary>& lib_qwen38,
-    __strong id<MTLLibrary>& lib_dflash
+    __strong id<MTLLibrary>& lib_dflash,
+    __strong id<MTLLibrary>& lib_tfc_gdn
 ) {
     const bool has_apple9 = [dev supportsFamily:MTLGPUFamilyApple9];
     struct ShaderSpec {
         const char* filename;
         bool use_m31;
     };
-    const ShaderSpec specs[8] = {
+    const ShaderSpec specs[9] = {
         {"common.metal",       false},
         {"ane_mlp.metal",      false},
         {"unified_attn.metal", false},
@@ -578,9 +564,10 @@ bool test_compile_all_and_binary_archive(
         {"vision.metal",       false},
         {"vision.metal",       true},
         {"inkling2.metal",     false},
+        {"tfc/tfc_gdn.metal",  false},
     };
-    id<MTLLibrary> libs[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
-    for (int i = 0; i < 8; ++i) {
+    id<MTLLibrary> libs[9] = {nil, nil, nil, nil, nil, nil, nil, nil, nil};
+    for (int i = 0; i < 9; ++i) {
         if (specs[i].use_m31 && !has_apple9) continue;
         double ms = 0.0;
         std::string err;
@@ -595,6 +582,7 @@ bool test_compile_all_and_binary_archive(
     lib_uattn   = libs[2];
     lib_qwen38  = libs[3];
     lib_dflash  = libs[4];
+    lib_tfc_gdn = libs[8];
 
     // Both FC_ANE_IS_LUT specializations of the ane_mlp.metal kernels must compile.
     {
@@ -1097,7 +1085,7 @@ bool test_unified_attn_p1_m1_reg(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MT
 // ============================================================================
 // Generated chunkwise WY factor + recurrence (M=128, colinear keys with beta=1.9, g=0)
 // ============================================================================
-bool test_gdn_wy_chunk_prefill_m128(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+bool test_gdn_wy_chunk_prefill_m128(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_tfc_gdn) {
     constexpr uint32_t M = 128u;
     constexpr uint32_t Hk = 2u;
     constexpr uint32_t Hv = 6u;
@@ -1105,13 +1093,9 @@ bool test_gdn_wy_chunk_prefill_m128(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     constexpr uint32_t Dv = 128u;
     constexpr uint32_t NUM_CHUNKS = 2u;
 
-    // GR_WY_FACTOR and GR_WY_REC replaced qwen_gdn_wy_chunk_factor and qwen_gdn_wy_chunk_recurrence (same bindings,
-    // parameters and grids); the layer shape is baked in.
-    const kgen::GdnRestShape shape{Hk, Hv, Dk, Dv, 4u};
-    id<MTLLibrary> gen_lib = compile_gdn_rest(dev, shape);
-    CHECK(gen_lib != nil, "Failed to build the generated GDN library");
-    id<MTLComputePipelineState> pso_fac = make_pso(dev, gen_lib, kgen::gdn_rest_name(kgen::GR_WY_FACTOR, shape).c_str());
-    id<MTLComputePipelineState> pso_rec = make_pso(dev, gen_lib, kgen::gdn_rest_name(kgen::GR_WY_REC, shape).c_str());
+    MTLFunctionConstantValues* fcv = make_gdn_fcv(Hk, Hv, Dv);
+    id<MTLComputePipelineState> pso_fac = make_pso(dev, lib_tfc_gdn, "tfc_gdn_wy_factor_f16", fcv);
+    id<MTLComputePipelineState> pso_rec = make_pso(dev, lib_tfc_gdn, "tfc_gdn_wy_recurrence_f16_bf16", fcv);
     CHECK(pso_fac != nil && pso_rec != nil, "Failed to build GDN WY chunk PSOs");
     CHECK(pso_fac.staticThreadgroupMemoryLength <= 16384u && pso_rec.staticThreadgroupMemoryLength <= 16384u,
           "GDN WY chunk SRAM exceeded 16 KiB: fac=%lu rec=%lu",
@@ -1303,20 +1287,15 @@ bool test_gdn_wy_chunk_prefill_m128(id<MTLDevice> dev, id<MTLCommandQueue> q) {
 // ============================================================================
 // qwen_gdn_tree_wy_verify_m8 + generated Tree-WY commit (tree not in DFS order, g=0, in-place commit)
 // ============================================================================
-bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_qwen38) {
+bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_qwen38, id<MTLLibrary> lib_tfc_gdn) {
     constexpr uint32_t M = 8u;
     constexpr uint32_t Hk = 2u;
     constexpr uint32_t Hv = 6u;
     constexpr uint32_t Dk = 128u;
     constexpr uint32_t Dv = 128u;
 
-    // The verify kernel is hand-written; the commit is GR_COMMIT, which replaced qwen_gdn_tree_wy_commit (same bindings,
-    // parameters and grid) with the layer shape baked in.
-    const kgen::GdnRestShape shape{Hk, Hv, Dk, Dv, 4u};
-    id<MTLLibrary> gen_lib = compile_gdn_rest(dev, shape);
-    CHECK(gen_lib != nil, "Failed to build the generated GDN library");
     id<MTLComputePipelineState> pso_ver = make_pso(dev, lib_qwen38, "qwen_gdn_tree_wy_verify_m8");
-    id<MTLComputePipelineState> pso_com = make_pso(dev, gen_lib, kgen::gdn_rest_name(kgen::GR_COMMIT, shape).c_str());
+    id<MTLComputePipelineState> pso_com = make_pso(dev, lib_tfc_gdn, "tfc_gdn_tree_wy_commit", make_gdn_fcv(Hk, Hv, Dv));
     CHECK(pso_ver != nil && pso_com != nil, "Failed to build GDN tree WY PSOs");
     // A tree that is not in DFS order. Paths: 0->1->3->7, 0->2->4->6, 0->1->5.
     const int32_t par[8] = {-1, 0, 0, 1, 2, 1, 4, 3};
@@ -2618,23 +2597,24 @@ int main(int argc, char** argv) {
         id<MTLLibrary> lib_uattn   = nil;
         id<MTLLibrary> lib_qwen38  = nil;
         id<MTLLibrary> lib_dflash  = nil;
+        id<MTLLibrary> lib_tfc_gdn = nil;
 
         run_test("1. Compile every .metal shader (MTLMathModeRelaxed) + ANE FC SRAM + vision LayerNorm parity + MTLBinaryArchive warm hit", [&]() {
-            return test_compile_all_and_binary_archive(dev, shader_dir, lib_common, lib_ane_mlp, lib_uattn, lib_qwen38, lib_dflash);
+            return test_compile_all_and_binary_archive(dev, shader_dir, lib_common, lib_ane_mlp, lib_uattn, lib_qwen38, lib_dflash, lib_tfc_gdn);
         });
 
-        if (lib_common && lib_ane_mlp && lib_uattn && lib_qwen38 && lib_dflash) {
+        if (lib_common && lib_ane_mlp && lib_uattn && lib_qwen38 && lib_dflash && lib_tfc_gdn) {
             run_test("2. mometal_unified_attn_p1_2d_bq48 (M=4/8, KV16/8/4, causal/tree/Quest, sharp, SRAM<=16KiB)", [&]() {
                 return test_unified_attn_p1_2d_bq48(dev, q, lib_uattn);
             });
             run_test("3. mometal_unified_attn_p1_m1_reg (M=1, KV16/8/4, splits=1/4, gate, sharp)", [&]() {
                 return test_unified_attn_p1_m1_reg(dev, q, lib_uattn);
             });
-            run_test("4. Generated GDN WY chunk factor + recurrence (M=128, colinear beta=1.9, g=0)", [&]() {
-                return test_gdn_wy_chunk_prefill_m128(dev, q);
+            run_test("4. Offline TFC GDN WY chunk factor + recurrence (M=128, colinear beta=1.9, g=0)", [&]() {
+                return test_gdn_wy_chunk_prefill_m128(dev, q, lib_tfc_gdn);
             });
-            run_test("5. qwen_gdn_tree_wy_verify_m8 + generated commit (non-DFS tree + g=0 + in-place)", [&]() {
-                return test_gdn_tree_wy_verify_and_commit(dev, q, lib_qwen38);
+            run_test("5. qwen_gdn_tree_wy_verify_m8 + offline TFC commit (non-DFS tree + g=0 + in-place)", [&]() {
+                return test_gdn_tree_wy_verify_and_commit(dev, q, lib_qwen38, lib_tfc_gdn);
             });
             run_test("6. qwen_ane_add_rmsnorm_conv4d_buf + offline dflash kp_conv_prep + qkv_fused parity", [&]() {
                 return test_ane_buf_and_dflash_fused_parity(dev, q, lib_qwen38, lib_dflash);

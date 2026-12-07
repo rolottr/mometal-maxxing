@@ -53,11 +53,17 @@ inline bool tfc_is_finite(float x) {
 }
 
 inline float tfc_sigmoid(float x) {
-    return (x > -80.0f) ? (1.0f / (1.0f + exp(-x))) : 0.0f;
+    if (x <= -80.0f) return 0.0f;
+    if (x >= 80.0f) return 1.0f;
+    return 1.0f / (1.0f + exp(-x));
 }
 
 inline float tfc_silu(float x) {
     return (x > -80.0f) ? (x / (1.0f + exp(-x))) : 0.0f;
+}
+
+inline float tfc_softplus(float x) {
+    return (x > 20.0f) ? x : log(1.0f + exp(x));
 }
 
 // Dot product of 32 packed 4-bit nibbles (uint4 = 4 words x 8 nibbles) with 32 FP16 activations (half4[8]).

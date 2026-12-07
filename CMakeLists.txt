@@ -57,8 +57,6 @@ add_library(mometal_host STATIC
     src/server/server.cpp
     # Load-time Metal kernel generators (pure C++20, slated for Phase 4 TFC retirement)
     src/kgen/kgen.cpp
-    src/kgen/kgen_gdn.cpp
-    src/kgen/kgen_gdn_rest.cpp
     src/kgen/kgen_q4dec.cpp
 )
 
@@ -263,6 +261,7 @@ if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
     mometal_add_metallib("tfc_qsa"      "tfc/tfc_qsa.metal"    "metal3.0" "m30")
     mometal_add_metallib("tfc_hc_ple"   "tfc/tfc_hc_ple.metal" "metal3.0" "m30")
     mometal_add_metallib("tfc_moe"      "tfc/tfc_moe.metal"    "metal3.0" "m30")
+    mometal_add_metallib("tfc_gdn"      "tfc/tfc_gdn.metal"    "metal3.0" "m30")
 
     # Probe offline Metal 4.0 support (Xcode 26+ SDK) to precompile m4_matmul_m40.metallib when available.
     set(_MOMETAL_M4_PROBE_SRC "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/_mometal_m4_probe.metal")
@@ -395,7 +394,7 @@ if(BUILD_TESTING)
 
     # Kernel tests: compile the shaders from source and compare kernels with CPU references. No model weights.
     foreach(_test IN ITEMS test_kernels_core test_kernels_parity)
-        add_executable(${_test} tests/${_test}.mm src/kgen/kgen.cpp src/kgen/kgen_gdn_rest.cpp)
+        add_executable(${_test} tests/${_test}.mm src/kgen/kgen.cpp)
         target_include_directories(${_test} PRIVATE ${MOMETAL_INCLUDE_DIRS})
         target_link_libraries(${_test} PRIVATE "-framework Metal" "-framework Foundation")
         mometal_target_defaults(${_test})

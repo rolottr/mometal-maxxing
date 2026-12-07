@@ -21,7 +21,6 @@
 #include "dflash.hpp"
 #include "json.hpp"
 #include "kgen.hpp"
-#include "kgen_gdn_rest.hpp"
 #include "kgen_q4dec.hpp"
 #include "metal_bind.hpp"
 #include "mometal_fc.h"
@@ -517,18 +516,11 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         L1.source += "\n\n" + kgen::gemv1(head_name, head->out, head->in, 1, 1, "argmax") + "\n";
     }
 
-    // Library 2: recurrent layer.
+    // Validate recurrent layer shape (offline tfc_gdn_m30.metallib requires Hv % Hk == 0, Dk == 128, Dv in {32,64,96,128}, KC == 4).
     const kgen::GdnRestShape gs{d.Hk, d.Hv, d.Dk, d.Dv, d.conv_kernel};
-    std::string why;
-    if (!kgen::gdn_rest_supported(gs, &why)) throw std::runtime_error("qwen4: " + why);
-    const std::string tag = "k" + std::to_string(d.Hk) + "_v" + std::to_string(d.Hv);
-    const std::string n_pre = "q4_gdn_prework_" + tag, n_conv = "q4_gdn_conv_" + tag, n_rec = "q4_gdn_rec_" + tag,
-                      n_norm = "q4_gdn_norm_" + tag, n_wyf = "q4_gdn_wy_factor_" + tag, n_wyr = "q4_gdn_wy_rec_" + tag;
-    const std::string L2 = join_src({kgen::prelude(), kgen::gdn_rest_helpers(), kgen::gdn_prework_prefill(n_pre, gs, false),
-                                            kgen::gdn_conv_update(n_conv, gs),
-                                            kgen::gdn_recurrence(n_rec, gs, /*f16=*/false, /*state_f32=*/true),
-                                            kgen::gdn_gated_norm(n_norm, gs, /*f16_in=*/false, d.gate_sigmoid ? "sigmoid" : "silu"),
-                                            kgen::gdn_wy_factor(n_wyf, gs, /*f32=*/true), kgen::gdn_wy_recurrence(n_wyr, gs, /*f32=*/true)});
+    if (!(gs.Hk > 0 && gs.Hv > 0 && gs.Hv % gs.Hk == 0 && gs.Dk == 128 && gs.Dv > 0 && gs.Dv <= 128 && gs.Dv % 32 == 0 && gs.KC == 4)) {
+        throw std::runtime_error("qwen4: GDN requires Hv % Hk == 0, Dk == 128, Dv in {32,64,96,128} and conv_kernel == 4");
+    }
 
     // Library 5: decode kernels: the fused GDN core (1..kDecodeRows tokens), the 1-row output projections D x (Hv Dv) and
     // D x (Hq Dh) with the HC inject epilogue, fused 1-row GDN & attention input projections, dedicated GQA FlashDecoding
@@ -624,9 +616,9 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     const std::string L5 = join_src(l5);
 
     @autoreleasepool {
-        // Compile remaining generated libraries concurrently across threads (attention uses offline embedded metallibs).
-        id<MTLLibrary> lib1 = nil, lib2 = nil, lib5 = nil;
-        std::exception_ptr ex2, ex5;
+        // Compile remaining generated libraries concurrently across threads (GDN & attention use offline embedded metallibs).
+        id<MTLLibrary> lib1 = nil, lib5 = nil;
+        std::exception_ptr ex5;
         auto run_compile = [&](__strong id<MTLLibrary>& out, const std::string& src, const char* what, std::exception_ptr& ex) {
             return std::thread([&, what]() {
                 @autoreleasepool {
@@ -638,7 +630,6 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
                 }
             });
         };
-        std::thread t2 = run_compile(lib2, L2, "recurrent layer", ex2);
         std::thread t5 = run_compile(lib5, L5, "decode", ex5);
         std::exception_ptr ex1;
         try {
@@ -646,9 +637,8 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         } catch (...) {
             ex1 = std::current_exception();
         }
-        t2.join();
         t5.join();
-        for (const std::exception_ptr& e : {ex1, ex2, ex5})
+        for (const std::exception_ptr& e : {ex1, ex5})
             if (e) std::rethrow_exception(e);
 
         for (const auto& s : shapes) {
@@ -709,12 +699,19 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
             }
         }
 
-        I.gdn_prework = make_pipeline(dev, lib2, n_pre, 0x2u);
-        I.gdn_conv = make_pipeline(dev, lib2, n_conv, 0x0u, /*tg_mult32=*/false);
-        I.gdn_rec = make_pipeline(dev, lib2, n_rec, 0x0u);
-        I.gdn_norm = make_pipeline(dev, lib2, n_norm, 0x4u);
-        I.gdn_wy_factor = make_pipeline(dev, lib2, n_wyf, 0x0u);
-        I.gdn_wy_rec = make_pipeline(dev, lib2, n_wyr, 0x0u);
+        id<MTLLibrary> tfc_gdn_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_gdn_m30.metallib");
+        if (tfc_gdn_lib == nil) throw std::runtime_error("qwen4: embedded tfc_gdn_m30.metallib unavailable");
+        const std::vector<std::pair<uint32_t, uint32_t>> gdn_u32 = {
+            {mi::fc::FC_GDN_HK, d.Hk}, {mi::fc::FC_GDN_HV, d.Hv}, {mi::fc::FC_HEAD_DIM, d.Dv}
+        };
+        I.gdn_prework   = make_tfc_pipeline(dev, tfc_gdn_lib, "tfc_gdn_prework_prefill_f32", gdn_u32, {}, 0x2u, true);
+        I.gdn_conv      = make_tfc_pipeline(dev, tfc_gdn_lib, "tfc_gdn_conv_update", gdn_u32, {}, 0x0u, false);
+        I.gdn_rec       = make_tfc_pipeline(dev, tfc_gdn_lib, "tfc_gdn_recurrence_f32_f32", gdn_u32, {}, 0x0u, true);
+        I.gdn_norm      = make_tfc_pipeline(dev, tfc_gdn_lib, "tfc_gdn_gated_norm_f32",
+                                            {{mi::fc::FC_GDN_HV, d.Hv}, {mi::fc::FC_HEAD_DIM, d.Dv}},
+                                            {{mi::fc::FC_GATE_SIGMOID, d.gate_sigmoid}}, 0x4u, true);
+        I.gdn_wy_factor = make_tfc_pipeline(dev, tfc_gdn_lib, "tfc_gdn_wy_factor_f32", gdn_u32, {}, 0x0u, true);
+        I.gdn_wy_rec    = make_tfc_pipeline(dev, tfc_gdn_lib, "tfc_gdn_wy_recurrence_f32_f32", gdn_u32, {}, 0x0u, true);
 
         id<MTLLibrary> q38_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "qwen38_m30.metallib");
         id<MTLLibrary> uattn_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "unified_attn_m30.metallib");

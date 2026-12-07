@@ -818,11 +818,6 @@ private:
     int prof_rounds_ = 0;
     double prof_cb_ms_ = 0.0, prof_sum_ms_ = 0.0;
     void init_stage_prof();
-    // Experiment: generated recurrent layer for the 8-row tree verify (MOMETAL_GEN_GDN=<gen_gdn.metal>).
-    // 0 qkv+z, 1 a/b, 2 tree prework, 3 Tree-WY verify, 4 gated norm, 5 out_proj split-K, 6 reduce + residual, 7 norm.
-    id pso_gen_gdn_[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
-    uint64_t gen_gdn_uses_ = 0;
-    void init_gen_gdn();
     bool need_gdn_wy_ = false;
     void init_gen_gdn_rest();
     // Generated MLP kernels for 1..4 rows.

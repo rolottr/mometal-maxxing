@@ -13,12 +13,18 @@
 #pragma once
 
 #include "kgen.hpp"
-#include "kgen_gdn_rest.hpp"
 
 #include <cstdint>
 #include <string>
 
 namespace kgen {
+
+struct GdnRestShape {
+    uint32_t Hk = 0, Hv = 0;   // key/query heads, value heads
+    uint32_t Dk = 0, Dv = 0;   // key and value head dims
+    uint32_t KC = 4;           // conv kernel width (the conv state holds KC - 1 rows)
+    uint32_t C() const { return 2 * Hk * Dk + Hv * Dv; }
+};
 
 struct MoeShape {
     uint32_t D = 2048;

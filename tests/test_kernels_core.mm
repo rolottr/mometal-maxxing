@@ -5,7 +5,6 @@
 #import <Metal/Metal.h>
 
 #include "kgen.hpp"
-#include "kgen_gdn_rest.hpp"
 #include "metal_bind.hpp"
 #include "metal_include.hpp"
 #include "mometal_fc.h"
@@ -199,6 +198,7 @@ struct GpuCtx {
     id<MTLLibrary> lib_dflash = nil;
     id<MTLLibrary> lib_vision = nil;
     id<MTLLibrary> lib_inkling2 = nil;
+    id<MTLLibrary> lib_tfc_gdn = nil;
     std::string shader_dir;
 };
 
@@ -214,15 +214,12 @@ id<MTLLibrary> compile_kgen(id<MTLDevice> dev, const std::string& src) {
     return lib;
 }
 
-// The generated recurrent-layer kernels (src/kgen/kgen_gdn_rest.cpp) for one layer shape.
-id<MTLLibrary> compile_gdn_rest(id<MTLDevice> dev, const kgen::GdnRestShape& s) {
-    std::string why;
-    const kgen::Library lib = kgen::gdn_rest_library(s, true, &why);
-    if (lib.source.empty()) {
-        std::fprintf(stderr, "  [FAIL] gdn_rest_library rejected the shape: %s\n", why.c_str());
-        return nil;
-    }
-    return compile_kgen(dev, lib.source);
+MTLFunctionConstantValues* make_gdn_fcv(uint32_t Hk, uint32_t Hv, uint32_t Dv) {
+    MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+    [fcv setConstantValue:&Hk type:MTLDataTypeUInt atIndex:mi::fc::FC_GDN_HK];
+    [fcv setConstantValue:&Hv type:MTLDataTypeUInt atIndex:mi::fc::FC_GDN_HV];
+    [fcv setConstantValue:&Dv type:MTLDataTypeUInt atIndex:mi::fc::FC_HEAD_DIM];
+    return fcv;
 }
 
 // A synthetic Q4_AFFINE_G64 matrix [N, K] with small scales (0.002) and large ones (80.0). 1024 * 80 = 81920
@@ -301,9 +298,10 @@ bool test_compile_all_shaders(GpuCtx& g) {
         {"vision.metal",       false},
         {"vision.metal",       true},
         {"inkling2.metal",     false},
+        {"tfc/tfc_gdn.metal",  false},
     };
-    id<MTLLibrary> libs[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
-    for (int i = 0; i < 8; ++i) {
+    id<MTLLibrary> libs[9] = {nil, nil, nil, nil, nil, nil, nil, nil, nil};
+    for (int i = 0; i < 9; ++i) {
         const auto& t = targets[i];
         if (t.use_m31 && !has_apple9) continue;
         double ms = 0.0;
@@ -321,6 +319,7 @@ bool test_compile_all_shaders(GpuCtx& g) {
     g.lib_dflash   = libs[4];
     g.lib_vision   = has_apple9 ? libs[6] : libs[5];
     g.lib_inkling2 = libs[7];
+    g.lib_tfc_gdn  = libs[8];
     return true;
 }
 
@@ -941,14 +940,11 @@ bool test_bf16_stochastic_rounding_decay(GpuCtx& g) {
     constexpr float G_DECAY = 0.9995f;
     const double exact_decay = std::pow(static_cast<double>(G_DECAY), static_cast<double>(N_STEPS));
 
-    // The generated FP32 recurrence for this layer shape (GR_REC_F32; it replaced qwen_gdn_recurrence_unified with FC 5 =
-    // false and takes the same bindings, parameters and grid).
-    const kgen::GdnRestShape shape{Hk, Hv, Dk, Dv, 4u};
-    id<MTLLibrary> gen_lib = compile_gdn_rest(g.dev, shape);
-    CHECK(gen_lib != nil, "failed to build the generated GDN library");
-    const std::string rec_name = kgen::gdn_rest_name(kgen::GR_REC_F32, shape);
-    id<MTLComputePipelineState> pso = make_pso(g.dev, gen_lib, rec_name.c_str());
-    CHECK(pso != nil, "failed to create %s PSO", rec_name.c_str());
+    // Offline TFC FP32 recurrence with BF16 stochastic rounding (tfc/tfc_gdn.metal).
+    CHECK(g.lib_tfc_gdn != nil, "tfc_gdn library unavailable");
+    id<MTLComputePipelineState> pso = make_pso(g.dev, g.lib_tfc_gdn, "tfc_gdn_recurrence_f32_bf16",
+                                               make_gdn_fcv(Hk, Hv, Dv));
+    CHECK(pso != nil, "failed to create tfc_gdn_recurrence_f32_bf16 PSO");
 
     const size_t st_elems = static_cast<size_t>(Hv) * Dv * Dk; // 65,536 BF16 elements
     std::vector<uint16_t> init_st(st_elems, f32_to_bf16(1.0f));
