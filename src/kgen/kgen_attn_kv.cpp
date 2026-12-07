@@ -247,7 +247,7 @@ std::string kv_prep_kv(const std::string& name, uint32_t bits, uint32_t Hkv, uin
     if (paged) {
         dst = F(R"K(    const uint log_tok = p.pos + t;
     const uint entry = phys_page_table[log_tok >> 5];
-    const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, tok_pg = log_tok & 31u;
+    const uint sidx = (entry >> 16) & 31u, pg_s = entry & 0xFFFFu, tok_pg = log_tok & 31u;
     const ulong row = ((ulong)pg_s * HKV + h) * 32ul + tok_pg;
     device uchar* kdst = slabs.k_slab[sidx] + row * $ul;
     device uchar* vdst = slabs.v_slab[sidx] + row * $ul;
@@ -468,7 +468,7 @@ std::string tile_head(bool paged) {
 )K";
     if (paged)
         s += R"K(        const uint entry = phys_pt[kv_base_tok >> 5];
-        const uint paged_sidx = (entry >> 16) & 15u, paged_pg = entry & 0xFFFFu, paged_toff = kv_base_tok & 31u;
+        const uint paged_sidx = (entry >> 16) & 31u, paged_pg = entry & 0xFFFFu, paged_toff = kv_base_tok & 31u;
 )K";
     s += "        if (have_prev_tile) threadgroup_barrier(mem_flags::mem_threadgroup);\n        have_prev_tile = true;\n";
     return s;

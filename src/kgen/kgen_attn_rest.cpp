@@ -295,7 +295,7 @@ kernel void $(const device half* q_h [[buffer(0)]], const device float* gate [[b
         for (uint kb = kb_c; kb < kb_c_end; kb += BK) {
             uint tile_k = min(BK, kb_c_end - kb);
             uint pt_entry = phys_page_table[kb >> 5];
-            uint sidx = (pt_entry >> 16) & 15u;
+            uint sidx = (pt_entry >> 16) & 31u;
             uint pg_s = pt_entry & 0xFFFFu;
             ar_hier_ld_kv8(sKV, slabs.k_slab[sidx], slabs.ks_slab[sidx], pg_s, tile_k, kr, ch, HKV, hkv);
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -680,7 +680,7 @@ kernel void $(const device float* Q [[buffer(0)]], const device uchar* K_cache [
             for (; v_cur < v_fast_end; ++v_cur) {
                 const uint kv_base_tok = v_cur * BK;
                 const uint entry       = phys_pt[kv_base_tok >> 5];
-                const uint paged_sidx  = (entry >> 16) & 15u;
+                const uint paged_sidx  = (entry >> 16) & 31u;
                 const uint paged_pg    = entry & 0xFFFFu;
                 const uint paged_toff  = kv_base_tok & 31u;
                 const ulong row_base   = ((ulong)paged_pg * HKV + kv_h) * 32ul + paged_toff;
@@ -707,7 +707,7 @@ kernel void $(const device float* Q [[buffer(0)]], const device uchar* K_cache [
                 if (tile_valid_k == 0u) continue;
                 if (kv_base_tok > tile_max_kv) break;
                 const uint entry      = phys_pt[kv_base_tok >> 5];
-                const uint paged_sidx = (entry >> 16) & 15u;
+                const uint paged_sidx = (entry >> 16) & 31u;
                 const uint paged_pg   = entry & 0xFFFFu;
                 const uint paged_toff = kv_base_tok & 31u;
                 if (have_prev_tile) threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -887,7 +887,7 @@ $
                  kload, soft, vload);
     };
     const std::string tile_addr = R"K(        const uint entry = phys_pt[kv_base_tok >> 5];
-        const uint paged_sidx = (entry >> 16) & 15u, paged_pg = entry & 0xFFFFu, paged_toff = kv_base_tok & 31u;
+        const uint paged_sidx = (entry >> 16) & 31u, paged_pg = entry & 0xFFFFu, paged_toff = kv_base_tok & 31u;
         const ulong row_base = ((ulong)paged_pg * HKV + kv_h) * 32ul + paged_toff;
         const device uchar* k_slab = slabs->k_slab[paged_sidx];
         const device half2* ks_slab = slabs->ks_slab[paged_sidx];

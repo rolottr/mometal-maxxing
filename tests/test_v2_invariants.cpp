@@ -6,6 +6,10 @@
 //  3. Mach VM telemetry sanity check (phys_footprint, available_ram, total_ram)
 
 #include "ane_policy.hpp"
+#include "kgen_attn.hpp"
+#include "kgen_attn_kv.hpp"
+#include "kgen_attn_rest.hpp"
+#include "kgen_q4dec.hpp"
 #include "memory_governor.hpp"
 #include "mometal_abi.h"
 #include "mometal_fc.h"
@@ -479,6 +483,49 @@ void test_phase5_output_fsm_and_runtime_config() {
           "runtime_model_load_config_defaults");
 }
 
+void test_32slab_mask_invariant() {
+    // 1. All 32 slabs (including slabs 16..31 past the old 16-slab boundary) round-trip cleanly.
+    bool roundtrip_ok = true;
+    for (uint32_t s = 0u; s < mi::RadixKvPool::MAX_SLABS; ++s) {
+        const uint32_t packed = mi::RadixKvPool::pack_page_id(s, 77u + s);
+        if (mi::RadixKvPool::unpack_slab(packed) != s ||
+            mi::RadixKvPool::unpack_page_in_slab(packed) != 77u + s ||
+            ((packed >> 16u) & 31u) != s) {
+            roundtrip_ok = false;
+        }
+    }
+    check(roundtrip_ok, "radix_kv_32slab_pack_unpack_all_32");
+
+    // 2. Every paged KV kernel generator must mask slab indices with & 31u, never stale & 15u.
+    const std::vector<std::pair<const char*, std::string>> sources = {
+        {"kgen_attn_kv_prep", kgen::attn_kv_prep("t_kvp", 256, false)},
+        {"kgen_attn_bq", kgen::attn_bq("t_bq", 256, 8, 3)},
+        {"kgen_attn_kv_prep_kv", kgen::kv_prep_kv("t_kvp8", 4, 2, 256, /*paged=*/true, 0)},
+        {"kgen_attn_p1_kv", kgen::attn_p1_kv("t_p1", 4, 16, 2, 256, /*paged=*/true)},
+        {"kgen_attn_rest_hier", kgen::fa_prefill_hier("t_hier", 16, 2, 256)},
+        {"kgen_attn_rest_bq48", kgen::fa_attn_bq48("t_bq48", 16, 2, 256)},
+        {"kgen_attn_rest_rq", kgen::fa_attn_rq("t_rq", 16, 2, 256, 2)},
+        {"kgen_q4d_attn_dec", kgen::q4d_attn_dec("t_dec", 16, 2, 256, 8, /*paged=*/true)},
+        {"kgen_q4d_attn_dec_m2", kgen::q4d_attn_dec_m2("t_dec2", 16, 2, 256, 8, /*paged=*/true)},
+        {"kgen_q4d_attn_prep", kgen::q4d_attn_prep("t_prep", 16, 2, 256, 4, 4, 8, /*paged=*/true, true)},
+        {"kgen_q4d_kv_copy", kgen::q4d_kv_copy_page("t_cpy", 2, 256, 8, true)},
+        {"kgen_q4d_kv_xfer", kgen::q4d_kv_paged_transfer("t_xfer", 2, 256, 8, true)},
+    };
+    bool all_clean = true;
+    for (const auto& [label, src] : sources) {
+        const bool has_stale_15 = (src.find(">> 16) & 15u") != std::string::npos ||
+                                  src.find(">> 16u) & 15u") != std::string::npos);
+        const bool has_valid_31 = (src.find(">> 16) & 31u") != std::string::npos ||
+                                  src.find(">> 16u) & 31u") != std::string::npos);
+        if (has_stale_15 || !has_valid_31) {
+            std::fprintf(stderr, "  32-slab mask failure in %s (stale15=%d valid31=%d)\n",
+                         label, int(has_stale_15), int(has_valid_31));
+            all_clean = false;
+        }
+    }
+    check(all_clean, "kgen_paged_kv_uses_32slab_mask_no_15u");
+}
+
 } // namespace
 
 int main() {
@@ -491,6 +538,7 @@ int main() {
     test_state_bank_and_ane_policy();
     test_phase3_spec_and_verify_arena();
     test_phase5_output_fsm_and_runtime_config();
+    test_32slab_mask_invariant();
     std::printf("test_v2_invariants: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

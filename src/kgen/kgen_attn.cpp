@@ -186,7 +186,7 @@ std::string attn_kv_prep(const std::string& name, uint32_t D, bool tree) {
     rope_regs(kv, p.rotary_dim, p.rope_theta, $, lane);
     const uint log_tok = p.pos + t;
     const uint entry = phys_page_table[log_tok >> 5];
-    const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, tok_pg = log_tok & 31u;
+    const uint sidx = (entry >> 16) & 31u, pg_s = entry & 0xFFFFu, tok_pg = log_tok & 31u;
     const ulong row = ((ulong)pg_s * p.Hkv + h) * 32ul + tok_pg;
     device uchar* kdst = slabs.k_slab[sidx] + row * D;
     device uchar* vdst = slabs.v_slab[sidx] + row * D;
@@ -302,7 +302,7 @@ $
                  load("k"), soft, load("v"));
     };
     const char* tile_addr = R"K(        const uint entry = phys_pt[kv_base_tok >> 5];
-        const uint paged_sidx = (entry >> 16) & 15u, paged_pg = entry & 0xFFFFu, paged_toff = kv_base_tok & 31u;
+        const uint paged_sidx = (entry >> 16) & 31u, paged_pg = entry & 0xFFFFu, paged_toff = kv_base_tok & 31u;
         const ulong row_base = ((ulong)paged_pg * p.num_kv_heads + kv_h) * 32ul + paged_toff;
         const device uchar* k_slab = slabs->k_slab[paged_sidx];
         const device half2* ks_slab = slabs->ks_slab[paged_sidx];

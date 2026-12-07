@@ -806,7 +806,7 @@ std::string q4d_attn_dec(const std::string& name, uint32_t Hq, uint32_t Hkv, uin
         })K";
     } else if (kv_bits == 16u) {
         tile_load = R"K(        const uint entry = phys_pt[t0 >> 5];
-        const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, toff = t0 & 31u;
+        const uint sidx = (entry >> 16) & 31u, pg_s = entry & 0xFFFFu, toff = t0 & 31u;
         const ulong row_base = ((ulong)pg_s * HKV + kv_h) * 32ul + toff;
         const device uchar* kslab = slabs.k_slab[sidx];
         const device uchar* vslab = slabs.v_slab[sidx];
@@ -820,7 +820,7 @@ std::string q4d_attn_dec(const std::string& name, uint32_t Hq, uint32_t Hkv, uin
         })K";
     } else if (kv_bits == 8u) {
         tile_load = R"K(        const uint entry = phys_pt[t0 >> 5];
-        const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, toff = t0 & 31u;
+        const uint sidx = (entry >> 16) & 31u, pg_s = entry & 0xFFFFu, toff = t0 & 31u;
         const ulong row_base = ((ulong)pg_s * HKV + kv_h) * 32ul + toff;
         const device uchar* kslab = slabs.k_slab[sidx];
         const device uchar* vslab = slabs.v_slab[sidx];
@@ -843,7 +843,7 @@ std::string q4d_attn_dec(const std::string& name, uint32_t Hq, uint32_t Hkv, uin
         })K";
     } else {
         tile_load = R"K(        const uint entry = phys_pt[t0 >> 5];
-        const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, toff = t0 & 31u;
+        const uint sidx = (entry >> 16) & 31u, pg_s = entry & 0xFFFFu, toff = t0 & 31u;
         const ulong row_base = ((ulong)pg_s * HKV + kv_h) * 32ul + toff;
         const device uchar* kslab = slabs.k_slab[sidx];
         const device uchar* vslab = slabs.v_slab[sidx];
@@ -975,7 +975,7 @@ std::string q4d_attn_dec_m2(const std::string& name, uint32_t Hq, uint32_t Hkv, 
         })K";
     } else if (kv_bits == 16u) {
         tile_load = R"K(        const uint entry = phys_pt[t0 >> 5];
-        const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, toff = t0 & 31u;
+        const uint sidx = (entry >> 16) & 31u, pg_s = entry & 0xFFFFu, toff = t0 & 31u;
         const ulong row_base = ((ulong)pg_s * HKV + kv_h) * 32ul + toff;
         const device uchar* kslab = slabs.k_slab[sidx];
         const device uchar* vslab = slabs.v_slab[sidx];
@@ -989,7 +989,7 @@ std::string q4d_attn_dec_m2(const std::string& name, uint32_t Hq, uint32_t Hkv, 
         })K";
     } else if (kv_bits == 8u) {
         tile_load = R"K(        const uint entry = phys_pt[t0 >> 5];
-        const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, toff = t0 & 31u;
+        const uint sidx = (entry >> 16) & 31u, pg_s = entry & 0xFFFFu, toff = t0 & 31u;
         const ulong row_base = ((ulong)pg_s * HKV + kv_h) * 32ul + toff;
         const device uchar* kslab = slabs.k_slab[sidx];
         const device uchar* vslab = slabs.v_slab[sidx];
@@ -1012,7 +1012,7 @@ std::string q4d_attn_dec_m2(const std::string& name, uint32_t Hq, uint32_t Hkv, 
         })K";
     } else {
         tile_load = R"K(        const uint entry = phys_pt[t0 >> 5];
-        const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, toff = t0 & 31u;
+        const uint sidx = (entry >> 16) & 31u, pg_s = entry & 0xFFFFu, toff = t0 & 31u;
         const ulong row_base = ((ulong)pg_s * HKV + kv_h) * 32ul + toff;
         const device uchar* kslab = slabs.k_slab[sidx];
         const device uchar* vslab = slabs.v_slab[sidx];
@@ -1186,7 +1186,7 @@ std::string q4d_attn_prep(const std::string& name, uint32_t Hq, uint32_t Hkv, ui
     } else {
         const uint32_t row_bytes = (kv_bits == 16u) ? 512u : ((kv_bits == 8u) ? 256u : 128u);
         kv_store = F(R"K(        const uint entry = phys_pt[tok >> 5];
-        const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, tok_pg = tok & 31u;
+        const uint sidx = (entry >> 16) & 31u, pg_s = entry & 0xFFFFu, tok_pg = tok & 31u;
         const ulong row = ((ulong)pg_s * HKV + h) * 32ul + tok_pg;
         device uchar* kdst = slabs.k_slab[sidx] + row * $ul;
         device uchar* vdst = slabs.v_slab[sidx] + row * $ul;
@@ -1255,7 +1255,7 @@ $
     }
     const std::string bk_dst = paged
         ? F(R"K(    const uint bk_entry = phys_pt[tok >> 5];
-    const uint bk_sidx = (bk_entry >> 16) & 15u, bk_pg = bk_entry & 0xFFFFu, bk_in_pg = (tok & 31u) >> 2;
+    const uint bk_sidx = (bk_entry >> 16) & 31u, bk_pg = bk_entry & 0xFFFFu, bk_in_pg = (tok & 31u) >> 2;
     device $* bdst = (device $*)(slabs.bk_slab[bk_sidx]) + ((ulong)bk_pg * 8ul + bk_in_pg) * ID;)K", bk_ty, bk_ty)
         : F("    device $* bdst = qsa_bkeys + (ulong)(tok / CR) * ID;", bk_ty);
     return F(R"K(inline void q4d_qsa_rope(thread float (&v)[4], uint rotary_dim, float rope_theta, uint pos, uint lane) {
@@ -1381,8 +1381,8 @@ std::string q4d_kv_copy_page(const std::string& name, uint32_t Hkv, uint32_t Dh,
     constexpr uint HKV = $u, RB = $u, NU4 = RB >> 4, BKB = $u, BKU4 = BKB >> 4;
     const uint hkv = tgid.x, tok = tgid.y;
     if (hkv >= HKV || tok >= p.num_tokens || tok >= 32u || p.src_entry == p.dst_entry) return;
-    const uint src_sidx = (p.src_entry >> 16) & 15u, src_pg = p.src_entry & 0xFFFFu;
-    const uint dst_sidx = (p.dst_entry >> 16) & 15u, dst_pg = p.dst_entry & 0xFFFFu;
+    const uint src_sidx = (p.src_entry >> 16) & 31u, src_pg = p.src_entry & 0xFFFFu;
+    const uint dst_sidx = (p.dst_entry >> 16) & 31u, dst_pg = p.dst_entry & 0xFFFFu;
     const ulong src_row = ((ulong)src_pg * HKV + hkv) * 32ul + tok;
     const ulong dst_row = ((ulong)dst_pg * HKV + hkv) * 32ul + tok;
     const device uint4* sk = (const device uint4*)(slabs.k_slab[src_sidx] + src_row * RB);
@@ -1427,7 +1427,7 @@ std::string q4d_kv_paged_transfer(const std::string& name, uint32_t Hkv, uint32_
     if (hkv >= HKV || t >= p.num_tokens) return;
     const uint log_tok = p.start_tok + t;
     const uint entry = phys_pt[log_tok >> 5];
-    const uint sidx = (entry >> 16) & 15u, pg_s = entry & 0xFFFFu, tok_pg = log_tok & 31u;
+    const uint sidx = (entry >> 16) & 31u, pg_s = entry & 0xFFFFu, tok_pg = log_tok & 31u;
     const ulong p_row = ((ulong)pg_s * HKV + hkv) * 32ul + tok_pg;
     const ulong f_row = (ulong)t * HKV + hkv;
     device uint4* pk = (device uint4*)(slabs.k_slab[sidx] + p_row * RB);
