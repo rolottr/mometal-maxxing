@@ -7,6 +7,7 @@
 #include "json.hpp"
 #include "metal_ctx.hpp"
 #include "model_spec.hpp"
+#include "output_fsm.hpp"
 #include "prefix_cache.hpp"
 #include "qwen38.hpp"
 #include "qwen4.hpp"
@@ -596,11 +597,29 @@ int Cli::run() {
         int mtp_acc = 0, mtp_dft = 0, mtp_rounds = 0, pld_hits = 0;
         auto t_dec0 = std::chrono::steady_clock::now();
 
+        mi::text::OutputFsmConfig run_fsm_cfg{};
+        run_fsm_cfg.parse_think_tags = false;
+        run_fsm_cfg.parse_think_open = false;
+        run_fsm_cfg.parse_tool_calls = false;
+        run_fsm_cfg.validate_utf8 = true;
+        mi::text::OutputFsm run_fsm(std::move(run_fsm_cfg));
+        std::vector<mi::text::OutputEvent> run_evs;
+        run_evs.reserve(4);
+        auto flush_run_evs = [&]() {
+            for (const auto& ev : run_evs) {
+                if (!ev.text.empty()) {
+                    std::fwrite(ev.text.data(), 1, ev.text.size(), stdout);
+                }
+            }
+            if (!run_evs.empty()) std::fflush(stdout);
+            run_evs.clear();
+        };
+
         auto emit_tok = [&](int t) -> bool {
             if (is_eos_token(t, info.eos_token_ids)) return false;
             std::string piece = tok.decode_token(t, true);
-            std::fwrite(piece.data(), 1, piece.size(), stdout);
-            std::fflush(stdout);
+            run_fsm.feed(piece, run_evs);
+            flush_run_evs();
             ++generated;
             return generated < max_tokens;
         };
@@ -653,6 +672,8 @@ int Cli::run() {
             }
         }
         model->set_max_spec_tokens(0);
+        run_fsm.flush(run_evs);
+        flush_run_evs();
         auto t_dec1 = std::chrono::steady_clock::now();
         double dec_s = std::chrono::duration<double>(t_dec1 - t_dec0).count();
         std::printf("\n");
@@ -784,13 +805,38 @@ int Cli::chat() {
                 ? (sampler.is_greedy() ? argmax_tok : sampler.sample(logits, info.vocab_size))
                 : 0;
 
-            std::string reply_raw;
-            std::string inkling_reasoning;
-            std::string inkling_content;
-            bool inkling_in_think = thinking_enabled;
+            mi::text::OutputFsmConfig chat_fsm_cfg{};
+            chat_fsm_cfg.start_in_reasoning = thinking_enabled;
+            chat_fsm_cfg.parse_think_tags = !is_inkling;
+            chat_fsm_cfg.parse_think_open = !is_inkling;
+            chat_fsm_cfg.parse_tool_calls = false;
+            chat_fsm_cfg.strip_post_think_newlines = !is_inkling;
+            chat_fsm_cfg.validate_utf8 = true;
+            mi::text::OutputFsm chat_fsm(std::move(chat_fsm_cfg));
+            std::vector<mi::text::OutputEvent> chat_evs;
+            chat_evs.reserve(4);
+            std::string clean_reasoning;
+            std::string clean_content;
             int gen = 0;
             int mtp_acc = 0, mtp_dft = 0;
             auto t0 = std::chrono::steady_clock::now();
+
+            auto drain_chat_evs = [&]() {
+                bool wrote = false;
+                for (const auto& ev : chat_evs) {
+                    if (ev.kind == mi::text::OutputEventKind::REASONING_DELTA) {
+                        clean_reasoning += ev.text;
+                        std::fwrite(ev.text.data(), 1, ev.text.size(), stdout);
+                        wrote = true;
+                    } else if (ev.kind == mi::text::OutputEventKind::TEXT_DELTA) {
+                        clean_content += ev.text;
+                        std::fwrite(ev.text.data(), 1, ev.text.size(), stdout);
+                        wrote = true;
+                    }
+                }
+                if (wrote) std::fflush(stdout);
+                chat_evs.clear();
+            };
 
             auto emit_chat = [&](int t, bool& was_emitted) -> bool {
                 was_emitted = false;
@@ -798,22 +844,31 @@ int Cli::chat() {
                 if (is_inkling) {
                     std::string raw_sp = tok.decode_token(t, false);
                     if (raw_sp == "<|content_model_end_sampling|>") return false;
-                    if (raw_sp == "<|content_thinking|>") { inkling_in_think = true; ++gen; was_emitted = true; return gen < eff_max_tokens; }
-                    if (raw_sp == "<|content_text|>") { inkling_in_think = false; ++gen; was_emitted = true; return gen < eff_max_tokens; }
+                    if (raw_sp == "<|content_thinking|>") {
+                        chat_fsm.enter_reasoning(chat_evs);
+                        drain_chat_evs();
+                        ++gen;
+                        was_emitted = true;
+                        return gen < eff_max_tokens;
+                    }
+                    if (raw_sp == "<|content_text|>") {
+                        chat_fsm.enter_text(chat_evs);
+                        drain_chat_evs();
+                        ++gen;
+                        was_emitted = true;
+                        return gen < eff_max_tokens;
+                    }
                     if (tok.is_special(t)) { ++gen; was_emitted = true; return gen < eff_max_tokens; }
                     std::string piece = tok.decode_token(t, true);
-                    if (inkling_in_think) inkling_reasoning += piece;
-                    else inkling_content += piece;
-                    std::fwrite(piece.data(), 1, piece.size(), stdout);
-                    std::fflush(stdout);
+                    chat_fsm.feed(piece, chat_evs);
+                    drain_chat_evs();
                     ++gen;
                     was_emitted = true;
                     return gen < eff_max_tokens;
                 }
                 std::string piece = tok.decode_token(t, true);
-                reply_raw += piece;
-                std::fwrite(piece.data(), 1, piece.size(), stdout);
-                std::fflush(stdout);
+                chat_fsm.feed(piece, chat_evs);
+                drain_chat_evs();
                 ++gen;
                 was_emitted = true;
                 return gen < eff_max_tokens;
@@ -875,6 +930,8 @@ int Cli::chat() {
                 }
             }
             model->set_max_spec_tokens(0);
+            chat_fsm.flush(chat_evs);
+            drain_chat_evs();
             if (static_cast<int>(cached_ids.size()) != model->position()) {
                 cached_ids.clear();
                 sampler.reset(sc.seed);
@@ -899,45 +956,14 @@ int Cli::chat() {
             }
             std::fprintf(stderr, "]\n");
 
-            // Split <think>...</think> into reasoning_content and content, so the next turn's chat template
-            // puts no stray </think> into content and the rendered history still matches the cached prefix.
-            std::string clean_reasoning;
-            std::string clean_content;
-            if (is_inkling) {
-                clean_reasoning = std::move(inkling_reasoning);
-                clean_content = std::move(inkling_content);
-            } else {
-                std::string s = std::move(reply_raw);
-                if (s.rfind("<think>", 0) == 0) {
-                    s.erase(0, 7);
-                    size_t close_pos = s.find("</think>");
-                    if (close_pos != std::string::npos) {
-                        clean_reasoning = s.substr(0, close_pos);
-                        clean_content = s.substr(close_pos + 8);
-                    } else {
-                        clean_reasoning = std::move(s);
-                    }
-                } else if (thinking_enabled) {
-                    size_t close_pos = s.find("</think>");
-                    if (close_pos != std::string::npos) {
-                        clean_reasoning = s.substr(0, close_pos);
-                        clean_content = s.substr(close_pos + 8);
-                    } else {
-                        clean_reasoning = std::move(s);
-                    }
-                } else {
-                    clean_content = std::move(s);
+            // Trim edge newlines on reasoning for Qwen chat history parity with the cached prefix.
+            if (!is_inkling) {
+                size_t a = 0;
+                while (a < clean_reasoning.size() && (clean_reasoning[a] == '\n' || clean_reasoning[a] == '\r')) ++a;
+                if (a > 0) clean_reasoning.erase(0, a);
+                while (!clean_reasoning.empty() && (clean_reasoning.back() == '\n' || clean_reasoning.back() == '\r')) {
+                    clean_reasoning.pop_back();
                 }
-                auto trim_newlines = [](std::string& str) {
-                    size_t a = 0;
-                    while (a < str.size() && (str[a] == '\n' || str[a] == '\r')) ++a;
-                    if (a > 0) str.erase(0, a);
-                    while (!str.empty() && (str.back() == '\n' || str.back() == '\r')) str.pop_back();
-                };
-                trim_newlines(clean_reasoning);
-                size_t lead = 0;
-                while (lead < clean_content.size() && (clean_content[lead] == '\n' || clean_content[lead] == '\r')) ++lead;
-                if (lead > 0) clean_content.erase(0, lead);
             }
             history.push_back(ChatMessage{"assistant", std::move(clean_content), std::move(clean_reasoning), {}, {}, {}, {}});
         }

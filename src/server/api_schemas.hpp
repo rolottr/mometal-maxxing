@@ -4,6 +4,7 @@
 #include "http_codec.hpp"
 #include "server_state.hpp"
 #include "json.hpp"
+#include "output_fsm.hpp"
 #include "tokenizer.hpp"
 
 #include <algorithm>
@@ -231,88 +232,9 @@ inline bool parse_qwen_tool_call(const std::string& body, const ToolSchemaMap& s
     return false;
 }
 
-// Length of the longest suffix of `s` that is a proper prefix of `tag`; streaming holds those bytes back.
-inline size_t partial_tag_overlap(const std::string& s, std::string_view tag) {
-    size_t tlen = tag.size();
-    if (tlen <= 1 || s.empty()) return 0;
-    size_t max_k = std::min(s.size(), tlen - 1);
-    for (size_t k = max_k; k > 0; --k) {
-        if (s.compare(s.size() - k, k, tag.data(), k) == 0) return k;
-    }
-    return 0;
-}
-
-// Moves every complete RFC 3629 UTF-8 code point from `buf` to `out`. Invalid bytes become U+FFFD.
-inline void drain_valid_utf8(std::string& buf, std::string& out, bool flush_all) {
-    static constexpr const char kRepl[4] = "\xEF\xBF\xBD";
-    const size_t n = buf.size();
-    size_t i = 0;
-    while (i < n) {
-        const unsigned char b0 = static_cast<unsigned char>(buf[i]);
-        if (b0 < 0x80u) {
-            out.push_back(static_cast<char>(b0));
-            ++i;
-            continue;
-        }
-        size_t need = 0;
-        unsigned char b1_lo = 0x80u, b1_hi = 0xBFu;
-        if (b0 >= 0xC2u && b0 <= 0xDFu) {
-            need = 2;
-        } else if (b0 == 0xE0u) {
-            need = 3; b1_lo = 0xA0u; b1_hi = 0xBFu;
-        } else if ((b0 >= 0xE1u && b0 <= 0xECu) || (b0 >= 0xEEu && b0 <= 0xEFu)) {
-            need = 3;
-        } else if (b0 == 0xEDu) {
-            need = 3; b1_lo = 0x80u; b1_hi = 0x9Fu;
-        } else if (b0 == 0xF0u) {
-            need = 4; b1_lo = 0x90u; b1_hi = 0xBFu;
-        } else if (b0 >= 0xF1u && b0 <= 0xF3u) {
-            need = 4;
-        } else if (b0 == 0xF4u) {
-            need = 4; b1_lo = 0x80u; b1_hi = 0x8Fu;
-        } else {
-            out.append(kRepl, 3);
-            ++i;
-            continue;
-        }
-
-        const size_t avail = std::min(need, n - i);
-        size_t bad_at = 0;
-        for (size_t k = 1; k < avail; ++k) {
-            const unsigned char bk = static_cast<unsigned char>(buf[i + k]);
-            const unsigned char lo = (k == 1) ? b1_lo : 0x80u;
-            const unsigned char hi = (k == 1) ? b1_hi : 0xBFu;
-            if (bk < lo || bk > hi) {
-                bad_at = k;
-                break;
-            }
-        }
-        if (bad_at > 0) {
-            out.append(kRepl, 3);
-            i += bad_at;
-            continue;
-        }
-        if (avail < need) {
-            if (flush_all) {
-                out.append(kRepl, 3);
-                i = n;
-            }
-            break;
-        }
-        out.append(buf, i, need);
-        i += need;
-    }
-    if (i == n) buf.clear();
-    else if (i > 0) buf.erase(0, i);
-}
-
-inline std::string sanitize_utf8(const std::string& s) {
-    std::string copy = s;
-    std::string out;
-    out.reserve(s.size());
-    drain_valid_utf8(copy, out, true);
-    return out;
-}
+using mi::text::partial_tag_overlap;
+using mi::text::drain_valid_utf8;
+using mi::text::sanitize_utf8;
 
 inline std::string normalize_effort_string(std::string s) {
     s = to_lower_ascii(trim_ows(s));

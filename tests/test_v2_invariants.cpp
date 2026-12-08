@@ -21,15 +21,18 @@
 #include <sstream>
 #include "state_bank.hpp"
 #include "state_io.hpp"
+#include "tokenizer.hpp"
 #include "vm_stats.hpp"
 
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <set>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -557,6 +560,7 @@ void test_phase5_output_fsm_and_runtime_config() {
             case mi::text::OutputEventKind::TOOL_CALL_START: ++tc_starts; break;
             case mi::text::OutputEventKind::TOOL_CALL_DELTA: tool_all  += e.text; break;
             case mi::text::OutputEventKind::TOOL_CALL_END:   ++tc_ends; break;
+            case mi::text::OutputEventKind::STOP_HIT:        break;
         }
     }
     check(text_all == "Hello <thi worldFinal  done!<to", "output_fsm_text_1byte_exact");
@@ -799,6 +803,217 @@ void test_wave5a_state_radix_and_io() {
     }
 }
 
+void test_wave8a_pure_cpp_text_and_fsm() {
+    // 1. OutputFsm: 1-byte UTF-8 holdback, stop sequences (ignored in reasoning), post-think \n strip, Inkling2 modes.
+    {
+        mi::text::OutputFsmConfig cfg{};
+        cfg.start_in_reasoning = true;
+        cfg.parse_think_tags = true;
+        cfg.parse_think_open = false;
+        cfg.parse_tool_calls = true;
+        cfg.strip_post_think_newlines = true;
+        cfg.validate_utf8 = true;
+        cfg.stop_sequences = {"\nObservation:", "END!"};
+        mi::text::OutputFsm fsm(cfg);
+
+        // Include "END!" inside reasoning (must NOT trigger stop), split 4-byte emoji 🎉 (\xF0\x9F\x8E\x89),
+        // post-think newlines, and a stop sequence at the end.
+        const std::string raw =
+            "plan END! \xF0\x9F\x8E\x89</think>\n\nHi \xF0\x9F\x8E\x89!\nObservation: trailing";
+        std::vector<mi::text::OutputEvent> evs;
+        bool saw_partial_utf8 = false;
+        for (char c : raw) {
+            std::vector<mi::text::OutputEvent> step;
+            fsm.feed(std::string_view(&c, 1), step);
+            for (const auto& e : step) {
+                if (e.text.find("\xEF\xBF\xBD") != std::string::npos) saw_partial_utf8 = true;
+                evs.push_back(e);
+            }
+        }
+        fsm.flush(evs);
+
+        std::string reason, text, stopped_seq;
+        for (const auto& e : evs) {
+            if (e.kind == mi::text::OutputEventKind::REASONING_DELTA) reason += e.text;
+            else if (e.kind == mi::text::OutputEventKind::TEXT_DELTA) text += e.text;
+            else if (e.kind == mi::text::OutputEventKind::STOP_HIT) stopped_seq = e.text;
+        }
+        check(!saw_partial_utf8 &&
+              reason == "plan END! \xF0\x9F\x8E\x89" &&
+              text == "Hi \xF0\x9F\x8E\x89!" &&
+              fsm.stopped() &&
+              stopped_seq == "\nObservation:",
+              "output_fsm_utf8_stop_and_post_think_nl");
+
+        // Truncated UTF-8 at EOF must flush U+FFFD cleanly.
+        mi::text::OutputFsm utf8_eof;
+        std::vector<mi::text::OutputEvent> e2;
+        utf8_eof.feed(std::string_view("ok\xF0\x9F", 4), e2);
+        const bool held = (e2.size() == 1 && e2[0].text == "ok");
+        utf8_eof.flush(e2);
+        std::string all2;
+        for (const auto& e : e2) all2 += e.text;
+        check(held && all2 == "ok\xEF\xBF\xBD", "output_fsm_truncated_utf8_flush_fffd");
+
+        // Inkling2 explicit protocol transitions (no XML tag parsing).
+        mi::text::OutputFsmConfig ink_cfg{};
+        ink_cfg.start_in_reasoning = true;
+        ink_cfg.parse_think_tags = false;
+        ink_cfg.parse_think_open = false;
+        ink_cfg.parse_tool_calls = false;
+        ink_cfg.validate_utf8 = true;
+        mi::text::OutputFsm ink(ink_cfg);
+        std::vector<mi::text::OutputEvent> ie;
+        ink.feed("r1</think>", ie);
+        ink.enter_text(ie);
+        ink.feed("t1", ie);
+        ink.enter_tool_call(ie);
+        ink.feed("{\"name\":\"f\"}", ie);
+        ink.finish_tool_call(ie);
+        ink.flush(ie);
+        std::string ir, it, itc;
+        int starts = 0, ends = 0;
+        for (const auto& e : ie) {
+            if (e.kind == mi::text::OutputEventKind::REASONING_DELTA) ir += e.text;
+            else if (e.kind == mi::text::OutputEventKind::TEXT_DELTA) it += e.text;
+            else if (e.kind == mi::text::OutputEventKind::TOOL_CALL_START) ++starts;
+            else if (e.kind == mi::text::OutputEventKind::TOOL_CALL_DELTA) itc += e.text;
+            else if (e.kind == mi::text::OutputEventKind::TOOL_CALL_END) ++ends;
+        }
+        check(ir == "r1</think>" && it == "t1" && itc == "{\"name\":\"f\"}" && starts == 1 && ends == 1,
+              "output_fsm_inkling2_explicit_transitions");
+    }
+
+    // 2. Pure-C++20 Tokenizer + Chat Template prefix cache non-collision ("IMG:64" vs image) + multi-system blocks.
+    {
+        namespace fs = std::filesystem;
+        const std::string tmp_dir = (fs::temp_directory_path() /
+            ("mometal_tok_inv_" + std::to_string(static_cast<unsigned long long>(getpid())))).string();
+        struct DirCleanup {
+            std::string path;
+            ~DirCleanup() { std::error_code ec; fs::remove_all(path, ec); }
+        } cleanup{tmp_dir};
+        fs::create_directories(tmp_dir);
+
+        // Build a complete 256-byte GPT-2 ByteLevel vocab + special tags + NFC normalizer.
+        auto append_cp_u8 = [](std::string& s, uint32_t cp) {
+            if (cp <= 0x7Fu) s.push_back(static_cast<char>(cp));
+            else {
+                s.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            }
+        };
+        auto json_esc = [](const std::string& in) {
+            std::string out = "\"";
+            for (unsigned char c : in) {
+                if (c == '"') out += "\\\"";
+                else if (c == '\\') out += "\\\\";
+                else out.push_back(static_cast<char>(c));
+            }
+            out += "\"";
+            return out;
+        };
+        std::string vocab_json = "{";
+        bool direct[256] = {};
+        for (int b = 33; b <= 126; ++b) direct[b] = true;
+        for (int b = 161; b <= 172; ++b) direct[b] = true;
+        for (int b = 174; b <= 255; ++b) direct[b] = true;
+        uint32_t extra = 0;
+        for (int b = 0; b < 256; ++b) {
+            uint32_t cp = direct[b] ? static_cast<uint32_t>(b) : (256u + extra++);
+            std::string sym;
+            append_cp_u8(sym, cp);
+            if (b > 0) vocab_json += ",";
+            vocab_json += json_esc(sym) + ":" + std::to_string(b);
+        }
+        vocab_json += "}";
+
+        const char* specials[] = {
+            "<|im_start|>", "<|im_end|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>",
+            "<think>", "</think>", "<tool_call>", "</tool_call>",
+            "<|message_system|>", "<|message_user|>", "<|message_model|>",
+            "<|content_text|>", "<|content_thinking|>", "<|end_message|>", "<|content_model_end_sampling|>"
+        };
+        std::string added_json = "[";
+        int sp_id = 256;
+        for (size_t i = 0; i < sizeof(specials) / sizeof(specials[0]); ++i) {
+            if (i > 0) added_json += ",";
+            added_json += "{\"id\":" + std::to_string(sp_id++) + ",\"content\":\"" + specials[i] + "\",\"special\":true}";
+        }
+        added_json += "]";
+
+        auto write_tok = [&](const std::string& regex_pat) {
+            std::ofstream ofs(tmp_dir + "/tokenizer.json", std::ios::binary | std::ios::trunc);
+            ofs << "{\"normalizer\":{\"type\":\"NFC\"},"
+                << "\"pre_tokenizer\":{\"type\":\"Split\",\"pattern\":{\"Regex\":" << json_esc(regex_pat)
+                << "},\"behavior\":\"Isolated\",\"invert\":false},"
+                << "\"added_tokens\":" << added_json
+                << ",\"model\":{\"type\":\"BPE\",\"vocab\":" << vocab_json << ",\"merges\":[]}}";
+        };
+
+        // 2a. Qwen35/Qwen4 native scanner round-trip: BOM + NFC + CJK + emoji + invalid UTF-8 bytes
+        write_tok(R"raw((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)raw");
+        mi::Tokenizer tok_q4;
+        tok_q4.load(tmp_dir, "qwen4");
+
+        const std::string bom_and_utf8 = "\xEF\xBB\xBFHello's 123 \xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x8E\x89";
+        check(tok_q4.decode(tok_q4.encode(bom_and_utf8, false), false) == bom_and_utf8,
+              "pure_cpp_tokenizer_bom_utf8_roundtrip");
+
+        // NFC: decomposed "e\xCC\x81" must encode identically to precomposed "\xC3\xA9"
+        check(tok_q4.encode("cafe\xCC\x81", false) == tok_q4.encode("caf\xC3\xA9", false),
+              "pure_cpp_tokenizer_nfc_equivalence");
+
+        // Invalid UTF-8 bytes survive round-trip byte-for-byte
+        const std::string bad_u8 = std::string("A\xFF\xFE", 3) + "B";
+        check(tok_q4.decode(tok_q4.encode(bad_u8, false), false) == bad_u8,
+              "pure_cpp_tokenizer_invalid_utf8_roundtrip");
+
+        // 2b. Qwen4 prefix cache MUST NOT collide literal text "IMG:64" with a 64-token image!
+        std::vector<mi::Tokenizer::PrefixCacheEntry> cache;
+        uint64_t tick = 0;
+        mi::ChatMessage msg_img;
+        msg_img.role = "user";
+        msg_img.parts.push_back(mi::ContentPart{true, "", 64, false});
+        mi::ChatMessage msg_txt;
+        msg_txt.role = "user";
+        msg_txt.parts.push_back(mi::ContentPart{false, "IMG:64", 0, false});
+
+        const auto ids_img_cached = tok_q4.encode_chat_template_cached(
+            {msg_img}, true, "none", {}, nullptr, false, nullptr, {}, cache, tick, 4);
+        const auto ids_txt_cached = tok_q4.encode_chat_template_cached(
+            {msg_txt}, true, "none", {}, nullptr, false, nullptr, {}, cache, tick, 4);
+        const auto ids_txt_plain = tok_q4.encode_chat_template({msg_txt}, true, "none");
+        check(ids_img_cached != ids_txt_cached && ids_txt_cached == ids_txt_plain,
+              "chat_template_qwen4_no_img_text_hash_collision");
+
+        // 2c. Multi-system blocks (system + developer) across Qwen3.8 & Inkling2
+        mi::Tokenizer tok_q38;
+        tok_q38.load(tmp_dir, "qwen38");
+        std::vector<mi::ChatMessage> multi_sys = {
+            mi::ChatMessage{"system", "SysA", {}, {}, {}, {}, {}},
+            mi::ChatMessage{"developer", "DevB", {}, {}, {}, {}, {}},
+            mi::ChatMessage{"user", "Hi", {}, {}, {}, {}, {}},
+        };
+        const std::string q38_rendered = tok_q38.decode(tok_q38.encode_chat_template(multi_sys, true, "none"), false);
+        check(q38_rendered.find("SysA") != std::string::npos && q38_rendered.find("DevB") != std::string::npos,
+              "chat_template_qwen38_multi_system_and_developer");
+
+        mi::Tokenizer tok_ink;
+        tok_ink.load(tmp_dir, "inkling2");
+        const std::string ink_rendered = tok_ink.decode(tok_ink.encode_chat_template(multi_sys, true, "none"), false);
+        check(ink_rendered.find("<|message_system|><|content_text|>DevB") != std::string::npos,
+              "chat_template_inkling2_developer_role_as_system");
+
+        // 2d. Custom pure-C++20 std::regex fallback (non-standard ECMA pattern without \p{})
+        write_tok(R"raw([A-Za-z]+|[0-9]+|\s+|[^A-Za-z0-9\s]+)raw");
+        mi::Tokenizer tok_ecma;
+        tok_ecma.load(tmp_dir, "qwen38");
+        check(tok_ecma.decode(tok_ecma.encode("abc123! \xEF\xBB\xBFok", false), false) == "abc123! \xEF\xBB\xBFok",
+              "pure_cpp_tokenizer_custom_ecma_regex_fallback");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -813,6 +1028,7 @@ int main() {
     test_phase5_output_fsm_and_runtime_config();
     test_32slab_mask_invariant();
     test_wave5a_state_radix_and_io();
+    test_wave8a_pure_cpp_text_and_fsm();
     std::printf("test_v2_invariants: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

@@ -413,7 +413,7 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
         std::fprintf(stderr, "[mometal] Warning: listening on %s without --api-key; any machine that can reach this "
                              "address can use the model.\n", host.c_str());
     }
-    // Lowercase and validate --effort: tokenizer.mm compares the value exactly, so "NONE" would not match.
+    // Lowercase and validate --effort: chat_templates.cpp compares the value exactly, so "NONE" would not match.
     for (char& c : effort) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (effort == "off") effort = "none";
     if (effort != "none" && effort != "minimal" && effort != "low" &&

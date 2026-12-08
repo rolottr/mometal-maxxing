@@ -30,6 +30,69 @@ inline uint64_t hash_u64_mix(uint64_t k) {
     return k;
 }
 
+inline bool is_system_role(const std::string& role) {
+    return role == "system" || role == "developer";
+}
+
+struct Hash128 {
+    uint64_t h1 = 0xcbf29ce484222325ull;
+    uint64_t h2 = 0x84222325cbf29ce4ull;
+    size_t bytes = 0;
+
+    void mix_u64(uint64_t v) {
+        h1 = hash_u64_mix(h1 ^ (v + 0x9e3779b97f4a7c15ull));
+        h2 = hash_u64_mix(h2 ^ ((v * 0xbf58476d1ce4e5b9ull) + 0x517cc1b727220a95ull));
+    }
+
+    void mix_bytes(std::string_view sv) {
+        mix_u64(static_cast<uint64_t>(sv.size()));
+        bytes += sv.size();
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(sv.data());
+        const size_t n = sv.size();
+        size_t i = 0;
+        while (i + 8 <= n) {
+            uint64_t w = 0;
+            std::memcpy(&w, p + i, 8);
+            h1 ^= w;
+            h1 *= 0x100000001b3ull;
+            h1 ^= h1 >> 29;
+            h2 ^= w + 0x9e3779b97f4a7c15ull;
+            h2 *= 0x94d049bb133111ebull;
+            h2 ^= h2 >> 31;
+            i += 8;
+        }
+        if (i < n) {
+            uint64_t tail = 0;
+            std::memcpy(&tail, p + i, n - i);
+            mix_u64(tail ^ (static_cast<uint64_t>(n - i) << 56));
+        }
+    }
+};
+
+// Hashes message content with explicit length and kind tags (never colliding text vs image parts).
+// The cache_breakpoint flags are left out on purpose, so moving an Anthropic cache_control marker
+// does not invalidate cached token slices.
+inline void hash_chat_message(Hash128& h, const ChatMessage& m) {
+    h.mix_bytes(m.role);
+    h.mix_bytes(m.content);
+    h.mix_bytes(m.reasoning_content);
+    h.mix_bytes(m.name);
+    h.mix_bytes(m.tool_call_id);
+    h.mix_u64(static_cast<uint64_t>(m.tool_calls.size()));
+    for (const auto& tc : m.tool_calls) {
+        h.mix_bytes(tc.id);
+        h.mix_bytes(tc.name);
+        h.mix_bytes(tc.arguments_json);
+    }
+    h.mix_u64(static_cast<uint64_t>(m.parts.size()));
+    for (const auto& p : m.parts) {
+        const uint64_t flags = (p.is_image ? 1ull : 0ull) |
+                               (static_cast<uint64_t>(static_cast<uint32_t>(p.image_tokens)) << 32);
+        h.mix_u64(flags);
+        h.mix_bytes(p.text);
+    }
+}
+
 } // namespace
 
 static std::string trim_ws(const std::string& s) {
@@ -328,55 +391,33 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
     constexpr size_t kQ4MaxCachedTokens = 262144u;
     const bool use_q4_cache = (cache_entries != nullptr && cache_tick != nullptr &&
                                (max_entries > 0u || !cache_entries->empty()));
-    auto q4_hash_mix = [](uint64_t& h1, uint64_t& h2, size_t& nb, std::string_view sv) {
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(sv.data());
-        for (size_t i = 0; i < sv.size(); ++i) {
-            h1 = (h1 ^ p[i]) * 1099511628211ull;
-            h2 = (h2 ^ static_cast<uint64_t>(p[i] + 0x9Eu)) * 0x9E3779B185EBCA87ull;
-        }
-        h1 ^= 0xFFull; h1 *= 1099511628211ull;
-        h2 ^= 0xA5ull; h2 *= 0x9E3779B185EBCA87ull;
-        nb += sv.size() + 1u;
-    };
-    uint64_t hdr_h1 = 14695981039346656037ull, hdr_h2 = 0x243F6A8885A308D3ull;
-    size_t hdr_bytes = 0u;
+    Hash128 hdr_hash;
     std::vector<Tokenizer::PrefixCacheEntry::MsgBoundary> cur_bounds;
     size_t reused_msgs = 0u;
     size_t sys_prefix_len = 0u;
+    size_t header_tok_len = 0u;
     bool in_leading_sys = true;
 
     if (use_q4_cache) {
-        q4_hash_mix(hdr_h1, hdr_h2, hdr_bytes, "qwen4_v1");
-        q4_hash_mix(hdr_h1, hdr_h2, hdr_bytes, effort);
-        for (const std::string& t : tools_json) q4_hash_mix(hdr_h1, hdr_h2, hdr_bytes, t);
+        hdr_hash.mix_bytes("qwen4_v2");
+        hdr_hash.mix_bytes(effort);
+        hdr_hash.mix_u64(static_cast<uint64_t>(tools_json.size()));
+        for (const std::string& t : tools_json) hdr_hash.mix_bytes(t);
 
         cur_bounds.resize(order.size());
-        uint64_t mh1 = hdr_h1, mh2 = hdr_h2;
-        size_t mb = hdr_bytes;
+        Hash128 cum = hdr_hash;
         for (size_t idx = 0; idx < order.size(); ++idx) {
-            const ChatMessage& m = *order[idx];
-            q4_hash_mix(mh1, mh2, mb, m.role);
-            q4_hash_mix(mh1, mh2, mb, m.content);
-            q4_hash_mix(mh1, mh2, mb, m.reasoning_content);
-            q4_hash_mix(mh1, mh2, mb, m.name);
-            q4_hash_mix(mh1, mh2, mb, m.tool_call_id);
-            for (const ToolCall& tc : m.tool_calls) {
-                q4_hash_mix(mh1, mh2, mb, tc.name);
-                q4_hash_mix(mh1, mh2, mb, tc.arguments_json);
-            }
-            for (const ContentPart& p : m.parts) {
-                q4_hash_mix(mh1, mh2, mb, p.is_image ? std::string("IMG:") + std::to_string(p.image_tokens) : p.text);
-            }
-            cur_bounds[idx].cum_h1 = mh1;
-            cur_bounds[idx].cum_h2 = mh2;
-            cur_bounds[idx].cum_bytes = mb;
+            hash_chat_message(cum, *order[idx]);
+            cur_bounds[idx].cum_h1 = cum.h1;
+            cur_bounds[idx].cum_h2 = cum.h2;
+            cur_bounds[idx].cum_bytes = cum.bytes;
         }
 
         // Find best matching cached prefix entry.
         const Tokenizer::PrefixCacheEntry* best_entry = nullptr;
         size_t best_k = 0u;
         for (auto& e : *cache_entries) {
-            if (e.header_h1 != hdr_h1 || e.header_h2 != hdr_h2 || e.header_bytes != hdr_bytes) continue;
+            if (e.header_h1 != hdr_hash.h1 || e.header_h2 != hdr_hash.h2 || e.header_bytes != hdr_hash.bytes) continue;
             size_t k = 0u;
             const size_t lim = std::min(e.boundaries.size(), cur_bounds.size());
             while (k < lim &&
@@ -396,6 +437,7 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
             if (copy_len <= best_entry->tokens.size()) {
                 out.assign(best_entry->tokens.begin(), best_entry->tokens.begin() + static_cast<std::ptrdiff_t>(copy_len));
                 reused_msgs = best_k;
+                header_tok_len = best_entry->header_tok_len;
                 sys_prefix_len = !tools_json.empty() ? best_entry->header_tok_len : 0u;
                 if (!tools_json.empty() && !tool_breakpoint_indices.empty()) push_bp(best_entry->header_tok_len);
                 for (size_t idx = 0; idx < best_k; ++idx) {
@@ -403,7 +445,7 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
                     const ChatMessage& m = *order[idx];
                     bool has_img = false;
                     for (const ContentPart& p : m.parts) if (p.is_image) { has_img = true; break; }
-                    if (in_leading_sys && !has_img && (m.role == "system" || m.role == "developer")) {
+                    if (in_leading_sys && !has_img && is_system_role(m.role)) {
                         sys_prefix_len = cur_bounds[idx].tok_end;
                     } else {
                         in_leading_sys = false;
@@ -415,7 +457,6 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
         }
     }
 
-    size_t header_tok_len = 0u;
     if (out.empty()) {
         special("<|im_start|>");
         text += "system\nReasoning effort is set to " + effort + ".";
@@ -434,14 +475,6 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
         header_tok_len = out.size();
         sys_prefix_len = !tools_json.empty() ? out.size() : 0u;
         if (!tools_json.empty() && !tool_breakpoint_indices.empty()) push_bp(out.size());
-    } else {
-        // Header came from cache; recover header_tok_len for saving updated cache entry.
-        for (const auto& e : *cache_entries) {
-            if (e.header_h1 == hdr_h1 && e.header_h2 == hdr_h2 && e.header_bytes == hdr_bytes) {
-                header_tok_len = e.header_tok_len;
-                break;
-            }
-        }
     }
 
     for (size_t idx = reused_msgs; idx < order.size(); ++idx) {
@@ -509,7 +542,7 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
     if (use_q4_cache && max_entries > 0u && out.size() <= kQ4MaxCachedTokens) {
         Tokenizer::PrefixCacheEntry* dst = nullptr;
         for (auto& e : *cache_entries) {
-            if (e.header_h1 == hdr_h1 && e.header_h2 == hdr_h2 && e.header_bytes == hdr_bytes) {
+            if (e.header_h1 == hdr_hash.h1 && e.header_h2 == hdr_hash.h2 && e.header_bytes == hdr_hash.bytes) {
                 dst = &e;
                 break;
             }
@@ -526,9 +559,9 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
                 dst = &cache_entries->back();
             }
         }
-        dst->header_h1 = hdr_h1;
-        dst->header_h2 = hdr_h2;
-        dst->header_bytes = hdr_bytes;
+        dst->header_h1 = hdr_hash.h1;
+        dst->header_h2 = hdr_hash.h2;
+        dst->header_bytes = hdr_hash.bytes;
         dst->header_tok_len = header_tok_len;
         dst->sys_prefix_len = sys_prefix_len;
         dst->tokens = out;
@@ -593,7 +626,7 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
     const bool is_inkling = (arch_ == "inkling2");
 
     size_t lead_sys_end = 0;
-    while (lead_sys_end < messages.size() && messages[lead_sys_end].role == "system") {
+    while (lead_sys_end < messages.size() && is_system_role(messages[lead_sys_end].role)) {
         ++lead_sys_end;
     }
     const size_t n_body = messages.size() - lead_sys_end;
@@ -619,64 +652,6 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
         }
         if (m.role == "assistant" && !m.name.empty()) return m.name;
         return {};
-    };
-
-    struct Hash128 {
-        uint64_t h1 = 0xcbf29ce484222325ull;
-        uint64_t h2 = 0x84222325cbf29ce4ull;
-        size_t bytes = 0;
-
-        void mix_u64(uint64_t v) {
-            h1 = hash_u64_mix(h1 ^ (v + 0x9e3779b97f4a7c15ull));
-            h2 = hash_u64_mix(h2 ^ ((v * 0xbf58476d1ce4e5b9ull) + 0x517cc1b727220a95ull));
-        }
-
-        void mix_bytes(std::string_view sv) {
-            mix_u64(static_cast<uint64_t>(sv.size()));
-            bytes += sv.size();
-            const unsigned char* p = reinterpret_cast<const unsigned char*>(sv.data());
-            const size_t n = sv.size();
-            size_t i = 0;
-            while (i + 8 <= n) {
-                uint64_t w = 0;
-                std::memcpy(&w, p + i, 8);
-                h1 ^= w;
-                h1 *= 0x100000001b3ull;
-                h1 ^= h1 >> 29;
-                h2 ^= w + 0x9e3779b97f4a7c15ull;
-                h2 *= 0x94d049bb133111ebull;
-                h2 ^= h2 >> 31;
-                i += 8;
-            }
-            if (i < n) {
-                uint64_t tail = 0;
-                std::memcpy(&tail, p + i, n - i);
-                mix_u64(tail ^ (static_cast<uint64_t>(n - i) << 56));
-            }
-        }
-    };
-
-    // Hashes message content only. The cache_breakpoint flags are left out on purpose, so moving an
-    // Anthropic cache_control marker does not invalidate cached token slices.
-    auto hash_chat_message = [](Hash128& h, const ChatMessage& m) {
-        h.mix_bytes(m.role);
-        h.mix_bytes(m.content);
-        h.mix_bytes(m.reasoning_content);
-        h.mix_bytes(m.name);
-        h.mix_bytes(m.tool_call_id);
-        h.mix_u64(static_cast<uint64_t>(m.tool_calls.size()));
-        for (const auto& tc : m.tool_calls) {
-            h.mix_bytes(tc.id);
-            h.mix_bytes(tc.name);
-            h.mix_bytes(tc.arguments_json);
-        }
-        h.mix_u64(static_cast<uint64_t>(m.parts.size()));
-        for (const auto& p : m.parts) {
-            uint64_t flags = (p.is_image ? 1ull : 0ull) |
-                             (static_cast<uint64_t>(static_cast<uint32_t>(p.image_tokens)) << 32);
-            h.mix_u64(flags);
-            h.mix_bytes(p.text);
-        }
     };
 
     Hash128 hdr_hash;
@@ -1074,7 +1049,7 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
         auto emit_inkling_msg = [&](size_t idx, bool is_leading_sys) {
             const auto& m = messages[idx];
             const char* role_tok = "<|message_user|>";
-            if (m.role == "system") role_tok = "<|message_system|>";
+            if (is_system_role(m.role)) role_tok = "<|message_system|>";
             else if (m.role == "assistant") role_tok = "<|message_model|>";
             else if (m.role == "tool") role_tok = "<|message_tool|>";
 
@@ -1391,7 +1366,7 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
         const bool track_msg_parts = track_spans && (m.parts.size() >= 2);
         if (track_msg_parts) cur_part_tok_ends.assign(m.parts.size(), 0);
 
-        if (m.role == "system") {
+        if (is_system_role(m.role)) {
             auto ip = trimmed_message_parts_indexed(m);
             if (!ip.parts.empty()) {
                 push_added("<|im_start|>");
@@ -1512,6 +1487,5 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
     if (out_cache_breakpoints) *out_cache_breakpoints = std::move(bps);
     return out;
 }
-
 
 } // namespace mi

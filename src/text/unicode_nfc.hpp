@@ -32,7 +32,7 @@ inline uint64_t hash_u64_mix(uint64_t k) noexcept {
     return k;
 }
 
-// Pre-tokenizer regex patterns that the C++ UTF-8 scanners below implement. Any other pattern uses NSRegularExpression.
+// Pre-tokenizer regex patterns that the pure-C++20 UTF-8 scanners below implement natively.
 constexpr std::string_view kPatQwen35 =
     R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 constexpr std::string_view kPatQwen2 =

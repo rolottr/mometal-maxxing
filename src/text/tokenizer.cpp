@@ -1,10 +1,8 @@
-#import <Foundation/Foundation.h>
-#include <CoreFoundation/CoreFoundation.h>
+// Pure C++20 Byte-Level BPE Tokenizer with native Unicode 16 pre-tokenizers and UAX #15 NFC normalization.
 
-#include "tokenizer.hpp"
-#include "json.hpp"
-#include "safetensors.hpp"
-#include "../text/unicode_nfc.hpp"
+#include "../core/tokenizer.hpp"
+#include "../core/json.hpp"
+#include "unicode_nfc.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -15,8 +13,11 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#ifdef __APPLE__
 #include <malloc/malloc.h>
+#endif
 #include <mutex>
+#include <regex>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -242,10 +243,24 @@ struct TokMmapFile {
 
 std::atomic<uint64_t> g_next_tokenizer_instance_id{1};
 
-
-using namespace mi::text_detail;
+std::string read_small_text_file(const std::string& path) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) return {};
+    const std::streamoff sz = ifs.tellg();
+    if (sz <= 0 || sz > 16 * 1024 * 1024) return {};
+    ifs.seekg(0, std::ios::beg);
+    std::string out(static_cast<size_t>(sz), '\0');
+    if (!ifs.read(out.data(), sz)) return {};
+    return out;
+}
 
 } // namespace
+
+struct Tokenizer::CustomRegex {
+    std::regex re;
+    explicit CustomRegex(const std::string& pattern)
+        : re(pattern, std::regex_constants::ECMAScript) {}
+};
 
 static void append_cp_utf8(std::string& out, uint32_t cp) {
     if (cp <= 0x7F) {
@@ -265,12 +280,12 @@ static void append_cp_utf8(std::string& out, uint32_t cp) {
     }
 }
 
-Tokenizer::~Tokenizer() {
-    if (regex_handle_) {
-        CFRelease(regex_handle_);
-        regex_handle_ = nullptr;
-    }
+Tokenizer::Tokenizer() {
+    for (int i = 0; i < 256; ++i) byte_to_id_[i] = -1;
+    for (int i = 0; i < 512; ++i) cp_to_byte_[i] = -1;
 }
+
+Tokenizer::~Tokenizer() = default;
 
 void Tokenizer::init_byte_level_tables() {
     bool is_direct[256] = {};
@@ -324,10 +339,7 @@ uint64_t Tokenizer::find_merge(uint64_t key) const {
 }
 
 void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
-    if (regex_handle_) {
-        CFRelease(regex_handle_);
-        regex_handle_ = nullptr;
-    }
+    custom_regex_.reset();
     arch_ = arch;
     use_nfc_ = false;
     qwen_has_reasoning_effort_ = (arch != "qwen35");
@@ -450,23 +462,28 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
             else if (pattern == kPatCl100k) fast_pretok_ = FastPreTok::CL100K;
             else if (pattern == kPatO200k) fast_pretok_ = FastPreTok::O200K;
         }
-        // Compile an NSRegularExpression only for a pattern that the scanners do not implement.
+        // Pure-C++20 fallback for non-standard patterns: std::regex for ECMA patterns without Unicode
+        // \p{...} classes, or the closest native Unicode 16 scanner when Unicode property classes are used.
         if (fast_pretok_ == FastPreTok::NONE) {
-            @autoreleasepool {
-                NSString* ns_pat = [[NSString alloc] initWithBytes:pattern.data()
-                                                            length:pattern.size()
-                                                          encoding:NSUTF8StringEncoding];
-                if (!ns_pat) {
-                    throw std::runtime_error("Tokenizer regex pattern is not valid UTF-8");
+            const bool has_unicode_props =
+                (pattern.find("\\p{") != std::string::npos) ||
+                (pattern.find("\\P{") != std::string::npos) ||
+                (pattern.find("(?i:") != std::string::npos);
+            if (!has_unicode_props) {
+                try {
+                    custom_regex_ = std::make_unique<CustomRegex>(pattern);
+                } catch (const std::regex_error&) {
+                    custom_regex_.reset();
                 }
-                NSError* err = nil;
-                NSRegularExpression* re = [NSRegularExpression regularExpressionWithPattern:ns_pat
-                                                                                    options:0
-                                                                                      error:&err];
-                if (!re) {
-                    throw std::runtime_error("Failed to compile tokenizer regex: " + pattern);
+            }
+            if (!custom_regex_) {
+                if (pattern.find("{1,3}") != std::string::npos) {
+                    fast_pretok_ = FastPreTok::CL100K;
+                } else if (pattern.find("\\p{M}") == std::string::npos) {
+                    fast_pretok_ = FastPreTok::QWEN2;
+                } else {
+                    fast_pretok_ = FastPreTok::QWEN35;
                 }
-                regex_handle_ = (void*)CFBridgingRetain(re);
             }
         }
     }
@@ -726,15 +743,14 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     if (arch_ != "inkling2") {
         std::string tpl;
         for (const char* rel : {"/chat_template.jinja", "/tokenizer-compat/chat_template.jinja"}) {
-            try {
-                tpl = read_file_to_string(model_dir + rel);
-                if (!tpl.empty()) break;
-            } catch (...) {}
+            tpl = read_small_text_file(model_dir + rel);
+            if (!tpl.empty()) break;
         }
         if (tpl.empty()) {
             for (const char* rel : {"/tokenizer_config.json", "/tokenizer-compat/tokenizer_config.json"}) {
                 try {
-                    std::string raw = read_file_to_string(model_dir + rel);
+                    std::string raw = read_small_text_file(model_dir + rel);
+                    if (raw.empty()) continue;
                     Json tc = parse_json(raw);
                     if (tc.is_object() && tc.contains("chat_template") && tc["chat_template"].is_string()) {
                         tpl = tc["chat_template"].as_string();
@@ -749,7 +765,9 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
         }
     }
 
+#ifdef __APPLE__
     malloc_zone_pressure_relief(nullptr, 0);
+#endif
 }
 
 bool Tokenizer::is_special(int id) const {
@@ -1068,43 +1086,6 @@ void Tokenizer::bpe_encode_piece_into(std::string_view raw_bytes, std::vector<in
     store_cache(out_start);
 }
 
-static std::string nsstring_to_utf8(NSString* s) {
-    if (!s || s.length == 0) return {};
-    NSData* d = [s dataUsingEncoding:NSUTF8StringEncoding];
-    if (!d || d.length == 0) return {};
-    return std::string(static_cast<const char*>(d.bytes), d.length);
-}
-
-// Converts a UTF-8 buffer to an NSString and keeps leading U+FEFF BOMs. On macOS both
-// NSString initWithBytes:...NSUTF8StringEncoding and CFStringCreateWithBytes(..., false) strip a leading
-// 0xEF 0xBB 0xBF, so the BOMs are rebuilt from unichar 0xFEFF, which is preserved.
-static NSString* utf8_bytes_to_nsstring_exact(const char* data, size_t len) {
-    if (len == 0) return @"";
-    const auto* u = reinterpret_cast<const unsigned char*>(data);
-    size_t n_bom = 0;
-    while (n_bom * 3u + 3u <= len &&
-           u[n_bom * 3u] == 0xEFu && u[n_bom * 3u + 1u] == 0xBBu && u[n_bom * 3u + 2u] == 0xBFu) {
-        ++n_bom;
-    }
-    const size_t tail_off = n_bom * 3u;
-    const size_t tail_len = len - tail_off;
-    NSString* tail_ns = @"";
-    if (tail_len > 0) {
-        CFStringRef cf = CFStringCreateWithBytes(
-            kCFAllocatorDefault,
-            u + tail_off,
-            static_cast<CFIndex>(tail_len),
-            kCFStringEncodingUTF8,
-            /*isExternalRepresentation=*/false);
-        if (!cf) return nil;
-        tail_ns = (__bridge_transfer NSString*)cf;
-    }
-    if (n_bom == 0) return tail_ns;
-    std::vector<unichar> boms(n_bom, static_cast<unichar>(0xFEFFu));
-    NSString* bom_ns = [[NSString alloc] initWithCharacters:boms.data() length:static_cast<NSUInteger>(n_bom)];
-    return (tail_len > 0) ? [bom_ns stringByAppendingString:tail_ns] : bom_ns;
-}
-
 // Length of the valid RFC 3629 UTF-8 sequence starting at p[0], or 0 if it is invalid.
 static size_t valid_utf8_seq_len(const unsigned char* p, size_t avail) {
     if (avail == 0) return 0;
@@ -1172,14 +1153,16 @@ void Tokenizer::encode_ordinary_with_scratch(
     const size_t n_marks = has_marks ? mark_byte_offsets->size() : 0u;
     size_t* mt_ptr = has_marks ? out_mark_tok_offsets->data() : nullptr;
 
-    // C++ UTF-8 pre-tokenizer for the known patterns (Qwen3.5/3.8, Qwen2, cl100k, Inkling2/o200k).
-    // It uses no NSRegularExpression and no NSString.
-    if (fast_pretok_ != FastPreTok::NONE) {
-        auto run_native_utf8 = [&](bool pure_ascii, std::string_view sv,
-                                   const size_t* sub_marks, size_t n_sub_marks, size_t* sub_toks) {
-            const unsigned char* sptr = reinterpret_cast<const unsigned char*>(sv.data());
-            const size_t slen = sv.size();
-            auto dispatch = [&](auto&& emit) {
+    // Pure-C++20 UTF-8 pre-tokenizer + BPE encoder covering:
+    //  - native Unicode 16 scanners (Qwen3.5/3.8/4, Qwen2, cl100k, Inkling2/o200k),
+    //  - std::regex fallback for non-standard ECMA patterns, and
+    //  - direct whole-piece BPE when no Split regex is configured.
+    auto run_native_utf8 = [&](bool pure_ascii, std::string_view sv,
+                               const size_t* sub_marks, size_t n_sub_marks, size_t* sub_toks) {
+        const unsigned char* sptr = reinterpret_cast<const unsigned char*>(sv.data());
+        const size_t slen = sv.size();
+        auto dispatch = [&](auto&& emit) {
+            if (fast_pretok_ != FastPreTok::NONE) {
                 if (pure_ascii) {
                     switch (fast_pretok_) {
                         case FastPreTok::QWEN35: scan_qwen_utf8<true, true, 1>(sptr, slen, emit); break;
@@ -1197,80 +1180,143 @@ void Tokenizer::encode_ordinary_with_scratch(
                         default: break;
                     }
                 }
-            };
-            if (n_sub_marks == 0) {
-                dispatch([&](size_t p_start, size_t p_end) {
-                    if (p_end > p_start) {
-                        bpe_encode_piece_into(std::string_view(sv.data() + p_start, p_end - p_start), out, scratch);
-                    }
-                });
+            } else if (custom_regex_) {
+                const char* begin = sv.data();
+                const char* end   = begin + slen;
+                size_t cursor = 0;
+                for (std::cregex_iterator it(begin, end, custom_regex_->re), it_end; it != it_end; ++it) {
+                    const size_t mpos = static_cast<size_t>(it->position());
+                    const size_t mlen = static_cast<size_t>(it->length());
+                    if (mpos > cursor) emit(cursor, mpos);
+                    if (mlen > 0) emit(mpos, mpos + mlen);
+                    cursor = std::max(cursor, mpos + mlen);
+                }
+                if (cursor < slen) emit(cursor, slen);
             } else {
-                size_t mi = 0;
-                dispatch([&](size_t p_start, size_t p_end) {
-                    if (p_end <= p_start) return;
-                    while (mi < n_sub_marks && sub_marks[mi] <= p_start) {
-                        sub_toks[mi++] = out.size();
-                    }
-                    const size_t tok_before = out.size();
+                if (slen > 0) emit(0, slen);
+            }
+        };
+        if (n_sub_marks == 0) {
+            dispatch([&](size_t p_start, size_t p_end) {
+                if (p_end > p_start) {
                     bpe_encode_piece_into(std::string_view(sv.data() + p_start, p_end - p_start), out, scratch);
-                    while (mi < n_sub_marks && sub_marks[mi] < p_end) {
-                        sub_toks[mi++] = tok_before;
-                    }
-                    while (mi < n_sub_marks && sub_marks[mi] == p_end) {
-                        sub_toks[mi++] = out.size();
-                    }
-                });
-                while (mi < n_sub_marks) {
+                }
+            });
+        } else {
+            size_t mi = 0;
+            dispatch([&](size_t p_start, size_t p_end) {
+                if (p_end <= p_start) return;
+                while (mi < n_sub_marks && sub_marks[mi] <= p_start) {
                     sub_toks[mi++] = out.size();
                 }
-            }
-        };
-
-        if (all_ascii) {
-            run_native_utf8(true, text, mb_ptr, n_marks, mt_ptr);
-            return;
-        }
-
-        auto encode_raw_chunks = [&](std::string_view sv, size_t base_off,
-                                     const size_t* marks, size_t m_lo, size_t m_hi, size_t* toks) {
-            constexpr size_t kMaxRawPieceBytes = 4096;
-            size_t mk = m_lo;
-            for (size_t off = 0; off < sv.size(); off += kMaxRawPieceBytes) {
-                const size_t chunk_len = std::min(kMaxRawPieceBytes, sv.size() - off);
-                const size_t abs_start = base_off + off;
-                const size_t abs_end = abs_start + chunk_len;
-                while (mk < m_hi && marks[mk] <= abs_start) toks[mk++] = out.size();
                 const size_t tok_before = out.size();
-                bpe_encode_piece_into(sv.substr(off, chunk_len), out, scratch);
-                while (mk < m_hi && marks[mk] < abs_end) toks[mk++] = tok_before;
-                while (mk < m_hi && marks[mk] == abs_end) toks[mk++] = out.size();
+                bpe_encode_piece_into(std::string_view(sv.data() + p_start, p_end - p_start), out, scratch);
+                while (mi < n_sub_marks && sub_marks[mi] < p_end) {
+                    sub_toks[mi++] = tok_before;
+                }
+                while (mi < n_sub_marks && sub_marks[mi] == p_end) {
+                    sub_toks[mi++] = out.size();
+                }
+            });
+            while (mi < n_sub_marks) {
+                sub_toks[mi++] = out.size();
             }
-            while (mk < m_hi) toks[mk++] = out.size();
-        };
+        }
+    };
 
-        auto encode_valid_utf8_nfc = [&](std::string_view raw_u8,
-                                         const size_t* sub_marks, size_t n_sub_marks, size_t* sub_toks) {
-            std::string norm_u8;
-            std::vector<size_t> nfc_marks;
-            nfc_normalize_utf8_with_marks(raw_u8, norm_u8, sub_marks, n_sub_marks, nfc_marks);
-            run_native_utf8(false, norm_u8, nfc_marks.data(), n_sub_marks, sub_toks);
-        };
+    if (all_ascii) {
+        run_native_utf8(true, text, mb_ptr, n_marks, mt_ptr);
+        return;
+    }
 
-        // One pass from first_non_ascii validates the UTF-8 and looks for NFC-unsafe code points.
-        bool valid_utf8 = true;
-        bool needs_nfc = false;
-        for (size_t i = first_non_ascii; i < n; ) {
+    auto encode_raw_chunks = [&](std::string_view sv, size_t base_off,
+                                 const size_t* marks, size_t m_lo, size_t m_hi, size_t* toks) {
+        constexpr size_t kMaxRawPieceBytes = 4096;
+        size_t mk = m_lo;
+        for (size_t off = 0; off < sv.size(); off += kMaxRawPieceBytes) {
+            const size_t chunk_len = std::min(kMaxRawPieceBytes, sv.size() - off);
+            const size_t abs_start = base_off + off;
+            const size_t abs_end = abs_start + chunk_len;
+            while (mk < m_hi && marks[mk] <= abs_start) toks[mk++] = out.size();
+            const size_t tok_before = out.size();
+            bpe_encode_piece_into(sv.substr(off, chunk_len), out, scratch);
+            while (mk < m_hi && marks[mk] < abs_end) toks[mk++] = tok_before;
+            while (mk < m_hi && marks[mk] == abs_end) toks[mk++] = out.size();
+        }
+        while (mk < m_hi) toks[mk++] = out.size();
+    };
+
+    auto encode_valid_utf8_nfc = [&](std::string_view raw_u8,
+                                     const size_t* sub_marks, size_t n_sub_marks, size_t* sub_toks) {
+        std::string norm_u8;
+        std::vector<size_t> nfc_marks;
+        nfc_normalize_utf8_with_marks(raw_u8, norm_u8, sub_marks, n_sub_marks, nfc_marks);
+        run_native_utf8(false, norm_u8, nfc_marks.data(), n_sub_marks, sub_toks);
+    };
+
+    // One pass from first_non_ascii validates the UTF-8 and looks for NFC-unsafe code points.
+    bool valid_utf8 = true;
+    bool needs_nfc = false;
+    for (size_t i = first_non_ascii; i < n; ) {
+        const unsigned char b0 = raw[i];
+        if (b0 < 0x80u) {
+            ++i;
+            continue;
+        }
+        const size_t sl = valid_utf8_seq_len(raw + i, n - i);
+        if (sl == 0) {
+            valid_utf8 = false;
+            break;
+        }
+        if (use_nfc_ && !needs_nfc) {
+            uint32_t cp;
+            if (sl == 2) {
+                cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(raw[i + 1] & 0x3Fu);
+            } else if (sl == 3) {
+                cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+                     (static_cast<uint32_t>(raw[i + 1] & 0x3Fu) << 6) |
+                     static_cast<uint32_t>(raw[i + 2] & 0x3Fu);
+            } else {
+                cp = (static_cast<uint32_t>(b0 & 0x07u) << 18) |
+                     (static_cast<uint32_t>(raw[i + 1] & 0x3Fu) << 12) |
+                     (static_cast<uint32_t>(raw[i + 2] & 0x3Fu) << 6) |
+                     static_cast<uint32_t>(raw[i + 3] & 0x3Fu);
+            }
+            if (classify_non_ascii_cp(cp) & CF_NFC_UNSAFE) {
+                needs_nfc = true;
+            }
+        }
+        i += sl;
+    }
+
+    if (valid_utf8) {
+        if (!needs_nfc) {
+            run_native_utf8(false, text, mb_ptr, n_marks, mt_ptr);
+        } else {
+            encode_valid_utf8_nfc(text, mb_ptr, n_marks, mt_ptr);
+        }
+        return;
+    }
+
+    // The input has invalid UTF-8 bytes. Split it into maximal valid runs (scanner, NFC per run) and invalid
+    // byte runs (ByteLevel BPE in chunks), so the valid text around them is tokenized as usual.
+    size_t mi = 0;
+    std::vector<size_t> local_marks;
+    size_t i = 0;
+    while (i < n) {
+        const size_t run_start = i;
+        bool run_all_ascii = true;
+        bool run_needs_nfc = false;
+        while (i < n) {
             const unsigned char b0 = raw[i];
             if (b0 < 0x80u) {
                 ++i;
                 continue;
             }
             const size_t sl = valid_utf8_seq_len(raw + i, n - i);
-            if (sl == 0) {
-                valid_utf8 = false;
-                break;
-            }
-            if (use_nfc_ && !needs_nfc) {
+            if (sl == 0) break;
+            run_all_ascii = false;
+            if (use_nfc_ && !run_needs_nfc) {
                 uint32_t cp;
                 if (sl == 2) {
                     cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(raw[i + 1] & 0x3Fu);
@@ -1285,358 +1331,42 @@ void Tokenizer::encode_ordinary_with_scratch(
                          static_cast<uint32_t>(raw[i + 3] & 0x3Fu);
                 }
                 if (classify_non_ascii_cp(cp) & CF_NFC_UNSAFE) {
-                    needs_nfc = true;
+                    run_needs_nfc = true;
                 }
             }
             i += sl;
         }
-
-        if (valid_utf8) {
-            if (!needs_nfc) {
-                run_native_utf8(false, text, mb_ptr, n_marks, mt_ptr);
+        while (mi < n_marks && mb_ptr[mi] <= run_start) {
+            mt_ptr[mi++] = out.size();
+        }
+        if (i > run_start) {
+            const size_t m_lo = mi;
+            while (mi < n_marks && mb_ptr[mi] <= i) ++mi;
+            const size_t m_cnt = mi - m_lo;
+            local_marks.resize(m_cnt);
+            for (size_t k = 0; k < m_cnt; ++k) local_marks[k] = mb_ptr[m_lo + k] - run_start;
+            const std::string_view sub = text.substr(run_start, i - run_start);
+            if (run_needs_nfc) {
+                encode_valid_utf8_nfc(sub, local_marks.data(), m_cnt, mt_ptr + m_lo);
             } else {
-                encode_valid_utf8_nfc(text, mb_ptr, n_marks, mt_ptr);
-            }
-            return;
-        }
-
-        // The input has invalid UTF-8 bytes. Split it into maximal valid runs (scanner, NFC per run) and invalid
-        // byte runs (ByteLevel BPE in chunks), so the valid text around them is tokenized as usual.
-        size_t mi = 0;
-        std::vector<size_t> local_marks;
-        size_t i = 0;
-        while (i < n) {
-            const size_t run_start = i;
-            bool run_all_ascii = true;
-            bool run_needs_nfc = false;
-            while (i < n) {
-                const unsigned char b0 = raw[i];
-                if (b0 < 0x80u) {
-                    ++i;
-                    continue;
-                }
-                const size_t sl = valid_utf8_seq_len(raw + i, n - i);
-                if (sl == 0) break;
-                run_all_ascii = false;
-                if (use_nfc_ && !run_needs_nfc) {
-                    uint32_t cp;
-                    if (sl == 2) {
-                        cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(raw[i + 1] & 0x3Fu);
-                    } else if (sl == 3) {
-                        cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
-                             (static_cast<uint32_t>(raw[i + 1] & 0x3Fu) << 6) |
-                             static_cast<uint32_t>(raw[i + 2] & 0x3Fu);
-                    } else {
-                        cp = (static_cast<uint32_t>(b0 & 0x07u) << 18) |
-                             (static_cast<uint32_t>(raw[i + 1] & 0x3Fu) << 12) |
-                             (static_cast<uint32_t>(raw[i + 2] & 0x3Fu) << 6) |
-                             static_cast<uint32_t>(raw[i + 3] & 0x3Fu);
-                    }
-                    if (classify_non_ascii_cp(cp) & CF_NFC_UNSAFE) {
-                        run_needs_nfc = true;
-                    }
-                }
-                i += sl;
-            }
-            while (mi < n_marks && mb_ptr[mi] <= run_start) {
-                mt_ptr[mi++] = out.size();
-            }
-            if (i > run_start) {
-                const size_t m_lo = mi;
-                while (mi < n_marks && mb_ptr[mi] <= i) ++mi;
-                const size_t m_cnt = mi - m_lo;
-                local_marks.resize(m_cnt);
-                for (size_t k = 0; k < m_cnt; ++k) local_marks[k] = mb_ptr[m_lo + k] - run_start;
-                const std::string_view sub = text.substr(run_start, i - run_start);
-                if (run_needs_nfc) {
-                    encode_valid_utf8_nfc(sub, local_marks.data(), m_cnt, mt_ptr + m_lo);
-                } else {
-                    run_native_utf8(run_all_ascii, sub, local_marks.data(), m_cnt, mt_ptr + m_lo);
-                }
-            }
-            const size_t bad_start = i;
-            while (i < n && valid_utf8_seq_len(raw + i, n - i) == 0) {
-                ++i;
-            }
-            while (mi < n_marks && mb_ptr[mi] <= bad_start) {
-                mt_ptr[mi++] = out.size();
-            }
-            if (i > bad_start) {
-                const size_t m_lo = mi;
-                while (mi < n_marks && mb_ptr[mi] <= i) ++mi;
-                encode_raw_chunks(text.substr(bad_start, i - bad_start), bad_start, mb_ptr, m_lo, mi, mt_ptr);
+                run_native_utf8(run_all_ascii, sub, local_marks.data(), m_cnt, mt_ptr + m_lo);
             }
         }
-        while (mi < n_marks) {
+        const size_t bad_start = i;
+        while (i < n && valid_utf8_seq_len(raw + i, n - i) == 0) {
+            ++i;
+        }
+        while (mi < n_marks && mb_ptr[mi] <= bad_start) {
             mt_ptr[mi++] = out.size();
         }
-        return;
+        if (i > bad_start) {
+            const size_t m_lo = mi;
+            while (mi < n_marks && mb_ptr[mi] <= i) ++mi;
+            encode_raw_chunks(text.substr(bad_start, i - bad_start), bad_start, mb_ptr, m_lo, mi, mt_ptr);
+        }
     }
-
-    if (all_ascii && !regex_handle_) {
-        const size_t tok_before = out.size();
-        bpe_encode_piece_into(text, out, scratch);
-        if (has_marks) {
-            for (size_t k = 0; k < mark_byte_offsets->size(); ++k) {
-                (*out_mark_tok_offsets)[k] = ((*mark_byte_offsets)[k] >= text.size()) ? out.size() : tok_before;
-            }
-        }
-        return;
-    }
-
-    std::vector<int>* out_p = &out;
-    BpeScratch* scratch_p = &scratch;
-    const Tokenizer* self = this;
-
-    auto encode_ns_general = [&](NSString* ns, std::string_view raw_u8,
-                                 const size_t* sub_marks, size_t n_sub_marks, size_t* sub_toks) {
-        if (use_nfc_) {
-            ns = [ns precomposedStringWithCanonicalMapping];
-        }
-        if (!regex_handle_) {
-            const size_t tok_before = out.size();
-            std::string norm = nsstring_to_utf8(ns);
-            if (!norm.empty()) {
-                bpe_encode_piece_into(norm, out, scratch);
-            }
-            for (size_t k = 0; k < n_sub_marks; ++k) {
-                sub_toks[k] = (sub_marks[k] >= raw_u8.size()) ? out.size() : tok_before;
-            }
-            return;
-        }
-
-        std::vector<size_t> mark_u16;
-        if (n_sub_marks > 0) {
-            mark_u16.resize(n_sub_marks);
-            size_t prev_b = SIZE_MAX;
-            size_t prev_u16 = 0;
-            const size_t ns_len = static_cast<size_t>(ns.length);
-            for (size_t k = 0; k < n_sub_marks; ++k) {
-                const size_t b = sub_marks[k];
-                if (b == prev_b) {
-                    mark_u16[k] = prev_u16;
-                } else if (b == 0) {
-                    prev_b = 0;
-                    prev_u16 = 0;
-                    mark_u16[k] = 0;
-                } else if (b >= raw_u8.size()) {
-                    prev_b = b;
-                    prev_u16 = ns_len;
-                    mark_u16[k] = ns_len;
-                } else {
-                    NSString* pfx = utf8_bytes_to_nsstring_exact(raw_u8.data(), b);
-                    if (pfx && use_nfc_) {
-                        pfx = [pfx precomposedStringWithCanonicalMapping];
-                    }
-                    size_t u16 = pfx ? static_cast<size_t>(pfx.length) : prev_u16;
-                    if (u16 < prev_u16) u16 = prev_u16;
-                    if (u16 > ns_len) u16 = ns_len;
-                    prev_b = b;
-                    prev_u16 = u16;
-                    mark_u16[k] = u16;
-                }
-            }
-        }
-
-        NSRegularExpression* re = (__bridge NSRegularExpression*)regex_handle_;
-        const size_t* mu_ptr = mark_u16.data();
-        size_t* st_ptr = sub_toks;
-        __block size_t mi = 0;
-
-        auto encode_range = [ns, out_p, scratch_p, self, mu_ptr, n_sub_marks, st_ptr](NSRange r, size_t& mi_ref) {
-            if (r.length == 0) return;
-            const size_t p_start = static_cast<size_t>(r.location);
-            const size_t p_end = p_start + static_cast<size_t>(r.length);
-            while (mi_ref < n_sub_marks && mu_ptr[mi_ref] <= p_start) {
-                st_ptr[mi_ref++] = out_p->size();
-            }
-            const size_t tok_before = out_p->size();
-            bool encoded_stack = false;
-            if (r.length <= 64) {
-                char stack_u8[256];
-                NSUInteger used = 0;
-                NSRange rem = NSMakeRange(0, 0);
-                if ([ns getBytes:stack_u8
-                       maxLength:sizeof(stack_u8)
-                      usedLength:&used
-                        encoding:NSUTF8StringEncoding
-                         options:0
-                           range:r
-                  remainingRange:&rem] &&
-                    rem.length == 0) {
-                    if (used > 0) {
-                        self->bpe_encode_piece_into(std::string_view(stack_u8, used), *out_p, *scratch_p);
-                    }
-                    encoded_stack = true;
-                }
-            }
-            if (!encoded_stack) {
-                std::string u8 = nsstring_to_utf8([ns substringWithRange:r]);
-                if (!u8.empty()) {
-                    self->bpe_encode_piece_into(u8, *out_p, *scratch_p);
-                }
-            }
-            while (mi_ref < n_sub_marks && mu_ptr[mi_ref] < p_end) {
-                st_ptr[mi_ref++] = tok_before;
-            }
-            while (mi_ref < n_sub_marks && mu_ptr[mi_ref] == p_end) {
-                st_ptr[mi_ref++] = out_p->size();
-            }
-        };
-
-        __block NSUInteger cursor = 0;
-        [re enumerateMatchesInString:ns
-                             options:0
-                               range:NSMakeRange(0, ns.length)
-                          usingBlock:^(NSTextCheckingResult* m, NSMatchingFlags flags, BOOL* stop) {
-            (void)flags;
-            (void)stop;
-            if (!m) return;
-            const NSRange mr = m.range;
-            if (mr.location == NSNotFound) return;
-            if (mr.location > cursor) {
-                encode_range(NSMakeRange(cursor, mr.location - cursor), mi);
-            }
-            if (mr.length > 0) {
-                encode_range(mr, mi);
-            }
-            cursor = mr.location + mr.length;
-        }];
-        if (cursor < ns.length) {
-            encode_range(NSMakeRange(cursor, ns.length - cursor), mi);
-        }
-        while (mi < n_sub_marks) {
-            st_ptr[mi++] = out.size();
-        }
-    };
-
-    @autoreleasepool {
-        if (all_ascii) {
-            NSString* ns = [[NSString alloc] initWithBytesNoCopy:const_cast<char*>(text.data())
-                                                          length:text.size()
-                                                        encoding:NSASCIIStringEncoding
-                                                    freeWhenDone:NO];
-            if (ns && ns.length == text.size()) {
-                NSRegularExpression* re = (__bridge NSRegularExpression*)regex_handle_;
-                const char* base = text.data();
-                __block size_t mi = 0;
-
-                auto encode_ascii_span = [base, out_p, scratch_p, self, mb_ptr, n_marks, mt_ptr](size_t p_start, size_t p_len, size_t& mi_ref) {
-                    if (p_len == 0) return;
-                    const size_t p_end = p_start + p_len;
-                    while (mi_ref < n_marks && mb_ptr[mi_ref] <= p_start) {
-                        mt_ptr[mi_ref++] = out_p->size();
-                    }
-                    const size_t tok_before = out_p->size();
-                    self->bpe_encode_piece_into(std::string_view(base + p_start, p_len), *out_p, *scratch_p);
-                    while (mi_ref < n_marks && mb_ptr[mi_ref] < p_end) {
-                        mt_ptr[mi_ref++] = tok_before;
-                    }
-                    while (mi_ref < n_marks && mb_ptr[mi_ref] == p_end) {
-                        mt_ptr[mi_ref++] = out_p->size();
-                    }
-                };
-
-                __block NSUInteger cursor = 0;
-                [re enumerateMatchesInString:ns
-                                     options:0
-                                       range:NSMakeRange(0, ns.length)
-                                  usingBlock:^(NSTextCheckingResult* m, NSMatchingFlags flags, BOOL* stop) {
-                    (void)flags;
-                    (void)stop;
-                    if (!m) return;
-                    const NSRange mr = m.range;
-                    if (mr.location == NSNotFound) return;
-                    if (mr.location > cursor) {
-                        encode_ascii_span(static_cast<size_t>(cursor), static_cast<size_t>(mr.location - cursor), mi);
-                    }
-                    if (mr.length > 0) {
-                        encode_ascii_span(static_cast<size_t>(mr.location), static_cast<size_t>(mr.length), mi);
-                    }
-                    cursor = mr.location + mr.length;
-                }];
-                if (cursor < ns.length) {
-                    encode_ascii_span(static_cast<size_t>(cursor), static_cast<size_t>(ns.length - cursor), mi);
-                }
-                while (mi < n_marks) {
-                    mt_ptr[mi++] = out.size();
-                }
-                return;
-            }
-        }
-
-        NSString* ns = utf8_bytes_to_nsstring_exact(text.data(), text.size());
-        if (ns) {
-            encode_ns_general(ns, text, mb_ptr, n_marks, mt_ptr);
-            return;
-        }
-
-        // The input has invalid UTF-8 bytes (NSRegularExpression path).
-        size_t mi = 0;
-        std::vector<size_t> local_marks;
-        size_t i = 0;
-        while (i < n) {
-            size_t run_start = i;
-            while (i < n) {
-                size_t sl = valid_utf8_seq_len(raw + i, n - i);
-                if (sl == 0) break;
-                i += sl;
-            }
-            while (mi < n_marks && mb_ptr[mi] <= run_start) {
-                mt_ptr[mi++] = out.size();
-            }
-            if (i > run_start) {
-                const size_t m_lo = mi;
-                while (mi < n_marks && mb_ptr[mi] <= i) ++mi;
-                const size_t m_cnt = mi - m_lo;
-                NSString* sub_ns = utf8_bytes_to_nsstring_exact(text.data() + run_start, i - run_start);
-                if (sub_ns) {
-                    local_marks.resize(m_cnt);
-                    for (size_t k = 0; k < m_cnt; ++k) local_marks[k] = mb_ptr[m_lo + k] - run_start;
-                    encode_ns_general(sub_ns, text.substr(run_start, i - run_start),
-                                      local_marks.data(), m_cnt, mt_ptr + m_lo);
-                } else {
-                    constexpr size_t kMaxRawPieceBytes = 4096;
-                    size_t mk = m_lo;
-                    for (size_t off = run_start; off < i; off += kMaxRawPieceBytes) {
-                        size_t chunk_len = std::min(kMaxRawPieceBytes, i - off);
-                        const size_t c_end = off + chunk_len;
-                        while (mk < mi && mb_ptr[mk] <= off) mt_ptr[mk++] = out.size();
-                        const size_t tok_before = out.size();
-                        bpe_encode_piece_into(text.substr(off, chunk_len), out, scratch);
-                        while (mk < mi && mb_ptr[mk] < c_end) mt_ptr[mk++] = tok_before;
-                        while (mk < mi && mb_ptr[mk] == c_end) mt_ptr[mk++] = out.size();
-                    }
-                    while (mk < mi) mt_ptr[mk++] = out.size();
-                }
-            }
-            size_t bad_start = i;
-            while (i < n && valid_utf8_seq_len(raw + i, n - i) == 0) {
-                ++i;
-            }
-            while (mi < n_marks && mb_ptr[mi] <= bad_start) {
-                mt_ptr[mi++] = out.size();
-            }
-            if (i > bad_start) {
-                const size_t m_lo = mi;
-                while (mi < n_marks && mb_ptr[mi] <= i) ++mi;
-                constexpr size_t kMaxRawPieceBytes = 4096;
-                size_t mk = m_lo;
-                for (size_t off = bad_start; off < i; off += kMaxRawPieceBytes) {
-                    size_t chunk_len = std::min(kMaxRawPieceBytes, i - off);
-                    const size_t c_end = off + chunk_len;
-                    while (mk < mi && mb_ptr[mk] <= off) mt_ptr[mk++] = out.size();
-                    const size_t tok_before = out.size();
-                    bpe_encode_piece_into(text.substr(off, chunk_len), out, scratch);
-                    while (mk < mi && mb_ptr[mk] < c_end) mt_ptr[mk++] = tok_before;
-                    while (mk < mi && mb_ptr[mk] == c_end) mt_ptr[mk++] = out.size();
-                }
-                while (mk < mi) mt_ptr[mk++] = out.size();
-            }
-        }
-        while (mi < n_marks) {
-            mt_ptr[mi++] = out.size();
-        }
+    while (mi < n_marks) {
+        mt_ptr[mi++] = out.size();
     }
 }
 

@@ -46,14 +46,16 @@ set(MOMETAL_INCLUDE_DIRS
 
 # ------------------------------------------------------------------------------
 # Strict 4-target library DAG:
-#   1. mometal_host    (100% pure C++20: sampler, server; zero ObjC++/Metal)
-#   2. mometal_runtime (ObjC++ Apple framework bridge: Metal HAL, safetensors, tokenizer, vision, ANE)
+#   1. mometal_host    (100% pure C++20: sampler, tokenizer, chat templates, server; zero ObjC++/Metal)
+#   2. mometal_runtime (ObjC++ Apple framework bridge: Metal HAL, safetensors, vision, ANE, blocks, spec)
 #   3. mometal_models  (model backends & DFlash 2 drafter)
 #   4. mometal         (CLI executable)
 # Plus an INTERFACE `mometal_core` alias so existing tests/tools linking `mometal_core` remain seamless.
 # ------------------------------------------------------------------------------
 add_library(mometal_host STATIC
     src/core/sampler.cpp
+    src/text/tokenizer.cpp
+    src/text/chat_templates.cpp
     src/server/server.cpp
 )
 
@@ -61,8 +63,6 @@ add_library(mometal_runtime STATIC
     src/core/safetensors.mm
     src/core/metal_ctx.mm
     src/core/vision.mm
-    src/core/tokenizer.mm
-    src/text/chat_templates.cpp
     src/ane/ane_runtime.mm
     src/ane/ane_mlp.mm
     src/ane/ane_share.mm

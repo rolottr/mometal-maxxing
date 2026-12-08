@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -35,10 +36,7 @@ struct ChatMessage {
 
 class Tokenizer {
 public:
-    Tokenizer() {
-        for (int i = 0; i < 256; ++i) byte_to_id_[i] = -1;
-        for (int i = 0; i < 512; ++i) cp_to_byte_[i] = -1;
-    }
+    Tokenizer();
     ~Tokenizer();
 
     Tokenizer(const Tokenizer&) = delete;
@@ -142,7 +140,8 @@ private:
     bool qwen_preserve_thinking_ = true;
     FastPreTok fast_pretok_ = FastPreTok::NONE;
     uint64_t instance_id_ = 0;
-    void* regex_handle_ = nullptr; // NSRegularExpression* for a pattern with no scanner (retained via CFBridgingRetain)
+    struct CustomRegex;
+    std::unique_ptr<CustomRegex> custom_regex_; // Pure-C++20 std::regex fallback for non-standard ASCII/ECMA patterns
 
     // Flat vocab and merge tables
     std::vector<char> vocab_arena_;

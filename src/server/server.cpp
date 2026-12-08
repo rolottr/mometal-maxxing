@@ -1544,20 +1544,24 @@ bool GenerationRequest::run_locked() {
                             }
                         }
 
-                        // Output state machine: reasoning, content, tool calls and stop sequences, streaming or not
-                        enum class OutMode { THINKING, CONTENT, TOOL_CALL };
+                        // Unified output state machine: reasoning, content, tool calls, UTF-8 holdback, and stop sequences.
                         const bool is_inkling = (st.model.info().arch == "inkling2");
-                        OutMode mode = (is_chat && thinking_enabled) ? OutMode::THINKING : OutMode::CONTENT;
-                        std::string pending;
+                        mi::text::OutputFsmConfig fsm_cfg{};
+                        fsm_cfg.start_in_reasoning = is_chat && thinking_enabled;
+                        fsm_cfg.parse_think_tags = is_chat && !is_inkling;
+                        fsm_cfg.parse_think_open = false; // Chat template opens <think>; literal <think> in content stays text.
+                        fsm_cfg.parse_tool_calls = is_chat && !is_inkling && allow_tool_parsing;
+                        fsm_cfg.strip_post_think_newlines = is_chat && !is_inkling;
+                        fsm_cfg.validate_utf8 = true;
+                        fsm_cfg.stop_sequences = stop_seqs;
+                        mi::text::OutputFsm fsm(std::move(fsm_cfg));
+                        std::vector<mi::text::OutputEvent> fsm_events;
+                        fsm_events.reserve(8);
                         std::string tool_buf;
-                        std::string utf8_reasoning_buf;
-                        std::string utf8_content_buf;
-                        std::string stop_buf;
                         std::string full_reasoning;
                         std::string full_content;
                         std::vector<ToolCall> emitted_tools;
                         std::vector<AnthOutBlock> anth_blocks;
-                        bool strip_post_think_nl = false;
                         bool hit_stop = false;
                         std::string matched_stop_seq;
                         std::string finish_reason = "length";
@@ -1755,18 +1759,6 @@ bool GenerationRequest::run_locked() {
                             if (!defer_sse_flush) flush_sse();
                         };
 
-                        // Stop sequences are not matched inside reasoning text.
-                        auto emit_reasoning = [&](const std::string& s, bool flush_utf8 = false) {
-                            if (!conn_ok || hit_stop) return;
-                            if (!s.empty()) utf8_reasoning_buf += s;
-                            std::string ready;
-                            if (!utf8_reasoning_buf.empty()) {
-                                ready.reserve(utf8_reasoning_buf.size());
-                                drain_valid_utf8(utf8_reasoning_buf, ready, flush_utf8);
-                            }
-                            emit_reasoning_final(ready);
-                        };
-
                         auto emit_content_final = [&](const std::string& s) {
                             if (!conn_ok || s.empty()) return;
                             full_content += s;
@@ -1812,67 +1804,6 @@ bool GenerationRequest::run_locked() {
                             }
                             sse_buf += oai_suffix;
                             if (!defer_sse_flush) flush_sse();
-                        };
-
-                        auto emit_content = [&](std::string s, bool flush_utf8 = false) {
-                            if (!conn_ok || hit_stop) return;
-                            if (!s.empty()) {
-                                if (strip_post_think_nl) {
-                                    size_t p = 0;
-                                    while (p < s.size() && (s[p] == '\n' || s[p] == '\r')) ++p;
-                                    if (p < s.size()) {
-                                        s.erase(0, p);
-                                        strip_post_think_nl = false;
-                                    } else {
-                                        s.clear();
-                                    }
-                                }
-                                utf8_content_buf += s;
-                            }
-                            std::string ready;
-                            if (!utf8_content_buf.empty()) {
-                                ready.reserve(utf8_content_buf.size());
-                                drain_valid_utf8(utf8_content_buf, ready, flush_utf8);
-                            }
-                            if (stop_seqs.empty()) {
-                                emit_content_final(ready);
-                                return;
-                            }
-
-                            if (!ready.empty()) stop_buf += ready;
-                            if (stop_buf.empty()) return;
-
-                            size_t earliest = std::string::npos;
-                            const std::string* matched = nullptr;
-                            for (const auto& seq : stop_seqs) {
-                                size_t p = stop_buf.find(seq);
-                                if (p != std::string::npos && p < earliest) {
-                                    earliest = p;
-                                    matched = &seq;
-                                }
-                            }
-                            if (earliest != std::string::npos) {
-                                if (earliest > 0) emit_content_final(stop_buf.substr(0, earliest));
-                                stop_buf.clear();
-                                hit_stop = true;
-                                if (matched) matched_stop_seq = *matched;
-                                finish_reason = "stop";
-                                return;
-                            }
-                            if (flush_utf8) {
-                                emit_content_final(stop_buf);
-                                stop_buf.clear();
-                                return;
-                            }
-                            size_t hold = 0;
-                            for (const auto& seq : stop_seqs) {
-                                hold = std::max(hold, partial_tag_overlap(stop_buf, seq));
-                            }
-                            if (stop_buf.size() > hold) {
-                                size_t emit_len = stop_buf.size() - hold;
-                                emit_content_final(stop_buf.substr(0, emit_len));
-                                stop_buf.erase(0, emit_len);
-                            }
                         };
 
                         auto emit_tool_call = [&](const std::string& raw_name, const std::string& raw_args_json) {
@@ -1935,83 +1866,61 @@ bool GenerationRequest::run_locked() {
                             }
                         };
 
-                        auto pump_qwen_pending = [&](bool flush_all) {
-                            while (!pending.empty() && conn_ok && !hit_stop) {
-                                if (mode == OutMode::THINKING) {
-                                    size_t pos = pending.find("</think>");
-                                    if (pos != std::string::npos) {
-                                        emit_reasoning(pending.substr(0, pos), true);
-                                        if (hit_stop) break;
-                                        pending.erase(0, pos + 8);
-                                        mode = OutMode::CONTENT;
-                                        strip_post_think_nl = true;
-                                        continue;
-                                    }
-                                    size_t hold = flush_all ? 0 : partial_tag_overlap(pending, "</think>");
-                                    if (pending.size() > hold) {
-                                        emit_reasoning(pending.substr(0, pending.size() - hold), flush_all);
-                                        pending.erase(0, pending.size() - hold);
-                                    } else if (flush_all) {
-                                        emit_reasoning("", true);
-                                    }
-                                    break;
-                                } else if (mode == OutMode::CONTENT) {
-                                    if (!allow_tool_parsing) {
-                                        emit_content(std::move(pending), flush_all);
-                                        pending.clear();
+                        auto dispatch_literal_events = [&](const std::vector<mi::text::OutputEvent>& evs) {
+                            for (const auto& ev : evs) {
+                                if (!conn_ok || hit_stop) break;
+                                if (ev.kind == mi::text::OutputEventKind::TEXT_DELTA) {
+                                    emit_content_final(ev.text);
+                                } else if (ev.kind == mi::text::OutputEventKind::STOP_HIT) {
+                                    hit_stop = true;
+                                    matched_stop_seq = ev.text;
+                                    finish_reason = "stop";
+                                }
+                            }
+                        };
+
+                        auto dispatch_fsm_events = [&]() {
+                            for (const auto& ev : fsm_events) {
+                                if (!conn_ok || hit_stop) break;
+                                switch (ev.kind) {
+                                    case mi::text::OutputEventKind::REASONING_DELTA:
+                                        emit_reasoning_final(ev.text);
+                                        break;
+                                    case mi::text::OutputEventKind::TEXT_DELTA:
+                                        emit_content_final(ev.text);
+                                        break;
+                                    case mi::text::OutputEventKind::TOOL_CALL_START:
+                                        tool_buf.clear();
+                                        break;
+                                    case mi::text::OutputEventKind::TOOL_CALL_DELTA:
+                                        tool_buf += ev.text;
+                                        break;
+                                    case mi::text::OutputEventKind::TOOL_CALL_END: {
+                                        if (!tool_buf.empty()) {
+                                            std::string fn_name, args_json;
+                                            if (allow_tool_parsing &&
+                                                parse_qwen_tool_call(tool_buf, tool_schemas, fn_name, args_json)) {
+                                                emit_tool_call(fn_name, args_json);
+                                            } else {
+                                                std::string raw_fb = is_inkling
+                                                    ? tool_buf
+                                                    : ("<tool_call>" + tool_buf + "</tool_call>");
+                                                std::vector<mi::text::OutputEvent> fb_evs;
+                                                fsm.feed_literal_text(raw_fb, fb_evs, /*flush_buffers=*/false);
+                                                dispatch_literal_events(fb_evs);
+                                            }
+                                            tool_buf.clear();
+                                        }
                                         break;
                                     }
-                                    size_t pos = pending.find("<tool_call>");
-                                    if (pos != std::string::npos) {
-                                        emit_content(pending.substr(0, pos), true);
-                                        if (hit_stop) break;
-                                        pending.erase(0, pos + 11);
-                                        tool_buf.clear();
-                                        mode = OutMode::TOOL_CALL;
-                                        continue;
-                                    }
-                                    size_t hold = flush_all ? 0 : partial_tag_overlap(pending, "<tool_call>");
-                                    if (pending.size() > hold) {
-                                        emit_content(pending.substr(0, pending.size() - hold), flush_all);
-                                        pending.erase(0, pending.size() - hold);
-                                    } else if (flush_all) {
-                                        emit_content("", true);
-                                    }
-                                    break;
-                                } else { // TOOL_CALL
-                                    size_t pos = pending.find("</tool_call>");
-                                    if (pos != std::string::npos) {
-                                        tool_buf += pending.substr(0, pos);
-                                        pending.erase(0, pos + 12);
-                                        std::string fn_name, args_json;
-                                        if (allow_tool_parsing && parse_qwen_tool_call(tool_buf, tool_schemas, fn_name, args_json)) {
-                                            emit_tool_call(fn_name, args_json);
-                                        } else {
-                                            emit_content("<tool_call>" + tool_buf + "</tool_call>");
-                                        }
-                                        tool_buf.clear();
-                                        mode = OutMode::CONTENT;
-                                        continue;
-                                    }
-                                    size_t hold = flush_all ? 0 : partial_tag_overlap(pending, "</tool_call>");
-                                    if (pending.size() > hold) {
-                                        tool_buf += pending.substr(0, pending.size() - hold);
-                                        pending.erase(0, pending.size() - hold);
-                                    }
-                                    break;
+                                    case mi::text::OutputEventKind::STOP_HIT:
+                                        hit_stop = true;
+                                        matched_stop_seq = ev.text;
+                                        finish_reason = "stop";
+                                        break;
                                 }
                             }
-                            // An unclosed tool call can remain in tool_buf at the end, with `pending` empty.
-                            if (flush_all && mode == OutMode::TOOL_CALL && !tool_buf.empty() && conn_ok && !hit_stop) {
-                                std::string fn_name, args_json;
-                                if (allow_tool_parsing && parse_qwen_tool_call(tool_buf, tool_schemas, fn_name, args_json)) {
-                                    emit_tool_call(fn_name, args_json);
-                                } else {
-                                    emit_content("<tool_call>" + tool_buf, true);
-                                }
-                                tool_buf.clear();
-                                mode = OutMode::CONTENT;
-                            }
+                            fsm_events.clear();
                         };
 
                         int gen_count = 0;
@@ -2035,48 +1944,46 @@ bool GenerationRequest::run_locked() {
                                     finish_reason = "stop";
                                     return false;
                                 }
-                                if (raw_sp == "<|content_thinking|>") { emit_content("", true); mode = OutMode::THINKING; return conn_ok && !hit_stop && (gen_count < eff_max_tokens); }
-                                if (raw_sp == "<|content_text|>") { emit_reasoning("", true); mode = OutMode::CONTENT; return conn_ok && !hit_stop && (gen_count < eff_max_tokens); }
+                                if (raw_sp == "<|content_thinking|>") {
+                                    fsm.enter_reasoning(fsm_events);
+                                    dispatch_fsm_events();
+                                    return conn_ok && !hit_stop && (gen_count < eff_max_tokens);
+                                }
+                                if (raw_sp == "<|content_text|>") {
+                                    fsm.enter_text(fsm_events);
+                                    dispatch_fsm_events();
+                                    return conn_ok && !hit_stop && (gen_count < eff_max_tokens);
+                                }
                                 if (raw_sp == "<|content_invoke_tool_json|>") {
-                                    emit_reasoning("", true);
-                                    emit_content("", true);
-                                    tool_buf.clear();
-                                    mode = allow_tool_parsing ? OutMode::TOOL_CALL : OutMode::CONTENT;
+                                    if (allow_tool_parsing) fsm.enter_tool_call(fsm_events);
+                                    else fsm.enter_text(fsm_events);
+                                    dispatch_fsm_events();
                                     return conn_ok && !hit_stop && (gen_count < eff_max_tokens);
                                 }
                                 if (raw_sp == "<|end_message|>") {
-                                    if (mode == OutMode::TOOL_CALL && !tool_buf.empty()) {
-                                        std::string fn_name, args_json;
-                                        if (allow_tool_parsing && parse_qwen_tool_call(tool_buf, tool_schemas, fn_name, args_json)) {
-                                            emit_tool_call(fn_name, args_json);
-                                        } else {
-                                            emit_content(tool_buf);
-                                        }
-                                        tool_buf.clear();
+                                    if (fsm.state() == mi::text::OutputFsm::State::TOOL_CALL) {
+                                        fsm.finish_tool_call(fsm_events);
+                                    } else {
+                                        fsm.enter_text(fsm_events);
                                     }
-                                    mode = OutMode::CONTENT;
+                                    dispatch_fsm_events();
                                     return conn_ok && !hit_stop && (gen_count < eff_max_tokens);
                                 }
                                 if (st.tok.is_special(tok_id)) return conn_ok && !hit_stop && (gen_count < eff_max_tokens);
                                 std::string piece = st.tok.decode_token(tok_id, true);
-                                if (mode == OutMode::THINKING) emit_reasoning(piece);
-                                else if (mode == OutMode::TOOL_CALL) tool_buf += piece;
-                                else emit_content(piece);
+                                fsm.feed(piece, fsm_events);
+                                dispatch_fsm_events();
                                 return conn_ok && !hit_stop && (gen_count < eff_max_tokens);
                             }
 
-                            // Chat keeps added tokens (</think>, <tool_call>, ...): pump_qwen_pending parses them.
+                            // Chat keeps added tokens (</think>, <tool_call>, ...): OutputFsm parses them incrementally.
                             std::string piece = st.tok.decode_token(tok_id, !is_chat);
                             if (!piece.empty()) {
-                                if (!is_chat) {
-                                    emit_content(piece);
-                                } else {
-                                    if (piece == "<|im_start|>" || piece == "<|im_end|>" || piece == "<|endoftext|>") {
-                                        return conn_ok && !hit_stop && (gen_count < eff_max_tokens);
-                                    }
-                                    pending += piece;
-                                    pump_qwen_pending(false);
+                                if (is_chat && (piece == "<|im_start|>" || piece == "<|im_end|>" || piece == "<|endoftext|>")) {
+                                    return conn_ok && !hit_stop && (gen_count < eff_max_tokens);
                                 }
+                                fsm.feed(piece, fsm_events);
+                                dispatch_fsm_events();
                             }
                             return conn_ok && !hit_stop && (gen_count < eff_max_tokens);
                         };
@@ -2099,7 +2006,7 @@ bool GenerationRequest::run_locked() {
                                 break;
                             }
                             // While output is held back, a keep-alive every second detects a dead client.
-                            if (stream && (mode == OutMode::TOOL_CALL || !stop_buf.empty() || !pending.empty())) {
+                            if (stream && fsm.has_buffered_output()) {
                                 auto now = SteadyClock::now();
                                 if (now - last_sse_send >= std::chrono::seconds(1)) {
                                     if (!sse_writer.enqueue(": keep-alive\n\n")) {
@@ -2190,20 +2097,21 @@ bool GenerationRequest::run_locked() {
                         // The final flush stays in sse_buf; it is sent after infer_mtx is released.
                         defer_sse_flush = stream;
                         if (!hit_stop) {
-                            if (is_chat && !is_inkling) {
-                                pump_qwen_pending(true);
-                            } else if (is_chat && is_inkling && mode == OutMode::TOOL_CALL && !tool_buf.empty() && conn_ok) {
+                            fsm.flush(fsm_events);
+                            dispatch_fsm_events();
+                            if (!hit_stop && conn_ok &&
+                                fsm.state() == mi::text::OutputFsm::State::TOOL_CALL && !tool_buf.empty()) {
                                 std::string fn_name, args_json;
                                 if (allow_tool_parsing && parse_qwen_tool_call(tool_buf, tool_schemas, fn_name, args_json)) {
                                     emit_tool_call(fn_name, args_json);
                                 } else {
-                                    emit_content(tool_buf, true);
+                                    std::string raw_fb = is_inkling ? tool_buf : ("<tool_call>" + tool_buf);
+                                    std::vector<mi::text::OutputEvent> fb_evs;
+                                    fsm.feed_literal_text(raw_fb, fb_evs, /*flush_buffers=*/true);
+                                    dispatch_literal_events(fb_evs);
                                 }
                                 tool_buf.clear();
-                                mode = OutMode::CONTENT;
                             }
-                            emit_reasoning("", true);
-                            emit_content("", true);
                         }
                         defer_sse_flush = false;
 
