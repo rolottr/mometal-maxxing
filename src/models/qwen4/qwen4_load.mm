@@ -381,6 +381,89 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             for (const q4m::Q4W* w : {&L.gdn.qkv, &L.gdn.z, &L.gdn.out}) linears.push_back(w);
         }
     }
+    // Optional disk-backed MAP_SHARED Tile288 weight cache for Qwen4's dense Q4 weights (~1.19 GiB).
+    // Skipped on tight-RAM Macs (working set < 22 GiB) or when MOMETAL_NO_TILE_CACHE=1; falls back cleanly to raw Q4.
+    const bool allow_tile_cache = (ws_bytes == 0 || ws_bytes >= (22ull << 30)) || (std::getenv("MOMETAL_TILE_CACHE") != nullptr);
+    if (allow_tile_cache && (std::getenv("MOMETAL_NO_TILE_CACHE") == nullptr || std::string(std::getenv("MOMETAL_NO_TILE_CACHE")) != "1")) {
+        const std::string raw_pfx = TileQ4Cache::detect_key_prefix(model_dir, "lm_head.weight", {"", "language_model."});
+        const bool hc_down_fused_on_disk = !I.store.has("model.layers.0.attn_hyper_connection.block_inject_weight.weight");
+        std::vector<TileSpec> specs;
+        specs.reserve(static_cast<size_t>(n_layers) * 9u + 4u);
+        auto add_t288 = [&](const std::string& key, const std::string& pfx, const q4m::Q4W& q) {
+            if (q.out == 0u || q.in == 0u || (q.in & 63u) != 0u) return;
+            specs.push_back(TileSpec{key, raw_pfx + pfx, "", q.out, q.in, TileKind::TILE288});
+        };
+        add_t288("lm_head", "lm_head", I.lm_head);
+        add_t288("final_hc.down", "model.hyper_connection_mixer.input_mix_weight_down", I.final_hc.down);
+        add_t288("final_hc.up",   "model.hyper_connection_mixer.input_mix_weight_up",   I.final_hc.up);
+        for (int i = 0; i < n_layers; ++i) {
+            const Impl::Layer& L = I.layers[static_cast<size_t>(i)];
+            const std::string p = "model.layers." + std::to_string(i);
+            const std::string kp = "L" + std::to_string(i);
+            if (hc_down_fused_on_disk) {
+                add_t288(kp + ".ahc.dn", p + ".attn_hyper_connection.input_mix_weight_down", L.attn_hc.down);
+                add_t288(kp + ".mhc.dn", p + ".mlp_hyper_connection.input_mix_weight_down",  L.mlp_hc.down);
+            }
+            add_t288(kp + ".ahc.up", p + ".attn_hyper_connection.input_mix_weight_up", L.attn_hc.up);
+            add_t288(kp + ".mhc.up", p + ".mlp_hyper_connection.input_mix_weight_up",  L.mlp_hc.up);
+            if (L.attn) {
+                add_t288(kp + ".q", p + ".self_attn.q_proj", L.at.q);
+                add_t288(kp + ".k", p + ".self_attn.k_proj", L.at.k);
+                add_t288(kp + ".v", p + ".self_attn.v_proj", L.at.v);
+                add_t288(kp + ".o", p + ".self_attn.o_proj", L.at.o);
+                if (L.at.idx.proj.out > 0u) add_t288(kp + ".idx", p + ".self_attn.indexer.index_qk_proj", L.at.idx.proj);
+            } else {
+                add_t288(kp + ".qkv", p + ".linear_attn.in_proj_qkv", L.gdn.qkv);
+                add_t288(kp + ".z",   p + ".linear_attn.in_proj_z",   L.gdn.z);
+                add_t288(kp + ".a",   p + ".linear_attn.in_proj_a",   L.gdn.a);
+                add_t288(kp + ".b",   p + ".linear_attn.in_proj_b",   L.gdn.b);
+                add_t288(kp + ".out", p + ".linear_attn.out_proj",    L.gdn.out);
+            }
+        }
+        if (I.tile_cache.open_or_build(dev, model_dir, specs, /*prefetch_now=*/true)) {
+            auto bind_t = [&](const std::string& key, q4m::Q4W& q) {
+                if (I.tile_cache.has(key)) q.tile = I.tile_cache.get(key);
+            };
+            bind_t("lm_head", I.lm_head);
+            bind_t("final_hc.down", I.final_hc.down);
+            bind_t("final_hc.up",   I.final_hc.up);
+            for (int i = 0; i < n_layers; ++i) {
+                Impl::Layer& L = I.layers[static_cast<size_t>(i)];
+                const std::string kp = "L" + std::to_string(i);
+                bind_t(kp + ".ahc.dn", L.attn_hc.down);
+                bind_t(kp + ".mhc.dn", L.mlp_hc.down);
+                bind_t(kp + ".ahc.up", L.attn_hc.up);
+                bind_t(kp + ".mhc.up", L.mlp_hc.up);
+                if (L.attn) {
+                    bind_t(kp + ".q", L.at.q);
+                    bind_t(kp + ".k", L.at.k);
+                    bind_t(kp + ".v", L.at.v);
+                    bind_t(kp + ".o", L.at.o);
+                    if (L.at.idx.proj.out > 0u) {
+                        bind_t(kp + ".idx", L.at.idx.proj);
+                        const uint32_t k_lo = bd.qsa_dims.IH * bd.qsa_dims.ID;
+                        const uint32_t k_n  = bd.qsa_dims.ID;
+                        if (L.at.idx.proj.tile.valid() && (k_lo & 31u) == 0u && (k_n & 31u) == 0u) {
+                            const size_t slab_bytes = static_cast<size_t>(L.at.idx.proj.in / 64u) * 4u * 288u;
+                            TensorView tv = L.at.idx.proj.tile;
+                            tv.offset += static_cast<size_t>(k_lo / 32u) * slab_bytes;
+                            if (tv.host_ptr != nullptr) tv.host_ptr += static_cast<size_t>(k_lo / 32u) * slab_bytes;
+                            tv.nbytes = static_cast<size_t>(k_n / 32u) * slab_bytes;
+                            L.at.idx.proj_k.tile = tv;
+                        }
+                    }
+                } else {
+                    bind_t(kp + ".qkv", L.gdn.qkv);
+                    bind_t(kp + ".z",   L.gdn.z);
+                    bind_t(kp + ".a",   L.gdn.a);
+                    bind_t(kp + ".b",   L.gdn.b);
+                    bind_t(kp + ".out", L.gdn.out);
+                }
+            }
+            std::fprintf(stderr, "[qwen4] Tile288 dense cache ready (%.2f GiB mapped, %zu entries)\n",
+                         double(I.tile_cache.mapped_bytes()) / double(1ull << 30), specs.size());
+        }
+    }
     I.exec_steps.clear();
     if (!I.loop.active()) {
         I.exec_steps.reserve(static_cast<size_t>(n_layers));
@@ -633,7 +716,8 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 if (b != nil) s += static_cast<uint64_t>([(id<MTLBuffer>)b length]);
             return s;
         };
-        const uint64_t weight_bytes = sum_buf_bytes(I.store.mtl_buffers());
+        const uint64_t weight_bytes = sum_buf_bytes(I.store.mtl_buffers()) +
+                                      (I.tile_cache.ready() ? sum_buf_bytes(I.tile_cache.mtl_buffers()) : 0ull);
         uint64_t est_gpu_bytes = weight_bytes + sum_buf_bytes(I.resident_slab_bufs) + (256ull << 20);
         if (I.df.on && I.df.engine) est_gpu_bytes += I.df.engine->gpu_weight_bytes() + I.df.engine->gpu_codebook_bytes();
         if (I.mtp.on) est_gpu_bytes += sum_buf_bytes(I.mtp.store.mtl_buffers()) + sum_buf_bytes(I.mtp.estore.mtl_buffers());
@@ -666,7 +750,10 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                     if (b != nil) dst.push_back(b);
             };
             // Direct-bound weight shards are optional residency allocations capped by MemoryGovernor::residency_cap_bytes.
-            if (!over_ws) push_vec(weight_allocs, I.store.mtl_buffers());
+            if (!over_ws) {
+                push_vec(weight_allocs, I.store.mtl_buffers());
+                if (I.tile_cache.ready()) push_vec(weight_allocs, I.tile_cache.mtl_buffers());
+            }
             for (const q4m::GdnState& s : I.gdn) push_list(state_allocs, {s.conv, s.ssm, s.conv_next});
             for (const q4m::KvCache& c : I.kv) push_list(state_allocs, {c.buf_slab_table, c.idx.ring});
             push_list(state_allocs, {I.buf_kv_pt, I.buf_mtp_pt, I.e, I.h, I.x, I.y, I.inject, I.h_last, I.logits, I.argmax,
@@ -1192,6 +1279,21 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
         load_lin(df.pso_fc, H, n_tgt * H, fc_a16, fc_roles);
         load_lin(df.pso_dn, H, I_df, dn_a16, dn_roles);
         load_lin(df.pso_kv, Hkv * Dh, H, kv_a16, kv_roles);
+        if (df.engine->has_tiled_mlp() && (I_df % 32u) == 0u && (H % 64u) == 0u && (I_df % 64u) == 0u) {
+            df.pso_sw8_t576 = q4m::make_tfc_pipeline(
+                dev, lib_lin, "tfc_sw_t576_nb1", {{mi::fc::FC_DIM_N, I_df}, {mi::fc::FC_DIM_K, H}}, {}, 0x1u, true);
+            df.pso_dn_t288_p = q4m::make_tfc_pipeline(
+                dev, lib_lin, "tfc_lin_t288_nb1_part",
+                {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I_df}, {mi::fc::FC_SPLIT_K, df.down_sk}}, {}, 0x1u, true);
+            if ((n_tgt * H) % 64u == 0u) {
+                df.pso_fc_t288_p1 = q4m::make_tfc_pipeline(
+                    dev, lib_lin, "tfc_lin_t288_gemv1_part",
+                    {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, n_tgt * H}, {mi::fc::FC_SPLIT_K, 2u}}, {}, 0x1u, true);
+                df.pso_fc_t288_p = q4m::make_tfc_pipeline(
+                    dev, lib_lin, "tfc_lin_t288_nb1_part",
+                    {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, n_tgt * H}, {mi::fc::FC_SPLIT_K, df.fc_sk}}, {}, 0x1u, true);
+            }
+        }
     }
 
     // Shared verify state (reuses mtp.gv / mtp.vlogits / mtp.vargmax with the GDN verify tape).

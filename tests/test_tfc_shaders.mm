@@ -69,12 +69,16 @@ int main() {
         };
         id<MTLLibrary> lin_lib = nil;
         id<MTLLibrary> q4dec_lib = nil;
+        id<MTLLibrary> head_lib = nil;
+        id<MTLLibrary> hc_lib = nil;
         id<MTLLibrary> uattn_lib = nil;
         for (const char* name : kMetallibs) {
             id<MTLLibrary> lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, name);
             EXPECT(lib != nil, "failed to load embedded metallib %s", name);
             if (std::string(name) == "tfc_linear_m30.metallib") lin_lib = lib;
             if (std::string(name) == "tfc_q4dec_m30.metallib") q4dec_lib = lib;
+            if (std::string(name) == "tfc_head_m30.metallib") head_lib = lib;
+            if (std::string(name) == "tfc_hc_ple_m30.metallib") hc_lib = lib;
             if (std::string(name) == "unified_attn_m30.metallib") uattn_lib = lib;
         }
 
@@ -348,6 +352,278 @@ int main() {
                 EXPECT(max_err < 3e-2f, "%s (M=%u) max_err=%.5f", fn, M, max_err);
             }
             std::printf("test_tfc_shaders: Tile288/Tile576 GPU vs CPU parity (M=1,5,7,13,21,73 + split-K reduce1_norm) OK\n");
+        }
+
+        // 7. Qwen4 Tile288 dense verify kernels GPU vs CPU FP64 parity (seg4, out_inj, head_max, hc_down+hc_up).
+        if (q4dec_lib != nil && head_lib != nil && hc_lib != nil) {
+            uint64_t st = 0xCAFEBABE12345678ull;
+            auto next_u32 = [&]() -> uint32_t {
+                st = st * 6364136223846793005ull + 1442695040888963407ull;
+                return static_cast<uint32_t>(st >> 32u);
+            };
+            auto bf16_from_f32 = [](float v) -> uint16_t {
+                uint32_t u = 0; std::memcpy(&u, &v, 4);
+                return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
+            };
+            auto f32_from_bf16 = [](uint16_t b) -> float {
+                uint32_t u = static_cast<uint32_t>(b) << 16u;
+                float f = 0.0f; std::memcpy(&f, &u, 4);
+                return f;
+            };
+            auto silu_d = [](double x) -> double { return x / (1.0 + std::exp(-x)); };
+            auto sig_d  = [](double x) -> double { return 1.0 / (1.0 + std::exp(-x)); };
+            struct Q4Mat {
+                uint32_t N, K;
+                std::vector<uint32_t> w;
+                std::vector<uint16_t> s, b;
+                id<MTLBuffer> tile = nil;
+                static float bf16f(uint16_t b) {
+                    uint32_t u = static_cast<uint32_t>(b) << 16u;
+                    float f = 0.0f; std::memcpy(&f, &u, 4);
+                    return f;
+                }
+                double dot(const float* x, uint32_t row) const {
+                    const uint32_t KW = K / 8u, G = K / 64u;
+                    double acc = 0.0;
+                    for (uint32_t g = 0; g < G; ++g) {
+                        const double sc = bf16f(s[row * G + g]);
+                        const double bi = bf16f(b[row * G + g]);
+                        for (uint32_t wi = 0; wi < 8u; ++wi) {
+                            const uint32_t wd = w[row * KW + g * 8u + wi];
+                            for (uint32_t nib = 0; nib < 8u; ++nib) {
+                                acc += (static_cast<double>((wd >> (4u * nib)) & 0xFu) * sc + bi) *
+                                       static_cast<double>(x[g * 64u + wi * 8u + nib]);
+                            }
+                        }
+                    }
+                    return acc;
+                }
+            };
+            auto make_q4 = [&](uint32_t N, uint32_t K) {
+                Q4Mat m{N, K, std::vector<uint32_t>(N * (K / 8u)), std::vector<uint16_t>(N * (K / 64u)), std::vector<uint16_t>(N * (K / 64u)), nil};
+                for (auto& wd : m.w) wd = next_u32();
+                for (size_t i = 0; i < m.s.size(); ++i) {
+                    m.s[i] = bf16_from_f32(0.01f + 0.03f * ((next_u32() & 255u) / 255.0f));
+                    m.b[i] = bf16_from_f32(-0.15f + 0.30f * ((next_u32() & 255u) / 255.0f));
+                }
+                const size_t sz = mi::TileQ4Cache::tile_nbytes(N, K, mi::TileKind::TILE288);
+                m.tile = [dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
+                mi::TileQ4Cache::repack_tile288(reinterpret_cast<const uint8_t*>(m.w.data()),
+                                                reinterpret_cast<const uint8_t*>(m.s.data()),
+                                                reinterpret_cast<const uint8_t*>(m.b.data()),
+                                                N, K, reinterpret_cast<uint8_t*>([m.tile contents]));
+                return m;
+            };
+            id<MTLCommandQueue> q = [dev newCommandQueue];
+            struct QmmP { uint32_t M, N, K, add_res; };
+
+            // 7a. tfc_q4d_seg4_t288_m8_tn4 (M=5, K=256, segs=[64,64,32,32])
+            {
+                constexpr uint32_t M = 5u, K = 256u, N0 = 64u, N1 = 64u, N2 = 32u, N3 = 32u;
+                Q4Mat m0 = make_q4(N0, K), m1 = make_q4(N1, K), m2 = make_q4(N2, K), m3 = make_q4(N3, K);
+                id<MTLBuffer> bx = [dev newBufferWithLength:M * K * 2u options:MTLResourceStorageModeShared];
+                __fp16* xp = reinterpret_cast<__fp16*>([bx contents]);
+                std::vector<float> xf(M * K);
+                for (uint32_t i = 0; i < M * K; ++i) {
+                    xp[i] = static_cast<__fp16>(-0.5f + ((next_u32() & 1023u) / 1023.0f));
+                    xf[i] = static_cast<float>(xp[i]);
+                }
+                id<MTLBuffer> by0 = [dev newBufferWithLength:M * N0 * 4u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> by1 = [dev newBufferWithLength:M * N1 * 4u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> by2 = [dev newBufferWithLength:M * N2 * 4u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> by3 = [dev newBufferWithLength:M * N3 * 4u options:MTLResourceStorageModeShared];
+                id<MTLComputePipelineState> pso = (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+                    dev, "test_tfc_q4t", q4dec_lib, "tfc_q4d_seg4_t288_m8_tn4",
+                    {{mi::fc::FC_DIM_K, K}, {mi::fc::FC_SEG_N0, N0}, {mi::fc::FC_SEG_N1, N1},
+                     {mi::fc::FC_SEG_N2, N2}, {mi::fc::FC_SEG_N3, N3}}, {});
+                EXPECT(pso != nil, "failed tfc_q4d_seg4_t288_m8_tn4");
+                QmmP qp{M, N0 + N1 + N2 + N3, K, 0u};
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:m0.tile offset:0 atIndex:0]; [enc setBuffer:m1.tile offset:0 atIndex:1];
+                [enc setBuffer:m2.tile offset:0 atIndex:2]; [enc setBuffer:m3.tile offset:0 atIndex:3];
+                [enc setBuffer:bx offset:0 atIndex:4];
+                [enc setBuffer:by0 offset:0 atIndex:5]; [enc setBuffer:by1 offset:0 atIndex:6];
+                [enc setBuffer:by2 offset:0 atIndex:7]; [enc setBuffer:by3 offset:0 atIndex:8];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake((N0 + N1 + N2 + N3) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                auto chk = [&](const Q4Mat& mat, id<MTLBuffer> buf, const char* tag) {
+                    const float* yp = reinterpret_cast<const float*>([buf contents]);
+                    float me = 0.0f;
+                    for (uint32_t r = 0; r < M; ++r)
+                        for (uint32_t c = 0; c < mat.N; ++c)
+                            me = std::max(me, std::fabs(yp[r * mat.N + c] - static_cast<float>(mat.dot(xf.data() + r * K, c))));
+                    EXPECT(me < 1e-2f, "seg4_t288 %s max_err=%.5f", tag, me);
+                };
+                chk(m0, by0, "seg0"); chk(m1, by1, "seg1"); chk(m2, by2, "seg2"); chk(m3, by3, "seg3");
+            }
+
+            // 7b. tfc_q4d_out_inj_t288_m8_tn1 (M=5, N=64, K=256, HC=4)
+            {
+                constexpr uint32_t M = 5u, N = 64u, K = 256u, HC = 4u;
+                Q4Mat mw = make_q4(N, K);
+                id<MTLBuffer> bx = [dev newBufferWithLength:M * K * 2u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> by = [dev newBufferWithLength:M * N * 4u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bh = [dev newBufferWithLength:M * HC * N * 4u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bi = [dev newBufferWithLength:M * HC * 4u options:MTLResourceStorageModeShared];
+                __fp16* xp = reinterpret_cast<__fp16*>([bx contents]);
+                std::vector<float> xf(M * K), h0(M * HC * N), inj(M * HC);
+                for (uint32_t i = 0; i < M * K; ++i) { xp[i] = static_cast<__fp16>(-0.5f + ((next_u32() & 1023u) / 1023.0f)); xf[i] = float(xp[i]); }
+                for (uint32_t i = 0; i < M * HC * N; ++i) h0[i] = -1.0f + 2.0f * ((next_u32() & 1023u) / 1023.0f);
+                for (uint32_t i = 0; i < M * HC; ++i) inj[i] = 0.2f + 1.5f * ((next_u32() & 1023u) / 1023.0f);
+                std::memcpy([bh contents], h0.data(), h0.size() * 4u);
+                std::memcpy([bi contents], inj.data(), inj.size() * 4u);
+                id<MTLComputePipelineState> pso = (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+                    dev, "test_tfc_q4t", q4dec_lib, "tfc_q4d_out_inj_t288_m8_tn1",
+                    {{mi::fc::FC_DIM_N, N}, {mi::fc::FC_DIM_K, K}, {mi::fc::FC_HC_BRANCHES, HC}}, {});
+                EXPECT(pso != nil, "failed tfc_q4d_out_inj_t288_m8_tn1");
+                QmmP qp{M, N, K, 0u};
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:mw.tile offset:0 atIndex:0]; [enc setBuffer:bx offset:0 atIndex:1];
+                [enc setBuffer:by offset:0 atIndex:2]; [enc setBuffer:bh offset:0 atIndex:3];
+                [enc setBuffer:bi offset:0 atIndex:4]; [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(N / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                const float* yp = reinterpret_cast<const float*>([by contents]);
+                const float* hp = reinterpret_cast<const float*>([bh contents]);
+                float mey = 0.0f, meh = 0.0f;
+                for (uint32_t r = 0; r < M; ++r) {
+                    for (uint32_t c = 0; c < N; ++c) {
+                        const float ref = static_cast<float>(mw.dot(xf.data() + r * K, c));
+                        mey = std::max(mey, std::fabs(yp[r * N + c] - ref));
+                        for (uint32_t s = 0; s < HC; ++s) {
+                            const size_t ho = (size_t(r) * HC + s) * N + c;
+                            meh = std::max(meh, std::fabs(hp[ho] - (h0[ho] + ref * inj[r * HC + s])));
+                        }
+                    }
+                }
+                EXPECT(mey < 1e-2f && meh < 2e-2f, "out_inj_t288 err y=%.5f h=%.5f", mey, meh);
+            }
+
+            // 7c. tfc_head_t288_max (M=5, N=128, K=256)
+            {
+                constexpr uint32_t M = 5u, N = 128u, K = 256u;
+                Q4Mat mw = make_q4(N, K);
+                id<MTLBuffer> bx = [dev newBufferWithLength:M * K * 2u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> by = [dev newBufferWithLength:M * N * 4u options:MTLResourceStorageModeShared];
+                struct ArgOut { uint32_t idx; float val; };
+                id<MTLBuffer> bp = [dev newBufferWithLength:M * (N / 32u) * sizeof(ArgOut) options:MTLResourceStorageModeShared];
+                __fp16* xp = reinterpret_cast<__fp16*>([bx contents]);
+                std::vector<float> xf(M * K);
+                for (uint32_t i = 0; i < M * K; ++i) { xp[i] = static_cast<__fp16>(-0.5f + ((next_u32() & 1023u) / 1023.0f)); xf[i] = float(xp[i]); }
+                id<MTLComputePipelineState> pso = (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+                    dev, "test_tfc_q4t", head_lib, "tfc_head_t288_max",
+                    {{mi::fc::FC_DIM_N, N}, {mi::fc::FC_DIM_K, K}}, {});
+                EXPECT(pso != nil, "failed tfc_head_t288_max");
+                QmmP qp{M, N, K, 0u};
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:mw.tile offset:0 atIndex:0]; [enc setBuffer:bx offset:0 atIndex:1];
+                [enc setBuffer:by offset:0 atIndex:2]; [enc setBuffer:bp offset:0 atIndex:3];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(N / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                const float* yp = reinterpret_cast<const float*>([by contents]);
+                const ArgOut* pp = reinterpret_cast<const ArgOut*>([bp contents]);
+                float mey = 0.0f;
+                for (uint32_t r = 0; r < M; ++r) {
+                    for (uint32_t tg = 0; tg < N / 32u; ++tg) {
+                        uint32_t bi = 0; float bv = -1e30f;
+                        for (uint32_t l = 0; l < 32u; ++l) {
+                            const uint32_t gn = tg * 32u + l;
+                            const float ref = static_cast<float>(mw.dot(xf.data() + r * K, gn));
+                            mey = std::max(mey, std::fabs(yp[r * N + gn] - ref));
+                            if (yp[r * N + gn] > bv) { bv = yp[r * N + gn]; bi = gn; }
+                        }
+                        const ArgOut& ao = pp[r * (N / 32u) + tg];
+                        EXPECT(ao.idx == bi && std::fabs(ao.val - bv) < 1e-5f, "head_t288 argmax mismatch r=%u tg=%u", r, tg);
+                    }
+                }
+                EXPECT(mey < 1e-2f, "head_t288 max_err=%.5f", mey);
+            }
+
+            // 7d. tfc_hc_down_t288_m8 + tfc_hc_up_t288_m8_ks4_hc4 (M=5, D=256, HC=4, R=64, N_down=68 padded)
+            {
+                constexpr uint32_t M = 5u, D = 256u, HC = 4u, R = 64u, K = HC * D, N_DN = R + HC;
+                constexpr float eps = 1e-6f;
+                Q4Mat wdn = make_q4(N_DN, K), wup = make_q4(K, R);
+                id<MTLBuffer> bh = [dev newBufferWithLength:M * K * 4u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bwn = [dev newBufferWithLength:K * 2u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> ba = [dev newBufferWithLength:M * R * 2u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> binj = [dev newBufferWithLength:M * HC * 4u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> brinv = [dev newBufferWithLength:M * HC * 4u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bx = [dev newBufferWithLength:M * D * 2u options:MTLResourceStorageModeShared];
+                float* hp = reinterpret_cast<float*>([bh contents]);
+                uint16_t* wnp = reinterpret_cast<uint16_t*>([bwn contents]);
+                for (uint32_t i = 0; i < M * K; ++i) hp[i] = (-5.0f + 10.0f * ((next_u32() & 1023u) / 1023.0f));
+                for (uint32_t i = 0; i < K; ++i) wnp[i] = bf16_from_f32(0.5f + ((next_u32() & 255u) / 255.0f));
+                id<MTLComputePipelineState> p_dn = (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+                    dev, "test_tfc_q4t", hc_lib, "tfc_hc_down_t288_m8",
+                    {{mi::fc::FC_DIM_D, D}, {mi::fc::FC_HC_BRANCHES, HC}, {mi::fc::FC_DIM_N, R}},
+                    {{mi::fc::FC_ADD_RESIDUAL, true}});
+                id<MTLComputePipelineState> p_up = (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+                    dev, "test_tfc_q4t", hc_lib, "tfc_hc_up_t288_m8_ks4_hc4",
+                    {{mi::fc::FC_DIM_D, D}, {mi::fc::FC_HC_BRANCHES, HC}, {mi::fc::FC_DIM_N, R}}, {});
+                EXPECT(p_dn != nil && p_up != nil, "failed hc_t288 PSOs");
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                uint32_t m_arg = M; float eps_arg = eps;
+                [enc setComputePipelineState:p_dn];
+                [enc setBuffer:wdn.tile offset:0 atIndex:0]; [enc setBuffer:bh offset:0 atIndex:1];
+                [enc setBuffer:bwn offset:0 atIndex:2]; [enc setBuffer:ba offset:0 atIndex:3];
+                [enc setBuffer:binj offset:0 atIndex:4]; [enc setBuffer:brinv offset:0 atIndex:5];
+                [enc setBytes:&m_arg length:4 atIndex:6]; [enc setBytes:&eps_arg length:4 atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((N_DN + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                [enc setComputePipelineState:p_up];
+                [enc setBuffer:wup.tile offset:0 atIndex:0]; [enc setBuffer:ba offset:0 atIndex:1];
+                [enc setBuffer:bh offset:0 atIndex:2]; [enc setBuffer:bwn offset:0 atIndex:3];
+                [enc setBuffer:brinv offset:0 atIndex:4]; [enc setBuffer:bx offset:0 atIndex:5];
+                [enc setBytes:&m_arg length:4 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(D / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+                const __fp16* ap = reinterpret_cast<const __fp16*>([ba contents]);
+                const float* injp = reinterpret_cast<const float*>([binj contents]);
+                const __fp16* xp = reinterpret_cast<const __fp16*>([bx contents]);
+                float mea = 0.0f, mei = 0.0f, mex = 0.0f;
+                for (uint32_t r = 0; r < M; ++r) {
+                    std::vector<float> hn(K);
+                    for (uint32_t s = 0; s < HC; ++s) {
+                        double sq = 0.0;
+                        for (uint32_t d = 0; d < D; ++d) {
+                            const double v = hp[r * K + s * D + d];
+                            sq += v * v;
+                        }
+                        const double ri = 1.0 / std::sqrt(sq / double(D) + double(eps));
+                        for (uint32_t d = 0; d < D; ++d) {
+                            hn[s * D + d] = static_cast<float>(hp[r * K + s * D + d] * ri * f32_from_bf16(wnp[s * D + d]));
+                        }
+                    }
+                    std::vector<float> a_ref(R);
+                    for (uint32_t n = 0; n < R; ++n) {
+                        a_ref[n] = static_cast<float>(__fp16(silu_d(wdn.dot(hn.data(), n) / double(HC))));
+                        mea = std::max(mea, std::fabs(float(ap[r * R + n]) - a_ref[n]));
+                    }
+                    for (uint32_t s = 0; s < HC; ++s) {
+                        const float iref = static_cast<float>(2.0 * sig_d(wdn.dot(hn.data(), R + s) / double(HC)));
+                        mei = std::max(mei, std::fabs(injp[r * HC + s] - iref));
+                    }
+                    for (uint32_t d = 0; d < D; ++d) {
+                        double sum = 0.0;
+                        for (uint32_t s = 0; s < HC; ++s) {
+                            sum += sig_d(wup.dot(a_ref.data(), s * D + d)) * double(hn[s * D + d]);
+                        }
+                        mex = std::max(mex, std::fabs(float(xp[r * D + d]) - static_cast<float>(sum / double(HC))));
+                    }
+                }
+                EXPECT(mea < 2e-2f && mei < 2e-2f && mex < 2e-2f, "hc_t288 err a=%.5f inj=%.5f x=%.5f", mea, mei, mex);
+            }
+            std::printf("test_tfc_shaders: Qwen4 Tile288 GPU vs CPU parity (seg4, out_inj, head_max, hc_down+up) OK\n");
         }
 
         return (g_fails == 0) ? 0 : 1;

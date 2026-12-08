@@ -5,6 +5,7 @@
 #include "metal_bind.hpp"
 #include "mometal_fc.h"
 #include "json.hpp"
+#include "tile_cache.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1613,12 +1614,30 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
                 size_t w_bytes;
                 size_t sb_bytes;
             };
+            struct TileJob {
+                const RawTensorMeta* src0 = nullptr;
+                const RawTensorMeta* src1 = nullptr;   // non-null for TILE576 (gate+up)
+                int src_q4_job = -1;                   // >= 0 when repacking from an already-quantized Q4Job (fc)
+                DFlashQ4Weight* dst0 = nullptr;
+                DFlashQ4Weight* dst1 = nullptr;        // up_proj (receives shape metadata only)
+                uint32_t out_dim = 0;
+                uint32_t in_dim = 0;
+                TileKind kind = TileKind::TILE288;
+                size_t t_off = 0;
+                size_t t_bytes = 0;
+            };
             std::vector<Q4Job> q4_jobs;
+            std::vector<TileJob> tile_jobs;
             q4_jobs.reserve(1u + static_cast<size_t>(cfg_.num_layers) * 9u);
             size_t q4_cursor = 0;
 
-            auto add_q4 = [&](const std::string& key, DFlashQ4Weight& dst,
-                              uint64_t exp_out, uint64_t exp_in) {
+            const char* no_tile_env = std::getenv("MOMETAL_NO_TILE_CACHE");
+            const bool tile_mlp =
+                (no_tile_env == nullptr || std::string(no_tile_env) != "1") &&
+                (exp_inter % 32u) == 0u && (exp_inter % 64u) == 0u &&
+                (exp_h % 64u) == 0u && (exp_fc_in % 64u) == 0u;
+
+            auto validate_src = [&](const std::string& key, uint64_t exp_out, uint64_t exp_in) -> const RawTensorMeta& {
                 const RawTensorMeta& rm = find_meta(key);
                 if (rm.shape.size() != 2 || rm.shape[0] <= 0 || rm.shape[1] <= 0) {
                     throw std::runtime_error("DFlash Q4 tensor must be non-empty 2D: " + key);
@@ -1642,6 +1661,14 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
                     rm.nbytes != static_cast<size_t>(N) * static_cast<size_t>(K) * elem_sz) {
                     throw std::runtime_error("DFlash Q4 tensor nbytes mismatch with shape: " + key);
                 }
+                return rm;
+            };
+
+            auto add_q4 = [&](const std::string& key, DFlashQ4Weight& dst,
+                              uint64_t exp_out, uint64_t exp_in) {
+                const RawTensorMeta& rm = validate_src(key, exp_out, exp_in);
+                const uint32_t N = static_cast<uint32_t>(rm.shape[0]);
+                const uint32_t K = static_cast<uint32_t>(rm.shape[1]);
                 size_t w_bytes  = static_cast<size_t>(N) * (K / 8u) * sizeof(uint32_t);
                 size_t sb_bytes = static_cast<size_t>(N) * (K / 64u) * sizeof(uint16_t);
                 Q4Job j{};
@@ -1659,6 +1686,18 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
             };
 
             add_q4("fc.weight", fc_, exp_h, exp_fc_in);
+            if (tile_mlp) {
+                TileJob tj{};
+                tj.src_q4_job = 0;
+                tj.dst0 = &fc_;
+                tj.out_dim = static_cast<uint32_t>(exp_h);
+                tj.in_dim = static_cast<uint32_t>(exp_fc_in);
+                tj.kind = TileKind::TILE288;
+                tj.t_bytes = TileQ4Cache::tile_nbytes(tj.out_dim, tj.in_dim, TileKind::TILE288);
+                tj.t_off = q4_cursor;
+                q4_cursor += align256(tj.t_bytes);
+                tile_jobs.push_back(tj);
+            }
             for (int l = 0; l < cfg_.num_layers; ++l) {
                 std::string lp = "layers." + std::to_string(l) + ".";
                 DFlashLayerWeights& lw = layers_[static_cast<size_t>(l)];
@@ -1668,13 +1707,43 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
                 add_q4(lp + "self_attn.k_proj.weight", lw.k_proj, exp_kv_dim, exp_h);
                 add_q4(lp + "self_attn.v_proj.weight", lw.v_proj, exp_kv_dim, exp_h);
                 add_q4(lp + "self_attn.o_proj.weight", lw.o_proj, exp_h, exp_q_dim);
-                add_q4(lp + "mlp.gate_proj.weight", lw.gate_proj, exp_inter, exp_h);
-                add_q4(lp + "mlp.up_proj.weight", lw.up_proj, exp_inter, exp_h);
-                add_q4(lp + "mlp.down_proj.weight", lw.down_proj, exp_h, exp_inter);
+                if (tile_mlp) {
+                    const RawTensorMeta& rg = validate_src(lp + "mlp.gate_proj.weight", exp_inter, exp_h);
+                    const RawTensorMeta& ru = validate_src(lp + "mlp.up_proj.weight",   exp_inter, exp_h);
+                    const RawTensorMeta& rd = validate_src(lp + "mlp.down_proj.weight", exp_h, exp_inter);
+                    evict_ranges.push_back(ShardRange{rg.shard_idx, rg.byte_offset, rg.byte_offset + rg.nbytes});
+                    evict_ranges.push_back(ShardRange{ru.shard_idx, ru.byte_offset, ru.byte_offset + ru.nbytes});
+                    evict_ranges.push_back(ShardRange{rd.shard_idx, rd.byte_offset, rd.byte_offset + rd.nbytes});
+                    TileJob tg{};
+                    tg.src0 = &rg; tg.src1 = &ru;
+                    tg.dst0 = &lw.gate_proj; tg.dst1 = &lw.up_proj;
+                    tg.out_dim = static_cast<uint32_t>(exp_inter);
+                    tg.in_dim  = static_cast<uint32_t>(exp_h);
+                    tg.kind    = TileKind::TILE576;
+                    tg.t_bytes = TileQ4Cache::tile_nbytes(tg.out_dim, tg.in_dim, TileKind::TILE576);
+                    tg.t_off   = q4_cursor;
+                    q4_cursor += align256(tg.t_bytes);
+                    tile_jobs.push_back(tg);
+
+                    TileJob td{};
+                    td.src0 = &rd;
+                    td.dst0 = &lw.down_proj;
+                    td.out_dim = static_cast<uint32_t>(exp_h);
+                    td.in_dim  = static_cast<uint32_t>(exp_inter);
+                    td.kind    = TileKind::TILE288;
+                    td.t_bytes = TileQ4Cache::tile_nbytes(td.out_dim, td.in_dim, TileKind::TILE288);
+                    td.t_off   = q4_cursor;
+                    q4_cursor += align256(td.t_bytes);
+                    tile_jobs.push_back(td);
+                } else {
+                    add_q4(lp + "mlp.gate_proj.weight", lw.gate_proj, exp_inter, exp_h);
+                    add_q4(lp + "mlp.up_proj.weight", lw.up_proj, exp_inter, exp_h);
+                    add_q4(lp + "mlp.down_proj.weight", lw.down_proj, exp_h, exp_inter);
+                }
             }
             q4_total_bytes = q4_cursor;
 
-            // Layout hash over every Q4Job descriptor, including source shard, offset and dtype.
+            // Layout hash over every Q4Job and TileJob descriptor, including source shard, offset and dtype.
             uint64_t layout_hash = 14695981039346656037ull;
             for (const auto& j : q4_jobs) {
                 layout_hash = fnv1a_update(layout_hash, &j.out_dim, sizeof(j.out_dim));
@@ -1689,10 +1758,29 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
                 const int dt_i = static_cast<int>(j.src->dtype);
                 layout_hash = fnv1a_update(layout_hash, &dt_i, sizeof(dt_i));
             }
+            for (const auto& tj : tile_jobs) {
+                const uint32_t kd = static_cast<uint32_t>(tj.kind);
+                layout_hash = fnv1a_update(layout_hash, &tj.out_dim, sizeof(tj.out_dim));
+                layout_hash = fnv1a_update(layout_hash, &tj.in_dim, sizeof(tj.in_dim));
+                layout_hash = fnv1a_update(layout_hash, &kd, sizeof(kd));
+                layout_hash = fnv1a_update(layout_hash, &tj.t_off, sizeof(tj.t_off));
+                layout_hash = fnv1a_update(layout_hash, &tj.t_bytes, sizeof(tj.t_bytes));
+                layout_hash = fnv1a_update(layout_hash, &tj.src_q4_job, sizeof(tj.src_q4_job));
+                if (tj.src0) {
+                    layout_hash = fnv1a_update(layout_hash, &tj.src0->shard_idx, sizeof(tj.src0->shard_idx));
+                    layout_hash = fnv1a_update(layout_hash, &tj.src0->byte_offset, sizeof(tj.src0->byte_offset));
+                }
+                if (tj.src1) {
+                    layout_hash = fnv1a_update(layout_hash, &tj.src1->shard_idx, sizeof(tj.src1->shard_idx));
+                    layout_hash = fnv1a_update(layout_hash, &tj.src1->byte_offset, sizeof(tj.src1->byte_offset));
+                }
+            }
 
+            const uint32_t total_job_count = static_cast<uint32_t>(q4_jobs.size() + tile_jobs.size());
             const size_t cache_file_bytes = kDFlashQ4CacheHeaderBytes + q4_cursor;
             const std::string cache_dir  = dflash_q4_cache_dir();
-            const std::string cache_path = cache_dir.empty() ? std::string() : dflash_q4_cache_path(cache_dir, fingerprint_);
+            const uint64_t cache_fp = tile_mlp ? (fingerprint_ ^ 0x54494C4551343238ull) : fingerprint_;
+            const std::string cache_path = cache_dir.empty() ? std::string() : dflash_q4_cache_path(cache_dir, cache_fp);
             id<MTLDevice> dev = (id<MTLDevice>)ctx.device();
 
             auto try_map_q4_cache_fd = [&](int cfd, const std::string& cpath, bool verify_payload) -> bool {
@@ -1707,7 +1795,7 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
                     !validate_q4_cache_header(ch, fingerprint_, total_source_bytes,
                                               src_mtime_sec, src_mtime_nsec,
                                               static_cast<uint64_t>(q4_cursor),
-                                              static_cast<uint32_t>(q4_jobs.size()),
+                                              total_job_count,
                                               layout_hash, source_meta_hash)) {
                     return false;
                 }
@@ -1778,36 +1866,95 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
                     return a.work_bytes > b.work_bytes;
                 });
                 std::atomic<size_t> next_slice{0};
-                std::vector<std::thread> workers;
-                workers.reserve(n_thr);
-                ThreadJoinGuard join_guard{workers};
-                for (unsigned ti = 0; ti < n_thr; ++ti) {
-                    workers.emplace_back([&]() {
-                        while (true) {
-                            size_t si = next_slice.fetch_add(1, std::memory_order_relaxed);
-                            if (si >= slices.size()) break;
-                            const RowSlice& sl = slices[si];
-                            const Q4Job& j = q4_jobs[sl.job_idx];
-                            const uint32_t K = j.in_dim;
-                            const size_t src_row_bytes = static_cast<size_t>(K) * dtype_size(j.src->dtype);
-                            const uint8_t* src_base = shard_base(j.src->shard_idx) + j.src->byte_offset;
-                            uint32_t* w_base = reinterpret_cast<uint32_t*>(dst_arena_base + j.w_off);
-                            uint16_t* s_base = reinterpret_cast<uint16_t*>(dst_arena_base + j.s_off);
-                            uint16_t* b_base = reinterpret_cast<uint16_t*>(dst_arena_base + j.b_off);
-                            const uint32_t w_stride = K >> 3;
-                            const uint32_t g_stride = K >> 6;
-                            for (uint32_t r = sl.row0; r < sl.row1; ++r) {
-                                quantize_generic_row_q4_g64(
-                                    src_base + static_cast<size_t>(r) * src_row_bytes,
-                                    j.src->dtype,
-                                    K,
-                                    w_base + static_cast<size_t>(r) * w_stride,
-                                    s_base + static_cast<size_t>(r) * g_stride,
-                                    b_base + static_cast<size_t>(r) * g_stride
-                                );
+                {
+                    std::vector<std::thread> workers;
+                    workers.reserve(n_thr);
+                    ThreadJoinGuard join_guard{workers};
+                    for (unsigned ti = 0; ti < n_thr; ++ti) {
+                        workers.emplace_back([&]() {
+                            while (true) {
+                                size_t si = next_slice.fetch_add(1, std::memory_order_relaxed);
+                                if (si >= slices.size()) break;
+                                const RowSlice& sl = slices[si];
+                                const Q4Job& j = q4_jobs[sl.job_idx];
+                                const uint32_t K = j.in_dim;
+                                const size_t src_row_bytes = static_cast<size_t>(K) * dtype_size(j.src->dtype);
+                                const uint8_t* src_base = shard_base(j.src->shard_idx) + j.src->byte_offset;
+                                uint32_t* w_base = reinterpret_cast<uint32_t*>(dst_arena_base + j.w_off);
+                                uint16_t* s_base = reinterpret_cast<uint16_t*>(dst_arena_base + j.s_off);
+                                uint16_t* b_base = reinterpret_cast<uint16_t*>(dst_arena_base + j.b_off);
+                                const uint32_t w_stride = K >> 3;
+                                const uint32_t g_stride = K >> 6;
+                                for (uint32_t r = sl.row0; r < sl.row1; ++r) {
+                                    quantize_generic_row_q4_g64(
+                                        src_base + static_cast<size_t>(r) * src_row_bytes,
+                                        j.src->dtype,
+                                        K,
+                                        w_base + static_cast<size_t>(r) * w_stride,
+                                        s_base + static_cast<size_t>(r) * g_stride,
+                                        b_base + static_cast<size_t>(r) * g_stride
+                                    );
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
+                }
+                if (!tile_jobs.empty()) {
+                    std::atomic<size_t> next_tj{0};
+                    std::vector<std::thread> tworkers;
+                    const unsigned tn = std::min<unsigned>(n_thr, static_cast<unsigned>(tile_jobs.size()));
+                    tworkers.reserve(tn);
+                    ThreadJoinGuard tjoin{tworkers};
+                    for (unsigned ti = 0; ti < tn; ++ti) {
+                        tworkers.emplace_back([&]() {
+                            std::vector<uint32_t> w0, w1;
+                            std::vector<uint16_t> s0, b0, s1, b1;
+                            auto quant_mat = [&](const RawTensorMeta& rm, uint32_t N, uint32_t K,
+                                                 std::vector<uint32_t>& wv, std::vector<uint16_t>& sv, std::vector<uint16_t>& bv) {
+                                const uint32_t ws = K >> 3, gs = K >> 6;
+                                wv.resize(static_cast<size_t>(N) * ws);
+                                sv.resize(static_cast<size_t>(N) * gs);
+                                bv.resize(static_cast<size_t>(N) * gs);
+                                const size_t srb = static_cast<size_t>(K) * dtype_size(rm.dtype);
+                                const uint8_t* sb = shard_base(rm.shard_idx) + rm.byte_offset;
+                                for (uint32_t r = 0; r < N; ++r) {
+                                    quantize_generic_row_q4_g64(sb + static_cast<size_t>(r) * srb, rm.dtype, K,
+                                                                wv.data() + static_cast<size_t>(r) * ws,
+                                                                sv.data() + static_cast<size_t>(r) * gs,
+                                                                bv.data() + static_cast<size_t>(r) * gs);
+                                }
+                            };
+                            while (true) {
+                                const size_t idx = next_tj.fetch_add(1u, std::memory_order_relaxed);
+                                if (idx >= tile_jobs.size()) break;
+                                const TileJob& tj = tile_jobs[idx];
+                                uint8_t* dst_t = dst_arena_base + tj.t_off;
+                                if (tj.src_q4_job >= 0) {
+                                    const Q4Job& qj = q4_jobs[static_cast<size_t>(tj.src_q4_job)];
+                                    TileQ4Cache::repack_tile288(dst_arena_base + qj.w_off,
+                                                                dst_arena_base + qj.s_off,
+                                                                dst_arena_base + qj.b_off,
+                                                                tj.out_dim, tj.in_dim, dst_t);
+                                } else if (tj.kind == TileKind::TILE576) {
+                                    quant_mat(*tj.src0, tj.out_dim, tj.in_dim, w0, s0, b0);
+                                    quant_mat(*tj.src1, tj.out_dim, tj.in_dim, w1, s1, b1);
+                                    TileQ4Cache::repack_tile576(reinterpret_cast<const uint8_t*>(w0.data()),
+                                                                reinterpret_cast<const uint8_t*>(s0.data()),
+                                                                reinterpret_cast<const uint8_t*>(b0.data()),
+                                                                reinterpret_cast<const uint8_t*>(w1.data()),
+                                                                reinterpret_cast<const uint8_t*>(s1.data()),
+                                                                reinterpret_cast<const uint8_t*>(b1.data()),
+                                                                tj.out_dim, tj.in_dim, dst_t);
+                                } else {
+                                    quant_mat(*tj.src0, tj.out_dim, tj.in_dim, w0, s0, b0);
+                                    TileQ4Cache::repack_tile288(reinterpret_cast<const uint8_t*>(w0.data()),
+                                                                reinterpret_cast<const uint8_t*>(s0.data()),
+                                                                reinterpret_cast<const uint8_t*>(b0.data()),
+                                                                tj.out_dim, tj.in_dim, dst_t);
+                                }
+                            }
+                        });
+                    }
                 }
             };
 
@@ -1884,7 +2031,7 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
                                 ch.source_mtime_sec  = src_mtime_sec;
                                 ch.source_mtime_nsec = src_mtime_nsec;
                                 ch.arena_bytes       = static_cast<uint64_t>(q4_cursor);
-                                ch.num_q4_jobs       = static_cast<uint32_t>(q4_jobs.size());
+                                ch.num_q4_jobs       = total_job_count;
                                 ch.flags             = 0u;
                                 ch.layout_hash       = layout_hash;
                                 ch.payload_hash      = payload_hash;
@@ -1987,6 +2134,22 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
                 d.b.dtype    = DType::BF16;
                 d.b.shape    = {static_cast<int64_t>(j.out_dim), static_cast<int64_t>(j.in_dim / 64u)};
             }
+            for (const auto& tj : tile_jobs) {
+                DFlashQ4Weight& d = *tj.dst0;
+                d.out_dim = tj.out_dim;
+                d.in_dim  = tj.in_dim;
+                d.tile.buffer   = buf_q4_arena_;
+                d.tile.offset   = q4_data_offset + tj.t_off;
+                d.tile.nbytes   = tj.t_bytes;
+                d.tile.host_ptr = q4_buf_base + d.tile.offset;
+                d.tile.dtype    = DType::U8;
+                d.tile.shape    = {static_cast<int64_t>(tj.out_dim), static_cast<int64_t>(tj.in_dim)};
+                if (tj.dst1 != nullptr) {
+                    tj.dst1->out_dim = tj.out_dim;
+                    tj.dst1->in_dim  = tj.in_dim;
+                }
+            }
+            has_tiled_mlp_ = !tile_jobs.empty();
         }
 
         gpu_weight_bytes_ = q4_total_bytes + f16_cursor;

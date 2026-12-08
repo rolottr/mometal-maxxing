@@ -647,7 +647,7 @@ private:
 
     id encode_draft_lm_head(id enc, uint32_t B, uint32_t& out_V, uint32_t& out_n_parts);
 
-    static Q4Weight as_q4(const DFlashQ4Weight& w) { return Q4Weight{w.w, w.s, w.b, TensorView{}, w.out_dim, w.in_dim}; }
+    static Q4Weight as_q4(const DFlashQ4Weight& w) { return Q4Weight{w.w, w.s, w.b, w.tile, w.out_dim, w.in_dim}; }
     // expect_out / expect_in are the sizes config.json implies; 0 leaves that side unchecked.
     Q4Weight load_q4(const SafetensorsStore& st, const std::string& prefix, int expect_out = 0, int expect_in = 0);
 

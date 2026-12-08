@@ -24,7 +24,7 @@ struct TileSpec {
     std::string key;         // lookup key (e.g. "L0.mlp.gu", "L0.mlp.down", "L0.gdn.qkv")
     std::string src_prefix0; // safetensors prefix without ".weight/.scales/.biases"
     std::string src_prefix1; // second safetensors prefix for TILE576; empty for TILE288
-    uint32_t N = 0;          // out_dim (multiple of 32)
+    uint32_t N = 0;          // out_dim (multiple of 32 for TILE576; padded to 32-row slabs for TILE288)
     uint32_t K = 0;          // in_dim  (multiple of 64)
     TileKind kind = TileKind::TILE288;
 };
@@ -60,7 +60,8 @@ public:
                                uint32_t N, uint32_t K, uint8_t* dst);
 
     static size_t tile_nbytes(uint32_t N, uint32_t K, TileKind kind) noexcept {
-        const size_t n_tiles = (static_cast<size_t>(N) / 8u) * (static_cast<size_t>(K) / 64u);
+        const size_t n_slabs = (static_cast<size_t>(N) + 31u) / 32u;
+        const size_t n_tiles = n_slabs * 4u * (static_cast<size_t>(K) / 64u);
         return n_tiles * ((kind == TileKind::TILE576) ? 576ull : 288ull);
     }
 

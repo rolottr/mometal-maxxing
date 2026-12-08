@@ -1875,8 +1875,11 @@ int main() {
     tmp.path = created;
     const std::string model_dir = tmp.path + "/tiny_qwen38";
     const std::string cache_dir = tmp.path + "/cache";
+    const std::string tile_dir  = tmp.path + "/tile_cache";
     fs::create_directories(model_dir);
     fs::create_directories(cache_dir);
+    fs::create_directories(tile_dir);
+    ::setenv("MOMETAL_TILE_CACHE_DIR", tile_dir.c_str(), 1);
 
     auto run_test = [&](const char* name, std::function<bool()> fn) {
         std::printf("[RUN ] %s\n", name);

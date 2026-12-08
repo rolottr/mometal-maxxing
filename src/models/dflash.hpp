@@ -44,6 +44,7 @@ struct DFlashQ4Weight {
     TensorView w;
     TensorView s;
     TensorView b;
+    TensorView tile;
     uint32_t out_dim = 0;
     uint32_t in_dim = 0;
 };
@@ -173,6 +174,7 @@ public:
     size_t gpu_weight_bytes() const { return gpu_weight_bytes_; }
     double load_time_ms() const { return load_time_ms_; }
     uint64_t fingerprint() const { return fingerprint_; }
+    bool has_tiled_mlp() const noexcept { return has_tiled_mlp_; }
 
     // Builds all AIR-specialized pipelines from the embedded dflash_m30.metallib (backed by MTLBinaryArchive).
     // sel_top_k == 0 uses cfg.selector_top_k (clamped to 1..32).
@@ -366,6 +368,7 @@ private:
     const uint8_t* pred_cb_bytes_ = nullptr; // [vocab_size, selector_rank] BF16, may be unaligned
     const uint8_t* succ_cb_bytes_ = nullptr; // [vocab_size, selector_rank] BF16, may be unaligned
     uint64_t fingerprint_ = 0;
+    bool has_tiled_mlp_ = false;
 };
 
 } // namespace mi

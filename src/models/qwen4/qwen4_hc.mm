@@ -48,6 +48,7 @@ enum HcRole : int {
     HC_NORM_CI,
     HC_DOWN_T, HC_UP_T,
     HC_NORM_M8, HC_NORM_CI8, HC_DOWN_C8, HC_DOWN_F8, HC_UP_M8,
+    HC_DOWN_T288_C8, HC_DOWN_T288_F8, HC_UP_T288_M8,
     HC_COUNT
 };
 
@@ -119,9 +120,12 @@ HcGrid hc_grid(int role, const HcShape& s, const HcTune& t, uint32_t M) {
             break;
         }
         case HC_NORM_M8: case HC_NORM_CI8: g.threads = 256; g.x = M * s.HC; break;
-        case HC_DOWN_C8: g.threads = 512; g.x = (s.R + s.HC + 7u) / 8u; break;
-        case HC_DOWN_F8: g.threads = 512; g.x = (s.R + 7u) / 8u; break;
-        case HC_UP_M8: g.threads = 32u * std::min<uint32_t>(s.R / 64u, 8u); g.x = s.D / 8u; break;
+        case HC_DOWN_C8:
+        case HC_DOWN_T288_C8: g.threads = 512; g.x = (s.R + s.HC + 7u) / 8u; break;
+        case HC_DOWN_F8:
+        case HC_DOWN_T288_F8: g.threads = 512; g.x = (s.R + 7u) / 8u; break;
+        case HC_UP_M8:
+        case HC_UP_T288_M8: g.threads = 32u * std::min<uint32_t>(s.R / 64u, 8u); g.x = s.D / 8u; break;
         default: break;
     }
     return g;
@@ -211,6 +215,18 @@ struct HyperConn::Impl {
             return;
         }
         if (M <= 8u) {
+            if (y_inj == nil && w.down.tile.valid() && w.up.tile.valid() &&
+                pso[0][HC_DOWN_T288_C8] != nil && pso[0][HC_UP_T288_M8] != nil) {
+                pass.bind_buffers({w.down.tile, h, w.norm, a, inj, rinv});
+                pass.set_bytes(M, 6);
+                pass.set_bytes(d.eps, 7);
+                dispatch_pass(pass, combine ? HC_DOWN_T288_C8 : HC_DOWN_T288_F8, false, M);
+                pass.barrier();
+                pass.bind_buffers({w.up.tile, a, h, w.norm, rinv, x});
+                pass.set_bytes(M, 6);
+                dispatch_pass(pass, HC_UP_T288_M8, false, M);
+                return;
+            }
             pass.bind_buffers({h, w.norm, n});
             pass.set_bytes(d.eps, 3);
             if (y_inj != nil) pass.bind_buffers({y_inj, inj}, 4);
@@ -291,6 +307,17 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
         id<MTLComputePipelineState> p_norm_ci  = hc_tfc_pipeline(dev, lib, "tfc_hc_norm_ci_ni" + std::to_string(ni_cap), u32_all, {}, 0x1Eu);
         id<MTLComputePipelineState> p_norm_m8  = hc_tfc_pipeline(dev, lib, "tfc_hc_norm_m8_ni" + std::to_string(ni8_cap), u32_dhc, {}, 0x2u);
         id<MTLComputePipelineState> p_norm_ci8 = hc_tfc_pipeline(dev, lib, "tfc_hc_norm_ci8_ni" + std::to_string(ni8_cap), u32_dhc, {}, 0x2u);
+        id<MTLComputePipelineState> p_down_t288_c8 = nil, p_down_t288_f8 = nil, p_up_t288_m8 = nil;
+        if (d.HC <= 4u && d.R == 256u && (d.D % 256u) == 0u) {
+            p_down_t288_c8 = hc_tfc_pipeline(dev, lib, "tfc_hc_down_t288_m8", u32_all, {{mi::fc::FC_ADD_RESIDUAL, true}}, 0x5u);
+            p_down_t288_f8 = hc_tfc_pipeline(dev, lib, "tfc_hc_down_t288_m8", u32_all, {{mi::fc::FC_ADD_RESIDUAL, false}}, 0x5u);
+            p_up_t288_m8   = hc_tfc_pipeline(dev, lib, "tfc_hc_up_t288_m8_ks4" + hc_sfx, u32_all, {}, 0x9u);
+            if ([p_down_t288_c8 maxTotalThreadsPerThreadgroup] < 512u ||
+                [p_down_t288_f8 maxTotalThreadsPerThreadgroup] < 512u ||
+                [p_up_t288_m8 maxTotalThreadsPerThreadgroup] < 128u) {
+                p_down_t288_c8 = nil; p_down_t288_f8 = nil; p_up_t288_m8 = nil;
+            }
+        }
 
         for (int al = 0; al < 2; ++al) {
             const bool a16 = (al == 1);
@@ -313,12 +340,16 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
             I.pso[al][HC_DOWN_T]    = hc_tfc_pipeline(dev, lib, "tfc_hc_down_t", u32_all, b_al, 0x7u);
             I.pso[al][HC_UP_T]      = hc_tfc_pipeline(dev, lib, "tfc_hc_up_t", u32_all, b_al, 0x7u);
             I.pso[al][HC_DOWN_C8]   = hc_tfc_pipeline(dev, lib, "tfc_hc_down_m8", u32_all, {{mi::fc::FC_ALIGNED16, a16}, {mi::fc::FC_ADD_RESIDUAL, true}}, 0x7u);
-            I.pso[al][HC_DOWN_F8]   = hc_tfc_pipeline(dev, lib, "tfc_hc_down_m8", u32_all, {{mi::fc::FC_ALIGNED16, a16}, {mi::fc::FC_ADD_RESIDUAL, false}}, 0x7u);
-            I.pso[al][HC_UP_M8]     = hc_tfc_pipeline(dev, lib, "tfc_hc_up_m8_ks" + std::to_string(up_ks) + hc_sfx, u32_all, b_al, 0x7u);
+            I.pso[al][HC_DOWN_F8]      = hc_tfc_pipeline(dev, lib, "tfc_hc_down_m8", u32_all, {{mi::fc::FC_ALIGNED16, a16}, {mi::fc::FC_ADD_RESIDUAL, false}}, 0x7u);
+            I.pso[al][HC_UP_M8]        = hc_tfc_pipeline(dev, lib, "tfc_hc_up_m8_ks" + std::to_string(up_ks) + hc_sfx, u32_all, b_al, 0x7u);
+            I.pso[al][HC_DOWN_T288_C8] = p_down_t288_c8;
+            I.pso[al][HC_DOWN_T288_F8] = p_down_t288_f8;
+            I.pso[al][HC_UP_T288_M8]   = p_up_t288_m8;
         }
     }
     for (int al = 0; al < 2; ++al)
         for (int r = 0; r < HC_COUNT; ++r) {
+            if (I.pso[al][r] == nil) continue;
             const HcGrid g = hc_grid(r, I.shape, I.tune, 1);
             if ([I.pso[al][r] maxTotalThreadsPerThreadgroup] < g.threads)
                 throw std::runtime_error("HyperConn::init: pipeline allows fewer threads per threadgroup than its dispatch");

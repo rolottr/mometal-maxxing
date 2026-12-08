@@ -85,6 +85,14 @@ Q4W q4_rows(const Q4W& w, uint32_t lo, uint32_t n) {
         t->shape[0] = n;
     }
     r.out = n;
+    if (w.tile.valid() && (lo & 31u) == 0u && (n & 31u) == 0u) {
+        const size_t slab_bytes = static_cast<size_t>(w.in / 64u) * 4u * 288u;
+        r.tile.offset += static_cast<size_t>(lo / 32u) * slab_bytes;
+        if (r.tile.host_ptr != nullptr) r.tile.host_ptr += static_cast<size_t>(lo / 32u) * slab_bytes;
+        r.tile.nbytes = static_cast<size_t>(n / 32u) * slab_bytes;
+    } else {
+        r.tile = {};
+    }
     return r;
 }
 

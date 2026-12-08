@@ -30,6 +30,7 @@ struct Q4W {
     mi::TensorView w, s, b;
     uint32_t out = 0, in = 0;
     uint32_t experts = 0;   // 0 for a plain matrix
+    mi::TensorView tile;    // optional lane-interleaved Tile288 view from TileQ4Cache
 };
 
 inline Q4W load_q4w(const mi::SafetensorsStore& st, const std::string& prefix) {

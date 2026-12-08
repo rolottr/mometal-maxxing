@@ -401,7 +401,8 @@ bool build_cache_file(const std::string& cache_path,
 
     for (size_t i = 0; i < specs.size(); ++i) {
         const auto& sp = specs[i];
-        if ((sp.N & 31u) != 0u || (sp.K & 63u) != 0u || sp.N == 0u || sp.K == 0u) return false;
+        if (sp.N == 0u || sp.K == 0u || (sp.K & 63u) != 0u) return false;
+        if (sp.kind == TileKind::TILE576 && (sp.N & 31u) != 0u) return false;
         BuildJob job;
         job.spec_idx = i;
         if (!find_q4(sp.src_prefix0, sp.N, sp.K, job.w0, job.s0, job.b0)) return false;
@@ -558,7 +559,7 @@ void TileQ4Cache::repack_tile288(const uint8_t* w_bytes, const uint8_t* s_bytes,
     const LaneLut& lut = lane_lut();
     const uint32_t KW = K >> 3u;
     const uint32_t G  = K >> 6u;
-    const uint32_t n_slabs = N >> 5u;
+    const uint32_t n_slabs = (N + 31u) >> 5u;
 
     for (uint32_t slab = 0u; slab < n_slabs; ++slab) {
         const uint32_t n0 = slab << 5u;
@@ -570,15 +571,24 @@ void TileQ4Cache::repack_tile288(const uint8_t* w_bytes, const uint8_t* s_bytes,
                 const uint32_t rbase = n0 + (t << 3u);
                 for (uint32_t lane = 0u; lane < 32u; ++lane) {
                     const uint32_t r = rbase + lut.fm[lane];
-                    const uint32_t b = lut.b[lane];
-                    const size_t woff = (static_cast<size_t>(r) * KW + (g << 3u) + (b << 1u)) << 2u;
-                    std::memcpy(tile + lane * 8u, w_bytes + woff, 8u);
+                    if (r < N) {
+                        const uint32_t b = lut.b[lane];
+                        const size_t woff = (static_cast<size_t>(r) * KW + (g << 3u) + (b << 1u)) << 2u;
+                        std::memcpy(tile + lane * 8u, w_bytes + woff, 8u);
+                    } else {
+                        std::memset(tile + lane * 8u, 0, 8u);
+                    }
                 }
                 uint8_t* sb_dst = tile + 256u;
                 for (uint32_t fm = 0u; fm < 8u; ++fm) {
-                    const size_t soff = (static_cast<size_t>(rbase + fm) * G + g) << 1u;
-                    std::memcpy(sb_dst + fm * 4u + 0u, s_bytes + soff, 2u);
-                    std::memcpy(sb_dst + fm * 4u + 2u, b_bytes + soff, 2u);
+                    const uint32_t r = rbase + fm;
+                    if (r < N) {
+                        const size_t soff = (static_cast<size_t>(r) * G + g) << 1u;
+                        std::memcpy(sb_dst + fm * 4u + 0u, s_bytes + soff, 2u);
+                        std::memcpy(sb_dst + fm * 4u + 2u, b_bytes + soff, 2u);
+                    } else {
+                        std::memset(sb_dst + fm * 4u, 0, 4u);
+                    }
                 }
             }
         }

@@ -1891,7 +1891,7 @@ void Qwen38Model::init_kgen_mlp() {
     lcfg.cache_tag = "tfc_lin_q38";
     lcfg.enable_metal4_nax = metal4_nax_active_;
     lcfg.enable_smalln_fallback = true;
-    lcfg.enable_tile_q4 = tile_cache_.ready();
+    lcfg.enable_tile_q4 = tile_cache_.ready() || (dflash_loaded_ && dflash_ && dflash_->has_tiled_mlp());
     lcfg.want_m4_lmhead_base = (dflash_loaded_ && pld_enabled_ && !lmh_a16);
     lcfg.want_m4_lmhead_a16  = (dflash_loaded_ && pld_enabled_ && lmh_a16);
     lcfg.imm_mask = 0x7u;

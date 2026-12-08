@@ -1678,22 +1678,7 @@ void Qwen38Model::encode_dflash_context_commit(id enc_id, int cap_row_off, int n
         if (sub_u <= 8u && fc_w.out_dim == static_cast<uint32_t>(hidden_size_) && fc_w.in_dim >= 6144u &&
             (can_df_sk_mt || df_pso_.sk_rmsnorm_fc != nil)) {
             const uint32_t sk = (sub_u == 1u) ? 2u : ((fc_w.in_dim >= 12288u) ? 8u : 2u);
-            QmmSkParams sp{sub_u, fc_w.out_dim, fc_w.in_dim, 0u, sk};
-            if (sub_u == 1u) {
-                id sk_pso = lin_pso(fc_w, mi::LIN1_P);
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)sk_pso];
-                bind_buffers(enc, {fc_w.w, fc_w.s, fc_w.b, {buf_df_capture_, cap_off}, buf_sk_part_});
-                [enc setBytes:&sp length:sizeof(sp) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(ceil_div(fc_w.out_dim, 8u), 1, sk)
-                    threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-            } else {
-                id sk_pso = lin_pso(fc_w, sk == 8u ? mi::LIN8_P8 : mi::LIN8_P);
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)sk_pso];
-                bind_buffers(enc, {fc_w.w, fc_w.s, fc_w.b, {buf_df_capture_, cap_off}, buf_sk_part_});
-                [enc setBytes:&sp length:sizeof(sp) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(ceil_div(fc_w.out_dim, 32u), 1, sk)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
+            encode_qmm_partials(enc, fc_w, buf_df_capture_, cap_off, sub_u, sk);
             barrier();
 
             if (can_df_sk_mt) {
@@ -2018,13 +2003,7 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
         if (B >= 2u && B <= 8u && dl.down_proj.out_dim == static_cast<uint32_t>(hidden_size_) &&
             dl.down_proj.in_dim >= 6144u && (can_df_sk_conv || df_pso_.sk_conv_fin_norm != nil)) {
             const uint32_t sk = (dl.down_proj.in_dim >= 12288u) ? 8u : 2u;
-            QmmSkParams sp{B, dl.down_proj.out_dim, dl.down_proj.in_dim, 0u, sk};
-            id dn_sk_pso = lin_pso(as_q4(dl.down_proj), sk == 8u ? mi::LIN8_P8 : mi::LIN8_P);
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)dn_sk_pso];
-            bind_buffers(enc, {dl.down_proj.w, dl.down_proj.s, dl.down_proj.b, buf_mlp_gate_, buf_sk_part_});
-            [enc setBytes:&sp length:sizeof(sp) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(dl.down_proj.out_dim, 32u), 1, sk)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            encode_qmm_partials(enc, as_q4(dl.down_proj), buf_mlp_gate_, 0, B, sk);
             barrier();
 
             if (can_df_sk_conv) {

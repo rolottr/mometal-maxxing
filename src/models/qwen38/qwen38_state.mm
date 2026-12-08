@@ -1108,7 +1108,7 @@ void Qwen38Model::collect_keep_warm_buffers() {
         add_tv(q.w); add_tv(q.s); add_tv(q.b); add_tv(q.tile);
     };
     auto add_df_q4 = [&](const DFlashQ4Weight& q) {
-        add_tv(q.w); add_tv(q.s); add_tv(q.b);
+        add_tv(q.w); add_tv(q.s); add_tv(q.b); add_tv(q.tile);
     };
     auto add_layer = [&](const LayerWeights& lw) {
         add_tv(lw.input_norm);

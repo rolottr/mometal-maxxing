@@ -75,10 +75,21 @@ void Qwen4Model::Impl::encode_df_context_commit(id<MTLComputeCommandEncoder> enc
             const uint32_t sk = (sub == 1u) ? 2u : df.fc_sk;
             const q4m::QmmSkParams sp{sub, fc_w.out_dim, fc_w.in_dim, 0u, sk};
             if (sub == 1u) {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_fc[mi::LIN1_P]];
-                bind_buffers(enc, {fc_w.w, fc_w.s, fc_w.b, {df.buf_capture, cap_off}, df.buf_sk_part});
-                [enc setBytes:&sp length:sizeof(sp) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(q4m::ceil_div(fc_w.out_dim, 8u), 1, sk) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                if (fc_w.tile.valid() && df.pso_fc_t288_p1 != nil) {
+                    [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_fc_t288_p1];
+                    bind_buffers(enc, {fc_w.tile, {df.buf_capture, cap_off}, df.buf_sk_part});
+                    [enc dispatchThreadgroups:MTLSizeMake(fc_w.out_dim / 32u, 1, 2u) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_fc[mi::LIN1_P]];
+                    bind_buffers(enc, {fc_w.w, fc_w.s, fc_w.b, {df.buf_capture, cap_off}, df.buf_sk_part});
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(q4m::ceil_div(fc_w.out_dim, 8u), 1, sk) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                }
+            } else if (fc_w.tile.valid() && df.pso_fc_t288_p != nil) {
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_fc_t288_p];
+                bind_buffers(enc, {fc_w.tile, {df.buf_capture, cap_off}, df.buf_sk_part});
+                [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(fc_w.out_dim / 32u, 1, sk) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_fc[sk == 8u ? mi::LIN8_P8 : mi::LIN8_P]];
                 bind_buffers(enc, {fc_w.w, fc_w.s, fc_w.b, {df.buf_capture, cap_off}, df.buf_sk_part});
@@ -257,21 +268,35 @@ void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, in
                                                 df.buf_x, 0, df.buf_dyn, 0, df.buf_x2, 0, B);
 
         const q4m::QmmParams swp{B, I_df, H, 0u};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_sw8];
-        bind_buffers(enc, {dl.gate_proj.w, dl.gate_proj.s, dl.gate_proj.b,
-                           dl.up_proj.w, dl.up_proj.s, dl.up_proj.b, df.buf_x2, df.buf_mlp_mid});
-        [enc setBytes:&swp length:sizeof(swp) atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(q4m::ceil_div(I_df, 16u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (dl.gate_proj.tile.valid() && df.pso_sw8_t576 != nil) {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_sw8_t576];
+            bind_buffers(enc, {dl.gate_proj.tile, df.buf_x2, df.buf_mlp_mid});
+            [enc setBytes:&swp length:sizeof(swp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(I_df / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_sw8];
+            bind_buffers(enc, {dl.gate_proj.w, dl.gate_proj.s, dl.gate_proj.b,
+                               dl.up_proj.w, dl.up_proj.s, dl.up_proj.b, df.buf_x2, df.buf_mlp_mid});
+            [enc setBytes:&swp length:sizeof(swp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(q4m::ceil_div(I_df, 16u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         q4m::barrier(enc);
 
         const bool is_last = (l + 1 == c.num_layers);
         const TensorView& next_norm_w = is_last ? df.engine->norm() : df.engine->layer(l + 1).input_layernorm;
         const uint32_t sk = df.down_sk;
         const q4m::QmmSkParams sp{B, H, I_df, 0u, sk};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_dn[sk == 8u ? mi::LIN8_P8 : mi::LIN8_P]];
-        bind_buffers(enc, {dl.down_proj.w, dl.down_proj.s, dl.down_proj.b, df.buf_mlp_mid, df.buf_sk_part});
-        [enc setBytes:&sp length:sizeof(sp) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(q4m::ceil_div(H, 32u), 1, sk) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (dl.down_proj.tile.valid() && df.pso_dn_t288_p != nil) {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_dn_t288_p];
+            bind_buffers(enc, {dl.down_proj.tile, df.buf_mlp_mid, df.buf_sk_part});
+            [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(H / 32u, 1, sk) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso_dn[sk == 8u ? mi::LIN8_P8 : mi::LIN8_P]];
+            bind_buffers(enc, {dl.down_proj.w, dl.down_proj.s, dl.down_proj.b, df.buf_mlp_mid, df.buf_sk_part});
+            [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(q4m::ceil_div(H, 32u), 1, sk) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         q4m::barrier(enc);
         if (H <= 2048u && sk <= 2u) {
             const q4m::DFlashSkConvNormParams scnp{B, H, static_cast<uint32_t>(c.conv_group_size), 1u, is_last ? 1u : 0u, sk, eps};

@@ -26,6 +26,7 @@
 #include "radix_kv.hpp"
 #include "sampler.hpp"
 #include "suffix_cache.hpp"
+#include "tile_cache.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -92,7 +93,7 @@ inline void barrier(id<MTLComputeCommandEncoder> enc) {
 }
 
 inline mi::blocks::Q4MatRef as_q4_ref(const Q4W& w) noexcept {
-    return mi::blocks::Q4MatRef{w.w, w.s, w.b, w.out, w.in, {}};
+    return mi::blocks::Q4MatRef{w.w, w.s, w.b, w.out, w.in, w.tile};
 }
 
 inline bool aligned16(const Q4W& w) {
@@ -207,6 +208,7 @@ struct Qwen4Model::Impl {
     q4m::HcWeights final_hc;
     q4m::Q4W lm_head;
     SafetensorsStore store;
+    TileQ4Cache tile_cache;
     CpuMmapQ4Weight embed;
     q4m::HyperConn hc;
     q4m::Moe moe;
@@ -483,6 +485,10 @@ struct Qwen4Model::Impl {
         bool use_bs_small() const { return bs && bs_small != 0u && bs_head.has_small_table() && n_high * 64u <= n_seen; }
         DFlashPipelines pso;
         id pso_sw8 = nil;
+        id pso_sw8_t576 = nil;
+        id pso_dn_t288_p = nil;
+        id pso_fc_t288_p1 = nil;
+        id pso_fc_t288_p = nil;
         __strong id pso_fc[mi::LIN_COUNT] = {};
         __strong id pso_dn[mi::LIN_COUNT] = {};
         __strong id pso_kv[mi::LIN_COUNT] = {};

@@ -336,6 +336,109 @@ kernel void tfc_head_mma_max(
     }
 }
 
+// Slab-major Tile288 LM Head 8-Row Register-MMA + Argmax (M=2..8, KS=8, TN=4 -> 256 threads, N/32 TGs).
+kernel void tfc_head_t288_max(
+    const device uchar* TILES [[buffer(0)]],
+    const device half*  X     [[buffer(1)]],
+    device float*       Y     [[buffer(2)]],
+    device TfcHeadArgmaxOut* parts [[buffer(3)]],
+    constant TfcHeadQmmParams& p   [[buffer(4)]],
+    uint3 n_tg [[threadgroups_per_grid]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint N = FC_HEAD_DIM_N, K = FC_HEAD_DIM_K;
+    const uint G = K >> 6u;
+    threadgroup float red[8][4][65];
+    const uint n0 = tgid.x * 32u;
+    const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint sb = fm >> 1u, se = fm & 1u;
+    const bool m0ok = fn < p.M, m1ok = (fn + 1u) < p.M;
+    const device half* xr0 = X + ulong(m0ok ? fn : 0u) * K;
+    const device half* xr1 = X + ulong(m1ok ? (fn + 1u) : 0u) * K;
+    float acc0[4][2];
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < 4u; ++t) { acc0[t][0] = 0.0f; acc0[t][1] = 0.0f; }
+
+    for (uint g = sg; g < G; g += 8u) {
+        const uint kx = 64u * g + 16u * sb + 4u * se;
+        const half4 a0 = m0ok ? *(const device half4*)(xr0 + kx)      : half4(0.0h);
+        const half4 a1 = m0ok ? *(const device half4*)(xr0 + kx + 8u) : half4(0.0h);
+        const half4 c0 = m1ok ? *(const device half4*)(xr1 + kx)      : half4(0.0h);
+        const half4 c1 = m1ok ? *(const device half4*)(xr1 + kx + 8u) : half4(0.0h);
+        float s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
+                 + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
+        float s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
+                 + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
+        s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
+        s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
+        s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
+
+        simdgroup_half8x8 Bm[8];
+        Bm[0].thread_elements()[0] = a0.x; Bm[0].thread_elements()[1] = c0.x;
+        Bm[1].thread_elements()[0] = a0.y; Bm[1].thread_elements()[1] = c0.y;
+        Bm[2].thread_elements()[0] = a0.z; Bm[2].thread_elements()[1] = c0.z;
+        Bm[3].thread_elements()[0] = a0.w; Bm[3].thread_elements()[1] = c0.w;
+        Bm[4].thread_elements()[0] = a1.x; Bm[4].thread_elements()[1] = c1.x;
+        Bm[5].thread_elements()[0] = a1.y; Bm[5].thread_elements()[1] = c1.y;
+        Bm[6].thread_elements()[0] = a1.z; Bm[6].thread_elements()[1] = c1.z;
+        Bm[7].thread_elements()[0] = a1.w; Bm[7].thread_elements()[1] = c1.w;
+
+        const device uchar* gbase = TILES + (ulong(tgid.x) * G + g) * (4ul * 288ul);
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < 4u; ++t) {
+            const device uchar* tp = gbase + ulong(t) * 288ul;
+            const uint2 wq = ((const device uint2*)tp)[lane];
+            const ushort2 sb_u = ((const device ushort2*)(tp + 256u))[fm];
+            const float sc = tfc_bf16f(sb_u.x), bi = tfc_bf16f(sb_u.y) - 1024.0f * sc;
+            simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 2u; ++i) {
+                const uint wv = (i == 0u) ? wq.x : wq.y;
+                #pragma clang loop unroll(full)
+                for (uint tt = 0u; tt < 4u; ++tt) {
+                    simdgroup_half8x8 A;
+                    const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
+                    simdgroup_multiply_accumulate(C, A, Bm[4u * i + tt], C);
+                }
+            }
+            acc0[t][0] = fma(sc, C.thread_elements()[0], fma(bi, s0, acc0[t][0]));
+            acc0[t][1] = fma(sc, C.thread_elements()[1], fma(bi, s1, acc0[t][1]));
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < 4u; ++t) {
+        red[sg][t][fm * 8u + fn]      = acc0[t][0];
+        red[sg][t][fm * 8u + fn + 1u] = acc0[t][1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint m = sg;
+    if (m < p.M) {
+        const uint t = lane >> 3u, r = lane & 7u, gn = n0 + lane;
+        float acc = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 8u; ++k) acc += red[k][t][r * 8u + m];
+        if (p.add_residual == 0u) Y[ulong(m) * N + gn] = acc;
+        float best_v = -INFINITY;
+        uint best_i = 0u;
+        if (tfc_is_finite(acc)) { best_v = acc; best_i = gn; }
+        for (ushort off = 16; off > 0; off >>= 1) {
+            const float ov = simd_shuffle_down(best_v, off);
+            const uint  oi = simd_shuffle_down(best_i, off);
+            if (tfc_is_finite(ov) && (ov > best_v || (ov == best_v && oi < best_i))) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0u) {
+            const uint slot = m * n_tg.x + tgid.x;
+            parts[slot].idx = best_i;
+            parts[slot].val = best_v;
+        }
+    }
+}
+
 // ============================================================================
 // 3. Per-Row Argmax Stage-2 Reducer
 // ============================================================================
