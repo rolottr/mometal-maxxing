@@ -39,6 +39,7 @@ set(MOMETAL_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen38
     ${CMAKE_CURRENT_SOURCE_DIR}/src/models/inkling2
     ${CMAKE_CURRENT_SOURCE_DIR}/src/spec
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/blocks
     ${CMAKE_CURRENT_SOURCE_DIR}/src/text
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders
 )
@@ -68,6 +69,9 @@ add_library(mometal_runtime STATIC
     src/ane/ane_builder.mm
     src/spec/bitscreen_head.mm
     src/spec/logit_compact.mm
+    src/blocks/linear_exec.mm
+    src/blocks/gdn_exec.mm
+    src/blocks/attn_exec.mm
 )
 
 add_library(mometal_models STATIC

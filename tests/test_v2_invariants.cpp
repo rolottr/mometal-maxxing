@@ -6,6 +6,7 @@
 //  3. Mach VM telemetry sanity check (phys_footprint, available_ram, total_ram)
 
 #include "ane_policy.hpp"
+#include "attn_params.hpp"
 #include "memory_governor.hpp"
 #include "mometal_abi.h"
 #include "mometal_fc.h"
@@ -787,6 +788,14 @@ void test_wave5a_state_radix_and_io() {
               mi::spec::BitScreenHeadConfig::score_kernel_name(4096u, 8u) == "tfc_bs_score_p8_nsg4" &&
               mi::spec::BitScreenHeadConfig::score_kernel_name(5120u, 3u) == "tfc_bs_score_p3_nsg8",
               "bitscreen_score_kernel_name_mapping");
+    }
+
+    // 9. Unified Attention roofline split-KV selector invariants.
+    {
+        const uint32_t s_short = mi::blocks::choose_split_kv(32u, 1u, 24u, 4u, 256u, 0u, 40u, 400.0, 32768u, 24u);
+        const uint32_t s_long  = mi::blocks::choose_split_kv(8192u, 1u, 24u, 4u, 256u, 0u, 40u, 400.0, 32768u, 24u);
+        const uint32_t s_cap   = mi::blocks::choose_split_kv(8192u, 1u, 24u, 4u, 256u, 0u, 40u, 400.0, 72u, 24u);
+        check(s_short == 1u && s_long > 1u && s_cap <= 3u, "attn_choose_split_kv_roofline_bounds");
     }
 }
 

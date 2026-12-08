@@ -9,8 +9,11 @@
 
 #include "ane_policy.hpp"
 #include "ane_share.hpp"
+#include "attn_exec.hpp"
 #include "compute_pass.hpp"
 #include "embedded_metallib.hpp"
+#include "gdn_exec.hpp"
+#include "linear_exec.hpp"
 #include "logit_compact.hpp"
 #include "metal_arena.hpp"
 #include "metal_ctx.hpp"
@@ -19,12 +22,15 @@
 #include "radix_kv.hpp"
 #include "sampler.hpp"
 #include "spec_engine.hpp"
+#include "vision.hpp"
 #include "vm_stats.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <unistd.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -775,6 +781,95 @@ void test_embedded_metallibs_and_tfc_ops() {
     }
 }
 
+void test_shared_blocks_and_vision_symlink_guard() {
+    mi::MetalContext ctx;
+
+    // 1. Verify shared LinearExec, GdnExec, and AttnExec initialize cleanly from embedded metallibs.
+    {
+        mi::blocks::LinearExec lin;
+        mi::blocks::LinearExecConfig lcfg;
+        lcfg.cache_tag = "v2_blk_test";
+        lcfg.enable_metal4_nax = false;
+        lcfg.enable_smalln_fallback = true;
+        lcfg.enable_q4d_gemv1 = true;
+        lin.init(ctx, {mi::LinearShape{256u, 256u, true, (1u << mi::LIN1_ST) | (1u << mi::LIN8_ST)}},
+                 {{256u, 256u}}, lcfg);
+        check(lin.linear_shape_count() == 1u && lin.swiglu_shape_count() == 1u && lin.pso_count() >= 14u,
+              "shared_linear_exec_init_ok");
+
+        mi::blocks::GdnExec gdn;
+        mi::blocks::GdnExecConfig gcfg;
+        gcfg.Hk = 4u; gcfg.Hv = 8u; gcfg.Dk = 128u; gcfg.Dv = 128u;
+        gcfg.need_f16_path = true; gcfg.need_f32_path = true; gcfg.need_wy = true; gcfg.need_tree_commit = true;
+        gcfg.cache_tag = "v2_blk_test";
+        gdn.init(ctx.device(), gcfg);
+        check(gdn.pso_prework_f16() != nil && gdn.pso_prework_f32() != nil &&
+              gdn.pso_wy_factor() != nil && gdn.pso_tree_wy_commit() != nil,
+              "shared_gdn_exec_init_ok");
+
+        mi::blocks::AttnExec attn;
+        mi::blocks::AttnExecConfig acfg;
+        acfg.Hq = 16u; acfg.Hkv = 4u; acfg.Dh = 256u; acfg.kv_bits = 8u;
+        acfg.enable_p1_scalar = true; acfg.enable_p1_2d = true; acfg.enable_p1_reg4d = true; acfg.enable_prep = true;
+        acfg.cache_tag = "v2_blk_test";
+        attn.init(ctx.device(), acfg);
+        check(attn.pso_p1() != nil && attn.pso_p1_2d() != nil && attn.pso_p1_reg4d(0) != nil &&
+              attn.pso_combine() != nil && attn.pso_q_prep() != nil && attn.pso_kv_prep() != nil,
+              "shared_attn_exec_init_ok");
+    }
+
+    // 2. Verify VisionTower openat(O_DIRECTORY | O_NOFOLLOW) rejects parent-directory symlink escapes under MI_LOCAL_IMAGE_ROOT.
+    {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / ("mometal_vis_sym_" + std::to_string(::getpid()));
+        const fs::path root = base / "root";
+        const fs::path outside = base / "outside";
+        std::error_code ec;
+        fs::remove_all(base, ec);
+        fs::create_directories(root / "real", ec);
+        fs::create_directories(outside, ec);
+
+        // Minimal valid 1x1 PNG (67 bytes).
+        static const uint8_t kPng1x1[] = {
+            0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,
+            0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x02,0x00,0x00,0x00,0x90,0x77,0x53,
+            0xDE,0x00,0x00,0x00,0x0C,0x49,0x44,0x41,0x54,0x08,0xD7,0x63,0xF8,0xCF,0xC0,0x00,
+            0x00,0x03,0x01,0x01,0x00,0x18,0xDD,0x8D,0xB0,0x00,0x00,0x00,0x00,0x49,0x45,0x4E,
+            0x44,0xAE,0x42,0x60,0x82
+        };
+        auto write_png = [&](const fs::path& p) {
+            std::ofstream ofs(p, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(kPng1x1), sizeof(kPng1x1));
+        };
+        write_png(root / "real" / "ok.png");
+        write_png(outside / "secret.png");
+        fs::create_directory_symlink(outside, root / "escape", ec);
+        fs::create_symlink(outside / "secret.png", root / "real" / "leaf_sym.png", ec);
+
+        ::setenv("MI_ALLOW_LOCAL_IMAGE_PATHS", "1", 1);
+        ::setenv("MI_LOCAL_IMAGE_ROOT", root.c_str(), 1);
+
+        const std::vector<uint8_t> ok_bytes = mi::QwenVisionTower::load_url_bytes((root / "real" / "ok.png").string());
+        bool rejected_parent_sym = false;
+        try {
+            (void)mi::QwenVisionTower::load_url_bytes((root / "escape" / "secret.png").string());
+        } catch (const std::exception&) {
+            rejected_parent_sym = true;
+        }
+        bool rejected_leaf_sym = false;
+        try {
+            (void)mi::QwenVisionTower::load_url_bytes((root / "real" / "leaf_sym.png").string());
+        } catch (const std::exception&) {
+            rejected_leaf_sym = true;
+        }
+        ::unsetenv("MI_LOCAL_IMAGE_ROOT");
+        ::unsetenv("MI_ALLOW_LOCAL_IMAGE_PATHS");
+        fs::remove_all(base, ec);
+        check(ok_bytes.size() == sizeof(kPng1x1) && rejected_parent_sym && rejected_leaf_sym,
+              "vision_openat_nofollow_rejects_parent_and_leaf_symlink");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -788,6 +883,7 @@ int main(int argc, char** argv) {
         test_embedded_metallibs_and_tfc_ops();
         test_ane_share_sip_fallback();
         test_zero_swap_transient_alloc();
+        test_shared_blocks_and_vision_symlink_guard();
     }
     std::printf("test_v2_gpu_gates: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

@@ -916,6 +916,15 @@ id MetalContext::pipeline_fc_cached(id dev_id, const std::string& domain_tag, id
         if (u32_consts.empty() && bool_consts.empty()) {
             fn = [lib newFunctionWithName:ns_name];
             if (fn == nil) throw std::runtime_error("Metal kernel not found (" + domain_tag + "): " + func_name);
+            if (fn.functionConstantsDictionary.count > 0) {
+                MTLFunctionConstantValues* empty_fcv = [MTLFunctionConstantValues new];
+                NSError* ferr = nil;
+                fn = [lib newFunctionWithName:ns_name constantValues:empty_fcv error:&ferr];
+                if (fn == nil) {
+                    std::string msg = ferr ? ns_to_std([ferr localizedDescription]) : "unknown error";
+                    throw std::runtime_error("Metal kernel default specialization failed (" + domain_tag + "::" + func_name + "): " + msg);
+                }
+            }
         } else {
             MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
             for (const auto& [idx, val] : u32_consts) {

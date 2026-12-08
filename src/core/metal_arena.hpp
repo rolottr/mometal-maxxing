@@ -161,6 +161,15 @@ public:
     id<MTLHeap> heap() const noexcept { return heap_; }
     size_t heap_bytes() const noexcept { return heap_bytes_; }
     size_t naive_bytes() const noexcept { return naive_bytes_; }
+    bool finalized() const noexcept { return finalized_; }
+
+    void reset() {
+        descs_.clear();
+        heap_ = nil;
+        heap_bytes_ = 0;
+        naive_bytes_ = 0;
+        finalized_ = false;
+    }
 
 private:
     struct SlotDesc {

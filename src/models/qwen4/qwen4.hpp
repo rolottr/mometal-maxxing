@@ -115,8 +115,9 @@ public:
     // (in % 64 == 0 and out % 64 == 0; smaller out uses the a/b projection kernels), the recurrent and attention
     // branches, and the LM head argmax for `head` (nullptr: none). gpu_cores and bw_gbs tune the KV split count.
     void init(id<MTLDevice> dev, const BranchDims& d, const std::vector<const Q4W*>& linears, const Q4W* head,
-              int gpu_cores, double bw_gbs);
+              int gpu_cores, double bw_gbs, mi::MetalContext* opt_ctx = nullptr);
     const BranchDims& dims() const;
+    id scratch_heap() const;
 
     // Shared-storage state buffers, zeroed. new_kv_cache holds `tokens` tokens (0: kv_capacity); grow_kv reallocates for
     // `tokens` and records into `blit` (an MTLBlitCommandEncoder) the copy of the first `valid` tokens. The new rows are not

@@ -51,6 +51,9 @@ public:
     int count_image_tokens_url(const std::string& url) const;
     int count_image_tokens_bytes(const uint8_t* data, size_t len) const;
 
+    // Decodes a data: URI or reads a confined local file URL using openat(..., O_DIRECTORY | O_NOFOLLOW).
+    static std::vector<uint8_t> load_url_bytes(const std::string& url);
+
 private:
     struct BlockWeights {
         TensorView norm1_w, norm1_b;

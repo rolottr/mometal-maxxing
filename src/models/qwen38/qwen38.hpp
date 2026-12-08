@@ -4,10 +4,14 @@
 
 #include "ane_mlp.hpp"
 #include "ane_share.hpp"
+#include "attn_exec.hpp"
 #include "bitscreen_head.hpp"
 #include "dflash.hpp"
 #include "dyn_horizon.hpp"
+#include "gdn_exec.hpp"
+#include "linear_exec.hpp"
 #include "logit_compact.hpp"
+#include "metal_arena.hpp"
 #include "metal_ctx.hpp"
 #include "model.hpp"
 #include "radix_kv.hpp"
@@ -488,8 +492,8 @@ private:
     uint32_t cur_vis_count_ = 0;
     int cur_chunk_end_rope_delta_ = 0;
 
-    // GPU scratch arena. A placement heap aliases attention/GDN, MLP and MTP scratch that is never live together.
-    id scratch_heap_ = nil;
+    // GPU scratch arena. A PlacementArena aliases attention/GDN, MLP, MTP, and LM-head scratch that are never live together.
+    PlacementArena scratch_arena_;
     id buf_token_ids_ = nil;
     id buf_hidden_ = nil;
     id buf_normed_ = nil;
@@ -540,15 +544,13 @@ private:
     id pso_gen_mlp_[6] = {nil, nil, nil, nil, nil, nil};  // 4, 5: gate/up and down for unaligned weights
     uint32_t gen_mlp_sk_ = 0;
     uint64_t gen_mlp_uses_ = 0;
-    // 64-row tiles on Metal 4 matmul2d (m4_matmul.metal), used when metal4_nax_active_.
-    id pso_qmm_q4_tiled_f16x_m4_ = nil;
-    id pso_qmm_q4_tiled_f16x_m4_a16_ = nil;
+    // Shared execution blocks (offline TFC linear/SwiGLU + Metal 4 NAX, GDN, and Unified Attention).
+    blocks::LinearExec lin_exec_;
+    blocks::GdnExec gdn_exec_;
+    blocks::AttnExec attn_exec_;
+    blocks::AttnExec mtp_attn_exec_;
     id pso_qmm_q4_tiled_lmhead_max_f16x_ = nil;
     id pso_qmm_q4_tiled_lmhead_max_f16x_a16_ = nil;
-    // Prefill gate/up + SwiGLU on Metal 4 matmul2d (m4_matmul.metal), used for 64-row tiles when metal4_nax_active_.
-    id pso_qmm_q4_swiglu_f16x_m4_ = nil;
-    id pso_qmm_q4_swiglu_f16x_m4_a16_ = nil;
-    id pso_qmm_q4_smalln_f16x_ = nil;
     id pso_qmm_q4_in_proj_ab16_f16x_ = nil;
     id pso_mma_in_proj_ab_f16x_ = nil;
     // Multi-row QMV pipelines (FC_COMMON_MR): 2 or 3 rows for linear and Split-K, 2 to 4 rows for SwiGLU.
@@ -558,28 +560,18 @@ private:
     id pso_rmsnorm_dual_ = nil;
     id pso_swiglu_f16_ = nil;
     id pso_copy_ = nil;
-    id pso_gdn_conv_qknorm_gates_pf_ = nil;
-    id pso_gdn_conv_qknorm_gates_pf_f16_ = nil;
-    id pso_gdn_conv_upd_ = nil;
     id pso_gdn_prework_fused_ = nil;
     id pso_gdn_prework_tree_ = nil;
     id pso_gdn_prework_replay_path_ = nil;
     id pso_gdn_prework_lazy_ = nil;
-    id pso_gdn_rec_ = nil;
-    id pso_gdn_rec_f16_ = nil;
     id pso_gdn_rec_tree_ = nil;
     id pso_gdn_rec_lazy_ = nil;
     id pso_gdn_rec_tree_lazy_ = nil;
     id pso_gdn_rec_tree_lazy_s1_ = nil;
     id pso_gdn_rec_tree_lazy_s2_ = nil;
-    id pso_gdn_wy_chunk_factor_ = nil;
-    id pso_gdn_wy_chunk_recurrence_ = nil;
     id pso_gdn_tree_wy_verify_m8_ = nil;
-    id pso_gdn_tree_wy_commit_ = nil;
     id pso_gdn_tree_wy_factor_m64_ = nil;
     id pso_gdn_tree_wy_verify_m64_ = nil;
-    id pso_gdn_norm_f16_ = nil;
-    id pso_gdn_norm_f16_in_ = nil;
     // Q-prep, indexed [is_hier 0..1][pos_mode 0=seq, 1=mrope, 2=tree, 3=wide]
     id pso_fa_q_prep_[2][4] = {};
     // KV-prep: paged target [pos_mode 0..3], flat MTP [pos_mode 0..2]
@@ -596,20 +588,6 @@ private:
     // Quest bounds builders (paged target, flat MTP)
     id pso_quest_build_bounds_paged_ = nil;
     id pso_quest_build_bounds_flat_ = nil;
-    // Attention pipelines, specialized by function constants on head dim, GQA ratio and KV quantization
-    id pso_unified_attn_p1_ = nil;
-    id pso_unified_attn_p1_2d_ = nil;
-    id pso_unified_attn_p1_2d_bq48_ = nil;
-    id pso_unified_attn_p1_m1_reg_ = nil;
-    // Register-direct paged decode attention (D=256, threadgroup 128), indexed by Q tile rows:
-    // [0]=8, [1]=16, [2]=24. Batches of 25..48 Q rows use two tiles of [1] or [2].
-    id pso_unified_attn_p1_reg4d_[3] = {};
-    id pso_unified_attn_p2_ = nil;
-    id pso_mtp_unified_attn_p1_ = nil;
-    id pso_mtp_unified_attn_p1_2d_ = nil;
-    id pso_mtp_unified_attn_p1_2d_bq48_ = nil;
-    id pso_mtp_unified_attn_p1_m1_reg_ = nil;
-    id pso_mtp_unified_attn_p2_ = nil;
     DFlashPipelines df_pso_;
     // Quest block-sparse decode pipelines, loaded only when sparse_kv_budget_ > 0
     id pso_quest_score_pages_ = nil;
@@ -769,23 +747,10 @@ private:
     void encode_qmm_q4_f16x_and_dual_norm(id enc, const Q4Weight& w, id x_buf, size_t x_off, id y_buf, size_t y_off,
                                           uint32_t M, const TensorView& next_norm, id out_f32_buf, id out_f16_buf);
     void init_kgen_mlp();
-    // Specialized gate/up + SwiGLU kernels (mi::SwigluRole order), one set per (N, K) the loaded weights use: target,
-    // MTP head and DFlash drafter. encode_swiglu dispatches them for any row count.
-    struct GenSwiglu { uint32_t n = 0, k = 0; id pso[12] = {}; };
-    GenSwiglu gen_sw_[4];
-    // Specialized Q4 linear sets (mi::LinearRole order), one per (N, K, alignment) of the loaded weights.
-    struct GenLinear { uint32_t n = 0, k = 0; bool a16 = false; id pso[mi::LIN_COUNT] = {}; };
-    static constexpr int kGenLinMax = 24;
-    GenLinear gen_lin_[kGenLinMax];
-    int gen_lin_count_ = 0;
-    const GenLinear* gen_linear(const Q4Weight& w) const;
-    // The generated kernel for this weight and role.
-    id lin_pso(const Q4Weight& w, int role) const;   // throws when the load generated no kernel for this role
+    id lin_pso(const Q4Weight& w, int role) const;
     void encode_qmm_partials(id enc, const Q4Weight& w, id x_buf, size_t x_off, uint32_t M, uint32_t sk);
     // The linear roles encode_qmm_q4_f16x and its norm variants can pick for this weight (store or residual add).
     uint32_t qmm_roles(const Q4Weight& w, bool residual) const;
-    int gen_sw_count_ = 0;
-    uint64_t gen_sw_uses_[12] = {};
     // rows8: 2..8 rows take the 8-row kernel (the DFlash drafter and the ANE tail), otherwise 2..4 rows take the GEMV.
     void encode_swiglu(id enc, const Q4Weight& g, const Q4Weight& u, id x_buf, size_t x_off, id y_buf, uint32_t M, bool rows8 = false);
     // Experiment: per-stage GPU time of the 8-row verify (MOMETAL_STAGE_PROF=1). Each stage runs in its own encoder with

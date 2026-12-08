@@ -309,39 +309,69 @@ std::vector<uint8_t> load_image_url_bytes(const std::string& url) {
         }
     }
 
-    // If MI_LOCAL_IMAGE_ROOT is set, the file must lie inside that directory once its parent is canonicalized.
+    // Open the file step-by-step via openat(..., O_DIRECTORY | O_NOFOLLOW) so no intermediate parent
+    // directory or leaf component can be swapped for a symlink between canonicalization and open (eliminates TOCTOU).
+    auto open_step_nofollow = [&](const fs::path& base_dir, const fs::path& rel_path) -> int {
+        FdGuard cur(::open(base_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (cur.fd < 0) return -1;
+
+        std::vector<std::string> comps;
+        for (const auto& part : rel_path) {
+            std::string s = part.string();
+            if (s.empty() || s == "." || s == "/") continue;
+            if (s == "..") { errno = EACCES; return -1; }
+            comps.push_back(std::move(s));
+        }
+        if (comps.empty()) { errno = EINVAL; return -1; }
+
+        for (size_t i = 0; i + 1u < comps.size(); ++i) {
+            int next_fd = ::openat(cur.fd, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (next_fd < 0) return -1;
+            ::close(cur.fd);
+            cur.fd = next_fd;
+        }
+        return ::openat(cur.fd, comps.back().c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    };
+
+    // If MI_LOCAL_IMAGE_ROOT is set, confine traversal strictly underneath root_canon with O_NOFOLLOW on every hop.
     const char* root_env = std::getenv("MI_LOCAL_IMAGE_ROOT");
+    FdGuard fd(-1);
     if (root_env && root_env[0] != '\0') {
         std::error_code ec;
-        fs::path root_canon = fs::canonical(fs::path(root_env), ec);
+        fs::path root_raw = fs::path(root_env).lexically_normal();
+        fs::path root_canon = fs::canonical(root_raw, ec);
         if (ec || !fs::is_directory(root_canon, ec)) {
             std::fprintf(stderr, "[vision] Invalid MI_LOCAL_IMAGE_ROOT configuration\n");
             throw std::runtime_error("Failed to load local image");
         }
-        fs::path parent = p.has_parent_path() ? p.parent_path() : fs::path(".");
-        fs::path parent_canon = fs::canonical(parent, ec);
-        if (ec) {
-            std::fprintf(stderr, "[vision] Cannot canonicalize local image parent directory\n");
-            throw std::runtime_error("Failed to load local image");
+        fs::path norm_p = p.lexically_normal();
+        fs::path rel;
+        if (!norm_p.is_absolute()) {
+            rel = norm_p;
+        } else {
+            rel = norm_p.lexically_relative(root_canon);
+            if (rel.empty() || rel == "." || *rel.begin() == "..") {
+                rel = norm_p.lexically_relative(root_raw);
+            }
         }
-        fs::path leaf = p.filename();
-        if (leaf.empty() || leaf == "." || leaf == "..") {
-            std::fprintf(stderr, "[vision] Invalid local image filename\n");
-            throw std::runtime_error("Failed to load local image");
-        }
-        fs::path full_cand = (parent_canon / leaf).lexically_normal();
-        fs::path rel = full_cand.lexically_relative(root_canon);
         if (rel.empty() || rel == "." || *rel.begin() == "..") {
             std::fprintf(stderr, "[vision] Rejected local image path outside MI_LOCAL_IMAGE_ROOT\n");
             throw std::runtime_error("Failed to load local image");
         }
-        path = full_cand.string();
+        fd.fd = open_step_nofollow(root_canon, rel);
+    } else {
+        // Without MI_LOCAL_IMAGE_ROOT, canonicalize the parent so macOS /tmp -> /private/tmp works,
+        // then open the leaf with openat(..., O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC).
+        std::error_code ec;
+        fs::path parent = p.has_parent_path() ? p.parent_path() : fs::path(".");
+        fs::path parent_canon = fs::canonical(parent, ec);
+        fs::path leaf = p.filename();
+        if (ec || leaf.empty() || leaf == "." || leaf == "..") {
+            std::fprintf(stderr, "[vision] Failed to resolve local image parent directory\n");
+            throw std::runtime_error("Failed to load local image");
+        }
+        fd.fd = open_step_nofollow(parent_canon, leaf);
     }
-
-    // O_NOFOLLOW refuses a symlink as the last component and O_NONBLOCK keeps a FIFO from blocking the open. The
-    // type and size checks use fstat on the descriptor. The checks above are on the path: a parent directory
-    // replaced by a symlink between them and the open is not caught.
-    FdGuard fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     if (fd.fd < 0) {
         std::fprintf(stderr, "[vision] Failed to open local image (%s)\n", std::strerror(errno));
         throw std::runtime_error("Failed to load local image");
@@ -808,6 +838,10 @@ void QwenVisionTower::ensure_loaded() {
     std::fprintf(stderr, "[vision] Lazily loaded vision tower (%.1f MiB, %s Conv3d) in %.1f ms\n",
                  own_store_->total_mapped_bytes() / (1024.0 * 1024.0),
                  patch_w_channel_first_ ? "PyTorch NCTHW" : "MLX NTHWC", ms);
+}
+
+std::vector<uint8_t> QwenVisionTower::load_url_bytes(const std::string& url) {
+    return load_image_url_bytes(url);
 }
 
 EncodedImage QwenVisionTower::encode_url(const std::string& url) {
