@@ -4,6 +4,7 @@
 #include "ane_builder.hpp"
 #include "inkling2.hpp"
 #include "json.hpp"
+#include "lfm3.hpp"
 #include "metal_ctx.hpp"
 #include "qwen38.hpp"
 #include "qwen4.hpp"
@@ -170,6 +171,27 @@ std::unique_ptr<Model> RuntimeContext::load_model(const ModelLoadConfig& cfg) {
         }
         const int i_depth = (cfg.mtp_depth > 0) ? cfg.mtp_depth : 3;
         return std::make_unique<Inkling2Model>(ctx, dir, cfg.max_seq_len, cfg.exact_nvfp4_act, cfg.mtp_path, i_depth);
+    }
+
+    if (mtype == "lfm3" || mtype == "lfm3_text") {
+        std::vector<std::string> ignored;
+        if (cfg.dflash_explicit && !cfg.dflash_dir.empty() && cfg.dflash_dir != "off" && cfg.dflash_dir != "none") {
+            ignored.push_back("--dflash");
+        }
+        if (!cfg.mtp_path.empty() && cfg.mtp_path != "auto" && cfg.mtp_path != "off" && cfg.mtp_path != "none") {
+            ignored.push_back("--mtp");
+        }
+        if (cfg.ane_share_explicit && cfg.ane_share_layers > 0) ignored.push_back("--ane-share");
+        if (cfg.ane_dir != "auto" && cfg.ane_dir != "off" && cfg.ane_dir != "none") ignored.push_back("--ane-models");
+        if (cfg.sparse_kv_budget > 0) ignored.push_back("--sparse-kv-budget");
+        if (!ignored.empty()) {
+            std::fprintf(stderr, "[mometal] Warning: LFM3 ignores Qwen-only options:");
+            for (const auto& f : ignored) std::fprintf(stderr, " %s", f.c_str());
+            std::fprintf(stderr, "\n");
+        }
+        const int lfm3_max_seq = cfg.max_seq_explicit ? cfg.max_seq_len : Lfm3Model::kDefaultMaxContext;
+        const int lfm3_kv_bits = cfg.kv_bits_explicit ? cfg.kv_bits : 16;
+        return std::make_unique<Lfm3Model>(ctx, dir, lfm3_max_seq, lfm3_kv_bits);
     }
 
     throw std::runtime_error("Unsupported model_type in config.json: " + mtype);

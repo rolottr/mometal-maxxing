@@ -602,7 +602,7 @@ void test_32slab_mask_invariant() {
           kv_codec_src.find("kv_slab_idx") != std::string::npos,
           "kv_codec_defines_32slab_mask");
     bool shaders_clean = true;
-    for (const char* rel : {"qwen38.metal", "unified_attn.metal", "tfc/tfc_qsa.metal", "tfc/tfc_q4dec.metal"}) {
+    for (const char* rel : {"qwen38.metal", "unified_attn.metal", "lfm3.metal", "tfc/tfc_qsa.metal", "tfc/tfc_q4dec.metal"}) {
         const std::string s = read_file_str(shader_root + "/" + rel);
         if (s.empty() || s.find(">> 16) & 15u") != std::string::npos ||
             s.find(">> 16u) & 15u") != std::string::npos ||
@@ -1120,6 +1120,180 @@ void test_wave8b_pure_cpp_http_keepalive_and_tool_choice() {
     srv.join();
 }
 
+void test_lfm3_chat_template_and_fsm() {
+    // Pure-CPU synthetic LFM3 tokenizer matching LFM3-1.7B's added tokens + cl100k pre-tokenizer.
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() /
+        ("mometal_lfm3_tok_" + std::to_string(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    // Build a minimal valid ByteLevel BPE tokenizer.json with all ASCII bytes + LFM3 added tokens.
+    std::ostringstream vocab;
+    vocab << "{";
+    // Standard GPT-2/ByteLevel printable ASCII mapping (0x21..0x7E map to themselves; space 0x20 -> U+0120 "Ġ"; '\n' 0x0A -> U+010A "Ċ").
+    int next_id = 0;
+    auto add_vocab_entry = [&](const std::string& tok_json_escaped) {
+        if (next_id > 0) vocab << ",";
+        vocab << "\"" << tok_json_escaped << "\":" << next_id++;
+    };
+    for (int b = 0; b < 256; ++b) {
+        if (b >= 33 && b <= 126) {
+            std::string s;
+            if (b == '"' || b == '\\') s.push_back('\\');
+            s.push_back(static_cast<char>(b));
+            add_vocab_entry(s);
+        }
+    }
+    // Map remaining bytes (0..32, 127..255) to ByteLevel codepoints U+0100 + n (encoded as UTF-8 \u01XX).
+    int n_extra = 0;
+    for (int b = 0; b < 256; ++b) {
+        if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)) {
+            if (b > 126) {
+                char buf[16];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", b);
+                add_vocab_entry(buf);
+            }
+        } else {
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "\\u%04x", 256 + n_extra++);
+            add_vocab_entry(buf);
+        }
+    }
+    vocab << "}";
+
+    std::ofstream tf(tmp_dir / "tokenizer.json");
+    tf << "{\n"
+       << "  \"version\": \"1.0\",\n"
+       << "  \"added_tokens\": [\n"
+       << "    {\"id\": 124894, \"content\": \"<|startoftext|>\", \"special\": true},\n"
+       << "    {\"id\": 124899, \"content\": \"<|im_start|>\", \"special\": true},\n"
+       << "    {\"id\": 124900, \"content\": \"<|im_end|>\", \"special\": true},\n"
+       << "    {\"id\": 124901, \"content\": \"<think>\", \"special\": false},\n"
+       << "    {\"id\": 124902, \"content\": \"</think>\", \"special\": false},\n"
+       << "    {\"id\": 125017, \"content\": \"<tools>\", \"special\": false},\n"
+       << "    {\"id\": 125018, \"content\": \"</tools>\", \"special\": false},\n"
+       << "    {\"id\": 125019, \"content\": \"<tool_call>\", \"special\": false},\n"
+       << "    {\"id\": 125020, \"content\": \"</tool_call>\", \"special\": false},\n"
+       << "    {\"id\": 125021, \"content\": \"<function=\", \"special\": false},\n"
+       << "    {\"id\": 125022, \"content\": \"</function>\", \"special\": false},\n"
+       << "    {\"id\": 125023, \"content\": \"<parameter=\", \"special\": false},\n"
+       << "    {\"id\": 125024, \"content\": \"</parameter>\", \"special\": false},\n"
+       << "    {\"id\": 125025, \"content\": \"<tool_response>\", \"special\": false},\n"
+       << "    {\"id\": 125026, \"content\": \"</tool_response>\", \"special\": false}\n"
+       << "  ],\n"
+       << "  \"normalizer\": null,\n"
+       << "  \"pre_tokenizer\": {\"type\": \"ByteLevel\", \"add_prefix_space\": false},\n"
+       << "  \"model\": {\"type\": \"BPE\", \"vocab\": " << vocab.str() << ", \"merges\": []}\n"
+       << "}\n";
+    tf.close();
+
+    mi::Tokenizer tok;
+    tok.load(tmp_dir.string(), "lfm3");
+
+    // 1. Single-turn prompt with thinking ON vs OFF + system + tool schema unwrapping.
+    std::vector<mi::ChatMessage> msgs = {
+        {"system", "  Be concise.  ", {}, {}, {}, {}, {}},
+        {"user", "  Hi  ", {}, {}, {}, {}, {}},
+    };
+    const std::vector<std::string> tools = {
+        R"({"type":"function","function":{"name":"get_weather","description":"Weather","defer_loading":false,"parameters":{"type":"object"}}})",
+        R"({"type":"function","defer_loading":true,"function":{"name":"hidden_tool"}})"
+    };
+
+    size_t sys_len = 0;
+    const std::vector<int> ids_think = tok.encode_chat_template(msgs, true, "high", tools, &sys_len);
+    const std::vector<int> ids_nothink = tok.encode_chat_template(msgs, true, "none", tools);
+
+    check(!ids_think.empty() && ids_think.front() == 124894, "lfm3_chat_starts_with_bos");
+    check(ids_think.back() == 124901, "lfm3_chat_thinking_on_ends_with_open_think");
+    check(ids_nothink.size() == ids_think.size() + 1u &&
+          ids_nothink[ids_nothink.size() - 2] == 124901 &&
+          ids_nothink.back() == 124902,
+          "lfm3_chat_thinking_off_ends_with_empty_think");
+    check(sys_len > 1u && sys_len < ids_think.size(), "lfm3_chat_system_prefix_len");
+
+    const std::string decoded = tok.decode(ids_think, /*skip_special=*/false);
+    check(decoded.find("<|startoftext|><|im_start|>system\nBe concise.\n\n<tools>\n") == 0,
+          "lfm3_chat_system_and_tools_header");
+    check(decoded.find("\"name\": \"get_weather\"") != std::string::npos &&
+          decoded.find("defer_loading") == std::string::npos &&
+          decoded.find("hidden_tool") == std::string::npos,
+          "lfm3_chat_tool_unwrap_and_defer_filter");
+    check(decoded.find("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>") != std::string::npos,
+          "lfm3_chat_user_and_gen_prompt");
+
+    // 2. Multi-turn: assistant reasoning stripped before last user, preserved after last user,
+    //    XML tool calls & merged tool responses, and cached == uncached prefix parity.
+    mi::ChatMessage asst1;
+    asst1.role = "assistant";
+    asst1.reasoning_content = "secret old thought";
+    asst1.content = "Checking.";
+    asst1.tool_calls.push_back({"call_1", "get_weather", R"({"city":"Paris","days":3})"});
+    mi::ChatMessage tool1a;
+    tool1a.role = "tool";
+    tool1a.tool_call_id = "call_1";
+    tool1a.content = "partA";
+    mi::ChatMessage tool1b;
+    tool1b.role = "tool";
+    tool1b.tool_call_id = "call_1";
+    tool1b.content = "partB";
+    mi::ChatMessage asst2;
+    asst2.role = "assistant";
+    asst2.reasoning_content = "fresh thought";
+    asst2.content = "Sunny.";
+
+    std::vector<mi::ChatMessage> turn1 = {msgs[0], msgs[1], asst1, tool1a, tool1b, asst2};
+    std::vector<mi::Tokenizer::PrefixCacheEntry> pcache;
+    uint64_t ptick = 0;
+    const std::vector<int> t1_cached = tok.encode_chat_template_cached(
+        turn1, true, "high", tools, nullptr, false, nullptr, {}, pcache, ptick, 4);
+    const std::vector<int> t1_plain = tok.encode_chat_template(turn1, true, "high", tools);
+    check(t1_cached == t1_plain, "lfm3_chat_turn1_cached_parity");
+    const std::string t1_str = tok.decode(t1_plain, false);
+    check(t1_str.find("<think>secret old thought</think>Checking.<tool_call>\n<function=get_weather>\n"
+                      "<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n"
+                      "</function>\n</tool_call><|im_end|>\n") != std::string::npos,
+          "lfm3_chat_keep_thinking_and_tool_call_format");
+    check(t1_str.find("<|im_start|>tool\n<tool_response>\npartA\npartB\n</tool_response><|im_end|>\n") != std::string::npos,
+          "lfm3_chat_merged_same_id_tool_response");
+
+    // Append a new user turn -> previous assistant thinking MUST be stripped, and cached == uncached!
+    std::vector<mi::ChatMessage> turn2 = turn1;
+    turn2.push_back({"user", "Thanks", {}, {}, {}, {}, {}});
+    const std::vector<int> t2_cached = tok.encode_chat_template_cached(
+        turn2, true, "high", tools, nullptr, false, nullptr, {}, pcache, ptick, 4);
+    const std::vector<int> t2_plain = tok.encode_chat_template(turn2, true, "high", tools);
+    check(t2_cached == t2_plain, "lfm3_chat_turn2_cached_parity_after_think_strip");
+    const std::string t2_str = tok.decode(t2_plain, false);
+    check(t2_str.find("secret old thought") == std::string::npos &&
+          t2_str.find("fresh thought") == std::string::npos &&
+          t2_str.find("<think></think>Sunny.<|im_end|>\n") != std::string::npos,
+          "lfm3_chat_strips_historical_thinking_after_new_user");
+
+    // 3. OutputFsm parses LFM3 reasoning + content + tool_call stream seamlessly.
+    mi::text::OutputFsmConfig fcfg{};
+    fcfg.start_in_reasoning = true;
+    fcfg.parse_think_tags = true;
+    fcfg.parse_think_open = false;
+    fcfg.parse_tool_calls = true;
+    fcfg.strip_post_think_newlines = true;
+    mi::text::OutputFsm fsm(fcfg);
+    std::vector<mi::text::OutputEvent> evs;
+    fsm.feed("plan step</think>Hello!<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>", evs);
+    fsm.flush(evs);
+    std::string r_acc, c_acc, tc_acc;
+    for (const auto& e : evs) {
+        if (e.kind == mi::text::OutputEventKind::REASONING_DELTA) r_acc += e.text;
+        else if (e.kind == mi::text::OutputEventKind::TEXT_DELTA) c_acc += e.text;
+        else if (e.kind == mi::text::OutputEventKind::TOOL_CALL_DELTA) tc_acc += e.text;
+    }
+    check(r_acc == "plan step" && c_acc == "Hello!" && tc_acc.find("<function=get_weather>") != std::string::npos,
+          "lfm3_output_fsm_reasoning_content_toolcall");
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1136,6 +1310,7 @@ int main() {
     test_wave5a_state_radix_and_io();
     test_wave8a_pure_cpp_text_and_fsm();
     test_wave8b_pure_cpp_http_keepalive_and_tool_choice();
+    test_lfm3_chat_template_and_fsm();
     std::printf("test_v2_invariants: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

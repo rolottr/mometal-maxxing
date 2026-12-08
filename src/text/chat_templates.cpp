@@ -1,5 +1,5 @@
 // Pure C++20 chat-template formatting and incremental prefix-cached tokenization
-// (Qwen3.5/3.8, Qwen4, Inkling2, reasoning effort, tool formatting, and cache_control breakpoints).
+// (Qwen3.5/3.8, Qwen4, Inkling2, LFM3, reasoning effort, tool formatting, and cache_control breakpoints).
 
 #include "../core/tokenizer.hpp"
 #include "../core/json.hpp"
@@ -580,6 +580,449 @@ static std::vector<int> encode_qwen4_chat(const Tokenizer& tok, const std::vecto
     return out;
 }
 
+static std::string render_lfm3_value(const Json& v) {
+    if (v.is_string()) return v.as_string();
+    if (v.is_bool()) return v.as_bool() ? "true" : "false";
+    if (v.is_null()) return "null";
+    std::string out;
+    if (v.is_object() || v.is_array()) {
+        v.dump_into(out, /*sort_keys=*/false, /*spaced=*/true);
+    } else {
+        v.dump_into(out, /*sort_keys=*/false, /*spaced=*/false);
+    }
+    return out;
+}
+
+// Formats one tool definition per LFM3 chat_template.jinja `tool_to_json(tool)`:
+// unwraps `tool.function` if present, drops `defer_loading`, skips tools with `defer_loading: true`,
+// and emits JSON with `", "` / `": "` separators in key insertion order.
+static std::string format_lfm3_tool_json(const std::string& raw, bool& out_skip) {
+    out_skip = false;
+    try {
+        const Json parsed = parse_json(raw);
+        if (!parsed.is_object()) return raw;
+        if (parsed.contains("defer_loading") && parsed["defer_loading"].is_bool() && parsed["defer_loading"].as_bool()) {
+            out_skip = true;
+            return {};
+        }
+        const Json& fn = (parsed.contains("function") && parsed["function"].is_object()) ? parsed["function"] : parsed;
+        if (fn.contains("defer_loading") && fn["defer_loading"].is_bool() && fn["defer_loading"].as_bool()) {
+            out_skip = true;
+            return {};
+        }
+        std::string out;
+        out.reserve(raw.size() + 16);
+        out.push_back('{');
+        bool first = true;
+        for (const auto& [k, v] : fn.as_object()) {
+            if (k == "defer_loading") continue;
+            if (!first) out += ", ";
+            first = false;
+            Json::escape_string_into(out, k);
+            out += ": ";
+            v.dump_into(out, /*sort_keys=*/false, /*spaced=*/true);
+        }
+        out.push_back('}');
+        return out;
+    } catch (...) {
+        return raw;
+    }
+}
+
+// LFM3 chat format (chat_template.jinja of Liquid LFM3-1.7B):
+//   - Starts with BOS token `<|startoftext|>`.
+//   - Optional leading system + `<tools>...</tools>` block inside `<|im_start|>system\n...<|im_end|>\n`.
+//   - Assistant messages strip reasoning before the last user turn (`preserve_thinking=false` default) and always
+//     prefix with `<think>...</think>` immediately followed by content and XML `<tool_call>` blocks using LFM3's
+//     dedicated added tokens (`<tool_call>`, `<function=`, `<parameter=`, `</parameter>`, `</function>`, `</tool_call>`).
+//   - Adjacent `tool` messages sharing the same non-empty `tool_call_id` merge into one `<tool_response>` block.
+//   - Generation prompt: `<|im_start|>assistant\n<think>` (thinking on) or `<|im_start|>assistant\n<think></think>` (off).
+static std::vector<int> encode_lfm3_chat(const Tokenizer& tok, const std::vector<ChatMessage>& messages,
+                                         bool add_generation_prompt, const std::string& reasoning_effort,
+                                         const std::vector<std::string>& tools_json,
+                                         size_t* out_system_prefix_len,
+                                         std::vector<size_t>* out_cache_breakpoints,
+                                         const std::vector<size_t>& tool_breakpoint_indices,
+                                         std::vector<Tokenizer::PrefixCacheEntry>* cache_entries = nullptr,
+                                         uint64_t* cache_tick = nullptr,
+                                         size_t max_entries = 0) {
+    const bool enable_thinking = !(reasoning_effort == "none" || reasoning_effort == "off");
+
+    std::vector<int> out;
+    std::string text;
+    auto flush = [&]() {
+        if (text.empty()) return;
+        const std::vector<int> ids = tok.encode(text, /*parse_special=*/false);
+        out.insert(out.end(), ids.begin(), ids.end());
+        text.clear();
+    };
+    auto special = [&](const char* tag) {
+        flush();
+        const std::vector<int> ids = tok.encode(tag, /*parse_special=*/true);
+        out.insert(out.end(), ids.begin(), ids.end());
+    };
+    auto push_bp = [&](size_t pos) {
+        if (out_cache_breakpoints && pos > 0 &&
+            (out_cache_breakpoints->empty() || out_cache_breakpoints->back() != pos)) {
+            out_cache_breakpoints->push_back(pos);
+        }
+    };
+    auto flatten_lfm3_content = [&](const ChatMessage& m, bool trim) -> std::string {
+        if (m.parts.empty()) return trim ? trim_ws(m.content) : m.content;
+        const std::vector<ContentPart> parts = trim ? trimmed_message_parts(m) : m.parts;
+        std::string s;
+        for (const ContentPart& p : parts) {
+            if (!p.is_image) s += p.text;
+        }
+        return s;
+    };
+    auto emit_content = [&](const ChatMessage& m, bool trim) {
+        if (m.parts.empty()) {
+            text += trim ? trim_ws(m.content) : m.content;
+            return;
+        }
+        const std::vector<ContentPart> parts = trim ? trimmed_message_parts(m) : m.parts;
+        for (const ContentPart& p : parts) {
+            if (p.is_image) {
+                special("<|vision_start|>");
+                special("<|image|>");
+                special("<|vision_end|>");
+            } else {
+                text += p.text;
+            }
+        }
+    };
+    auto emit_with_lfm3_tool_tags = [&](const std::string& s) {
+        static constexpr const char* kTags[] = {
+            "<tool_response>", "</tool_response>", "<additional_tools>", "</additional_tools>"
+        };
+        size_t pos = 0;
+        while (pos < s.size()) {
+            size_t best_pos = std::string::npos;
+            const char* best_tag = nullptr;
+            for (const char* tag : kTags) {
+                const size_t p = s.find(tag, pos);
+                if (p != std::string::npos && (best_pos == std::string::npos || p < best_pos)) {
+                    best_pos = p;
+                    best_tag = tag;
+                }
+            }
+            if (best_pos == std::string::npos) {
+                text.append(s, pos, s.size() - pos);
+                break;
+            }
+            if (best_pos > pos) text.append(s, pos, best_pos - pos);
+            special(best_tag);
+            pos = best_pos + std::strlen(best_tag);
+        }
+    };
+
+    size_t lead_sys_end = 0;
+    while (lead_sys_end < messages.size() && is_system_role(messages[lead_sys_end].role)) {
+        ++lead_sys_end;
+    }
+    const size_t n_body = messages.size() - lead_sys_end;
+
+    ptrdiff_t last_user_k = -1;
+    for (size_t k = 0; k < n_body; ++k) {
+        if (messages[lead_sys_end + k].role == "user") {
+            last_user_k = static_cast<ptrdiff_t>(k);
+        }
+    }
+
+    std::vector<uint8_t> merge_with_next(n_body, 0u);
+    for (size_t k = 0; k + 1 < n_body; ++k) {
+        const ChatMessage& cur = messages[lead_sys_end + k];
+        const ChatMessage& nxt = messages[lead_sys_end + k + 1];
+        if (cur.role == "tool" && nxt.role == "tool" &&
+            !cur.tool_call_id.empty() && cur.tool_call_id == nxt.tool_call_id) {
+            merge_with_next[k] = 1u;
+        }
+    }
+
+    bool lead_sys_has_bp = !tool_breakpoint_indices.empty();
+    for (size_t i = 0; i < lead_sys_end && !lead_sys_has_bp; ++i) {
+        const ChatMessage& m = messages[i];
+        if (m.cache_breakpoint || (!m.parts.empty() && m.parts.back().cache_breakpoint)) {
+            lead_sys_has_bp = true;
+        }
+    }
+
+    // Lossless prefix token cache for LFM3 multi-turn conversations.
+    constexpr size_t kLfm3MaxCachedTokens = 262144u;
+    const bool use_lfm3_cache = (cache_entries != nullptr && cache_tick != nullptr &&
+                                 (max_entries > 0u || !cache_entries->empty()));
+    Hash128 hdr_hash;
+    std::vector<Tokenizer::PrefixCacheEntry::MsgBoundary> cur_bounds;
+    size_t reused_msgs = 0u;
+    size_t sys_prefix_len = 0u;
+    size_t header_tok_len = 0u;
+
+    if (use_lfm3_cache) {
+        hdr_hash.mix_bytes("lfm3_v1");
+        hdr_hash.mix_u64(static_cast<uint64_t>(tools_json.size()));
+        for (const std::string& t : tools_json) hdr_hash.mix_bytes(t);
+        hdr_hash.mix_u64(static_cast<uint64_t>(lead_sys_end));
+        for (size_t i = 0; i < lead_sys_end; ++i) hash_chat_message(hdr_hash, messages[i]);
+
+        cur_bounds.resize(n_body);
+        Hash128 cum = hdr_hash;
+        for (size_t k = 0; k < n_body; ++k) {
+            const ChatMessage& m = messages[lead_sys_end + k];
+            hash_chat_message(cum, m);
+            if (m.role == "assistant") {
+                const bool keep_thinking = (static_cast<ptrdiff_t>(k) > last_user_k);
+                cum.mix_u64(keep_thinking ? 1ull : 0ull);
+            } else if (m.role == "tool") {
+                cum.mix_u64(merge_with_next[k] ? 2ull : 0ull);
+            }
+            cur_bounds[k].cum_h1 = cum.h1;
+            cur_bounds[k].cum_h2 = cum.h2;
+            cur_bounds[k].cum_bytes = cum.bytes;
+        }
+
+        const Tokenizer::PrefixCacheEntry* best_entry = nullptr;
+        size_t best_k = 0u;
+        for (const auto& e : *cache_entries) {
+            if (e.header_h1 != hdr_hash.h1 || e.header_h2 != hdr_hash.h2 || e.header_bytes != hdr_hash.bytes) continue;
+            size_t k = 0u;
+            const size_t lim = std::min(e.boundaries.size(), cur_bounds.size());
+            while (k < lim &&
+                   e.boundaries[k].cum_h1 == cur_bounds[k].cum_h1 &&
+                   e.boundaries[k].cum_h2 == cur_bounds[k].cum_h2 &&
+                   e.boundaries[k].cum_bytes == cur_bounds[k].cum_bytes) {
+                ++k;
+            }
+            // Never resume mid-way through a merged same-tool_call_id tool run.
+            while (k > 0u && merge_with_next[k - 1u]) --k;
+            if (!best_entry || k > best_k) {
+                best_entry = &e;
+                best_k = k;
+            }
+        }
+        if (best_entry != nullptr && best_entry->header_tok_len <= best_entry->tokens.size()) {
+            const size_t copy_len = (best_k > 0u) ? best_entry->boundaries[best_k - 1u].tok_end
+                                                  : best_entry->header_tok_len;
+            if (copy_len <= best_entry->tokens.size()) {
+                out.assign(best_entry->tokens.begin(), best_entry->tokens.begin() + static_cast<std::ptrdiff_t>(copy_len));
+                reused_msgs = best_k;
+                header_tok_len = best_entry->header_tok_len;
+                sys_prefix_len = best_entry->sys_prefix_len;
+                if (sys_prefix_len > 0u && lead_sys_has_bp) push_bp(sys_prefix_len);
+                for (size_t k = 0; k < best_k; ++k) {
+                    cur_bounds[k].tok_end = best_entry->boundaries[k].tok_end;
+                    const ChatMessage& m = messages[lead_sys_end + k];
+                    const bool end_bp = m.cache_breakpoint || (!m.parts.empty() && m.parts.back().cache_breakpoint);
+                    if (end_bp) push_bp(cur_bounds[k].tok_end);
+                }
+            }
+        }
+    }
+
+    if (out.empty()) {
+        special("<|startoftext|>");
+
+        std::string sys_text;
+        for (size_t i = 0; i < lead_sys_end; ++i) {
+            std::string seg = flatten_lfm3_content(messages[i], /*trim=*/true);
+            if (seg.empty()) continue;
+            if (!sys_text.empty()) sys_text += "\n\n";
+            sys_text += seg;
+        }
+
+        std::vector<std::string> tool_lines;
+        tool_lines.reserve(tools_json.size());
+        for (const std::string& tj : tools_json) {
+            bool skip = false;
+            std::string line = format_lfm3_tool_json(tj, skip);
+            if (!skip && !line.empty()) tool_lines.push_back(std::move(line));
+        }
+
+        if (!sys_text.empty() || !tool_lines.empty()) {
+            special("<|im_start|>");
+            text += "system\n";
+            if (!sys_text.empty()) text += sys_text;
+            if (!tool_lines.empty()) {
+                if (!sys_text.empty()) text += "\n\n";
+                special("<tools>");
+                text += "\n";
+                for (size_t ti = 0; ti < tool_lines.size(); ++ti) {
+                    if (ti > 0) text += "\n";
+                    text += tool_lines[ti];
+                }
+                text += "\n";
+                special("</tools>");
+            }
+            special("<|im_end|>");
+            text += "\n";
+            flush();
+            sys_prefix_len = out.size();
+            if (lead_sys_has_bp) push_bp(out.size());
+        } else {
+            flush();
+            sys_prefix_len = 0u;
+        }
+        header_tok_len = out.size();
+    }
+
+    std::vector<std::string> carry_tool_items;
+    for (size_t k = reused_msgs; k < n_body; ++k) {
+        const ChatMessage& m = messages[lead_sys_end + k];
+        if (m.role == "tool") {
+            std::string tc = flatten_lfm3_content(m, /*trim=*/false);
+            if (merge_with_next[k]) {
+                if (!tc.empty()) carry_tool_items.push_back(std::move(tc));
+            } else {
+                special("<|im_start|>");
+                text += "tool\n";
+                if (!carry_tool_items.empty()) {
+                    if (!tc.empty()) carry_tool_items.push_back(std::move(tc));
+                    special("<tool_response>");
+                    text += "\n";
+                    for (size_t ci = 0; ci < carry_tool_items.size(); ++ci) {
+                        if (ci > 0) text += "\n";
+                        text += carry_tool_items[ci];
+                    }
+                    text += "\n";
+                    special("</tool_response>");
+                    carry_tool_items.clear();
+                } else if (tc.find("<tool_response>") != std::string::npos) {
+                    emit_with_lfm3_tool_tags(tc);
+                } else {
+                    special("<tool_response>");
+                    text += "\n";
+                    text += tc;
+                    text += "\n";
+                    special("</tool_response>");
+                }
+                special("<|im_end|>");
+                text += "\n";
+                flush();
+            }
+        } else if (m.role == "assistant") {
+            const bool keep_thinking = (static_cast<ptrdiff_t>(k) > last_user_k);
+            special("<|im_start|>");
+            text += "assistant\n";
+            std::string raw_c = flatten_lfm3_content(m, /*trim=*/false);
+            if (keep_thinking) {
+                if (!m.reasoning_content.empty()) {
+                    special("<think>");
+                    text += m.reasoning_content;
+                    special("</think>");
+                    text += raw_c;
+                } else if (raw_c.find("</think>") != std::string::npos) {
+                    if (raw_c.compare(0, 7, "<think>") == 0) {
+                        const size_t cp = raw_c.find("</think>", 7u);
+                        special("<think>");
+                        text += raw_c.substr(7u, cp - 7u);
+                        special("</think>");
+                        text += raw_c.substr(cp + 8u);
+                    } else {
+                        const size_t cp = raw_c.find("</think>");
+                        text += raw_c.substr(0, cp);
+                        special("</think>");
+                        text += raw_c.substr(cp + 8u);
+                    }
+                } else {
+                    special("<think>");
+                    special("</think>");
+                    text += raw_c;
+                }
+            } else {
+                const size_t cp = raw_c.rfind("</think>");
+                if (cp != std::string::npos) {
+                    raw_c = trim_ws(raw_c.substr(cp + 8u));
+                }
+                special("<think>");
+                special("</think>");
+                text += raw_c;
+            }
+            for (size_t ti = 0; ti < m.tool_calls.size(); ++ti) {
+                if (ti > 0) text += "\n\n";
+                const ToolCall& tc = m.tool_calls[ti];
+                special("<tool_call>");
+                text += "\n";
+                special("<function=");
+                text += tc.name;
+                text += ">\n";
+                if (!tc.arguments_json.empty()) {
+                    try {
+                        const Json args = parse_json(tc.arguments_json);
+                        if (args.is_object()) {
+                            for (const auto& [ak, av] : args.as_object()) {
+                                special("<parameter=");
+                                text += ak;
+                                text += ">\n";
+                                text += render_lfm3_value(av);
+                                text += "\n";
+                                special("</parameter>");
+                                text += "\n";
+                            }
+                        }
+                    } catch (...) {}
+                }
+                special("</function>");
+                text += "\n";
+                special("</tool_call>");
+            }
+            special("<|im_end|>");
+            text += "\n";
+            flush();
+        } else {
+            special("<|im_start|>");
+            text += m.role;
+            text += "\n";
+            emit_content(m, /*trim=*/true);
+            special("<|im_end|>");
+            text += "\n";
+            flush();
+        }
+        if (use_lfm3_cache) cur_bounds[k].tok_end = out.size();
+        const bool end_bp = m.cache_breakpoint || (!m.parts.empty() && m.parts.back().cache_breakpoint);
+        if (end_bp) push_bp(out.size());
+    }
+
+    if (use_lfm3_cache && max_entries > 0u && out.size() <= kLfm3MaxCachedTokens) {
+        Tokenizer::PrefixCacheEntry* dst = nullptr;
+        for (auto& e : *cache_entries) {
+            if (e.header_h1 == hdr_hash.h1 && e.header_h2 == hdr_hash.h2 && e.header_bytes == hdr_hash.bytes) {
+                dst = &e;
+                break;
+            }
+        }
+        if (!dst) {
+            if (cache_entries->size() >= max_entries) {
+                auto victim = std::min_element(cache_entries->begin(), cache_entries->end(),
+                    [](const Tokenizer::PrefixCacheEntry& a, const Tokenizer::PrefixCacheEntry& b) {
+                        return a.lru_tick < b.lru_tick;
+                    });
+                dst = &(*victim);
+            } else {
+                cache_entries->emplace_back();
+                dst = &cache_entries->back();
+            }
+        }
+        dst->header_h1 = hdr_hash.h1;
+        dst->header_h2 = hdr_hash.h2;
+        dst->header_bytes = hdr_hash.bytes;
+        dst->header_tok_len = header_tok_len;
+        dst->sys_prefix_len = sys_prefix_len;
+        dst->tokens = out;
+        dst->boundaries = std::move(cur_bounds);
+        dst->lru_tick = ++(*cache_tick);
+    }
+
+    if (out_system_prefix_len) *out_system_prefix_len = sys_prefix_len;
+    if (add_generation_prompt) {
+        special("<|im_start|>");
+        text += "assistant\n";
+        special("<think>");
+        if (!enable_thinking) special("</think>");
+    }
+    flush();
+    return out;
+}
+
 std::vector<int> Tokenizer::encode_chat_template(
     const std::vector<ChatMessage>& messages,
     bool add_generation_prompt,
@@ -617,6 +1060,11 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
         return encode_qwen4_chat(*this, messages, add_generation_prompt, reasoning_effort, tools_json,
                                  out_system_prefix_len, out_cache_breakpoints, tool_breakpoint_indices,
                                  &cache_entries, &cache_tick, max_entries);
+    }
+    if (arch_ == "lfm3") {
+        return encode_lfm3_chat(*this, messages, add_generation_prompt, reasoning_effort, tools_json,
+                                out_system_prefix_len, out_cache_breakpoints, tool_breakpoint_indices,
+                                &cache_entries, &cache_tick, max_entries);
     }
 
     constexpr size_t kMaxCachedTokens = 262144u;

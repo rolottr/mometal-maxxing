@@ -38,6 +38,7 @@ set(MOMETAL_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4
     ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen38
     ${CMAKE_CURRENT_SOURCE_DIR}/src/models/inkling2
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/models/lfm3
     ${CMAKE_CURRENT_SOURCE_DIR}/src/spec
     ${CMAKE_CURRENT_SOURCE_DIR}/src/blocks
     ${CMAKE_CURRENT_SOURCE_DIR}/src/text
@@ -94,6 +95,7 @@ add_library(mometal_models STATIC
     src/models/qwen38/qwen38_spec.mm
     src/models/qwen38/qwen38_state.mm
     src/models/inkling2/inkling2.mm
+    src/models/lfm3/lfm3.mm
 )
 
 target_include_directories(mometal_host PUBLIC ${MOMETAL_INCLUDE_DIRS})
@@ -265,6 +267,7 @@ if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
     mometal_add_metallib("qwen38"       "qwen38.metal"       "metal3.0" "m30")
     mometal_add_metallib("dflash"       "dflash.metal"       "metal3.0" "m30")
     mometal_add_metallib("inkling2"     "inkling2.metal"     "metal3.0" "m30")
+    mometal_add_metallib("lfm3"         "lfm3.metal"         "metal3.0" "m30")
     mometal_add_metallib("vision"       "vision.metal"       "metal3.0" "m30")
     mometal_add_metallib("vision"       "vision.metal"       "metal3.1" "m31")
     mometal_add_metallib("tfc_ops"      "tfc/tfc_ops.metal"  "metal3.0" "m30")

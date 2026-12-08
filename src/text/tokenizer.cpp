@@ -739,8 +739,8 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     }
 
     // Read from chat_template.jinja or tokenizer_config.json whether the template has reasoning effort
-    // and preserve_thinking.
-    if (arch_ != "inkling2") {
+    // and preserve_thinking (Qwen3.5/3.8 only; Inkling2, Qwen4, and LFM3 use dedicated encoders).
+    if (arch_ != "inkling2" && arch_ != "lfm3") {
         std::string tpl;
         for (const char* rel : {"/chat_template.jinja", "/tokenizer-compat/chat_template.jinja"}) {
             tpl = read_small_text_file(model_dir + rel);

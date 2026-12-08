@@ -215,6 +215,7 @@ int Cli::run_command() {
             if (mtype == "qwen3_5" || mtype == "qwen3_5_text") pre_arch = "qwen38";
             else if (mtype == "qwen4_moe" || mtype == "qwen4_moe_text") pre_arch = "qwen4";
             else if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") pre_arch = "inkling2";
+            else if (mtype == "lfm3" || mtype == "lfm3_text") pre_arch = "lfm3";
         } catch (...) {}
         if (!pre_arch.empty()) {
             tok_started = true;
