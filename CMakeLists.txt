@@ -76,14 +76,21 @@ add_library(mometal_runtime STATIC
 
 add_library(mometal_models STATIC
     src/models/dflash.mm
-    src/models/qwen4/qwen4.mm
+    src/models/qwen4/qwen4_branches.mm
+    src/models/qwen4/qwen4_load.mm
+    src/models/qwen4/qwen4_forward.mm
+    src/models/qwen4/qwen4_spec.mm
+    src/models/qwen4/qwen4_state.mm
     src/models/qwen4/qwen4_hc.mm
     src/models/qwen4/qwen4_loop.mm
     src/models/qwen4/qwen4_moe.mm
     src/models/qwen4/qwen4_ple.mm
     src/models/qwen4/qwen4_qsa.mm
     src/models/qwen4/qwen4_ane.mm
-    src/models/qwen38/qwen38.mm
+    src/models/qwen38/qwen38_load.mm
+    src/models/qwen38/qwen38_forward.mm
+    src/models/qwen38/qwen38_spec.mm
+    src/models/qwen38/qwen38_state.mm
     src/models/inkling2/inkling2.mm
 )
 

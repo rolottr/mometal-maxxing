@@ -18,6 +18,7 @@ public:
 
     const ModelInfo& info() const override { return info_; }
     void reset() override;
+    bool rewind_to(int target_pos) override;
     int position() const override { return pos_; }
 
     const float* forward(const int* tokens, int n_tokens, int* out_argmax = nullptr, StepStats* stats = nullptr) override;
@@ -33,6 +34,14 @@ public:
 
     bool save_state_to_file(const std::string& path, const std::vector<int>& tokens) override;
     bool load_state_from_file(const std::string& path, std::vector<int>& out_tokens) override;
+    bool save_ram_snapshot(const std::vector<int>& tokens,
+                           const std::vector<uint64_t>& image_hashes = {},
+                           int pin_priority = 0) override;
+    int restore_best_ram_snapshot(const std::vector<int>& target_tokens,
+                                  std::vector<int>& out_tokens,
+                                  const std::vector<uint64_t>& target_image_hashes = {},
+                                  std::vector<uint64_t>* out_image_hashes = nullptr) override;
+    void clear_ram_snapshots() override;
 
 private:
     enum class LinKind { BF16, Q8_G64, Q4_G64 };
@@ -275,6 +284,25 @@ private:
     id buf_mtp_verify_logits_ = nil; // private f32[4, unpadded_vocab_size]
 
     PlacementArena scratch_arena_;
+
+    static constexpr size_t MAX_RAM_SNAPSHOTS = 2u;
+    struct RamSnapshot {
+        std::vector<int> tokens;
+        int pos = 0;
+        int mtp_pos = 0;
+        id state_buf = nil;
+        size_t state_bytes = 0;
+        int pin_priority = 0;
+        uint64_t last_used_seq = 0;
+        bool valid = false;
+    };
+    std::vector<RamSnapshot> ram_snapshots_;
+    uint64_t ram_snap_seq_ = 0;
+    std::vector<int> token_history_;
+
+    size_t compute_state_bytes(int pos, int mtp_pos) const;
+    void encode_state_copy_out(id blit, id dst_buf, int pos, int mtp_pos) const;
+    void encode_state_copy_in(id blit, id src_buf, size_t base_off, int pos, int mtp_pos) const;
 
     // Cached pipelines
     id pso_qmm_q4_ = nil;

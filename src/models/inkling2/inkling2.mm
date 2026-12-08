@@ -7,6 +7,8 @@
 #include "json.hpp"
 #include "memory_governor.hpp"
 #include "prefix_cache.hpp"
+#include "spec_runner.hpp"
+#include "state_bank.hpp"
 #include "state_io.hpp"
 
 #include <algorithm>
@@ -834,6 +836,7 @@ Inkling2Model::Inkling2Model(
 }
 
 Inkling2Model::~Inkling2Model() {
+    clear_ram_snapshots();
     if (scratch_arena_.heap() != nil) {
         ctx_.remove_resident_allocations({scratch_arena_.heap()}, /*commit_now=*/true);
     }
@@ -864,6 +867,21 @@ void Inkling2Model::reset() {
     }
     pos_ = 0;
     mtp_pos_ = 0;
+    token_history_.clear();
+}
+
+bool Inkling2Model::rewind_to(int target_pos) {
+    if (target_pos < 0 || target_pos > pos_) return false;
+    if (target_pos == pos_) return true;
+    if (target_pos == 0) {
+        reset();
+        return true;
+    }
+    if (static_cast<int>(token_history_.size()) < target_pos) return false;
+    std::vector<int> prefix(token_history_.begin(), token_history_.begin() + target_pos);
+    std::vector<int> restored;
+    const int got = restore_best_ram_snapshot(prefix, restored);
+    return got == target_pos;
 }
 
 void Inkling2Model::encode_linear(
@@ -1841,6 +1859,7 @@ const float* Inkling2Model::forward(const int* tokens, int n_tokens, int* out_ar
                                          [[cb.error localizedDescription] UTF8String]);
             }
         }
+        token_history_.insert(token_history_.end(), tokens + offset, tokens + offset + m);
         pos_ += m;
         if (mtp_loaded_) mtp_pos_ += m;
         offset += m;
@@ -1914,30 +1933,14 @@ void Inkling2Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_t
         }
     }
 
-    // Greedy verification: accept drafts while each one equals the target model's argmax, stopping at EOS.
-    auto is_eos = [this](int tok) -> bool {
-        return std::find(info_.eos_token_ids.begin(), info_.eos_token_ids.end(), tok) != info_.eos_token_ids.end();
-    };
+    // Greedy verification via shared SpecRunner: accept drafts while matching target argmax, stopping at EOS.
     const uint32_t* preds = reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_argmax_out_ contents]);
-    int accepted = 0;
-    bool hit_eos = false;
-    for (int d = 0; d < K; ++d) {
-        int draft_tok = static_cast<int>(ring[d + 1]);
-        if (static_cast<int>(preds[d]) == draft_tok) {
-            out_tokens.push_back(draft_tok);
-            ++accepted;
-            if (is_eos(draft_tok)) {
-                hit_eos = true;
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-    if (!hit_eos) {
-        int bonus_tok = static_cast<int>(preds[accepted]);
-        out_tokens.push_back(bonus_tok);
-    }
+    int verify_toks[8];
+    for (int j = 0; j < M && j < 8; ++j) verify_toks[j] = static_cast<int>(ring[j]);
+    const spec::LinearVerifyOutcome vo = spec::verify_greedy_linear(
+        K, verify_toks, preds, info_.eos_token_ids, out_tokens);
+    const int accepted = vo.accepted;
+    const bool hit_eos = vo.hit_eos;
 
     int kept = hit_eos ? accepted : (accepted + 1);
     // The sliding KV ring has slack beyond the window (see sliding_ring_cap), so the rejected rows did not overwrite
@@ -1959,6 +1962,7 @@ void Inkling2Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_t
         }
     }
 
+    token_history_.insert(token_history_.end(), verify_toks, verify_toks + kept);
     pos_ = pre_pos + kept;
     mtp_pos_ = pre_pos + kept;
 
@@ -2175,9 +2179,214 @@ bool Inkling2Model::load_state_from_file(const std::string& path, std::vector<in
     }
 
     out_tokens = std::move(loaded_tokens);
+    token_history_ = out_tokens;
     pos_ = static_cast<int>(hdr.pos);
     mtp_pos_ = (has_mtp_payload && mtp_loaded_) ? saved_mtp_pos : 0;
     return true;
+}
+
+size_t Inkling2Model::compute_state_bytes(int pos, int mtp_pos) const {
+    const size_t kv_dim = static_cast<size_t>(num_kv_heads_) * head_dim_;
+    const size_t conv_kv_bytes = 3ull * kv_dim * sizeof(float);
+    const size_t conv_d_bytes  = 3ull * hidden_size_ * sizeof(float);
+    const size_t mctx_sz = static_cast<size_t>(hidden_size_) * sizeof(float);
+    size_t total = 0;
+    for (const auto& vs : visit_states_) {
+        const size_t kv_rows = (vs.is_sliding && pos >= vs.kv_cap) ? static_cast<size_t>(vs.kv_cap) : static_cast<size_t>(pos);
+        total += 2ull * kv_rows * kv_dim * sizeof(uint16_t) + 2ull * conv_kv_bytes + 2ull * conv_d_bytes;
+    }
+    if (mtp_loaded_) {
+        for (const auto& bs : mtp_states_) {
+            const size_t kv_rows = (bs.is_sliding && mtp_pos >= bs.kv_cap) ? static_cast<size_t>(bs.kv_cap) : static_cast<size_t>(mtp_pos);
+            total += 2ull * kv_rows * kv_dim * sizeof(uint16_t);
+        }
+        total += mctx_sz;
+    }
+    return total;
+}
+
+void Inkling2Model::encode_state_copy_out(id blit_id, id dst_buf, int pos, int mtp_pos) const {
+    id<MTLBlitCommandEncoder> blit = blit_id;
+    id<MTLBuffer> dst = dst_buf;
+    const size_t kv_dim = static_cast<size_t>(num_kv_heads_) * head_dim_;
+    const size_t conv_kv_bytes = 3ull * kv_dim * sizeof(float);
+    const size_t conv_d_bytes  = 3ull * hidden_size_ * sizeof(float);
+    const size_t mctx_sz = static_cast<size_t>(hidden_size_) * sizeof(float);
+    size_t off = 0;
+    for (const auto& vs : visit_states_) {
+        const size_t kv_rows = (vs.is_sliding && pos >= vs.kv_cap) ? static_cast<size_t>(vs.kv_cap) : static_cast<size_t>(pos);
+        const size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
+        if (kv_sz > 0) {
+            [blit copyFromBuffer:(id<MTLBuffer>)vs.k_cache sourceOffset:0 toBuffer:dst destinationOffset:off size:kv_sz]; off += kv_sz;
+            [blit copyFromBuffer:(id<MTLBuffer>)vs.v_cache sourceOffset:0 toBuffer:dst destinationOffset:off size:kv_sz]; off += kv_sz;
+        }
+        [blit copyFromBuffer:(id<MTLBuffer>)vs.conv_k    sourceOffset:0 toBuffer:dst destinationOffset:off size:conv_kv_bytes]; off += conv_kv_bytes;
+        [blit copyFromBuffer:(id<MTLBuffer>)vs.conv_v    sourceOffset:0 toBuffer:dst destinationOffset:off size:conv_kv_bytes]; off += conv_kv_bytes;
+        [blit copyFromBuffer:(id<MTLBuffer>)vs.conv_attn sourceOffset:0 toBuffer:dst destinationOffset:off size:conv_d_bytes];  off += conv_d_bytes;
+        [blit copyFromBuffer:(id<MTLBuffer>)vs.conv_mlp  sourceOffset:0 toBuffer:dst destinationOffset:off size:conv_d_bytes];  off += conv_d_bytes;
+    }
+    if (mtp_loaded_) {
+        for (const auto& bs : mtp_states_) {
+            const size_t kv_rows = (bs.is_sliding && mtp_pos >= bs.kv_cap) ? static_cast<size_t>(bs.kv_cap) : static_cast<size_t>(mtp_pos);
+            const size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
+            if (kv_sz > 0) {
+                [blit copyFromBuffer:(id<MTLBuffer>)bs.k_cache sourceOffset:0 toBuffer:dst destinationOffset:off size:kv_sz]; off += kv_sz;
+                [blit copyFromBuffer:(id<MTLBuffer>)bs.v_cache sourceOffset:0 toBuffer:dst destinationOffset:off size:kv_sz]; off += kv_sz;
+            }
+        }
+        [blit copyFromBuffer:(id<MTLBuffer>)buf_mtp_markov_ctx_ sourceOffset:0 toBuffer:dst destinationOffset:off size:mctx_sz];
+    }
+}
+
+void Inkling2Model::encode_state_copy_in(id blit_id, id src_buf, size_t base_off, int pos, int mtp_pos) const {
+    id<MTLBlitCommandEncoder> blit = blit_id;
+    id<MTLBuffer> src = src_buf;
+    const size_t kv_dim = static_cast<size_t>(num_kv_heads_) * head_dim_;
+    const size_t conv_kv_bytes = 3ull * kv_dim * sizeof(float);
+    const size_t conv_d_bytes  = 3ull * hidden_size_ * sizeof(float);
+    const size_t mctx_sz = static_cast<size_t>(hidden_size_) * sizeof(float);
+    size_t off = base_off;
+    for (const auto& vs : visit_states_) {
+        const size_t kv_rows = (vs.is_sliding && pos >= vs.kv_cap) ? static_cast<size_t>(vs.kv_cap) : static_cast<size_t>(pos);
+        const size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
+        if (kv_sz > 0) {
+            [blit copyFromBuffer:src sourceOffset:off toBuffer:(id<MTLBuffer>)vs.k_cache destinationOffset:0 size:kv_sz]; off += kv_sz;
+            [blit copyFromBuffer:src sourceOffset:off toBuffer:(id<MTLBuffer>)vs.v_cache destinationOffset:0 size:kv_sz]; off += kv_sz;
+        }
+        [blit copyFromBuffer:src sourceOffset:off toBuffer:(id<MTLBuffer>)vs.conv_k    destinationOffset:0 size:conv_kv_bytes]; off += conv_kv_bytes;
+        [blit copyFromBuffer:src sourceOffset:off toBuffer:(id<MTLBuffer>)vs.conv_v    destinationOffset:0 size:conv_kv_bytes]; off += conv_kv_bytes;
+        [blit copyFromBuffer:src sourceOffset:off toBuffer:(id<MTLBuffer>)vs.conv_attn destinationOffset:0 size:conv_d_bytes];  off += conv_d_bytes;
+        [blit copyFromBuffer:src sourceOffset:off toBuffer:(id<MTLBuffer>)vs.conv_mlp  destinationOffset:0 size:conv_d_bytes];  off += conv_d_bytes;
+    }
+    if (mtp_loaded_) {
+        for (const auto& bs : mtp_states_) {
+            const size_t kv_rows = (bs.is_sliding && mtp_pos >= bs.kv_cap) ? static_cast<size_t>(bs.kv_cap) : static_cast<size_t>(mtp_pos);
+            const size_t kv_sz = kv_rows * kv_dim * sizeof(uint16_t);
+            if (kv_sz > 0) {
+                [blit copyFromBuffer:src sourceOffset:off toBuffer:(id<MTLBuffer>)bs.k_cache destinationOffset:0 size:kv_sz]; off += kv_sz;
+                [blit copyFromBuffer:src sourceOffset:off toBuffer:(id<MTLBuffer>)bs.v_cache destinationOffset:0 size:kv_sz]; off += kv_sz;
+            }
+        }
+        [blit copyFromBuffer:src sourceOffset:off toBuffer:(id<MTLBuffer>)buf_mtp_markov_ctx_ destinationOffset:0 size:mctx_sz];
+    }
+}
+
+bool Inkling2Model::save_ram_snapshot(const std::vector<int>& tokens,
+                                      const std::vector<uint64_t>& image_hashes,
+                                      int pin_priority) {
+    if (!image_hashes.empty() || pos_ <= 0 || static_cast<int>(tokens.size()) != pos_) return false;
+    const size_t bytes = compute_state_bytes(pos_, mtp_pos_);
+    if (bytes == 0) return false;
+    const auto budgets = MemoryGovernor::compute_budgets(ctx_.recommended_max_working_set_size());
+    if (budgets.snapshot_dirty_cap_bytes == 0u || bytes > budgets.snapshot_dirty_cap_bytes) return false;
+
+    if (ram_snapshots_.size() < MAX_RAM_SNAPSHOTS) ram_snapshots_.resize(MAX_RAM_SNAPSHOTS);
+    int slot = -1;
+    for (int i = 0; i < static_cast<int>(ram_snapshots_.size()); ++i) {
+        if (ram_snapshots_[i].valid && ram_snapshots_[i].pos == pos_ && ram_snapshots_[i].tokens == tokens) {
+            ram_snapshots_[i].pin_priority = std::max(ram_snapshots_[i].pin_priority, pin_priority);
+            ram_snapshots_[i].last_used_seq = ++ram_snap_seq_;
+            return true;
+        }
+        if (!ram_snapshots_[i].valid && slot < 0) slot = i;
+    }
+    if (slot < 0) {
+        for (int i = 0; i < static_cast<int>(ram_snapshots_.size()); ++i) {
+            const RamSnapshot& c = ram_snapshots_[i];
+            if (c.pin_priority > pin_priority) continue;
+            if (slot < 0 || c.pin_priority < ram_snapshots_[slot].pin_priority ||
+                (c.pin_priority == ram_snapshots_[slot].pin_priority &&
+                 c.last_used_seq < ram_snapshots_[slot].last_used_seq)) {
+                slot = i;
+            }
+        }
+        if (slot < 0) return false;
+        state_bank::discard_and_release_buffer(ram_snapshots_[slot].state_buf);
+        ram_snapshots_[slot] = RamSnapshot{};
+    }
+
+    @autoreleasepool {
+        id buf = ctx_.alloc_private(bytes);
+        if (buf == nil) return false;
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        encode_state_copy_out(blit, buf, pos_, mtp_pos_);
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error || cb.status != MTLCommandBufferStatusCompleted) {
+            state_bank::discard_and_release_buffer(buf);
+            return false;
+        }
+        state_bank::mark_buffer_volatile(buf);
+        RamSnapshot& s = ram_snapshots_[slot];
+        s.tokens = tokens;
+        s.pos = pos_;
+        s.mtp_pos = mtp_pos_;
+        s.state_buf = buf;
+        s.state_bytes = bytes;
+        s.pin_priority = pin_priority;
+        s.last_used_seq = ++ram_snap_seq_;
+        s.valid = true;
+    }
+    return true;
+}
+
+int Inkling2Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
+                                             std::vector<int>& out_tokens,
+                                             const std::vector<uint64_t>& target_image_hashes,
+                                             std::vector<uint64_t>* out_image_hashes) {
+    if (out_image_hashes) out_image_hashes->clear();
+    if (!target_image_hashes.empty() || target_tokens.empty()) return 0;
+
+    int best_slot = -1;
+    int best_pos = 0;
+    for (int i = 0; i < static_cast<int>(ram_snapshots_.size()); ++i) {
+        const RamSnapshot& s = ram_snapshots_[i];
+        if (!s.valid || s.state_buf == nil || s.pos <= best_pos) continue;
+        if (s.pos > static_cast<int>(target_tokens.size())) continue;
+        if (static_cast<int>(s.tokens.size()) != s.pos) continue;
+        if (std::equal(s.tokens.begin(), s.tokens.end(), target_tokens.begin())) {
+            best_slot = i;
+            best_pos = s.pos;
+        }
+    }
+    if (best_slot < 0) return 0;
+
+    RamSnapshot& s = ram_snapshots_[best_slot];
+    if (!state_bank::pin_buffer_nonvolatile(s.state_buf)) {
+        s.state_buf = nil;
+        s.valid = false;
+        return 0;
+    }
+
+    bool ok = false;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        encode_state_copy_in(blit, s.state_buf, 0u, s.pos, s.mtp_pos);
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        ok = (cb.error == nil && cb.status == MTLCommandBufferStatusCompleted);
+    }
+    state_bank::mark_buffer_volatile(s.state_buf);
+    if (!ok) return 0;
+
+    pos_ = s.pos;
+    mtp_pos_ = s.mtp_pos;
+    out_tokens = s.tokens;
+    token_history_ = s.tokens;
+    s.last_used_seq = ++ram_snap_seq_;
+    return pos_;
+}
+
+void Inkling2Model::clear_ram_snapshots() {
+    for (auto& s : ram_snapshots_) {
+        state_bank::discard_and_release_buffer(s.state_buf);
+        s = RamSnapshot{};
+    }
+    ram_snapshots_.clear();
 }
 
 } // namespace mi

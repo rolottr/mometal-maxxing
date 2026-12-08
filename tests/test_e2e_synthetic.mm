@@ -1712,6 +1712,47 @@ static bool test_qwen4_dflash2_pld_and_penalties(MetalContext& ctx, const std::s
     return true;
 }
 
+static bool test_model_rewind_to_parity(MetalContext& ctx, const std::string& model_dir) {
+    Qwen38Model m(ctx, model_dir, /*max_seq=*/512, /*mtp_dir=*/"off", /*mtp_depth=*/0,
+                  /*enable_pld=*/false, /*ane_models_dir=*/"off", /*ane_tag=*/"auto",
+                  /*kv_bits=*/8, /*ane_share_layers=*/0, /*sparse_kv_budget=*/0,
+                  /*dflash_dir=*/"off", /*ane_rows=*/256);
+
+    const std::vector<int> prefix = {3, 17, 42, 91, 105, 7, 256, 300, 12, 88, 19, 64};
+    const std::vector<int> branch_a = {501, 502, 503, 504};
+    const std::vector<int> branch_b = {77, 88, 99};
+
+    m.forward(prefix.data(), static_cast<int>(prefix.size()));
+    CHECK(m.position() == static_cast<int>(prefix.size()), "Unexpected pos after prefix");
+    CHECK(m.save_ram_snapshot(prefix), "save_ram_snapshot failed");
+    CHECK(m.rewind_to(m.position()), "rewind_to(current pos) must succeed as no-op");
+    CHECK(!m.rewind_to(-1) && !m.rewind_to(m.position() + 1), "rewind_to out-of-range must fail");
+
+    m.forward(branch_a.data(), static_cast<int>(branch_a.size()));
+    CHECK(m.position() == static_cast<int>(prefix.size() + branch_a.size()), "Unexpected pos after branch_a");
+    CHECK(!m.rewind_to(static_cast<int>(prefix.size()) + 2),
+          "Unsnapshotted GDN rewind must return false instead of corrupting state");
+
+    CHECK(m.rewind_to(static_cast<int>(prefix.size())), "Snapshotted rewind_to(prefix) failed");
+    CHECK(m.position() == static_cast<int>(prefix.size()), "Position mismatch after rewind_to");
+    int am_rewound = -1;
+    const float* lg_rw = m.forward(branch_b.data(), static_cast<int>(branch_b.size()), &am_rewound);
+    std::vector<float> v_rw(lg_rw, lg_rw + TinyCfg::VOCAB);
+
+    CHECK(m.rewind_to(0) && m.position() == 0, "rewind_to(0) must reset position to 0");
+    m.forward(prefix.data(), static_cast<int>(prefix.size()));
+    int am_ref = -1;
+    const float* lg_ref = m.forward(branch_b.data(), static_cast<int>(branch_b.size()), &am_ref);
+    float max_diff = 0.0f;
+    for (int i = 0; i < TinyCfg::VOCAB; ++i) {
+        max_diff = std::max(max_diff, std::fabs(v_rw[static_cast<size_t>(i)] - lg_ref[i]));
+    }
+    CHECK(am_rewound == am_ref && max_diff < 1e-4f,
+          "rewind_to logit parity mismatch: am %d vs %d, max_diff=%.6f", am_rewound, am_ref, max_diff);
+    std::printf("    rewind_to(snapshot/0/noop/refusal) parity exact: max_diff=%.6f\n", max_diff);
+    return true;
+}
+
 int main() {
     std::printf("=== End-to-End Synthetic Qwen3.8 Engine Suite ===\n");
     TempDirGuard tmp;
@@ -1775,6 +1816,9 @@ int main() {
         });
         run_test("9. Qwen4 DFlash 2 + PLD parity, seen-mask penalty forwarding, and verify_linear_block", [&]() {
             return test_qwen4_dflash2_pld_and_penalties(ctx, tmp.path);
+        });
+        run_test("10. Model::rewind_to() exact snapshot rollback, reset, and unsnapshotted GDN guard", [&]() {
+            return test_model_rewind_to_parity(ctx, model_dir);
         });
     }
 

@@ -243,6 +243,7 @@ public:
 
     const ModelInfo& info() const override;
     void reset() override;
+    bool rewind_to(int target_pos) override;
     int position() const override;
     // Prefill in chunks of at most 2048 tokens; returns the logits of the last token (shared buffer, valid until the
     // next call) and its argmax. Throws when the context would pass the limit or a token id is outside the vocabulary

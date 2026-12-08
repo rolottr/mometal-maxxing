@@ -46,6 +46,7 @@ public:
 
     const ModelInfo& info() const override { return info_; }
     void reset() override;
+    bool rewind_to(int target_pos) override;
     int position() const override { return pos_; }
 
     const float* forward(const int* tokens, int n_tokens, int* out_argmax = nullptr, StepStats* stats = nullptr) override;
