@@ -784,7 +784,11 @@ private:
     id pso_gen_nb_[5] = {nil, nil, nil, nil, nil};
     uint64_t gen_nb_uses_ = 0;
     // Generated prefill projections: per (N, K, residual, aligned) the 64-row tiled and 8/16/24-row kernels.
+    id pso_gen_ab8_ = nil;
     id pso_gen_ab16_ = nil;
+    id pso_tfc_out_red_p1_ = nil;       // tfc_lin_reduce_add_sumsq for SK=2 out_proj / o_proj (M=2..8)
+    id pso_tfc_gdn_qkvz_[2] = {nil, nil}; // [0]=unaligned, [1]=aligned16 fused GDN qkv+z (M=4..8)
+    id pso_tfc_fa_qkv_[2]   = {nil, nil}; // [0]=unaligned, [1]=aligned16 fused FA q+k+v (M=4..8)
     void init_gen_proj();
     // Specialized offline TFC kernels for a 1-row decode step outside the MLP:
     // 0..3 stores for qkv/z/q/kv, 4 a/b, 5 split-K output projection, 6 one-row reduce + norm, 7 vocabulary + max.

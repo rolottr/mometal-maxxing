@@ -976,7 +976,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
                 [enc_pre endEncoding];
             }
 
-            [cb1 waitUntilCompleted];
+            mi::CompletionSync::wait(cb1, /*low_latency_spin=*/true);
             if (cb1.error) {
                 rec_slot_ = saved_rec_slot;
                 pending_replay_m_ = saved_pending_replay_m;
@@ -3903,7 +3903,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 cb2_pre_a = encode_pre_candidate(pre_M, pre_a_rec, pre_a_pend, pre_a_wy, pre_a_qp);
             }
 
-            [cb1 waitUntilCompleted];
+            mi::CompletionSync::wait(cb1, /*low_latency_spin=*/true);
             if (cb1.error) {
                 restore_all_state();
                 throw std::runtime_error(std::string("Metal DFlash M=8 tree CB1 error: ") +
@@ -4272,7 +4272,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 [enc2 endEncoding];
             }
 
-            [cb1 waitUntilCompleted];
+            mi::CompletionSync::wait(cb1, /*low_latency_spin=*/true);
             if (cb1.error) {
                 restore_all_state();
                 throw std::runtime_error(std::string("Metal DFlash draft CB error: ") +

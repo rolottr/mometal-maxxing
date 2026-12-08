@@ -816,6 +816,49 @@ void test_shared_blocks_and_vision_symlink_guard() {
         check(attn.pso_p1() != nil && attn.pso_p1_2d() != nil && attn.pso_p1_reg4d(0) != nil &&
               attn.pso_combine() != nil && attn.pso_q_prep() != nil && attn.pso_kv_prep() != nil,
               "shared_attn_exec_init_ok");
+
+        // Regression gate for Qwen4 encode_attn_sparse split-KV combine:
+        // UATTN_FLAG_HAS_GATE | UATTN_FLAG_OUT_F16 must apply sigmoid(gate) and write FP16 without overflowing.
+        {
+            const uint32_t M = 1u, Hq = 2u, Hkv = 1u, Dh = 256u, S = 2u;
+            const size_t split_o_n = size_t(M) * Hq * S * Dh;
+            const size_t split_lse_n = size_t(M) * Hq * S;
+            const size_t out_n = size_t(M) * Hq * Dh;
+            id<MTLBuffer> b_so  = (id<MTLBuffer>)ctx.alloc_shared(split_o_n * sizeof(uint16_t));
+            id<MTLBuffer> b_lse = (id<MTLBuffer>)ctx.alloc_shared(split_lse_n * sizeof(float));
+            id<MTLBuffer> b_g   = (id<MTLBuffer>)ctx.alloc_shared(out_n * sizeof(float));
+            // Allocate 2x space with canary in second half to catch accidental FP32 writes into an FP16 buffer.
+            id<MTLBuffer> b_out = (id<MTLBuffer>)ctx.alloc_shared(out_n * sizeof(float));
+            auto* p_so  = static_cast<__fp16*>([b_so contents]);
+            auto* p_lse = static_cast<float*>([b_lse contents]);
+            auto* p_g   = static_cast<float*>([b_g contents]);
+            auto* p_out = static_cast<uint16_t*>([b_out contents]);
+            for (size_t i = 0; i < split_o_n; ++i) p_so[i] = static_cast<__fp16>(2.0f);
+            for (size_t i = 0; i < split_lse_n; ++i) p_lse[i] = 1.0f;
+            for (size_t i = 0; i < out_n; ++i) p_g[i] = 0.0f; // sigmoid(0) == 0.5 -> expected out == 1.0f
+            for (size_t i = 0; i < out_n * 2u; ++i) p_out[i] = 0x5A5Au;
+
+            mi::blocks::UnifiedAttnParams up{};
+            up.Q_batch = M; up.num_splits = S; up.num_q_heads = Hq; up.num_kv_heads = Hkv; up.head_dim = Dh;
+            up.flags = mi::blocks::UATTN_FLAG_HAS_GATE | mi::blocks::UATTN_FLAG_OUT_F16;
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            attn.encode_combine(enc, b_so, b_lse, b_g, b_out, up);
+            [enc endEncoding];
+            [cb commit];
+            mi::CompletionSync::wait(cb, /*low_latency_spin=*/true);
+            mi::MetalContext::check_command_buffer(cb, "attn_combine_gate_f16_gate");
+
+            bool vals_ok = true, canary_ok = true;
+            const auto* out_h = static_cast<const __fp16*>([b_out contents]);
+            for (size_t i = 0; i < out_n; ++i) {
+                if (std::fabs(static_cast<float>(out_h[i]) - 1.0f) > 1e-2f) { vals_ok = false; break; }
+            }
+            for (size_t i = out_n; i < out_n * 2u; ++i) {
+                if (p_out[i] != 0x5A5Au) { canary_ok = false; break; }
+            }
+            check(vals_ok && canary_ok, "attn_combine_has_gate_and_out_f16_no_overflow");
+        }
     }
 
     // 2. Verify VisionTower openat(O_DIRECTORY | O_NOFOLLOW) rejects parent-directory symlink escapes under MI_LOCAL_IMAGE_ROOT.

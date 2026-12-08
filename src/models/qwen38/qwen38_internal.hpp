@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 
 #include "qwen38.hpp"
+#include "compute_pass.hpp"
 #include "metal_bind.hpp"
 #include "mometal_abi.h"
 #include "mometal_fc.h"

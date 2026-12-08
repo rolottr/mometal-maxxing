@@ -1111,6 +1111,7 @@ void Branches::encode_attn_sparse(id<MTLComputeCommandEncoder> enc, const KvCach
         up.num_q_heads = d.Hq;
         up.num_kv_heads = d.Hkv;
         up.head_dim = d.Dh;
+        up.flags = UATTN_FLAG_HAS_GATE | UATTN_FLAG_OUT_F16;
         I.attn_exec.encode_combine(enc, I.split_o, I.split_lse, gate, ao, up);
     }
     barrier(enc);

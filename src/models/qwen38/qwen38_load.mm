@@ -1804,6 +1804,8 @@ void Qwen38Model::init_kgen_mlp() {
     lcfg.enable_smalln_fallback = true;
     lcfg.want_m4_lmhead_base = (dflash_loaded_ && pld_enabled_ && !lmh_a16);
     lcfg.want_m4_lmhead_a16  = (dflash_loaded_ && pld_enabled_ && lmh_a16);
+    lcfg.imm_mask = 0x7u;
+    lcfg.tg_mult32 = true;
     lin_exec_.init(ctx_, lin, shapes, lcfg);
     metal4_nax_active_ = lin_exec_.metal4_nax_active();
 
@@ -1824,42 +1826,48 @@ void Qwen38Model::init_kgen_mlp() {
         id<MTLLibrary> lib = (id<MTLLibrary>)MetalContext::load_embedded_library(dev, "tfc_linear_m30.metallib");
         if (lib == nil) throw std::runtime_error("qwen38: embedded tfc_linear_m30.metallib unavailable");
         auto make_fc = [&](const char* fn, const std::vector<std::pair<uint32_t, uint32_t>>& u32s,
-                           const std::vector<std::pair<uint32_t, bool>>& bs = {}) -> id {
+                           const std::vector<std::pair<uint32_t, bool>>& bs = {},
+                           uint32_t imm = 0x7u, bool mult32 = true) -> id {
             ++n_psos;
-            return MetalContext::pipeline_fc_cached(dev, "tfc_lin_q38", lib, fn, u32s, bs);
+            return MetalContext::pipeline_fc_cached(dev, "tfc_lin_q38", lib, fn, u32s, bs,
+                                                    PipelineHints::immutable_buffers(imm, mult32));
         };
-        auto make_plain = [&](const char* fn) -> id {
+        auto make_plain = [&](const char* fn, uint32_t imm = 0x0u, bool mult32 = true) -> id {
             ++n_psos;
-            return MetalContext::pipeline_cached(dev, "tfc_lin_q38", lib, fn);
+            return MetalContext::pipeline_cached(dev, "tfc_lin_q38", lib, fn,
+                                                 PipelineHints::immutable_buffers(imm, mult32));
         };
         if (mlp_ok && has_target_sw) {
             const uint32_t sk = mi::linear_sk(I);
             pso_gen_mlp_[0] = lin_exec_.pso_swiglu(I, H, mi::SW8_A16);
             pso_gen_mlp_[4] = lin_exec_.pso_swiglu(I, H, mi::SW8_U);
             pso_gen_mlp_[1] = make_fc("tfc_lin_nb1_part", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}, {mi::fc::FC_SPLIT_K, sk}},
-                                      {{mi::fc::FC_ALIGNED16, true}});
+                                      {{mi::fc::FC_ALIGNED16, true}}, 0x7u, true);
             pso_gen_mlp_[5] = make_fc("tfc_lin_nb1_part", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}, {mi::fc::FC_SPLIT_K, sk}},
-                                      {{mi::fc::FC_ALIGNED16, false}});
-            pso_gen_mlp_[2] = make_fc("tfc_lin_reduce_add_sumsq", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_SPLIT_K, sk}});
-            pso_gen_mlp_[3] = make_plain("tfc_lin_rms_apply");
+                                      {{mi::fc::FC_ALIGNED16, false}}, 0x7u, true);
+            pso_gen_mlp_[2] = make_fc("tfc_lin_reduce_add_sumsq", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_SPLIT_K, sk}}, {}, 0x0u, true);
+            pso_gen_mlp_[3] = make_plain("tfc_lin_rms_apply", 0x2u, true);
+            if ((H % 512u) == 0u) {
+                pso_tfc_out_red_p1_ = make_fc("tfc_lin_reduce_add_sumsq", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_SPLIT_K, 2u}}, {}, 0x0u, true);
+            }
             pso_gen_gemv_[0] = lin_exec_.pso_swiglu(I, H, mi::SW1);
-            pso_gen_gemv_[1] = make_fc("tfc_lin_gemv1_part", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}, {mi::fc::FC_SPLIT_K, 2u}});
-            pso_gen_gemv_[2] = make_fc("tfc_lin_reduce1_norm", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_SPLIT_K, 2u}});
+            pso_gen_gemv_[1] = make_fc("tfc_lin_gemv1_part", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}, {mi::fc::FC_SPLIT_K, 2u}}, {}, 0x7u, true);
+            pso_gen_gemv_[2] = make_fc("tfc_lin_reduce1_norm", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_SPLIT_K, 2u}}, {}, 0x4u, true);
             pso_gen_gemv_[3] = lin_exec_.pso_swiglu(I, H, mi::SW2);
             pso_gen_gemv_[4] = lin_exec_.pso_swiglu(I, H, mi::SW3);
             pso_gen_gemv_[5] = lin_exec_.pso_swiglu(I, H, mi::SW4);
-            pso_gen_gemv_[6] = make_fc("tfc_lin_gemv2_part", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}, {mi::fc::FC_SPLIT_K, sk}});
-            pso_gen_gemv_[7] = make_fc("tfc_lin_gemv3_part", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}, {mi::fc::FC_SPLIT_K, sk}});
+            pso_gen_gemv_[6] = make_fc("tfc_lin_gemv2_part", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}, {mi::fc::FC_SPLIT_K, sk}}, {}, 0x7u, true);
+            pso_gen_gemv_[7] = make_fc("tfc_lin_gemv3_part", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}, {mi::fc::FC_SPLIT_K, sk}}, {}, 0x7u, true);
             pso_gen_gemv_[8] = pso_gen_mlp_[2];
             pso_gen_gemv_[9] = pso_gen_mlp_[2];
             pso_gen_gemv_[10] = pso_gen_mlp_[2]; pso_gen_gemv_[11] = pso_gen_mlp_[3]; pso_gen_gemv_[12] = pso_gen_mlp_[5];
             pso_gen_tiled_[0] = lin_exec_.pso_swiglu(I, H, mi::SWT_U);
-            pso_gen_tiled_[1] = make_fc("tfc_lin_tiled_res", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}}, {{mi::fc::FC_ALIGNED16, false}});
+            pso_gen_tiled_[1] = make_fc("tfc_lin_tiled_res", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}}, {{mi::fc::FC_ALIGNED16, false}}, 0x7u, true);
             pso_gen_nb_[0] = lin_exec_.pso_swiglu(I, H, mi::SW16_U);
             pso_gen_nb_[1] = lin_exec_.pso_swiglu(I, H, mi::SW24_U);
-            pso_gen_nb_[2] = make_fc("tfc_lin_nb1_res", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}}, {{mi::fc::FC_ALIGNED16, false}});
-            pso_gen_nb_[3] = make_fc("tfc_lin_nb2_res", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}}, {{mi::fc::FC_ALIGNED16, false}});
-            pso_gen_nb_[4] = make_fc("tfc_lin_nb3_res", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}}, {{mi::fc::FC_ALIGNED16, false}});
+            pso_gen_nb_[2] = make_fc("tfc_lin_nb1_res", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}}, {{mi::fc::FC_ALIGNED16, false}}, 0x7u, true);
+            pso_gen_nb_[3] = make_fc("tfc_lin_nb2_res", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}}, {{mi::fc::FC_ALIGNED16, false}}, 0x7u, true);
+            pso_gen_nb_[4] = make_fc("tfc_lin_nb3_res", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}}, {{mi::fc::FC_ALIGNED16, false}}, 0x7u, true);
             gen_mlp_sk_ = sk;
             if (clamp_tg_width(pso_gen_gemv_[2], 1024u) != 1024u || clamp_tg_width(pso_mma_sk_reduce_norm_f16_, 1024u) != 1024u) {
                 std::fprintf(stderr, "[tfc] one-row reduce width differs from the engine's; 1..4 rows use the unfused path\n");
@@ -1996,22 +2004,83 @@ void Qwen38Model::init_gen_gdn_rest() {
     gcfg.need_tree_commit = (need_gdn_wy_ && (mtp_loaded_ || dflash_loaded_));
     gcfg.cache_tag = "tfc_gdn_q38";
     gdn_exec_.init(ctx_.device(), gcfg);
+    if (gcfg.Dk == 128u && gcfg.Dv == 128u && (gcfg.Hv % gcfg.Hk) == 0u) {
+        @autoreleasepool {
+            id<MTLDevice> dev = (id<MTLDevice>)ctx_.device();
+            id<MTLLibrary> glib = (id<MTLLibrary>)MetalContext::load_embedded_library(dev, "tfc_gdn_m30.metallib");
+            if (glib != nil) {
+                const std::vector<std::pair<uint32_t, uint32_t>> gu32 = {
+                    {mi::fc::FC_GDN_HK, gcfg.Hk}, {mi::fc::FC_GDN_HV, gcfg.Hv}, {mi::fc::FC_HEAD_DIM, gcfg.Dv}
+                };
+                pso_gdn_prework_tree_ = MetalContext::pipeline_fc_cached(
+                    dev, "tfc_gdn_q38", glib, "tfc_gdn_prework_tree", gu32, {},
+                    PipelineHints::immutable_buffers(0x0602u, true));
+                if (need_gdn_wy_ && (mtp_loaded_ || dflash_loaded_)) {
+                    pso_gdn_tree_wy_verify_m8_ = MetalContext::pipeline_fc_cached(
+                        dev, "tfc_gdn_q38", glib, "tfc_gdn_tree_wy_verify_m8", gu32, {},
+                        PipelineHints::immutable_buffers(0x0u, true));
+                }
+            }
+        }
+    }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in %.0f ms\n", ms);
 }
 
 
 void Qwen38Model::init_gen_proj() {
-    // The fused a/b projection of the recurrent layer for 16-row blocks (prefill), specialized from tfc_head_m30.metallib.
-    if (std::getenv("MOMETAL_HAND_AB16") != nullptr || lin_num_v_heads_ <= 0 || (hidden_size_ % 64) != 0 || (lin_num_v_heads_ % 8) != 0) return;
+    // Fused offline TFC input projections: a/b (M<=8 and M>8 from tfc_head_m30.metallib),
+    // and fused GDN qkv+z / FA q+k+v (M=4..8 from tfc_q4dec_m30.metallib).
+    const uint32_t H = static_cast<uint32_t>(hidden_size_);
     @autoreleasepool {
         id<MTLDevice> dev = (id<MTLDevice>)ctx_.device();
-        id<MTLLibrary> lib = (id<MTLLibrary>)MetalContext::load_embedded_library(dev, "tfc_head_m30.metallib");
-        if (lib == nil) return;
-        pso_gen_ab16_ = MetalContext::pipeline_fc_cached(
-            dev, "tfc_ab_q38", lib, "tfc_ab_proj16",
-            {{mi::fc::FC_DIM_N, static_cast<uint32_t>(lin_num_v_heads_)}, {mi::fc::FC_DIM_K, static_cast<uint32_t>(hidden_size_)}},
-            {}, PipelineHints::immutable_buffers(0x3Fu, true));
+        if (std::getenv("MOMETAL_HAND_AB16") == nullptr && lin_num_v_heads_ > 0 && (H % 64u) == 0u && (lin_num_v_heads_ % 8) == 0) {
+            id<MTLLibrary> lib = (id<MTLLibrary>)MetalContext::load_embedded_library(dev, "tfc_head_m30.metallib");
+            if (lib != nil) {
+                const std::vector<std::pair<uint32_t, uint32_t>> ab_u32 = {
+                    {mi::fc::FC_DIM_N, static_cast<uint32_t>(lin_num_v_heads_)}, {mi::fc::FC_DIM_K, H}
+                };
+                pso_gen_ab8_ = MetalContext::pipeline_fc_cached(
+                    dev, "tfc_ab_q38", lib, "tfc_ab_proj8", ab_u32, {},
+                    PipelineHints::immutable_buffers(0x3Fu, true));
+                pso_gen_ab16_ = MetalContext::pipeline_fc_cached(
+                    dev, "tfc_ab_q38", lib, "tfc_ab_proj16", ab_u32, {},
+                    PipelineHints::immutable_buffers(0x3Fu, true));
+            }
+        }
+        if ((H % 64u) == 0u) {
+            id<MTLLibrary> q4d_lib = (id<MTLLibrary>)MetalContext::load_embedded_library(dev, "tfc_q4dec_m30.metallib");
+            if (q4d_lib != nil) {
+                const uint32_t C = static_cast<uint32_t>(lin_conv_dim_);
+                const uint32_t Z = static_cast<uint32_t>(lin_num_v_heads_ * lin_head_v_dim_);
+                if (num_lin_layers_ > 0 && C > 0u && Z > 0u && (C % 32u) == 0u && (Z % 32u) == 0u) {
+                    const std::vector<std::pair<uint32_t, uint32_t>> u32 = {
+                        {mi::fc::FC_DIM_K, H}, {mi::fc::FC_SEG_N0, C}, {mi::fc::FC_SEG_N1, Z},
+                        {mi::fc::FC_SEG_N2, 0u}, {mi::fc::FC_SEG_N3, 0u}
+                    };
+                    for (int al = 0; al < 2; ++al) {
+                        pso_tfc_gdn_qkvz_[al] = MetalContext::pipeline_fc_cached(
+                            dev, "tfc_seg_q38", q4d_lib, "tfc_q4d_seg4_m8_tn4", u32,
+                            {{mi::fc::FC_ALIGNED16, al != 0}},
+                            PipelineHints::immutable_buffers(0x3Fu, true));
+                    }
+                }
+                const uint32_t QN = 2u * static_cast<uint32_t>(num_heads_ * head_dim_);
+                const uint32_t KVN = static_cast<uint32_t>(num_kv_heads_ * head_dim_);
+                if (num_heads_ > 0 && QN > 0u && KVN > 0u && (QN % 32u) == 0u && (KVN % 32u) == 0u) {
+                    const std::vector<std::pair<uint32_t, uint32_t>> u32 = {
+                        {mi::fc::FC_DIM_K, H}, {mi::fc::FC_SEG_N0, QN}, {mi::fc::FC_SEG_N1, KVN},
+                        {mi::fc::FC_SEG_N2, KVN}, {mi::fc::FC_SEG_N3, 0u}
+                    };
+                    for (int al = 0; al < 2; ++al) {
+                        pso_tfc_fa_qkv_[al] = MetalContext::pipeline_fc_cached(
+                            dev, "tfc_seg_q38", q4d_lib, "tfc_q4d_seg4_m8_tn4", u32,
+                            {{mi::fc::FC_ALIGNED16, al != 0}},
+                            PipelineHints::immutable_buffers(0x1FFu, true));
+                    }
+                }
+            }
+        }
     }
 }
 

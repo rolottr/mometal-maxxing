@@ -6,6 +6,7 @@
 #import <objc/message.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -115,16 +116,20 @@ public:
         using StatusFn = MTLCommandBufferStatus (*)(id, SEL);
         NSObject* obj = (NSObject*)cb;
         const StatusFn fn_status = reinterpret_cast<StatusFn>([obj methodForSelector:@selector(status)]);
+        const auto t_start = std::chrono::steady_clock::now();
         uint32_t spins = 0;
         while (fn_status(cb, @selector(status)) < MTLCommandBufferStatusCompleted) {
-            if (++spins < 65536u) {
 #if defined(__aarch64__)
-                __builtin_arm_yield();
+            __builtin_arm_yield();
 #endif
-            } else {
-                // Step took longer than expected (e.g. long prefill); hand back the P-core.
-                [cb waitUntilCompleted];
-                return;
+            if ((++spins & 4095u) == 0u) {
+                // Spin up to 25 ms for fast decode/verify steps; hand back the P-core on long prefills.
+                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t_start).count();
+                if (elapsed_ms >= 25) {
+                    [cb waitUntilCompleted];
+                    return;
+                }
             }
         }
     }

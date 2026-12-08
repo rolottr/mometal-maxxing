@@ -28,6 +28,7 @@ constant bool kQ4dBkeysF16    [[function_constant(FC_BKEYS_F16)]];
 constant uint kQ4dGdnHk       [[function_constant(FC_GDN_HK)]];
 constant uint kQ4dGdnHv       [[function_constant(FC_GDN_HV)]];
 constant bool kQ4dGateSigmoid [[function_constant(FC_GATE_SIGMOID)]];
+constant bool kQ4dAligned16   [[function_constant(FC_ALIGNED16)]];
 
 struct TfcQ4dQmmParams { uint M; uint N; uint K; uint add_residual; };
 
@@ -272,12 +273,13 @@ kernel void tfc_q4d_mma_out_inj_m8_impl(
     const bool mok0 = fn < p.M, mok1 = (fn + 1u) < p.M;
     const device half* xr0 = X + (ulong)(mok0 ? fn : 0u) * K;
     const device half* xr1 = X + (ulong)(mok1 ? (fn + 1u) : 0u) * K;
+    const bool seg_a16 = is_function_constant_defined(kQ4dAligned16) ? kQ4dAligned16 : false;
     for (uint g = sg; g < G; g += KS) {
         uint2 wq[TN];
         float sc[TN], bi[TN];
         Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {
             const uint n = n0 + 8u * t + fm;
-            wq[t] = tfc_ld_u32x2(W0, (ulong)n * KW + 8u * g + 2u * b, false);
+            wq[t] = tfc_ld_u32x2(W0, (ulong)n * KW + 8u * g + 2u * b, seg_a16);
             sc[t] = tfc_bf16f(q4d_ld_u16(S0, (ulong)n * G + g));
             bi[t] = tfc_bf16f(q4d_ld_u16(B0, (ulong)n * G + g));
         }
@@ -446,9 +448,9 @@ kernel void tfc_q4d_seg4_m8_impl(
     const device uchar *W0 = WA0, *S0 = SA0, *B0 = BA0;
     device float* Y = YA0;
     uint N = N0;
-    if (tgid.x >= t3 && N3 > 0u) { tx = tgid.x - t3; W0 = WA3; S0 = SA3; B0 = BA3; Y = YA3; N = N3; }
-    else if (tgid.x >= t2)       { tx = tgid.x - t2; W0 = WA2; S0 = SA2; B0 = BA2; Y = YA2; N = N2; }
-    else if (tgid.x >= t1)       { tx = tgid.x - t1; W0 = WA1; S0 = SA1; B0 = BA1; Y = YA1; N = N1; }
+    if (tgid.x >= t3 && N3 > 0u)      { tx = tgid.x - t3; W0 = WA3; S0 = SA3; B0 = BA3; Y = YA3; N = N3; }
+    else if (tgid.x >= t2 && N2 > 0u) { tx = tgid.x - t2; W0 = WA2; S0 = SA2; B0 = BA2; Y = YA2; N = N2; }
+    else if (tgid.x >= t1 && N1 > 0u) { tx = tgid.x - t1; W0 = WA1; S0 = SA1; B0 = BA1; Y = YA1; N = N1; }
 
     const uint m0 = tgid.y * 8u;
     if (m0 >= p.M) return;
@@ -463,12 +465,13 @@ kernel void tfc_q4d_seg4_m8_impl(
     const device half* xr0 = X + (ulong)(mok0 ? gm0 : 0u) * K;
     const device half* xr1 = X + (ulong)(mok1 ? gm1 : 0u) * K;
 
+    const bool seg_a16 = is_function_constant_defined(kQ4dAligned16) ? kQ4dAligned16 : false;
     for (uint g = sg; g < G; g += KS) {
         uint2 wq[TN];
         float sc[TN], bi[TN];
         Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {
             const uint n = n0 + 8u * t + fm;
-            wq[t] = tfc_ld_u32x2(W0, (ulong)n * KW + 8u * g + 2u * b, false);
+            wq[t] = tfc_ld_u32x2(W0, (ulong)n * KW + 8u * g + 2u * b, seg_a16);
             sc[t] = tfc_bf16f(q4d_ld_u16(S0, (ulong)n * G + g));
             bi[t] = tfc_bf16f(q4d_ld_u16(B0, (ulong)n * G + g));
         }

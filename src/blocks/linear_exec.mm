@@ -100,7 +100,9 @@ void LinearExec::init(id dev_id,
             }
         }
 
-        const PipelineHints lin_hints = PipelineHints::immutable_buffers(cfg.imm_mask, cfg.tg_mult32);
+        const PipelineHints sw_hints  = PipelineHints::immutable_buffers(0x3Fu, true);
+        const PipelineHints lin_hints = PipelineHints::immutable_buffers(cfg.imm_mask ? cfg.imm_mask : 0x7u, true);
+        const PipelineHints red_hints = PipelineHints::immutable_buffers(0x0u, true);
         auto make_fc = [&](id<MTLLibrary> target_lib, const char* fn,
                            const std::vector<std::pair<uint32_t, uint32_t>>& u32s,
                            const std::vector<std::pair<uint32_t, bool>>& bs,
@@ -116,7 +118,7 @@ void LinearExec::init(id dev_id,
             s.k = K;
             for (int r = 0; r < mi::SW_COUNT; ++r) {
                 const mi::TfcLinearArgs a = mi::swiglu_tfc_args(r, N, K);
-                s.pso[r] = make_fc(lib, a.fn, a.u32, a.b, lin_hints);
+                s.pso[r] = make_fc(lib, a.fn, a.u32, a.b, sw_hints);
             }
             sws_.push_back(s);
         }
@@ -130,7 +132,8 @@ void LinearExec::init(id dev_id,
             for (int r = 0; r < mi::LIN_COUNT; ++r) {
                 if ((ls.roles >> r) & 1u) {
                     const mi::TfcLinearArgs a = mi::linear_tfc_args(r, ls.N, ls.K, ls.a16);
-                    s.pso[r] = make_fc(lib, a.fn, a.u32, a.b, lin_hints);
+                    const bool is_red = (r == mi::LIN_RED || r == mi::LIN_RED1 || r == mi::LIN_RED8);
+                    s.pso[r] = make_fc(lib, a.fn, a.u32, a.b, is_red ? red_hints : lin_hints);
                 }
             }
             if (q4d_lib != nil) {
