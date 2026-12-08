@@ -26,7 +26,9 @@ struct ServerConfig {
 
 void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg);
 
-// Handle a single HTTP connection on `client_fd` (takes ownership and closes `client_fd`).
-void serve_single_http_connection(Model& model, const Tokenizer& tok, const ServerConfig& cfg, int client_fd);
+// Handle HTTP connection on `client_fd` (takes ownership and closes `client_fd`).
+// Set `allow_keep_alive = true` to serve multiple sequential HTTP/1.1 requests over one socket.
+void serve_single_http_connection(Model& model, const Tokenizer& tok, const ServerConfig& cfg,
+                                  int client_fd, bool allow_keep_alive = false);
 
 } // namespace mi

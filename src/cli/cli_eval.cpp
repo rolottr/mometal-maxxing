@@ -1,10 +1,28 @@
-// CLI evaluation & benchmarking commands: verify, eval-ppl, bench.
-#pragma once
+// CLI evaluation & benchmarking commands: verify, eval-ppl, bench (100% pure C++20).
+
+#include "cli.hpp"
+#include "prefix_cache.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace mi {
 
 // mometal verify: one forward pass over the given token IDs; prints the top logits as JSON.
 int Cli::verify() {
     const ModelInfo& info = model->info();
-    @autoreleasepool {
+    {
+        ScopedAutoreleasePool arp;
         std::vector<int> ids = parse_csv_ints(tokens_csv);
         if (ids.empty()) {
             std::fprintf(stderr, "Error: --tokens 1,2,3 required for verify\n");
@@ -42,7 +60,8 @@ int Cli::verify() {
 // mometal eval-ppl: perplexity over tokenized passages, optionally against saved reference distributions.
 int Cli::eval_ppl() {
     const ModelInfo& info = model->info();
-    @autoreleasepool {
+    {
+        ScopedAutoreleasePool arp;
         if (tokens_file.empty()) {
             std::fprintf(stderr, "Error: --tokens-file <path> required for eval-ppl\n");
             return 1;
@@ -177,7 +196,8 @@ int Cli::eval_ppl() {
 
         auto t0 = std::chrono::steady_clock::now();
         for (size_t pi = 0; pi < passages.size(); ++pi) {
-            @autoreleasepool {
+            {
+                ScopedAutoreleasePool arp_pass;
                 const auto& ids = passages[pi];
                 model->reset();
                 const float* lg = model->forward(ids.data(), eval_prefix_len);
@@ -221,7 +241,8 @@ int Cli::eval_ppl() {
 // mometal bench: prefill and decode throughput on a tokenized or synthetic prompt.
 int Cli::bench() {
     const ModelInfo& info = model->info();
-    @autoreleasepool {
+    {
+        ScopedAutoreleasePool arp;
         const int img_tok = model->image_token_id();
         auto build_synthetic_prompt = [&](int target_len) -> std::vector<int> {
             int safe_lo = std::min(256, std::max(0, info.vocab_size - 1));
@@ -615,3 +636,5 @@ int Cli::bench() {
         return 0;
     }
 }
+
+} // namespace mi

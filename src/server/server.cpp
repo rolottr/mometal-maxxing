@@ -29,6 +29,10 @@
 #include <signal.h>
 #include <sstream>
 #include <stdexcept>
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#define MOMETAL_USE_KQUEUE 1
+#include <sys/event.h>
+#endif
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <thread>
@@ -125,7 +129,7 @@ bool encode_missing_image_meta(
                 err_msg = "Images need more than max_seq_len (" + std::to_string(max_tokens) + ") tokens";
                 return false;
             }
-            st.store_image_cache(rs.keys[i], enc_img);
+            st.store_image_meta(rs.keys[i], enc_img.content_hash, enc_img.num_tokens());
             msgs[pending_images[i].msg_idx].parts[pending_images[i].part_idx].image_tokens = enc_img.num_tokens();
             rs.hashes[i] = enc_img.content_hash;
             rs.meta_known[i] = true;
@@ -166,11 +170,6 @@ bool materialize_uncached_images(
             rs.has_encoded[i] = false;
             continue;
         }
-        EncodedImage cached_img;
-        if (st.lookup_image_embed(rs.keys[i], cached_img)) {
-            new_images.push_back(std::move(cached_img));
-            continue;
-        }
         if (cancel_fn && cancel_fn()) {
             if (was_cancelled) *was_cancelled = true;
             return false;
@@ -180,7 +179,7 @@ bool materialize_uncached_images(
             EncodedImage enc_img = st.model.encode_image_url(pending_images[i].url);
             vis_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tv0).count();
-            st.store_image_cache(rs.keys[i], enc_img);
+            st.store_image_meta(rs.keys[i], enc_img.content_hash, enc_img.num_tokens());
             new_images.push_back(std::move(enc_img));
         } catch (const std::exception& ex) {
             err_msg = std::string("Invalid image input: ") + ex.what();
@@ -451,9 +450,11 @@ std::vector<PrewarmCut> plan_prewarm_cuts(size_t sys_prefix_len, const std::vect
 // chunks and stops when an inference request is waiting, the client disconnects or shutdown begins.
 // The prefix reached, whole or partial, stays as the live state and is saved as a RAM snapshot.
 void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bool is_anthropic,
-                            bool client_keep_alive, const std::string& cors) {
+                            bool client_keep_alive, const std::string& cors, bool resp_keep_alive,
+                            bool& out_conn_ok) {
+    out_conn_ok = true;
     auto send_err = [&](int status, const char* status_text, const char* anth_type, const std::string& msg) {
-        send_error_response(fd, is_anthropic, status, status_text, anth_type, msg, cors);
+        send_error_response(fd, is_anthropic, status, status_text, anth_type, msg, cors, resp_keep_alive);
     };
 
     Json req;
@@ -505,7 +506,8 @@ void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bo
         resp["prefilled_tokens"] = static_cast<int64_t>(prefilled_tokens);
         resp["cached_tokens"] = static_cast<int64_t>(cached_tokens);
         resp["position"] = static_cast<int64_t>(position);
-        send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), cors);
+        out_conn_ok = send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), cors,
+                                         /*head_only=*/false, /*timeout_ms=*/30000, resp_keep_alive);
     };
 
     auto should_cancel = [&]() -> bool {
@@ -753,27 +755,27 @@ void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bo
 }
 
 // GET or HEAD /health
-void handle_health(ServerState& st, int fd, const std::string& method, const std::string& cors) {
+bool handle_health(ServerState& st, int fd, const std::string& method, const std::string& cors, bool keep_alive) {
     if (method != "GET" && method != "HEAD") {
-        send_json_response(fd, 405, "Method Not Allowed",
-                           make_openai_error_json("method not allowed"), cors);
-        return;
+        return send_json_response(fd, 405, "Method Not Allowed",
+                                  make_openai_error_json("method not allowed"), cors,
+                                  /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
     }
     Json::Object obj;
     obj["status"] = "ok";
     obj["arch"] = st.model.info().arch;
     obj["model"] = st.model_id;
     obj["position"] = st.cached_position.load(std::memory_order_relaxed);
-    send_json_response(fd, 200, "OK", Json(std::move(obj)).dump(), cors,
-                       /*head_only=*/(method == "HEAD"));
+    return send_json_response(fd, 200, "OK", Json(std::move(obj)).dump(), cors,
+                              /*head_only=*/(method == "HEAD"), /*timeout_ms=*/30000, keep_alive);
 }
 
 // GET or HEAD /v1/models
-void handle_models(ServerState& st, int fd, const std::string& method, const std::string& cors) {
+bool handle_models(ServerState& st, int fd, const std::string& method, const std::string& cors, bool keep_alive) {
     if (method != "GET" && method != "HEAD") {
-        send_json_response(fd, 405, "Method Not Allowed",
-                           make_openai_error_json("method not allowed"), cors);
-        return;
+        return send_json_response(fd, 405, "Method Not Allowed",
+                                  make_openai_error_json("method not allowed"), cors,
+                                  /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
     }
     Json::Object m;
     m["id"] = st.model_id;
@@ -784,25 +786,25 @@ void handle_models(ServerState& st, int fd, const std::string& method, const std
     Json::Object resp;
     resp["object"] = "list";
     resp["data"] = std::move(data);
-    send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), cors,
-                       /*head_only=*/(method == "HEAD"));
+    return send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), cors,
+                              /*head_only=*/(method == "HEAD"), /*timeout_ms=*/30000, keep_alive);
 }
 
 // POST /v1/messages/count_tokens. Does not take infer_mtx; images are sized from their dimensions, not encoded.
-void handle_count_tokens(ServerState& st, int fd, std::string& body, const std::string& cors) {
+bool handle_count_tokens(ServerState& st, int fd, std::string& body, const std::string& cors, bool keep_alive) {
     Json req;
     try {
         req = parse_json(body, 200000u);
     } catch (const std::exception& ex) {
-        send_json_response(fd, 400, "Bad Request",
-                           make_anthropic_error_json(std::string("Invalid JSON: ") + ex.what()), cors);
-        return;
+        return send_json_response(fd, 400, "Bad Request",
+                                  make_anthropic_error_json(std::string("Invalid JSON: ") + ex.what()), cors,
+                                  /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
     }
     body.clear();
     body.shrink_to_fit();
     if (!req.is_object()) {
-        send_json_response(fd, 400, "Bad Request", make_anthropic_error_json("JSON body must be an object"), cors);
-        return;
+        return send_json_response(fd, 400, "Bad Request", make_anthropic_error_json("JSON body must be an object"),
+                                  cors, /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
     }
     std::vector<ChatMessage> cnt_msgs;
     std::vector<PendingImageRef> cnt_imgs;
@@ -812,14 +814,14 @@ void handle_count_tokens(ServerState& st, int fd, std::string& body, const std::
     bool cnt_suppress_tools = false;
     std::string cnt_err;
     if (!parse_anthropic_messages_payload(req, cnt_msgs, cnt_imgs, cnt_tools, cnt_tool_bps, cnt_effort, cnt_suppress_tools, cnt_err)) {
-        send_json_response(fd, 400, "Bad Request", make_anthropic_error_json(cnt_err), cors);
-        return;
+        return send_json_response(fd, 400, "Bad Request", make_anthropic_error_json(cnt_err), cors,
+                                  /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
     }
     if (!cnt_imgs.empty()) {
         if (!st.model.has_vision()) {
-            send_json_response(fd, 400, "Bad Request",
-                               make_anthropic_error_json("Model does not support image inputs"), cors);
-            return;
+            return send_json_response(fd, 400, "Bad Request",
+                                      make_anthropic_error_json("Model does not support image inputs"), cors,
+                                      /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
         }
         ResolvedImagesState cnt_img_state;
         pre_resolve_cached_image_meta(st, cnt_imgs, cnt_msgs, cnt_img_state);
@@ -831,9 +833,9 @@ void handle_count_tokens(ServerState& st, int fd, std::string& body, const std::
                     int n_toks = st.model.count_image_tokens_url(cnt_imgs[i].url);
                     cnt_msgs[cnt_imgs[i].msg_idx].parts[cnt_imgs[i].part_idx].image_tokens = n_toks;
                 } catch (const std::exception& ex) {
-                    send_json_response(fd, 400, "Bad Request",
-                                       make_anthropic_error_json(std::string("Image decode failed: ") + ex.what()), cors);
-                    return;
+                    return send_json_response(fd, 400, "Bad Request",
+                                              make_anthropic_error_json(std::string("Image decode failed: ") + ex.what()),
+                                              cors, /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
                 }
             }
         }
@@ -843,7 +845,8 @@ void handle_count_tokens(ServerState& st, int fd, std::string& body, const std::
                                   /*system_before_tools=*/true, &cnt_bps, cnt_tool_bps);
     Json::Object resp;
     resp["input_tokens"] = static_cast<int64_t>(ids.size());
-    send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), cors);
+    return send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), cors,
+                              /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
 }
 
 // One generation request: /v1/chat/completions, /v1/completions or /v1/messages.
@@ -856,18 +859,22 @@ struct GenerationRequest {
     const bool is_chat;
     const bool is_anthropic;
     const bool client_keep_alive;
+    const bool resp_keep_alive;
     const std::string& cors;
 
-    GenerationRequest(ServerState& st_, int& fd_, ApiMode api_mode_, bool client_keep_alive_, const std::string& cors_)
+    GenerationRequest(ServerState& st_, int& fd_, ApiMode api_mode_, bool client_keep_alive_,
+                      bool resp_keep_alive_, const std::string& cors_)
         : st(st_), fd(fd_), api_mode(api_mode_), is_chat(api_mode_ != ApiMode::OPENAI_COMPLETION),
-          is_anthropic(api_mode_ == ApiMode::ANTHROPIC_MESSAGES), client_keep_alive(client_keep_alive_), cors(cors_) {}
+          is_anthropic(api_mode_ == ApiMode::ANTHROPIC_MESSAGES), client_keep_alive(client_keep_alive_),
+          resp_keep_alive(resp_keep_alive_), cors(cors_) {}
 
     bool parse(std::string& body);
     bool run_locked();
     bool send_response();
 
     void send_api_error(int status, const char* status_text, const char* anth_type, const std::string& msg) {
-        send_error_response(fd, is_anthropic, status, status_text, anth_type, msg, cors);
+        const bool ka = resp_keep_alive && status >= 400 && status < 500;
+        send_error_response(fd, is_anthropic, status, status_text, anth_type, msg, cors, ka);
     }
 
     // Request options and prompt, set by parse().
@@ -2087,10 +2094,15 @@ bool GenerationRequest::run_locked() {
                         st.model.set_max_spec_tokens(0);
 
                         // If a speculative batch advanced model.position() past the emitted tokens (EOS, stop or
-                        // max_tokens inside the batch), clear state_tokens so the state is not reused or saved.
+                        // max_tokens inside the batch), attempt exact rewind_to() first; clear state_tokens only
+                        // if exact recurrent-safe rewind is unavailable.
                         if (static_cast<int>(st.state_tokens.size()) != st.model.position()) {
-                            st.state_tokens.clear();
-                            st.state_image_hashes.clear();
+                            const int target_pos = static_cast<int>(st.state_tokens.size());
+                            if (!(st.model.position() > target_pos && st.model.rewind_to(target_pos) &&
+                                  st.model.position() == target_pos)) {
+                                st.state_tokens.clear();
+                                st.state_image_hashes.clear();
+                            }
                         }
                         st.cached_position.store(static_cast<int>(st.state_tokens.size()), std::memory_order_relaxed);
 
@@ -2348,7 +2360,8 @@ bool GenerationRequest::send_response() {
                 resp["stop_sequence"] = nullptr;
             }
             resp["usage"] = std::move(u);
-            conn_ok = send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), cors);
+            conn_ok = send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), cors,
+                                         /*head_only=*/false, /*timeout_ms=*/30000, resp_keep_alive);
         } else {
             conn_ok = false;
         }
@@ -2434,7 +2447,8 @@ bool GenerationRequest::send_response() {
             resp["model"] = st.model_id;
             resp["choices"] = std::move(choices);
             resp["usage"] = std::move(usage);
-            conn_ok = send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), cors);
+            conn_ok = send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), cors,
+                                         /*head_only=*/false, /*timeout_ms=*/30000, resp_keep_alive);
         } else {
             conn_ok = false;
         }
@@ -2442,7 +2456,46 @@ bool GenerationRequest::send_response() {
     return true;
 }
 
-void handle_connection(ServerState& st, int fd) {
+// Idle HTTP/1.1 Keep-Alive connection pool handed back to the kqueue event loop so idle
+// keep-alive peers hold zero worker threads while waiting for their next request.
+struct IdleKeepAlivePool {
+    struct Entry {
+        int fd = -1;
+        int req_count = 0;
+        SteadyClock::time_point idle_since{};
+    };
+    int kq_fd = -1;
+    std::mutex mtx;
+    std::vector<Entry> pending_register;
+    size_t tracked_count = 0;
+    bool closing = false;
+
+    bool park(int& fd, int req_count) {
+#ifdef MOMETAL_USE_KQUEUE
+        if (fd < 0 || kq_fd < 0) return false;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (closing || tracked_count >= static_cast<size_t>(MAX_IDLE_KEEPALIVE_CONNS)) {
+                return false;
+            }
+            pending_register.push_back(Entry{fd, req_count, SteadyClock::now()});
+            ++tracked_count;
+            fd = -1; // Ownership transferred to kqueue loop.
+        }
+        struct kevent ev{};
+        EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+        (void)kevent(kq_fd, &ev, 1, nullptr, 0, nullptr);
+        return true;
+#else
+        (void)fd;
+        (void)req_count;
+        return false;
+#endif
+    }
+};
+
+void handle_connection(ServerState& st, int fd, bool allow_keep_alive = false,
+                       IdleKeepAlivePool* idle_pool = nullptr, int initial_req_count = 0) {
     struct ConnGuard {
         ServerState& st;
         int& fd;
@@ -2455,152 +2508,245 @@ void handle_connection(ServerState& st, int fd) {
         }
     } conn_guard{st, fd};
 
-    std::string method, path, body, err_msg;
-    int err_status = 0;
-    bool client_keep_alive = false;
-    RequestHeaders req_hdr;
-    HttpBodyState body_st;
-    auto send_read_err = [&](const std::string& cors_hdr = {}) {
-        if (err_status != 0) {
-            const char* stxt = (err_status == 413) ? "Payload Too Large"
-                             : (err_status == 431) ? "Request Header Fields Too Large"
-                             : (err_status == 417) ? "Expectation Failed"
-                             : (err_status == 408) ? "Request Timeout"
-                             : "Bad Request";
-            send_json_response(fd, err_status, stxt, make_openai_error_json(err_msg), cors_hdr);
+    std::string rx_carry;
+    int req_count = initial_req_count;
+
+    while (fd >= 0 && !g_shutdown_requested.load(std::memory_order_relaxed)) {
+        std::string method, path, body, err_msg;
+        int err_status = 0;
+        bool client_keep_alive = false;
+        bool clean_eof = false;
+        RequestHeaders req_hdr;
+        HttpBodyState body_st;
+
+        auto send_read_err = [&](const std::string& cors_hdr = {}) {
+            if (err_status != 0) {
+                const char* stxt = (err_status == 413) ? "Payload Too Large"
+                                 : (err_status == 431) ? "Request Header Fields Too Large"
+                                 : (err_status == 417) ? "Expectation Failed"
+                                 : (err_status == 408) ? "Request Timeout"
+                                 : (err_status == 503) ? "Service Unavailable"
+                                 : "Bad Request";
+                send_json_response(fd, err_status, stxt, make_openai_error_json(err_msg), cors_hdr);
+                drain_and_halfclose_on_error(fd);
+            }
+        };
+
+        const int hdr_timeout_ms = (req_count > initial_req_count) ? 5000 : 15000;
+        if (!read_http_headers(fd, rx_carry, method, path, req_hdr, body_st, err_status, err_msg,
+                               client_keep_alive, hdr_timeout_ms, &clean_eof)) {
+            if (!clean_eof) send_read_err();
+            return;
+        }
+        ++req_count;
+
+        // Refuse web pages and unauthenticated callers before reading any request body or sending 100 Continue.
+        const std::string cors = allowed_cors_origin(st.cfg, req_hdr.origin);
+        if (!is_allowed_host_header(st.cfg, req_hdr.host)) {
+            send_json_response(fd, 403, "Forbidden", make_openai_error_json(
+                "Host header '" + req_hdr.host + "' is not allowed while the server listens on a loopback address"));
             drain_and_halfclose_on_error(fd);
+            return;
         }
-    };
-
-    if (!read_http_headers(fd, method, path, req_hdr, body_st, err_status, err_msg, client_keep_alive)) {
-        send_read_err();
-        return;
-    }
-
-    // Refuse web pages and unauthenticated callers before reading any request body or sending 100 Continue.
-    const std::string cors = allowed_cors_origin(st.cfg, req_hdr.origin);
-    if (!is_allowed_host_header(st.cfg, req_hdr.host)) {
-        send_json_response(fd, 403, "Forbidden", make_openai_error_json(
-            "Host header '" + req_hdr.host + "' is not allowed while the server listens on a loopback address"));
-        drain_and_halfclose_on_error(fd);
-        return;
-    }
-    if (!req_hdr.origin.empty() && cors.empty()) {
-        send_json_response(fd, 403, "Forbidden", make_openai_error_json(
-            "Origin '" + req_hdr.origin + "' is not allowed; start the server with --cors-origin to allow it"));
-        drain_and_halfclose_on_error(fd);
-        return;
-    }
-    if (method != "OPTIONS" && !has_valid_api_key(st.cfg, req_hdr)) {
-        send_json_response(fd, 401, "Unauthorized",
-                           make_openai_error_json("missing or invalid API key", "authentication_error"), cors);
-        drain_and_halfclose_on_error(fd);
-        return;
-    }
-
-    // Strip optional ?query string from route path
-    std::string route = path;
-    size_t qm = route.find('?');
-    if (qm != std::string::npos) route.resize(qm);
-
-    if (method == "OPTIONS") {
-        std::string resp = "HTTP/1.1 204 No Content\r\n";
-        if (!cors.empty()) {
-            // Allow the headers the client says it will send: SDKs add their own (x-stainless-*, anthropic-*).
-            const std::string allow_hdrs = sanitize_cors_request_headers(req_hdr.cors_request_headers);
-            resp += cors_header_lines(cors);
-            resp += "Access-Control-Allow-Headers: " +
-                    (allow_hdrs.empty() ? std::string("Content-Type, Authorization, X-API-Key")
-                                        : allow_hdrs) + "\r\n";
-            resp += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
-            resp += "Access-Control-Max-Age: 600\r\n";
-        }
-        resp += "Connection: close\r\n\r\n";
-        send_str(fd, resp);
-        return;
-    }
-
-    if (route == "/health") {
-        handle_health(st, fd, method, cors);
-        return;
-    }
-
-    if (route == "/v1/models") {
-        handle_models(st, fd, method, cors);
-        return;
-    }
-
-    const bool is_count_tokens = (method == "POST" && route == "/v1/messages/count_tokens");
-    const bool is_prewarm = (method == "POST" && (route == "/v1/messages/prewarm" || route == "/v1/prewarm"));
-    const bool is_gen = (method == "POST" &&
-                         (route == "/v1/chat/completions" || route == "/v1/completions" || route == "/v1/messages"));
-    if (!is_count_tokens && !is_prewarm && !is_gen) {
-        send_json_response(fd, 404, "Not Found", make_openai_error_json("not found", "invalid_request_error"), cors);
-        drain_and_halfclose_on_error(fd);
-        return;
-    }
-
-    if (!read_http_body(fd, body_st, body, err_status, err_msg)) {
-        send_read_err(cors);
-        return;
-    }
-
-    if (is_count_tokens) {
-        handle_count_tokens(st, fd, body, cors);
-        return;
-    }
-
-    // Prewarm endpoints (Anthropic and OpenAI request schemas)
-    if (is_prewarm) {
-        handle_prewarm_request(st, fd, body, route == "/v1/messages/prewarm", client_keep_alive, cors);
-        return;
-    }
-
-    const ApiMode api_mode = (route == "/v1/messages") ? ApiMode::ANTHROPIC_MESSAGES
-                           : ((route == "/v1/chat/completions") ? ApiMode::OPENAI_CHAT
-                                                                : ApiMode::OPENAI_COMPLETION);
-    GenerationRequest gen(st, fd, api_mode, client_keep_alive, cors);
-    try {
-        if (!gen.parse(body) || !gen.run_locked() || !gen.send_response()) return;
-    } catch (const std::exception& ex) {
-        std::fprintf(stderr, "[mometal] GPU/inference fault on %s: %s (resetting model state)\n",
-                     route.c_str(), ex.what());
-        {
-            std::lock_guard<std::mutex> lk(st.infer_mtx);
-            try { reset_model_state(st); } catch (...) {}
-        }
-        // Only send an HTTP 503 response if headers were not already written (never corrupt an open SSE stream).
-        if (fd >= 0 && !gen.headers_sent) {
-            const std::string err_body = gen.is_anthropic
-                ? make_anthropic_error_json(std::string("GPU inference fault: ") + ex.what(), "overloaded_error")
-                : make_openai_error_json(std::string("GPU inference fault: ") + ex.what(), "server_error");
-            send_json_response(fd, 503, "Service Unavailable", err_body, cors);
+        if (!req_hdr.origin.empty() && cors.empty()) {
+            send_json_response(fd, 403, "Forbidden", make_openai_error_json(
+                "Origin '" + req_hdr.origin + "' is not allowed; start the server with --cors-origin to allow it"));
             drain_and_halfclose_on_error(fd);
+            return;
         }
-        return;
-    }
+        if (method != "OPTIONS" && !has_valid_api_key(st.cfg, req_hdr)) {
+            send_json_response(fd, 401, "Unauthorized",
+                               make_openai_error_json("missing or invalid API key", "authentication_error"), cors);
+            drain_and_halfclose_on_error(fd);
+            return;
+        }
 
-    // Close the client socket first: the disk checkpoint below is started from this thread, under infer_mtx.
-    if (fd >= 0) {
-        close(fd);
-        fd = -1;
-    }
-    if (gen.want_disk_save && gen.conn_ok &&
-        st.urgent_requests.load(std::memory_order_acquire) == 0 &&
-        !g_shutdown_requested.load(std::memory_order_relaxed)) {
-        std::unique_lock<std::mutex> dlk(st.infer_mtx, std::try_to_lock);
-        if (dlk.owns_lock() &&
+        const bool can_keep_alive = allow_keep_alive && client_keep_alive &&
+                                    (req_count < MAX_KEEPALIVE_REQUESTS) &&
+                                    !g_shutdown_requested.load(std::memory_order_relaxed);
+
+        auto finish_or_park_keepalive = [&](bool sent_ok, bool resp_ka) -> bool {
+            if (!sent_ok || !resp_ka || g_shutdown_requested.load(std::memory_order_relaxed)) {
+                return false; // close connection
+            }
+            if (!rx_carry.empty()) {
+                return true; // pipelined bytes already buffered: serve next request immediately
+            }
+            if (idle_pool && idle_pool->park(fd, req_count)) {
+                return false; // parked on kqueue; worker exits immediately
+            }
+            return true; // standalone keep-alive loop (e.g. serve_single_http_connection)
+        };
+
+        // Strip optional ?query string from route path
+        std::string route = path;
+        size_t qm = route.find('?');
+        if (qm != std::string::npos) route.resize(qm);
+
+        if (method == "OPTIONS") {
+            const bool no_body = (body_st.content_len == 0 && !body_st.chunked);
+            const bool ka = can_keep_alive && no_body;
+            if (no_body && !body_st.initial_bytes.empty()) {
+                rx_carry = std::move(body_st.initial_bytes);
+            }
+            std::string resp = "HTTP/1.1 204 No Content\r\n";
+            if (!cors.empty()) {
+                // Allow the headers the client says it will send: SDKs add their own (x-stainless-*, anthropic-*).
+                const std::string allow_hdrs = sanitize_cors_request_headers(req_hdr.cors_request_headers);
+                resp += cors_header_lines(cors);
+                resp += "Access-Control-Allow-Headers: " +
+                        (allow_hdrs.empty() ? std::string("Content-Type, Authorization, X-API-Key")
+                                            : allow_hdrs) + "\r\n";
+                resp += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+                resp += "Access-Control-Max-Age: 600\r\n";
+            }
+            resp += "Content-Length: 0\r\n";
+            resp += ka ? ("Connection: keep-alive\r\nKeep-Alive: timeout=" +
+                          std::to_string(KEEPALIVE_IDLE_TIMEOUT_SEC) + ", max=" +
+                          std::to_string(MAX_KEEPALIVE_REQUESTS) + "\r\n\r\n")
+                       : "Connection: close\r\n\r\n";
+            const bool ok = send_str(fd, resp);
+            if (!finish_or_park_keepalive(ok, ka)) return;
+            continue;
+        }
+
+        if (route == "/health") {
+            const bool no_body = (body_st.content_len == 0 && !body_st.chunked);
+            const bool ka = can_keep_alive && no_body;
+            if (no_body && !body_st.initial_bytes.empty()) {
+                rx_carry = std::move(body_st.initial_bytes);
+            }
+            const bool ok = handle_health(st, fd, method, cors, ka);
+            if (!finish_or_park_keepalive(ok, ka)) return;
+            continue;
+        }
+
+        if (route == "/v1/models") {
+            const bool no_body = (body_st.content_len == 0 && !body_st.chunked);
+            const bool ka = can_keep_alive && no_body;
+            if (no_body && !body_st.initial_bytes.empty()) {
+                rx_carry = std::move(body_st.initial_bytes);
+            }
+            const bool ok = handle_models(st, fd, method, cors, ka);
+            if (!finish_or_park_keepalive(ok, ka)) return;
+            continue;
+        }
+
+        const bool is_count_tokens = (method == "POST" && route == "/v1/messages/count_tokens");
+        const bool is_prewarm = (method == "POST" && (route == "/v1/messages/prewarm" || route == "/v1/prewarm"));
+        const bool is_gen = (method == "POST" &&
+                             (route == "/v1/chat/completions" || route == "/v1/completions" || route == "/v1/messages"));
+        if (!is_count_tokens && !is_prewarm && !is_gen) {
+            send_json_response(fd, 404, "Not Found", make_openai_error_json("not found", "invalid_request_error"), cors);
+            drain_and_halfclose_on_error(fd);
+            return;
+        }
+
+        struct BodyBudgetGuard {
+            std::atomic<size_t>& counter;
+            size_t reserved = 0;
+            void release() {
+                if (reserved > 0) {
+                    counter.fetch_sub(reserved, std::memory_order_acq_rel);
+                    reserved = 0;
+                }
+            }
+            ~BodyBudgetGuard() { release(); }
+        } body_budget{st.inflight_body_bytes, 0};
+
+        if (!read_http_body(fd, body_st, body, rx_carry, err_status, err_msg,
+                            &st.inflight_body_bytes, ServerState::MAX_TOTAL_INFLIGHT_BODY_BYTES,
+                            &body_budget.reserved)) {
+            send_read_err(cors);
+            return;
+        }
+
+        if (is_count_tokens) {
+            const bool ok = handle_count_tokens(st, fd, body, cors, can_keep_alive);
+            body_budget.release();
+            if (!finish_or_park_keepalive(ok, can_keep_alive)) return;
+            continue;
+        }
+
+        // Prewarm endpoints (Anthropic and OpenAI request schemas)
+        if (is_prewarm) {
+            bool prewarm_ok = true;
+            handle_prewarm_request(st, fd, body, route == "/v1/messages/prewarm", client_keep_alive,
+                                   cors, can_keep_alive, prewarm_ok);
+            body.clear();
+            body.shrink_to_fit();
+            body_budget.release();
+            if (!finish_or_park_keepalive(prewarm_ok, can_keep_alive)) return;
+            continue;
+        }
+
+        const ApiMode api_mode = (route == "/v1/messages") ? ApiMode::ANTHROPIC_MESSAGES
+                               : ((route == "/v1/chat/completions") ? ApiMode::OPENAI_CHAT
+                                                                    : ApiMode::OPENAI_COMPLETION);
+        GenerationRequest gen(st, fd, api_mode, client_keep_alive, can_keep_alive, cors);
+        bool parsed_ok = false;
+        try {
+            parsed_ok = gen.parse(body);
+            body_budget.release();
+            if (!parsed_ok) {
+                // Validation 400 error was already sent; keep connection alive if negotiated.
+                if (!finish_or_park_keepalive(true, can_keep_alive)) return;
+                continue;
+            }
+            if (!gen.run_locked() || !gen.send_response()) return;
+        } catch (const std::exception& ex) {
+            body_budget.release();
+            std::fprintf(stderr, "[mometal] GPU/inference fault on %s: %s (resetting model state)\n",
+                         route.c_str(), ex.what());
+            {
+                std::lock_guard<std::mutex> lk(st.infer_mtx);
+                try { reset_model_state(st); } catch (...) {}
+            }
+            // Only send an HTTP 503 response if headers were not already written (never corrupt an open SSE stream).
+            if (fd >= 0 && !gen.headers_sent) {
+                const std::string err_body = gen.is_anthropic
+                    ? make_anthropic_error_json(std::string("GPU inference fault: ") + ex.what(), "overloaded_error")
+                    : make_openai_error_json(std::string("GPU inference fault: ") + ex.what(), "server_error");
+                send_json_response(fd, 503, "Service Unavailable", err_body, cors);
+                drain_and_halfclose_on_error(fd);
+            }
+            return;
+        }
+
+        const bool keep_after_gen = can_keep_alive && gen.conn_ok && !gen.stream && !gen.has_deferred_error;
+        bool parked_or_closed = false;
+        if (keep_after_gen) {
+            if (rx_carry.empty() && idle_pool && idle_pool->park(fd, req_count)) {
+                parked_or_closed = true;
+            }
+        } else {
+            // Close the client socket before the optional disk checkpoint below.
+            if (fd >= 0) {
+                close(fd);
+                fd = -1;
+            }
+            parked_or_closed = true;
+        }
+
+        if (gen.want_disk_save && gen.conn_ok &&
             st.urgent_requests.load(std::memory_order_acquire) == 0 &&
-            !g_shutdown_requested.load(std::memory_order_relaxed) &&
-            static_cast<int>(st.state_tokens.size()) >= st.cfg.min_disk_cache_tokens &&
-            static_cast<int>(st.state_tokens.size()) == st.model.position()) {
-            try {
-                st.disk_cache.save(st.model, st.state_tokens, st.state_image_hashes,
-                                   /*min_advance_tokens=*/512, /*skip_if_busy=*/true);
-            } catch (const std::exception& ex) {
-                std::fprintf(stderr, "[mometal] disk cache save failed: %s\n", ex.what());
-            } catch (...) {}
+            !g_shutdown_requested.load(std::memory_order_relaxed)) {
+            std::unique_lock<std::mutex> dlk(st.infer_mtx, std::try_to_lock);
+            if (dlk.owns_lock() &&
+                st.urgent_requests.load(std::memory_order_acquire) == 0 &&
+                !g_shutdown_requested.load(std::memory_order_relaxed) &&
+                static_cast<int>(st.state_tokens.size()) >= st.cfg.min_disk_cache_tokens &&
+                static_cast<int>(st.state_tokens.size()) == st.model.position()) {
+                try {
+                    st.disk_cache.save(st.model, st.state_tokens, st.state_image_hashes,
+                                       /*min_advance_tokens=*/512, /*skip_if_busy=*/true);
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "[mometal] disk cache save failed: %s\n", ex.what());
+                } catch (...) {}
+            }
         }
+
+        if (parked_or_closed) return;
     }
 }
 
@@ -2624,7 +2770,7 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
     struct sigaction sa{};
     sa.sa_handler = handle_shutdown_signal;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0; // no SA_RESTART, so poll() returns on SIGINT/SIGTERM
+    sa.sa_flags = 0; // no SA_RESTART, so kevent()/poll() returns on SIGINT/SIGTERM
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
 
@@ -2707,10 +2853,28 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
     };
     auto worker_gate = std::make_shared<WorkerGate>();
     auto st = std::make_shared<ServerState>(model, tok, cfg, model_id);
+    auto idle_pool = std::make_shared<IdleKeepAlivePool>();
     if (st->disk_cache.enabled()) {
         std::fprintf(stderr, "[mometal] Disk prefix cache enabled: %s (min %d tokens)\n",
                      cfg.cache_dir.c_str(), cfg.min_disk_cache_tokens);
     }
+
+    int kq = -1;
+#ifdef MOMETAL_USE_KQUEUE
+    kq = kqueue();
+    if (kq >= 0) {
+        fcntl(kq, F_SETFD, FD_CLOEXEC);
+        struct kevent init_evs[2]{};
+        EV_SET(&init_evs[0], static_cast<uintptr_t>(srv), EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
+        EV_SET(&init_evs[1], 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+        if (kevent(kq, init_evs, 2, nullptr, 0, nullptr) != 0) {
+            close(kq);
+            kq = -1;
+        }
+    }
+    idle_pool->kq_fd = kq;
+#endif
+    std::unordered_map<int, IdleKeepAlivePool::Entry> idle_map;
 
     struct KeepWarmControl {
         std::mutex mtx;
@@ -2720,18 +2884,20 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
     auto kw_ctrl = std::make_shared<KeepWarmControl>();
     std::thread keep_warm_thread;
 
-    // Joins the keep-warm thread and waits for every detached worker before `model` and `tok` go out of scope,
-    // also when an exception unwinds out of the accept loop.
+    // Joins the keep-warm thread, closes idle keep-alive sockets, and waits for every worker before
+    // `model` and `tok` go out of scope, also when an exception unwinds out of the accept loop.
     struct ServerShutdownGuard {
         int& srv_fd;
+        int& kq_fd;
+        std::shared_ptr<IdleKeepAlivePool>& pool;
+        std::unordered_map<int, IdleKeepAlivePool::Entry>& imap;
         std::shared_ptr<WorkerGate>& gate;
         std::shared_ptr<KeepWarmControl>& kw;
         std::thread& kw_thr;
         std::shared_ptr<ServerState>& state;
         Model& model_ref;
         bool completed = false;
-        ~ServerShutdownGuard() {
-            if (completed) return;
+        void teardown() {
             g_shutdown_requested.store(true, std::memory_order_relaxed);
             if (srv_fd >= 0) { close(srv_fd); srv_fd = -1; }
             {
@@ -2741,15 +2907,32 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
             kw->cv.notify_all();
             if (kw_thr.joinable()) kw_thr.join();
             {
+                std::lock_guard<std::mutex> lk(pool->mtx);
+                pool->closing = true;
+                for (auto& e : pool->pending_register) {
+                    if (e.fd >= 0) close(e.fd);
+                }
+                pool->pending_register.clear();
+                pool->tracked_count = 0;
+            }
+            for (auto& kv : imap) {
+                if (kv.first >= 0) close(kv.first);
+            }
+            imap.clear();
+            {
                 std::unique_lock<std::mutex> lk(gate->mtx);
                 gate->cv.wait(lk, [&]() { return gate->live_threads == 0; });
             }
+            if (kq_fd >= 0) { close(kq_fd); kq_fd = -1; }
             state.reset();
             try { model_ref.wait_pending_save(); } catch (...) {}
         }
-    } shutdown_guard{srv, worker_gate, kw_ctrl, keep_warm_thread, st, model};
+        ~ServerShutdownGuard() {
+            if (!completed) teardown();
+        }
+    } shutdown_guard{srv, kq, idle_pool, idle_map, worker_gate, kw_ctrl, keep_warm_thread, st, model};
 
-    // Keep-warm pings run on their own thread, so the accept loop does not wait on Metal or the ANE.
+    // Keep-warm pings run on their own thread, so the event loop does not wait on Metal or the ANE.
     if (cfg.enable_keep_warm) {
         keep_warm_thread = std::thread([st, kw_ctrl]() {
             int64_t last_keep_warm_ns = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -2797,54 +2980,23 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
         });
     }
 
-    while (!g_shutdown_requested.load(std::memory_order_relaxed)) {
-        pollfd pfd{};
-        pfd.fd = srv;
-        pfd.events = POLLIN;
-        int pr = poll(&pfd, 1, 250);
-        if (g_shutdown_requested.load(std::memory_order_relaxed)) break;
-        if (pr <= 0) continue;
-
-        sockaddr_storage cli{};
-        socklen_t cli_len = sizeof(cli);
-        int fd = accept(srv, reinterpret_cast<sockaddr*>(&cli), &cli_len);
-        if (fd < 0) {
-            // Out of file descriptors or buffers: poll() would report the socket ready again at once, so wait.
-            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            }
-            continue;
-        }
-        fcntl(fd, F_SETFD, FD_CLOEXEC);
-
-        int nodelay = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-#ifdef SO_NOSIGPIPE
-        int nosig = 1;
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
-#endif
-
-        // Over the connection limit: reply 503 with a 200 ms send timeout, so the accept loop is not held up.
+    auto dispatch_worker = [&](int fd, int prev_reqs) {
+        // Over the connection limit: reply 503 with a 200 ms send timeout, so the event loop is not held up.
         if (st->active_conns.fetch_add(1, std::memory_order_acq_rel) >= MAX_ACTIVE_CONNS) {
             st->active_conns.fetch_sub(1, std::memory_order_acq_rel);
             send_json_response(fd, 503, "Service Unavailable",
                                make_openai_error_json("too many active connections", "server_error"),
                                {}, /*head_only=*/false, /*timeout_ms=*/200);
             close(fd);
-            continue;
+            return;
         }
-
-        timeval rtv{15, 0};
-        timeval stv{30, 0};
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
-
         {
             std::lock_guard<std::mutex> lk(worker_gate->mtx);
             ++worker_gate->live_threads;
         }
         try {
-            std::thread([st, worker_gate, fd]() mutable {
+            IdleKeepAlivePool* pool_ptr = (kq >= 0) ? idle_pool.get() : nullptr;
+            std::thread([st, worker_gate, idle_pool, pool_ptr, fd, prev_reqs]() mutable {
                 struct WorkerExitGuard {
                     std::shared_ptr<ServerState>& state;
                     std::shared_ptr<WorkerGate>& gate;
@@ -2860,7 +3012,7 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
                 } exit_guard{st, worker_gate};
 
                 try {
-                    handle_connection(*st, fd);
+                    handle_connection(*st, fd, /*allow_keep_alive=*/true, pool_ptr, prev_reqs);
                 } catch (const std::exception& ex) {
                     std::fprintf(stderr, "[mometal] Unhandled connection exception: %s\n", ex.what());
                 } catch (...) {
@@ -2875,29 +3027,132 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
                 worker_gate->cv.notify_all();
             }
         }
+    };
+
+    auto accept_ready_clients = [&]() {
+        while (!g_shutdown_requested.load(std::memory_order_relaxed)) {
+            sockaddr_storage cli{};
+            socklen_t cli_len = sizeof(cli);
+            int fd = accept(srv, reinterpret_cast<sockaddr*>(&cli), &cli_len);
+            if (fd < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+                if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                break;
+            }
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+            int nodelay = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+#ifdef SO_NOSIGPIPE
+            int nosig = 1;
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
+            timeval rtv{15, 0};
+            timeval stv{30, 0};
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+            dispatch_worker(fd, /*prev_reqs=*/0);
+        }
+    };
+
+#ifdef MOMETAL_USE_KQUEUE
+    if (kq >= 0) {
+        constexpr int kMaxEvents = 64;
+        struct kevent events[kMaxEvents];
+        const struct timespec ts{0, 250000000L}; // 250 ms tick for idle keep-alive sweeps & shutdown checks
+
+        while (!g_shutdown_requested.load(std::memory_order_relaxed)) {
+            // Register any keep-alive sockets newly parked by workers.
+            {
+                std::vector<IdleKeepAlivePool::Entry> to_add;
+                {
+                    std::lock_guard<std::mutex> lk(idle_pool->mtx);
+                    to_add.swap(idle_pool->pending_register);
+                }
+                for (const auto& entry : to_add) {
+                    struct kevent reg{};
+                    EV_SET(&reg, static_cast<uintptr_t>(entry.fd), EVFILT_READ,
+                           EV_ADD | EV_ENABLE | EV_ONESHOT, 0, 0, nullptr);
+                    if (kevent(kq, &reg, 1, nullptr, 0, nullptr) == 0) {
+                        idle_map[entry.fd] = entry;
+                    } else {
+                        close(entry.fd);
+                        std::lock_guard<std::mutex> lk(idle_pool->mtx);
+                        if (idle_pool->tracked_count > 0) --idle_pool->tracked_count;
+                    }
+                }
+            }
+
+            // Expire idle keep-alive sockets older than KEEPALIVE_IDLE_TIMEOUT_SEC.
+            if (!idle_map.empty()) {
+                const auto now = SteadyClock::now();
+                for (auto it = idle_map.begin(); it != idle_map.end(); ) {
+                    if (now - it->second.idle_since >= std::chrono::seconds(KEEPALIVE_IDLE_TIMEOUT_SEC)) {
+                        const int exp_fd = it->first;
+                        struct kevent del{};
+                        EV_SET(&del, static_cast<uintptr_t>(exp_fd), EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+                        (void)kevent(kq, &del, 1, nullptr, 0, nullptr);
+                        close(exp_fd);
+                        it = idle_map.erase(it);
+                        std::lock_guard<std::mutex> lk(idle_pool->mtx);
+                        if (idle_pool->tracked_count > 0) --idle_pool->tracked_count;
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+
+            const int nev = kevent(kq, nullptr, 0, events, kMaxEvents, &ts);
+            if (g_shutdown_requested.load(std::memory_order_relaxed)) break;
+            if (nev <= 0) continue;
+
+            for (int i = 0; i < nev; ++i) {
+                const struct kevent& ev = events[i];
+                if (ev.filter == EVFILT_USER) continue;
+                const int ev_fd = static_cast<int>(ev.ident);
+                if (ev_fd == srv) {
+                    accept_ready_clients();
+                    continue;
+                }
+                auto it = idle_map.find(ev_fd);
+                if (it == idle_map.end()) continue;
+                const int prev_reqs = it->second.req_count;
+                idle_map.erase(it);
+                {
+                    std::lock_guard<std::mutex> lk(idle_pool->mtx);
+                    if (idle_pool->tracked_count > 0) --idle_pool->tracked_count;
+                }
+                if ((ev.flags & EV_EOF) && ev.data == 0) {
+                    close(ev_fd);
+                } else {
+                    dispatch_worker(ev_fd, prev_reqs);
+                }
+            }
+        }
+    } else
+#endif
+    {
+        while (!g_shutdown_requested.load(std::memory_order_relaxed)) {
+            pollfd pfd{};
+            pfd.fd = srv;
+            pfd.events = POLLIN;
+            int pr = poll(&pfd, 1, 250);
+            if (g_shutdown_requested.load(std::memory_order_relaxed)) break;
+            if (pr <= 0) continue;
+            accept_ready_clients();
+        }
     }
 
-    close(srv);
-    srv = -1;
-    {
-        std::lock_guard<std::mutex> lk(kw_ctrl->mtx);
-        kw_ctrl->stop = true;
-    }
-    kw_ctrl->cv.notify_all();
-    if (keep_warm_thread.joinable()) keep_warm_thread.join();
     int pending = st->active_conns.load(std::memory_order_acquire);
     std::fprintf(stderr, "\n[mometal] Shutting down gracefully (%d active connection(s))...\n", pending);
-    {
-        std::unique_lock<std::mutex> lk(worker_gate->mtx);
-        worker_gate->cv.wait(lk, [&]() { return worker_gate->live_threads == 0; });
-    }
-    st.reset();
-    model.wait_pending_save();
+    shutdown_guard.teardown();
     shutdown_guard.completed = true;
     std::fprintf(stderr, "[mometal] Shutdown complete.\n");
 }
 
-void serve_single_http_connection(Model& model, const Tokenizer& tok, const ServerConfig& cfg, int client_fd) {
+void serve_single_http_connection(Model& model, const Tokenizer& tok, const ServerConfig& cfg,
+                                  int client_fd, bool allow_keep_alive) {
     if (client_fd < 0) return;
     struct FdGuard {
         int fd = -1;
@@ -2912,7 +3167,7 @@ void serve_single_http_connection(Model& model, const Tokenizer& tok, const Serv
     ServerState st(model, tok, cfg, model_id);
     st.active_conns.fetch_add(1, std::memory_order_acq_rel);
     fd_guard.fd = -1; // handle_connection's ConnGuard owns client_fd from here on
-    handle_connection(st, client_fd);
+    handle_connection(st, client_fd, allow_keep_alive, /*idle_pool=*/nullptr, /*initial_req_count=*/0);
     model.wait_pending_save();
 }
 

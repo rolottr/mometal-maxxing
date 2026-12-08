@@ -1,17 +1,12 @@
-#import <Foundation/Foundation.h>
+// Pure C++20 CLI entry point (zero ObjC++ / zero Metal headers).
 
+#include "cli.hpp"
 #include "ane_builder.hpp"
 #include "ane_policy.hpp"
-#include "ane_runtime.hpp"
-#include "inkling2.hpp"
 #include "json.hpp"
-#include "metal_ctx.hpp"
-#include "model_spec.hpp"
 #include "output_fsm.hpp"
 #include "prefix_cache.hpp"
-#include "qwen38.hpp"
-#include "qwen4.hpp"
-#include "safetensors.hpp"
+#include "runtime.hpp"
 #include "sampler.hpp"
 #include "server.hpp"
 #include "tokenizer.hpp"
@@ -27,206 +22,85 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#ifdef __APPLE__
 #include <malloc/malloc.h>
+#endif
 #include <memory>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
-#include <sys/sysctl.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
 
-using namespace mi;
-#include "cli_args.hpp"
+namespace mi {
 
-using namespace mi;
-
-static std::unique_ptr<Model> load_model(
-    MetalContext& ctx, const std::string& dir, int max_seq, bool max_seq_explicit, bool exact_nvfp4_act,
-    const std::string& mtp_dir, int mtp_depth, bool enable_pld,
-    const std::string& ane_models_dir, const std::string& ane_tag, int kv_bits, bool kv_bits_explicit,
-    int ane_share_layers, bool ane_share_explicit, int sparse_kv_budget = 0,
-    const std::string& dflash_dir = "", bool dflash_explicit = false, int ane_rows = 256,
-    bool ane_conv4d = true, bool ane_rows_explicit = false,
-    const q4m::LoopOptions& loop_opt = {},
-    const q4m::EditOptions& edit_opt = {}
-) {
-    Json cfg = parse_json(read_file_to_string(dir + "/config.json"));
-    std::string mtype = cfg["model_type"].as_string();
-    if (mtype == "qwen3_5" || mtype == "qwen3_5_text") {
-        int q_depth = (mtp_depth > 0) ? mtp_depth : 5;
-        return std::make_unique<Qwen38Model>(ctx, dir, max_seq, mtp_dir, q_depth, enable_pld, ane_models_dir, ane_tag,
-                                             kv_bits, ane_share_layers, sparse_kv_budget, dflash_dir, ane_rows,
-                                             ane_conv4d, ane_share_explicit);
-    }
-    if (mtype == "qwen4_moe" || mtype == "qwen4_moe_text") {
-        // Qwen4-35B-A3B supports paged KV16/KV8/KV4 (default KV8) and speculative decoding with DFlash 2 (--dflash) or
-        // its MTP head (--mtp). Report options given for other models and go on without them.
-        std::vector<std::string> ignored;
-        if (sparse_kv_budget > 0) ignored.push_back("--sparse-kv-budget");
-        if (!ignored.empty()) {
-            std::fprintf(stderr, "[mometal] Warning: Qwen4 does not support these options and ignores them:");
-            for (const auto& f : ignored) std::fprintf(stderr, " %s", f.c_str());
-            std::fprintf(stderr, " (native QSA sparse attention)\n");
-        }
-        const int q4_kv_bits = kv_bits_explicit ? kv_bits : 8;
-        // ANE prefill: the input projections run as CoreML packs, a separate copy of those weights (FP16 by default, --ane-tag
-        // i8 for int8 per output row), built into the cache directory on first use. Qwen4 has no single-copy ANE-share mode:
-        // --ane-share and --no-ane-share both select this path. --ane-models off (or none) keeps the GPU-only prefill;
-        // --ane-models <dir> uses the packs in <dir> as they are. With --ane-models auto (the default) it is on when the
-        // weights, the packs and a 4 GB reserve fit in 85% of the RAM.
-        Qwen4AneConfig acfg;
-        const bool models_off = (ane_models_dir == "off" || ane_models_dir == "none");
-        if (ane_share_explicit && ane_share_layers > 0)
-            std::fprintf(stderr, "[mometal] Note: Qwen4 has no single-copy --ane-share; it uses the separate-copy CoreML path "
-                                 "(its own copy of the input projections, works with SIP on)%s\n",
-                         models_off ? ", which --ane-models off turns off" : "");
-        if (!models_off) {
-            const int q4_ane_rows = ane_rows_explicit ? ane_rows : 256;
-            AneLinearBuildOptions lo;
-            lo.model_dir = dir;
-            lo.format = (ane_tag == "auto" || ane_tag.empty()) ? "f16" : ane_tag;
-            lo.rows = q4_ane_rows;
-            lo.packs = qwen4_ane_linear_packs(dir);
-            const bool auto_dir = (ane_models_dir == "auto");
-            bool want = !auto_dir || ane_share_explicit;
-            if (!want) {
-                uint64_t weights = qwen4_wired_weight_bytes(dir), ram = 0;
-                size_t len = sizeof(ram);
-                if (sysctlbyname("hw.memsize", &ram, &len, nullptr, 0) != 0) ram = 0;
-                if (weights == 0) {
-                    std::error_code ec;
-                    for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
-                        if (ec) break;
-                        std::error_code fec;
-                        if (f.path().extension() == ".safetensors" && f.is_regular_file(fec) && !fec) {
-                            const auto sz = f.file_size(fec);
-                            if (!fec) weights += sz;
-                        }
-                    }
-                }
-                const uint64_t packs = qwen4_ane_linear_pack_bytes(dir, lo.format);
-                want = ram > 0 && weights + packs + (4ull << 30) <= ram / 100 * 85;
-                if (!want)
-                    std::fprintf(stderr, "[mometal] Qwen4 prefill on the GPU only: wired weights (%.1f GB) and ANE packs (%.1f GB) "
-                                         "leave too little of %.0f GB RAM (pass --no-ane-share to use the ANE anyway)\n",
-                                 weights / 1e9, packs / 1e9, ram / 1e9);
-            }
-            if (want) {
-                const std::string pdir = auto_dir ? default_ane_linear_dir(dir, lo.format, q4_ane_rows) : ane_models_dir;
-                std::string why;
-                bool ok = verify_ane_linear_packs(lo, pdir, &why);
-                if (!ok && auto_dir) {
-                    lo.out_dir = pdir;
-                    const AneBuildResult br = build_ane_linear_packs(lo);
-                    ok = br.ok;
-                    if (!ok) why = br.error;
-                }
-                if (ok) {
-                    acfg.dir = pdir;
-                    acfg.format = lo.format;
-                    acfg.verified = true;
-                } else {
-                    std::fprintf(stderr, "[mometal] Warning: Qwen4 ANE packs in %s are not usable (%s); prefill runs on the GPU only\n",
-                                 pdir.c_str(), why.c_str());
-                }
-            }
-        }
-        // Without --max-seq, Qwen4 takes its own default limit (its paged KV slabs grow lazily with the context).
-        return std::make_unique<Qwen4Model>(ctx, dir, max_seq_explicit ? max_seq : Qwen4Model::kDefaultMaxContext, acfg, mtp_dir,
-                                            mtp_depth, enable_pld, q4_kv_bits, dflash_dir, loop_opt, edit_opt);
-    }
-    if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
-        std::vector<std::string> ignored;
-        if (kv_bits_explicit && kv_bits != 16) ignored.push_back("--kv-bits");
-        if (dflash_explicit && !dflash_dir.empty() && dflash_dir != "off" && dflash_dir != "none") ignored.push_back("--dflash");
-        if (ane_share_explicit && ane_share_layers > 0) ignored.push_back("--ane-share");
-        if (ane_models_dir != "auto" && ane_models_dir != "off" && ane_models_dir != "none") ignored.push_back("--ane-models");
-        if (sparse_kv_budget > 0) ignored.push_back("--sparse-kv-budget");
-        if (!ignored.empty()) {
-            std::fprintf(stderr, "[mometal] Warning: Inkling2 ignores Qwen-only options:");
-            for (const auto& f : ignored) std::fprintf(stderr, " %s", f.c_str());
-            std::fprintf(stderr, "\n");
-        }
-        int i_depth = (mtp_depth > 0) ? mtp_depth : 3;
-        return std::make_unique<Inkling2Model>(ctx, dir, max_seq, exact_nvfp4_act, mtp_dir, i_depth);
-    }
-    throw std::runtime_error("Unsupported model_type in config.json: " + mtype);
+ModelLoadConfig Cli::make_load_config() const {
+    ModelLoadConfig cfg;
+    cfg.model_dir = model_dir;
+    cfg.mtp_path = mtp_dir;
+    cfg.dflash_dir = dflash_dir;
+    cfg.ane_dir = ane_models_dir;
+    cfg.ane_tag = ane_tag;
+    cfg.loop_dir = loop_opt.dir;
+    cfg.edit_path = edit_opt.path;
+    cfg.max_seq_len = max_seq;
+    cfg.max_seq_explicit = max_seq_explicit;
+    cfg.kv_bits = kv_bits;
+    cfg.kv_bits_explicit = kv_bits_explicit;
+    cfg.sparse_kv_budget = sparse_kv_budget;
+    cfg.mtp_depth = mtp_depth;
+    cfg.enable_pld = enable_pld;
+    cfg.ane_share_layers = ane_share_layers;
+    cfg.ane_share_explicit = ane_share_explicit;
+    cfg.ane_rows = ane_rows;
+    cfg.ane_rows_explicit = ane_rows_explicit;
+    cfg.ane_conv4d = ane_conv4d;
+    cfg.dflash_explicit = dflash_explicit;
+    cfg.exact_nvfp4_act = exact_nvfp4_act;
+    cfg.edit_scale = edit_opt.scale;
+    cfg.loop_opt = loop_opt;
+    cfg.edit_opt = edit_opt;
+    return cfg;
 }
-
-
-// The command line: runtime model/tokenizer state and command entry points.
-struct Cli : CliOptions {
-    // The tokenizer loads on a second thread while the model initializes. The guard joins the thread before
-    // tok is destroyed; the model and the Metal context are destroyed first.
-    Tokenizer tok;
-    std::thread tok_thread;
-    std::exception_ptr tok_err;
-    double tok_load_ms = 0.0;
-    bool tok_started = false;
-    struct TokJoinGuard {
-        std::thread& t;
-        ~TokJoinGuard() { if (t.joinable()) t.join(); }
-    } tok_join_guard{tok_thread};
-    std::unique_ptr<MetalContext> ctx_ptr;
-    std::unique_ptr<Model> model;
-
-    int build_ane();
-    void prepare_ane_models();
-    int run_command();
-    void wait_for_tokenizer();
-    void index_suffix_dirs();
-
-    int verify();
-    int eval_ppl();
-    int bench();
-    int serve();
-    int run();
-    int chat();
-};
-
-
-#include "cli_eval.hpp"
 
 // mometal build-ane: builds the CoreML MLP packs for the Neural Engine. Loads no model.
 int Cli::build_ane() {
     try {
-        @autoreleasepool {
-            // Qwen4: the input projection packs (FP16 by default, i8 for int8 per output row).
-            if (std::vector<AneLinearPack> lp = qwen4_ane_linear_packs(model_dir); !lp.empty()) {
-                AneLinearBuildOptions lo;
-                lo.model_dir = model_dir;
-                lo.out_dir = ane_out_dir;
-                lo.format = (ane_format == "auto" || ane_format.empty()) ? "f16" : ane_format;
-                lo.rows = ane_rows_explicit ? ane_rows : 256;
-                lo.workers = ane_workers;
-                lo.packs = std::move(lp);
-                AneBuildResult r = build_ane_linear_packs(lo);
-                if (!r.ok) {
-                    std::fprintf(stderr, "Error: %s\n", r.error.c_str());
-                    return 1;
-                }
-                return 0;
-            }
-            AneBuildOptions bopt;
-            bopt.model_dir = model_dir;
-            bopt.out_dir = ane_out_dir;
-            bopt.format = ane_format;
-            bopt.tag = ane_tag;
-            bopt.layers_spec = ane_layers_spec;
-            bopt.alpha = ane_alpha;
-            bopt.mse_clip = ane_mse_clip;
-            bopt.rows = ane_rows;
-            bopt.conv4d = ane_conv4d;
-            bopt.workers = ane_workers;
-            AneBuildResult r = build_ane_mlps_native(bopt);
+        ScopedAutoreleasePool arp;
+        // Qwen4: the input projection packs (FP16 by default, i8 for int8 per output row).
+        if (std::vector<AneLinearPack> lp = discover_qwen4_ane_linear_packs(model_dir); !lp.empty()) {
+            AneLinearBuildOptions lo;
+            lo.model_dir = model_dir;
+            lo.out_dir = ane_out_dir;
+            lo.format = (ane_format == "auto" || ane_format.empty()) ? "f16" : ane_format;
+            lo.rows = ane_rows_explicit ? ane_rows : 256;
+            lo.workers = ane_workers;
+            lo.packs = std::move(lp);
+            AneBuildResult r = build_ane_linear_packs(lo);
             if (!r.ok) {
                 std::fprintf(stderr, "Error: %s\n", r.error.c_str());
                 return 1;
             }
             return 0;
         }
+        AneBuildOptions bopt;
+        bopt.model_dir = model_dir;
+        bopt.out_dir = ane_out_dir;
+        bopt.format = ane_format;
+        bopt.tag = ane_tag;
+        bopt.layers_spec = ane_layers_spec;
+        bopt.alpha = ane_alpha;
+        bopt.mse_clip = ane_mse_clip;
+        bopt.rows = ane_rows;
+        bopt.conv4d = ane_conv4d;
+        bopt.workers = ane_workers;
+        AneBuildResult r = build_ane_mlps_native(bopt);
+        if (!r.ok) {
+            std::fprintf(stderr, "Error: %s\n", r.error.c_str());
+            return 1;
+        }
+        return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "Fatal: %s\n", ex.what());
         return 1;
@@ -235,93 +109,92 @@ int Cli::build_ane() {
 
 void Cli::prepare_ane_models() {
     // Optional --ane-conv4d auto-build. It runs after subcommand validation, so an invalid command builds
-    // nothing, and inside an @autoreleasepool, so the build's Obj-C objects are released when it ends.
-    @autoreleasepool {
-        auto is_dir_safe = [](const std::string& p) {
-            std::error_code ec;
-            return std::filesystem::is_directory(p, ec) && !ec;
+    // nothing, and inside a scoped autorelease pool so temporary framework objects are released promptly.
+    ScopedAutoreleasePool arp;
+    auto is_dir_safe = [](const std::string& p) {
+        std::error_code ec;
+        return std::filesystem::is_directory(p, ec) && !ec;
+    };
+    // When --ane-models <dir> is given with --ane-tag auto, use the tag of an already-built
+    // L0_mlp_p0_<tag>.mlmodelc pack in <dir> (nf4, then lut4, then hf4, then any other tag).
+    if (!ane_models_dir.empty() && ane_models_dir != "auto" &&
+        ane_models_dir != "off" && ane_models_dir != "none" &&
+        (ane_tag == "auto" || ane_tag.empty()) && is_dir_safe(ane_models_dir)) {
+        auto has_p0 = [&](const std::string& t) {
+            return is_dir_safe(ane_models_dir + "/L0_mlp_p0_" + t + ".mlmodelc");
         };
-        // When --ane-models <dir> is given with --ane-tag auto, use the tag of an already-built
-        // L0_mlp_p0_<tag>.mlmodelc pack in <dir> (nf4, then lut4, then hf4, then any other tag).
-        if (!ane_models_dir.empty() && ane_models_dir != "auto" &&
-            ane_models_dir != "off" && ane_models_dir != "none" &&
-            (ane_tag == "auto" || ane_tag.empty()) && is_dir_safe(ane_models_dir)) {
-            auto has_p0 = [&](const std::string& t) {
-                return is_dir_safe(ane_models_dir + "/L0_mlp_p0_" + t + ".mlmodelc");
-            };
-            auto has_p1 = [&](const std::string& t) {
-                return is_dir_safe(ane_models_dir + "/L0_mlp_p1_" + t + ".mlmodelc");
-            };
-            std::string detected_tag;
-            const auto preferred_tags = mi::preferred_ane_format_order(mi::detect_ane_arch());
+        auto has_p1 = [&](const std::string& t) {
+            return is_dir_safe(ane_models_dir + "/L0_mlp_p1_" + t + ".mlmodelc");
+        };
+        std::string detected_tag;
+        const auto preferred_tags = mi::preferred_ane_format_order(mi::detect_ane_arch());
+        for (const char* t : preferred_tags) {
+            if (has_p0(t) && has_p1(t)) { detected_tag = t; break; }
+        }
+        if (detected_tag.empty()) {
             for (const char* t : preferred_tags) {
-                if (has_p0(t) && has_p1(t)) { detected_tag = t; break; }
-            }
-            if (detected_tag.empty()) {
-                for (const char* t : preferred_tags) {
-                    if (has_p0(t)) { detected_tag = t; break; }
-                }
-            }
-            if (detected_tag.empty()) {
-                std::vector<std::string> found_tags;
-                std::error_code ec;
-                const std::string pfx = "L0_mlp_p0_";
-                const std::string sfx = ".mlmodelc";
-                for (const auto& entry : std::filesystem::directory_iterator(ane_models_dir, ec)) {
-                    if (ec) break;
-                    std::error_code dec;
-                    if (!entry.is_directory(dec) || dec) continue;
-                    std::string fn = entry.path().filename().string();
-                    if (fn.size() > pfx.size() + sfx.size() &&
-                        fn.compare(0, pfx.size(), pfx) == 0 &&
-                        fn.compare(fn.size() - sfx.size(), sfx.size(), sfx) == 0) {
-                        found_tags.push_back(fn.substr(pfx.size(), fn.size() - pfx.size() - sfx.size()));
-                    }
-                }
-                std::sort(found_tags.begin(), found_tags.end());
-                for (const auto& t : found_tags) {
-                    if (has_p1(t)) { detected_tag = t; break; }
-                }
-                if (detected_tag.empty() && !found_tags.empty()) {
-                    detected_tag = found_tags.front();
-                }
-            }
-            if (!detected_tag.empty()) {
-                ane_tag = detected_tag;
+                if (has_p0(t)) { detected_tag = t; break; }
             }
         }
-        bool is_qwen_model = false;
-        try {
-            Json cfg = parse_json(read_file_to_string(model_dir + "/config.json"));
-            std::string mtype = cfg["model_type"].as_string();
-            is_qwen_model = (mtype == "qwen3_5" || mtype == "qwen3_5_text");
-        } catch (...) {}
-
-        if (is_qwen_model && ane_conv4d_explicit && ane_conv4d && ane_models_dir == "auto") {
-            std::string want_fmt = resolve_ane_build_format((ane_tag == "auto" || ane_tag.empty()) ? "auto" : ane_tag);
-            std::string want_tag = (ane_tag == "auto" || ane_tag.empty()) ? want_fmt : ane_tag;
-            std::string c4d_dir = default_ane_cache_dir(model_dir, want_fmt, ane_rows, /*conv4d=*/true);
-            if (!verify_ane_pack_matches_model(model_dir, c4d_dir, want_tag, /*require_meta=*/true, ane_rows, 1)) {
-                AneBuildOptions bopt;
-                bopt.model_dir = model_dir;
-                bopt.out_dir = c4d_dir;
-                bopt.format = want_fmt;
-                bopt.tag = want_tag;
-                bopt.rows = ane_rows;
-                bopt.conv4d = true;
-                bopt.workers = ane_workers;
-                bopt.alpha = ane_alpha;
-                bopt.mse_clip = ane_mse_clip;
-                AneBuildResult br = build_ane_mlps_native(bopt);
-                if (br.ok) {
-                    ane_models_dir = br.out_dir;
-                } else {
-                    std::fprintf(stderr, "[mometal] Warning: ANE conv4d auto-build failed: %s (continuing with fallback)\n",
-                                 br.error.c_str());
+        if (detected_tag.empty()) {
+            std::vector<std::string> found_tags;
+            std::error_code ec;
+            const std::string pfx = "L0_mlp_p0_";
+            const std::string sfx = ".mlmodelc";
+            for (const auto& entry : std::filesystem::directory_iterator(ane_models_dir, ec)) {
+                if (ec) break;
+                std::error_code dec;
+                if (!entry.is_directory(dec) || dec) continue;
+                std::string fn = entry.path().filename().string();
+                if (fn.size() > pfx.size() + sfx.size() &&
+                    fn.compare(0, pfx.size(), pfx) == 0 &&
+                    fn.compare(fn.size() - sfx.size(), sfx.size(), sfx) == 0) {
+                    found_tags.push_back(fn.substr(pfx.size(), fn.size() - pfx.size() - sfx.size()));
                 }
-            } else {
-                ane_models_dir = c4d_dir;
             }
+            std::sort(found_tags.begin(), found_tags.end());
+            for (const auto& t : found_tags) {
+                if (has_p1(t)) { detected_tag = t; break; }
+            }
+            if (detected_tag.empty() && !found_tags.empty()) {
+                detected_tag = found_tags.front();
+            }
+        }
+        if (!detected_tag.empty()) {
+            ane_tag = detected_tag;
+        }
+    }
+    bool is_qwen_model = false;
+    try {
+        Json cfg = parse_json(read_text_file(model_dir + "/config.json"));
+        std::string mtype = cfg["model_type"].as_string();
+        is_qwen_model = (mtype == "qwen3_5" || mtype == "qwen3_5_text");
+    } catch (...) {}
+
+    if (is_qwen_model && ane_conv4d_explicit && ane_conv4d && ane_models_dir == "auto") {
+        std::string want_fmt = resolve_ane_build_format((ane_tag == "auto" || ane_tag.empty()) ? "auto" : ane_tag);
+        std::string want_tag = (ane_tag == "auto" || ane_tag.empty()) ? want_fmt : ane_tag;
+        std::string c4d_dir = default_ane_cache_dir(model_dir, want_fmt, ane_rows, /*conv4d=*/true);
+        if (!verify_ane_pack_matches_model(model_dir, c4d_dir, want_tag, /*require_meta=*/true, ane_rows, 1)) {
+            AneBuildOptions bopt;
+            bopt.model_dir = model_dir;
+            bopt.out_dir = c4d_dir;
+            bopt.format = want_fmt;
+            bopt.tag = want_tag;
+            bopt.rows = ane_rows;
+            bopt.conv4d = true;
+            bopt.workers = ane_workers;
+            bopt.alpha = ane_alpha;
+            bopt.mse_clip = ane_mse_clip;
+            AneBuildResult br = build_ane_mlps_native(bopt);
+            if (br.ok) {
+                ane_models_dir = br.out_dir;
+            } else {
+                std::fprintf(stderr, "[mometal] Warning: ANE conv4d auto-build failed: %s (continuing with fallback)\n",
+                             br.error.c_str());
+            }
+        } else {
+            ane_models_dir = c4d_dir;
         }
     }
 }
@@ -337,7 +210,7 @@ int Cli::run_command() {
     if (need_tokenizer) {
         std::string pre_arch;
         try {
-            Json cfg = parse_json(read_file_to_string(model_dir + "/config.json"));
+            Json cfg = parse_json(read_text_file(model_dir + "/config.json"));
             std::string mtype = cfg["model_type"].as_string();
             if (mtype == "qwen3_5" || mtype == "qwen3_5_text") pre_arch = "qwen38";
             else if (mtype == "qwen4_moe" || mtype == "qwen4_moe_text") pre_arch = "qwen4";
@@ -346,40 +219,38 @@ int Cli::run_command() {
         if (!pre_arch.empty()) {
             tok_started = true;
             tok_thread = std::thread([this, model_dir = model_dir, pre_arch]() {
-                @autoreleasepool {
-                    try {
-                        auto t0 = std::chrono::steady_clock::now();
-                        tok.load(model_dir, pre_arch);
-                        tok_load_ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t0).count();
-                    } catch (...) {
-                        tok_err = std::current_exception();
-                    }
+                try {
+                    auto t0 = std::chrono::steady_clock::now();
+                    tok.load(model_dir, pre_arch);
+                    tok_load_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+                } catch (...) {
+                    tok_err = std::current_exception();
                 }
             });
         }
     }
 
-    // Model initialization has its own @autoreleasepool, so its temporary Obj-C objects are freed before serving.
-    @autoreleasepool {
-        ctx_ptr = std::make_unique<MetalContext>();
-        model = load_model(*ctx_ptr, model_dir, max_seq, max_seq_explicit, exact_nvfp4_act, mtp_dir, mtp_depth, enable_pld,
-                           ane_models_dir, ane_tag, kv_bits, kv_bits_explicit, ane_share_layers, ane_share_explicit,
-                           sparse_kv_budget, dflash_dir, dflash_explicit, ane_rows, ane_conv4d, ane_rows_explicit,
-                           loop_opt, edit_opt);
+    // Model initialization runs in its own autorelease scope so temporary framework objects are freed before serving.
+    {
+        ScopedAutoreleasePool arp;
+        rt_ctx = std::make_unique<RuntimeContext>();
+        model = rt_ctx->load_model(make_load_config());
     }
+#ifdef __APPLE__
     malloc_zone_pressure_relief(nullptr, 0);
-    MetalContext& ctx = *ctx_ptr;
+#endif
+    const GpuDeviceSummary gpu = rt_ctx->gpu_summary();
     const ModelInfo& info = model->info();
 
     std::fprintf(stderr,
         "[mometal] GPU: %s (Apple%d | ~%d cores | ~%.0f GB/s | max working set %.1f GB)\n"
         "[mometal] Model: %s | %s | layers=%d visits=%d | weights=%.2f GB (mmap) | cache=%.2f GB | load=%.1f ms\n",
-        ctx.device_name().c_str(),
-        static_cast<int>(ctx.gpu_tier()),
-        ctx.estimated_gpu_cores(),
-        ctx.estimated_bandwidth_gbs(),
-        ctx.recommended_max_working_set_size() / (1024.0 * 1024.0 * 1024.0),
+        gpu.device_name.c_str(),
+        gpu.gpu_tier,
+        gpu.estimated_gpu_cores,
+        gpu.estimated_bandwidth_gbs,
+        gpu.recommended_max_working_set_size / (1024.0 * 1024.0 * 1024.0),
         info.arch.c_str(), info.quant_desc.c_str(),
         info.num_layers, info.num_visits,
         info.mapped_weight_bytes / (1024.0 * 1024.0 * 1024.0),
@@ -391,11 +262,14 @@ int Cli::run_command() {
     if (cmd == "bench") return bench();
 
     // The remaining commands need the tokenizer.
-    @autoreleasepool {
+    {
+        ScopedAutoreleasePool arp;
         wait_for_tokenizer();
         if (!suffix_dirs.empty()) index_suffix_dirs();
     }
+#ifdef __APPLE__
     malloc_zone_pressure_relief(nullptr, 0);
+#endif
 
     if (cmd == "serve") return serve();
     if (cmd == "run") return run();
@@ -539,7 +413,8 @@ int Cli::serve() {
 // mometal run: one prompt, generated text on stdout.
 int Cli::run() {
     const ModelInfo& info = model->info();
-    @autoreleasepool {
+    {
+        ScopedAutoreleasePool arp;
         std::vector<int> ids;
         if (!raw_prompt) {
             std::vector<ChatMessage> msgs;
@@ -728,7 +603,8 @@ int Cli::chat() {
         }
         if (line.empty()) continue;
 
-        @autoreleasepool {
+        {
+            ScopedAutoreleasePool arp;
             history.push_back(ChatMessage{"user", line, {}, {}, {}, {}, {}});
             std::vector<int> ids = tok.encode_chat_template(history, true, effort);
             if (ids.size() > static_cast<size_t>(info.max_seq_len)) {
@@ -971,23 +847,25 @@ int Cli::chat() {
     return 0;
 }
 
+} // namespace mi
+
 int main(int argc, char** argv) {
     if (argc < 2) {
-        print_usage();
+        mi::print_usage();
         return 1;
     }
     std::string cmd = argv[1];
     if (cmd == "-h" || cmd == "--help" || cmd == "help") {
-        print_usage();
+        mi::print_usage();
         return 0;
     }
     if (cmd == "-V" || cmd == "--version" || cmd == "version") {
-        print_version();
+        mi::print_version();
         return 0;
     }
 
     try {
-        Cli cli;
+        mi::Cli cli;
         cli.cmd = cmd;
         if (!cli.parse_args(argc, argv)) return 1;
         if (cli.show_help) return 0;

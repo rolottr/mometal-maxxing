@@ -14,6 +14,8 @@ extern "C" int csr_get_active_config(uint32_t* config) __attribute__((weak_impor
 
 namespace mi {
 
+std::string detect_ane_arch();
+
 inline bool is_h16_or_newer_ane_arch(const std::string& arch) noexcept {
     if (arch.size() < 3u || (arch[0] != 'h' && arch[0] != 'H')) return false;
     int gen = 0;

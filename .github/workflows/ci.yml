@@ -21,5 +21,5 @@ jobs:
       - name: Build
         run: cmake --build build -j"$(sysctl -n hw.ncpu)"
 
-      - name: Run CPU & kernel-generator tests
-        run: ctest --test-dir build -R '^(test_host_core|test_host_speculation|test_kgen|python_syntax)$' --output-on-failure
+      - name: Run pure-C++20 host & invariant tests
+        run: ctest --test-dir build -R '^(test_host_core|test_host_speculation|test_v2_invariants|python_syntax)$' --output-on-failure

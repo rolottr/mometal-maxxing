@@ -29,6 +29,9 @@ constexpr size_t MAX_HEADER_BYTES = 256ull * 1024ull;
 constexpr size_t MAX_BODY_BYTES   = 64ull * 1024ull * 1024ull;
 constexpr size_t MAX_TRAILER_BYTES = 64ull * 1024ull;
 constexpr int    MAX_ACTIVE_CONNS = 32;
+constexpr int    MAX_IDLE_KEEPALIVE_CONNS = 64;
+constexpr int    KEEPALIVE_IDLE_TIMEOUT_SEC = 30;
+constexpr int    MAX_KEEPALIVE_REQUESTS = 100;
 constexpr size_t MAX_IMAGES_PER_REQUEST = 128;
 
 inline std::atomic<bool> g_shutdown_requested{false};
@@ -77,10 +80,10 @@ inline ssize_t recv_some_interruptible(int fd, char* buf, size_t cap,
 
 inline bool is_client_disconnected(int fd, bool detect_fin = false) {
     if (fd < 0) return true;
-    // POLLOUT and SO_ERROR report a reset or broken pipe on the write side. They do not fire for a client
-    // that half-closed with SHUT_WR, which is valid on a Connection: close socket.
+    // Non-destructive poll() check: POLLERR/POLLHUP/POLLNVAL detect resets/broken pipes without
+    // consuming SO_ERROR (which would race with AsyncSseWriter::send() on the same socket).
     // With detect_fin (non-streaming keep-alive requests, where the client does not half-close before
-    // the response), a read-side FIN seen by recv(MSG_PEEK) == 0 also counts: the client called close().
+    // the response), a read-side FIN seen by recv(MSG_PEEK) == 0 also indicates client disconnect.
     pollfd pfd{};
     pfd.fd = fd;
     pfd.events = detect_fin ? static_cast<short>(POLLOUT | POLLIN) : static_cast<short>(POLLOUT);
@@ -90,11 +93,6 @@ inline bool is_client_disconnected(int fd, bool detect_fin = false) {
         return (errno != EINTR && errno != EAGAIN);
     }
     if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-        return true;
-    }
-    int so_err = 0;
-    socklen_t err_len = sizeof(so_err);
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len) == 0 && so_err != 0) {
         return true;
     }
     if (detect_fin && pr > 0 && (pfd.revents & POLLIN)) {
@@ -269,13 +267,20 @@ inline std::string cors_header_lines(const std::string& cors_origin) {
 }
 
 inline bool send_json_response(int fd, int status, const std::string& status_text, const std::string& body,
-                        const std::string& cors_origin = {}, bool head_only = false, int timeout_ms = 30000) {
+                        const std::string& cors_origin = {}, bool head_only = false, int timeout_ms = 30000,
+                        bool keep_alive = false) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
         << "Content-Type: application/json\r\n";
     oss << cors_header_lines(cors_origin);
-    oss << "Content-Length: " << body.size() << "\r\n"
-        << "Connection: close\r\n\r\n";
+    oss << "Content-Length: " << body.size() << "\r\n";
+    if (keep_alive) {
+        oss << "Connection: keep-alive\r\n"
+            << "Keep-Alive: timeout=" << KEEPALIVE_IDLE_TIMEOUT_SEC
+            << ", max=" << MAX_KEEPALIVE_REQUESTS << "\r\n\r\n";
+    } else {
+        oss << "Connection: close\r\n\r\n";
+    }
     if (!head_only) {
         oss << body;
     }
@@ -285,12 +290,14 @@ inline bool send_json_response(int fd, int status, const std::string& status_tex
 
 // Sends an error in the format of the API the request came in on.
 inline void send_error_response(int fd, bool is_anthropic, int status, const char* status_text, const char* anth_type,
-                         const std::string& msg, const std::string& cors) {
+                         const std::string& msg, const std::string& cors, bool keep_alive = false) {
     if (is_anthropic) {
-        send_json_response(fd, status, status_text, make_anthropic_error_json(msg, anth_type), cors);
+        send_json_response(fd, status, status_text, make_anthropic_error_json(msg, anth_type), cors,
+                           /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
     } else {
         const char* oai_type = (status >= 500) ? "server_error" : "invalid_request_error";
-        send_json_response(fd, status, status_text, make_openai_error_json(msg, oai_type), cors);
+        send_json_response(fd, status, status_text, make_openai_error_json(msg, oai_type), cors,
+                           /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
     }
 }
 
@@ -533,8 +540,9 @@ struct HttpBodyState {
     SteadyClock::time_point body_deadline{};
 };
 
-inline bool read_http_headers(int fd, std::string& method, std::string& path, RequestHeaders& req_hdr,
-                       HttpBodyState& body_st, int& err_status, std::string& err_msg, bool& client_keep_alive) {
+inline bool read_http_headers(int fd, std::string& rx_carry, std::string& method, std::string& path,
+                       RequestHeaders& req_hdr, HttpBodyState& body_st, int& err_status, std::string& err_msg,
+                       bool& client_keep_alive, int header_timeout_ms = 15000, bool* out_clean_eof = nullptr) {
     req_hdr = RequestHeaders{};
     body_st = HttpBodyState{};
     err_status = 0;
@@ -542,20 +550,51 @@ inline bool read_http_headers(int fd, std::string& method, std::string& path, Re
     method.clear();
     path.clear();
     client_keep_alive = false;
+    if (out_clean_eof) *out_clean_eof = false;
 
-    const auto hdr_deadline = SteadyClock::now() + std::chrono::seconds(15);
+    const auto hdr_deadline = SteadyClock::now() + std::chrono::milliseconds(header_timeout_ms);
     body_st.body_deadline = SteadyClock::now() + std::chrono::seconds(120);
     bool timed_out = false;
 
     std::string buf;
+    buf.swap(rx_carry);
     std::vector<char> tmp(65536);
-    size_t hdr_end = std::string::npos;
+    size_t hdr_end = buf.find("\r\n\r\n");
+    auto check_bare_crlf = [&](size_t scan_start) -> bool {
+        for (size_t k = scan_start; k < buf.size(); ++k) {
+            if (buf[k] == '\n' && (k == 0 || buf[k - 1] != '\r')) {
+                err_status = 400;
+                err_msg = "Bare LF in HTTP request header";
+                return false;
+            }
+            if (buf[k] == '\r' && k + 1 < buf.size() && buf[k + 1] != '\n') {
+                err_status = 400;
+                err_msg = "Bare CR in HTTP request header";
+                return false;
+            }
+        }
+        return true;
+    };
+    if (hdr_end == std::string::npos && !buf.empty()) {
+        if (!check_bare_crlf(0)) return false;
+        if (buf.size() > MAX_HEADER_BYTES) {
+            err_status = 431;
+            err_msg = "Request header fields too large";
+            return false;
+        }
+    }
     while (hdr_end == std::string::npos) {
         ssize_t n = recv_some_interruptible(fd, tmp.data(), tmp.size(), hdr_deadline, timed_out);
         if (n <= 0) {
-            if (timed_out) {
-                err_status = 408;
-                err_msg = "Request header timeout";
+            if (n == 0 && buf.empty() && out_clean_eof) {
+                *out_clean_eof = true;
+            } else if (timed_out) {
+                if (!buf.empty()) {
+                    err_status = 408;
+                    err_msg = "Request header timeout";
+                } else if (out_clean_eof) {
+                    *out_clean_eof = true;
+                }
             }
             return false;
         }
@@ -564,21 +603,8 @@ inline bool read_http_headers(int fd, std::string& method, std::string& path, Re
         buf.append(tmp.data(), static_cast<size_t>(n));
         hdr_end = buf.find("\r\n\r\n", search_from);
         if (hdr_end == std::string::npos) {
-            // Still inside the request line or headers. Reject a bare LF (including "\n\n") or a CR not
-            // followed by LF now, without waiting for \r\n\r\n, EOF or the 15 s header timeout.
             const size_t scan_start = (prev_len > 0) ? (prev_len - 1) : 0;
-            for (size_t k = scan_start; k < buf.size(); ++k) {
-                if (buf[k] == '\n' && (k == 0 || buf[k - 1] != '\r')) {
-                    err_status = 400;
-                    err_msg = "Bare LF in HTTP request header";
-                    return false;
-                }
-                if (buf[k] == '\r' && k + 1 < buf.size() && buf[k + 1] != '\n') {
-                    err_status = 400;
-                    err_msg = "Bare CR in HTTP request header";
-                    return false;
-                }
-            }
+            if (!check_bare_crlf(scan_start)) return false;
             if (buf.size() > MAX_HEADER_BYTES) {
                 err_status = 431;
                 err_msg = "Request header fields too large";
@@ -790,10 +816,32 @@ inline bool read_http_headers(int fd, std::string& method, std::string& path, Re
     return true;
 }
 
-inline bool read_http_body(int fd, HttpBodyState& body_st, std::string& body, int& err_status, std::string& err_msg) {
+inline bool read_http_body(int fd, HttpBodyState& body_st, std::string& body, std::string& rx_carry,
+                    int& err_status, std::string& err_msg,
+                    std::atomic<size_t>* inflight_bytes = nullptr,
+                    size_t max_inflight_bytes = 0,
+                    size_t* out_reserved_bytes = nullptr) {
     body.clear();
     err_status = 0;
     err_msg.clear();
+    size_t reserved_here = 0;
+    auto reserve_bytes = [&](size_t add) -> bool {
+        if (!inflight_bytes || max_inflight_bytes == 0 || add == 0) return true;
+        size_t cur = inflight_bytes->load(std::memory_order_relaxed);
+        while (true) {
+            if (cur > max_inflight_bytes || add > max_inflight_bytes - cur) {
+                err_status = 503;
+                err_msg = "Server busy: inflight request body memory limit exceeded";
+                return false;
+            }
+            if (inflight_bytes->compare_exchange_weak(cur, cur + add,
+                                                      std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                reserved_here += add;
+                if (out_reserved_bytes) *out_reserved_bytes = reserved_here;
+                return true;
+            }
+        }
+    };
 
     const size_t initial_body = body_st.initial_bytes.size();
     if (body_st.expect_100 && body_st.is_http11) {
@@ -895,6 +943,9 @@ inline bool read_http_body(int fd, HttpBodyState& body_st, std::string& body, in
                     }
                     pos = tl_end + 2;
                 }
+                if (pos < raw.size()) {
+                    rx_carry.assign(raw.data() + pos, raw.size() - pos);
+                }
                 return true;
             }
             if (chunk_sz > MAX_BODY_BYTES || body.size() > MAX_BODY_BYTES - chunk_sz) {
@@ -902,6 +953,7 @@ inline bool read_http_body(int fd, HttpBodyState& body_st, std::string& body, in
                 err_msg = "Chunked request body too large";
                 return false;
             }
+            if (!reserve_bytes(chunk_sz)) return false;
             // Append the chunk payload to `body` as it arrives, so `raw` does not hold a second copy of the body.
             const size_t avail_data = std::min(chunk_sz, raw.size() - pos);
             if (avail_data > 0) {
@@ -956,10 +1008,17 @@ inline bool read_http_body(int fd, HttpBodyState& body_st, std::string& body, in
         return false;
     }
     if (body_st.content_len > 0) {
+        if (!reserve_bytes(body_st.content_len)) return false;
         // Reserve at most 256 KiB before the bytes arrive, so a Content-Length header alone cannot claim 64 MiB.
         body.reserve(std::min<size_t>(body_st.content_len, 262144u));
         const size_t copy_n = std::min(initial_body, body_st.content_len);
         body.assign(body_st.initial_bytes.data(), copy_n);
+        if (initial_body > body_st.content_len) {
+            rx_carry.assign(body_st.initial_bytes.data() + body_st.content_len,
+                            initial_body - body_st.content_len);
+        }
+    } else if (initial_body > 0) {
+        rx_carry = std::move(body_st.initial_bytes);
     }
     body_st.initial_bytes.clear();
     body_st.initial_bytes.shrink_to_fit();

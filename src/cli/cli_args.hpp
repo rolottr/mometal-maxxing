@@ -2,8 +2,7 @@
 #pragma once
 
 #include "model_spec.hpp"
-#include "qwen4_loop.hpp"
-#include "qwen4_parts.hpp"
+#include "runtime.hpp"
 #include "sampler.hpp"
 #include "version.hpp"
 
@@ -144,8 +143,8 @@ struct CliOptions {
     std::string dflash_dir = "auto";
     bool mtp_explicit = false;
     bool dflash_explicit = false;
-    q4m::LoopOptions loop_opt;
-    q4m::EditOptions edit_opt;
+    LoopAdapterOptions loop_opt;
+    EditAdapterOptions edit_opt;
     std::string ane_models_dir = "auto";
     std::string ane_tag = "auto";
     std::string ane_out_dir;

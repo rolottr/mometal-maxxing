@@ -14,6 +14,7 @@
 #include "prefix_cache.hpp"
 #include "runtime.hpp"
 #include "sampler.hpp"
+#include "server.hpp"
 #include "spec_engine.hpp"
 #include "spec_runner.hpp"
 
@@ -31,6 +32,7 @@
 #include <filesystem>
 #include <limits>
 #include <set>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -1014,6 +1016,110 @@ void test_wave8a_pure_cpp_text_and_fsm() {
     }
 }
 
+void test_wave8b_pure_cpp_http_keepalive_and_tool_choice() {
+    // Minimal CPU-only mock Model to exercise pure-C++20 server.cpp Keep-Alive & tool_choice on CI without Metal.
+    class StubModel final : public mi::Model {
+    public:
+        StubModel() {
+            info_.arch = "qwen38";
+            info_.vocab_size = 32;
+            info_.max_seq_len = 128;
+            info_.eos_token_ids = {2};
+            logits_.assign(32, -10.0f);
+            logits_[2] = 10.0f; // immediately emit EOS
+        }
+        const mi::ModelInfo& info() const override { return info_; }
+        void reset() override { pos_ = 0; }
+        int position() const override { return pos_; }
+        const float* forward(const int*, int n, int* out_argmax, mi::StepStats*) override {
+            pos_ += n;
+            if (out_argmax) *out_argmax = 2;
+            return logits_.data();
+        }
+        int forward_greedy(int, mi::StepStats*) override {
+            ++pos_;
+            return 2;
+        }
+    private:
+        mi::ModelInfo info_;
+        std::vector<float> logits_;
+        int pos_ = 0;
+    };
+
+    StubModel stub;
+    mi::Tokenizer empty_tok;
+    mi::ServerConfig cfg{};
+    cfg.model_id = "stub-ci";
+    cfg.enable_keep_warm = false;
+
+    int fds[2] = {-1, -1};
+    check(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "http_keepalive_socketpair");
+    std::thread srv([&]() {
+        mi::serve_single_http_connection(stub, empty_tok, cfg, fds[0], /*allow_keep_alive=*/true);
+    });
+
+    auto send_all = [&](const std::string& s) {
+        size_t off = 0;
+        while (off < s.size()) {
+            ssize_t w = ::send(fds[1], s.data() + off, s.size() - off, 0);
+            if (w <= 0) break;
+            off += static_cast<size_t>(w);
+        }
+    };
+    std::string rx;
+    auto read_resp = [&]() -> std::string {
+        while (rx.find("\r\n\r\n") == std::string::npos) {
+            char tmp[2048];
+            ssize_t r = ::recv(fds[1], tmp, sizeof(tmp), 0);
+            if (r <= 0) break;
+            rx.append(tmp, static_cast<size_t>(r));
+        }
+        const size_t sep = rx.find("\r\n\r\n");
+        if (sep == std::string::npos) return {};
+        size_t cl = 0;
+        const std::string h = rx.substr(0, sep);
+        const size_t p = h.find("Content-Length:");
+        if (p != std::string::npos) cl = static_cast<size_t>(std::strtoull(h.c_str() + p + 15, nullptr, 10));
+        const size_t tot = sep + 4 + cl;
+        while (rx.size() < tot) {
+            char tmp[2048];
+            ssize_t r = ::recv(fds[1], tmp, sizeof(tmp), 0);
+            if (r <= 0) break;
+            rx.append(tmp, static_cast<size_t>(r));
+        }
+        std::string one = rx.substr(0, std::min(tot, rx.size()));
+        rx.erase(0, one.size());
+        return one;
+    };
+
+    // 1. Sequential keep-alive /health -> /v1/models -> bad tool_choice (400 keeps conn alive!) -> Connection: close
+    send_all("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    const std::string r1 = read_resp();
+    check(r1.find("HTTP/1.1 200 OK") == 0 && r1.find("Connection: keep-alive\r\n") != std::string::npos,
+          "http_keepalive_req1_health");
+
+    const std::string bad_tc = R"({"model":"stub-ci","tool_choice":"required","messages":[{"role":"user","content":"hi"}]})";
+    send_all("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n"
+             "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+             std::to_string(bad_tc.size()) + "\r\n\r\n" + bad_tc);
+    const std::string r2 = read_resp();
+    const std::string r3 = read_resp();
+    check(r2.find("HTTP/1.1 200 OK") == 0 && r2.find("stub-ci") != std::string::npos,
+          "http_keepalive_req2_pipelined_models");
+    check(r3.find("HTTP/1.1 400 Bad Request") == 0 && r3.find("Connection: keep-alive\r\n") != std::string::npos,
+          "http_keepalive_req3_tool_choice_400_keeps_alive");
+
+    send_all("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const std::string r4 = read_resp();
+    char eof = 0;
+    const ssize_t rc = ::recv(fds[1], &eof, 1, 0);
+    check(r4.find("HTTP/1.1 200 OK") == 0 && r4.find("Connection: close\r\n") != std::string::npos && rc == 0,
+          "http_keepalive_req4_connection_close_eof");
+
+    ::close(fds[1]);
+    srv.join();
+}
+
 } // namespace
 
 int main() {
@@ -1029,6 +1135,7 @@ int main() {
     test_32slab_mask_invariant();
     test_wave5a_state_radix_and_io();
     test_wave8a_pure_cpp_text_and_fsm();
+    test_wave8b_pure_cpp_http_keepalive_and_tool_choice();
     std::printf("test_v2_invariants: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

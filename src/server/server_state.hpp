@@ -1,4 +1,4 @@
-// ServerState: shared model lock, multimodal image meta/embedding LRU caches, and prefix cache handle.
+// ServerState: shared model lock, multimodal image metadata LRU cache, inflight body budget, and prefix cache handle.
 #pragma once
 
 #include "prefix_cache.hpp"
@@ -56,20 +56,14 @@ inline ImageUrlKey compute_image_url_key(const std::string& url) {
 }
 
 struct ServerState {
+    static constexpr size_t MAX_TOTAL_INFLIGHT_BODY_BYTES = 128ull * 1024ull * 1024ull;
+
     struct ImageMetaEntry {
         uint64_t h1 = 0;
         uint64_t h2 = 0;
         size_t url_len = 0;
         uint64_t content_hash = 0;
         int num_tokens = 0;
-        uint64_t lru_tick = 0;
-    };
-    struct ImageEmbedEntry {
-        uint64_t h1 = 0;
-        uint64_t h2 = 0;
-        size_t url_len = 0;
-        EncodedImage img;
-        size_t est_bytes = 0;
         uint64_t lru_tick = 0;
     };
 
@@ -84,12 +78,11 @@ struct ServerState {
     uint64_t tok_cache_tick = 0;
     std::mutex img_cache_mtx;
     std::vector<ImageMetaEntry> img_meta_cache;
-    std::vector<ImageEmbedEntry> img_embed_cache;
-    size_t img_embed_cache_bytes = 0;
     uint64_t img_cache_tick = 0;
     std::vector<int> state_tokens;
     std::vector<uint64_t> state_image_hashes;
     std::atomic<int> active_conns{0};
+    std::atomic<size_t> inflight_body_bytes{0};
     std::atomic<int> urgent_requests{0};
     std::atomic<int> cached_position{0};
     std::atomic<int64_t> last_req_end_ns{0};
@@ -117,74 +110,33 @@ struct ServerState {
         return false;
     }
 
-    bool lookup_image_embed(const ImageUrlKey& k, EncodedImage& out_img) {
-        if (!k.cacheable) return false;
-        std::lock_guard<std::mutex> lk(img_cache_mtx);
-        for (auto& e : img_embed_cache) {
-            if (e.h1 == k.h1 && e.h2 == k.h2 && e.url_len == k.len) {
-                e.lru_tick = ++img_cache_tick;
-                out_img = e.img;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void store_image_cache(const ImageUrlKey& k, const EncodedImage& img) {
+    // Stores lightweight image metadata (content hash + token count) so follow-up turns can tokenize
+    // without touching the vision tower when inside a cached prefix. Raw embeddings live exclusively
+    // in QwenVisionTower's single canonical SHA-256 LRU cache (no duplicate embedding cache here).
+    void store_image_meta(const ImageUrlKey& k, uint64_t content_hash, int num_tokens) {
         if (!k.cacheable) return;
         constexpr size_t kMaxMetaEntries = 256;
-        constexpr size_t kMaxEmbedEntries = 4;
-        constexpr size_t kMaxEmbedBytes = 64ull * 1024ull * 1024ull;
-        const size_t est_bytes = img.embeddings_size() * sizeof(float);
 
         std::lock_guard<std::mutex> lk(img_cache_mtx);
         const uint64_t tick = ++img_cache_tick;
 
-        // 1) Metadata entry (content hash, token count), always stored. Later turns can tokenize without encoding.
-        bool found_meta = false;
         for (auto& e : img_meta_cache) {
             if (e.h1 == k.h1 && e.h2 == k.h2 && e.url_len == k.len) {
-                e.content_hash = img.content_hash;
-                e.num_tokens = img.num_tokens();
+                e.content_hash = content_hash;
+                e.num_tokens = num_tokens;
                 e.lru_tick = tick;
-                found_meta = true;
-                break;
+                return;
             }
         }
-        if (!found_meta) {
-            ImageMetaEntry me{k.h1, k.h2, k.len, img.content_hash, img.num_tokens(), tick};
-            if (img_meta_cache.size() >= kMaxMetaEntries) {
-                auto victim = std::min_element(img_meta_cache.begin(), img_meta_cache.end(),
-                                               [](const ImageMetaEntry& a, const ImageMetaEntry& b) {
-                                                   return a.lru_tick < b.lru_tick;
-                                               });
-                *victim = me;
-            } else {
-                img_meta_cache.push_back(me);
-            }
-        }
-
-        // 2) Embedding cache, bounded to kMaxEmbedEntries entries and kMaxEmbedBytes in total.
-        if (est_bytes > 0 && est_bytes <= kMaxEmbedBytes) {
-            for (auto& e : img_embed_cache) {
-                if (e.h1 == k.h1 && e.h2 == k.h2 && e.url_len == k.len) {
-                    e.lru_tick = tick;
-                    return;
-                }
-            }
-            while (!img_embed_cache.empty() &&
-                   (img_embed_cache.size() >= kMaxEmbedEntries ||
-                    img_embed_cache_bytes + est_bytes > kMaxEmbedBytes)) {
-                auto victim = std::min_element(img_embed_cache.begin(), img_embed_cache.end(),
-                                               [](const ImageEmbedEntry& a, const ImageEmbedEntry& b) {
-                                                   return a.lru_tick < b.lru_tick;
-                                               });
-                img_embed_cache_bytes = (img_embed_cache_bytes >= victim->est_bytes)
-                    ? (img_embed_cache_bytes - victim->est_bytes) : 0;
-                img_embed_cache.erase(victim);
-            }
-            img_embed_cache.push_back(ImageEmbedEntry{k.h1, k.h2, k.len, img, est_bytes, tick});
-            img_embed_cache_bytes += est_bytes;
+        ImageMetaEntry me{k.h1, k.h2, k.len, content_hash, num_tokens, tick};
+        if (img_meta_cache.size() >= kMaxMetaEntries) {
+            auto victim = std::min_element(img_meta_cache.begin(), img_meta_cache.end(),
+                                           [](const ImageMetaEntry& a, const ImageMetaEntry& b) {
+                                               return a.lru_tick < b.lru_tick;
+                                           });
+            *victim = me;
+        } else {
+            img_meta_cache.push_back(me);
         }
     }
 };

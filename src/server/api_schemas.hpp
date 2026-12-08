@@ -354,13 +354,18 @@ struct ParsedTool {
 };
 
 // Appends the tools to tools_json and records the index of each tool that carries cache_control. When
-// forced_tool_name names one of the tools, only that tool is kept.
-inline void append_selected_tools(std::vector<ParsedTool>& parsed_tools, const std::string& forced_tool_name,
-                           std::vector<std::string>& tools_json, std::vector<size_t>& tool_breakpoint_indices) {
+// forced_tool_name is non-empty, requires a matching declared tool and keeps only that tool.
+inline bool append_selected_tools(std::vector<ParsedTool>& parsed_tools, const std::string& forced_tool_name,
+                           std::vector<std::string>& tools_json, std::vector<size_t>& tool_breakpoint_indices,
+                           std::string& err_msg) {
     bool filter_forced = false;
     if (!forced_tool_name.empty()) {
         for (const auto& pt : parsed_tools) {
             if (pt.name == forced_tool_name) { filter_forced = true; break; }
+        }
+        if (!filter_forced) {
+            err_msg = "tool_choice references undeclared tool '" + forced_tool_name + "'";
+            return false;
         }
     }
     for (auto& pt : parsed_tools) {
@@ -368,6 +373,7 @@ inline void append_selected_tools(std::vector<ParsedTool>& parsed_tools, const s
         tools_json.push_back(std::move(pt.json_str));
         if (pt.cc) tool_breakpoint_indices.push_back(tools_json.size() - 1);
     }
+    return true;
 }
 
 // Parses an Anthropic /v1/messages request body (also count_tokens and prewarm) into ChatMessages and tools.
@@ -470,15 +476,34 @@ inline bool parse_anthropic_messages_payload(
         }
     }
 
-    // tool_choice object: type "none" drops the tools; type "tool" keeps only the named tool, if it is defined.
+    // tool_choice object: supports "auto", "none", or {"type":"tool","name":"<declared>"}.
+    // Rejects unsupported modes ("any", unknown type, missing/undeclared name) honestly with 400 Bad Request.
     std::string forced_tool_name;
-    if (req.contains("tool_choice") && req["tool_choice"].is_object()) {
+    if (req.contains("tool_choice") && !req["tool_choice"].is_null()) {
+        if (!req["tool_choice"].is_object()) {
+            err_msg = "tool_choice must be an object";
+            return false;
+        }
         const auto& tc = req["tool_choice"];
-        std::string ttype = (tc.contains("type") && tc["type"].is_string()) ? tc["type"].as_string() : "";
-        if (ttype == "none") {
+        std::string ttype = (tc.contains("type") && tc["type"].is_string())
+            ? to_lower_ascii(trim_ows(tc["type"].as_string())) : "";
+        if (ttype == "auto") {
+            // default behavior
+        } else if (ttype == "none") {
             suppress_tools = true;
-        } else if (ttype == "tool" && tc.contains("name") && tc["name"].is_string()) {
+        } else if (ttype == "tool") {
+            if (!tc.contains("name") || !tc["name"].is_string() || tc["name"].as_string().empty()) {
+                err_msg = "tool_choice with type 'tool' requires a non-empty string 'name'";
+                return false;
+            }
             forced_tool_name = tc["name"].as_string();
+        } else if (ttype == "any") {
+            err_msg = "Unsupported tool_choice.type 'any': forced arbitrary tool calling is not supported; "
+                      "use 'auto', 'none', or a specific 'tool'";
+            return false;
+        } else {
+            err_msg = "Unsupported tool_choice.type '" + ttype + "'";
+            return false;
         }
     }
 
@@ -516,7 +541,12 @@ inline bool parse_anthropic_messages_payload(
                 parsed_tools.push_back(ParsedTool{std::move(tname), Json(std::move(wrapped)).dump(), t_cc});
             }
         }
-        append_selected_tools(parsed_tools, forced_tool_name, tools_json, tool_breakpoint_indices);
+        if (!append_selected_tools(parsed_tools, forced_tool_name, tools_json, tool_breakpoint_indices, err_msg)) {
+            return false;
+        }
+    } else if (!forced_tool_name.empty()) {
+        err_msg = "tool_choice references tool '" + forced_tool_name + "' but no tools were provided";
+        return false;
     }
 
     // Messages
@@ -790,25 +820,57 @@ inline bool parse_openai_chat_payload(
     }
     effort = normalize_effort_string(effort);
 
-    // tool_choice: "none" | "auto" | "required" | {"type": "function", "function": {"name": "..."}}
+    // tool_choice: supports "none", "auto", or {"type":"function","function":{"name":"<declared>"}}.
+    // Rejects unsupported modes ("required", "any", unknown type/value, undeclared tool name) honestly with 400.
     std::string forced_tool_name;
     if (req.contains("tool_choice") && !req["tool_choice"].is_null()) {
         const Json& tc = req["tool_choice"];
         if (tc.is_string()) {
-            if (to_lower_ascii(trim_ows(tc.as_string())) == "none") {
+            const std::string tcs = to_lower_ascii(trim_ows(tc.as_string()));
+            if (tcs == "none") {
                 suppress_tools = true;
+            } else if (tcs == "auto") {
+                // default behavior
+            } else if (tcs == "required") {
+                err_msg = "Unsupported tool_choice 'required': forced tool calling is not supported; "
+                          "use 'auto', 'none', or a specific function";
+                return false;
+            } else {
+                err_msg = "Unsupported tool_choice '" + tc.as_string() + "'";
+                return false;
             }
         } else if (tc.is_object()) {
             std::string ttype = (tc.contains("type") && tc["type"].is_string())
                 ? to_lower_ascii(trim_ows(tc["type"].as_string())) : "";
             if (ttype == "none") {
                 suppress_tools = true;
-            } else if (ttype == "function" && tc.contains("function") && tc["function"].is_object() &&
-                       tc["function"].contains("name") && tc["function"]["name"].is_string()) {
+            } else if (ttype == "auto") {
+                // default behavior
+            } else if (ttype == "function") {
+                if (!tc.contains("function") || !tc["function"].is_object() ||
+                    !tc["function"].contains("name") || !tc["function"]["name"].is_string() ||
+                    tc["function"]["name"].as_string().empty()) {
+                    err_msg = "tool_choice with type 'function' requires function.name";
+                    return false;
+                }
                 forced_tool_name = tc["function"]["name"].as_string();
-            } else if (ttype == "tool" && tc.contains("name") && tc["name"].is_string()) {
+            } else if (ttype == "tool") {
+                if (!tc.contains("name") || !tc["name"].is_string() || tc["name"].as_string().empty()) {
+                    err_msg = "tool_choice with type 'tool' requires a non-empty string 'name'";
+                    return false;
+                }
                 forced_tool_name = tc["name"].as_string();
+            } else if (ttype == "required" || ttype == "any") {
+                err_msg = "Unsupported tool_choice.type '" + ttype +
+                          "': forced arbitrary tool calling is not supported; use 'auto', 'none', or a specific function";
+                return false;
+            } else {
+                err_msg = "Unsupported tool_choice.type '" + ttype + "'";
+                return false;
             }
+        } else {
+            err_msg = "tool_choice must be a string or object";
+            return false;
         }
     }
 
@@ -835,7 +897,12 @@ inline bool parse_openai_chat_payload(
                 parsed_tools.push_back(ParsedTool{std::move(tname), t.dump(), false});
             }
         }
-        append_selected_tools(parsed_tools, forced_tool_name, tools_json, tool_breakpoint_indices);
+        if (!append_selected_tools(parsed_tools, forced_tool_name, tools_json, tool_breakpoint_indices, err_msg)) {
+            return false;
+        }
+    } else if (!forced_tool_name.empty()) {
+        err_msg = "tool_choice references function '" + forced_tool_name + "' but no tools were provided";
+        return false;
     }
 
     if (!req.contains("messages") || req["messages"].is_null()) {

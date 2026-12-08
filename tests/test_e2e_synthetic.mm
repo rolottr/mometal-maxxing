@@ -1099,7 +1099,117 @@ static bool test_http_server_protocol_and_sse(MetalContext& ctx, const std::stri
               static_cast<long long>(ptok_med), static_cast<long long>(exp_med));
     }
 
-    std::printf("    HTTP server (health, Host/Origin/CORS, pre-body auth, effort, default_effort, chunk smuggling, Anthropic usage, SSE) OK\n");
+    // 12. Multi-request HTTP/1.1 Keep-Alive over one socket (sequential + pipelined + Connection: close).
+    {
+        int fds[2] = {-1, -1};
+        CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair failed for keep-alive test");
+        std::thread srv_thr([&]() {
+            serve_single_http_connection(m, tok, scfg, fds[0], /*allow_keep_alive=*/true);
+        });
+
+        auto send_raw = [&](const std::string& s) {
+            size_t off = 0;
+            while (off < s.size()) {
+                ssize_t w = ::send(fds[1], s.data() + off, s.size() - off, 0);
+                if (w <= 0) break;
+                off += static_cast<size_t>(w);
+            }
+        };
+        std::string rx_buf;
+        auto read_one_http_resp = [&]() -> std::string {
+            while (rx_buf.find("\r\n\r\n") == std::string::npos) {
+                char tmp[4096];
+                ssize_t r = ::recv(fds[1], tmp, sizeof(tmp), 0);
+                if (r <= 0) break;
+                rx_buf.append(tmp, static_cast<size_t>(r));
+            }
+            const size_t sep = rx_buf.find("\r\n\r\n");
+            if (sep == std::string::npos) return {};
+            size_t cl = 0;
+            const std::string hdrs = rx_buf.substr(0, sep);
+            const size_t cl_pos = hdrs.find("Content-Length:");
+            if (cl_pos != std::string::npos) {
+                cl = static_cast<size_t>(std::strtoull(hdrs.c_str() + cl_pos + 15, nullptr, 10));
+            }
+            const size_t total = sep + 4 + cl;
+            while (rx_buf.size() < total) {
+                char tmp[4096];
+                ssize_t r = ::recv(fds[1], tmp, sizeof(tmp), 0);
+                if (r <= 0) break;
+                rx_buf.append(tmp, static_cast<size_t>(r));
+            }
+            std::string one = rx_buf.substr(0, std::min(total, rx_buf.size()));
+            rx_buf.erase(0, one.size());
+            return one;
+        };
+
+        // Request 1: GET /health (HTTP/1.1 default keep-alive)
+        send_raw("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        std::string ka1 = read_one_http_resp();
+        CHECK(ka1.find("HTTP/1.1 200 OK") == 0 &&
+              ka1.find("Connection: keep-alive\r\n") != std::string::npos,
+              "Keep-Alive req 1 (/health) failed: %s", ka1.c_str());
+
+        // Requests 2 & 3 pipelined over the SAME socket: GET /v1/models + POST /v1/chat/completions
+        std::string b_ka = R"({"model":"tiny-qwen38","max_tokens":2,"temperature":0.0,"messages":[{"role":"user","content":"hi"}]})";
+        send_raw("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                 "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                 std::to_string(b_ka.size()) + "\r\n\r\n" + b_ka);
+        std::string ka2 = read_one_http_resp();
+        std::string ka3 = read_one_http_resp();
+        CHECK(ka2.find("HTTP/1.1 200 OK") == 0 &&
+              ka2.find("Connection: keep-alive\r\n") != std::string::npos &&
+              ka2.find("tiny-qwen38") != std::string::npos,
+              "Keep-Alive req 2 (/v1/models) failed: %s", ka2.c_str());
+        CHECK(ka3.find("HTTP/1.1 200 OK") == 0 &&
+              ka3.find("Connection: keep-alive\r\n") != std::string::npos &&
+              ka3.find("chat.completion") != std::string::npos,
+              "Keep-Alive req 3 (/v1/chat/completions) failed: %s", ka3.c_str());
+
+        // Request 4: Connection: close terminates the socket cleanly.
+        send_raw("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        std::string ka4 = read_one_http_resp();
+        CHECK(ka4.find("HTTP/1.1 200 OK") == 0 &&
+              ka4.find("Connection: close\r\n") != std::string::npos,
+              "Keep-Alive req 4 (Connection: close) failed: %s", ka4.c_str());
+        char eof_ch = 0;
+        CHECK(::recv(fds[1], &eof_ch, 1, 0) == 0, "Server did not close socket after Connection: close");
+        ::close(fds[1]);
+        srv_thr.join();
+    }
+
+    // 13. Unsupported tool_choice modes must return honest 400 Bad Request (never silently ignore).
+    {
+        std::string b_req = R"({"model":"tiny-qwen38","tool_choice":"required","tools":[{"type":"function","function":{"name":"ls","parameters":{}}}],"messages":[{"role":"user","content":"hi"}]})";
+        std::string r_req = send_http(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+            std::to_string(b_req.size()) + "\r\n\r\n" + b_req);
+        CHECK(r_req.find("HTTP/1.1 400 Bad Request") == 0,
+              "OpenAI tool_choice='required' was not rejected with 400: %s", r_req.c_str());
+
+        std::string b_miss = R"({"model":"tiny-qwen38","tool_choice":{"type":"function","function":{"name":"nope"}},"tools":[{"type":"function","function":{"name":"ls","parameters":{}}}],"messages":[{"role":"user","content":"hi"}]})";
+        std::string r_miss = send_http(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+            std::to_string(b_miss.size()) + "\r\n\r\n" + b_miss);
+        CHECK(r_miss.find("HTTP/1.1 400 Bad Request") == 0,
+              "OpenAI undeclared forced tool_choice was not rejected with 400: %s", r_miss.c_str());
+
+        std::string b_any = R"({"model":"tiny-qwen38","max_tokens":4,"tool_choice":{"type":"any"},"tools":[{"name":"ls","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]})";
+        std::string r_any = send_http(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+            std::to_string(b_any.size()) + "\r\n\r\n" + b_any);
+        CHECK(r_any.find("HTTP/1.1 400 Bad Request") == 0,
+              "Anthropic tool_choice.type='any' was not rejected with 400: %s", r_any.c_str());
+
+        std::string b_amiss = R"({"model":"tiny-qwen38","max_tokens":4,"tool_choice":{"type":"tool","name":"nope"},"tools":[{"name":"ls","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]})";
+        std::string r_amiss = send_http(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+            std::to_string(b_amiss.size()) + "\r\n\r\n" + b_amiss);
+        CHECK(r_amiss.find("HTTP/1.1 400 Bad Request") == 0,
+              "Anthropic undeclared tool_choice.name was not rejected with 400: %s", r_amiss.c_str());
+    }
+
+    std::printf("    HTTP server (health, Keep-Alive, tool_choice 400, Host/Origin/CORS, pre-body auth, effort, chunk smuggling, SSE) OK\n");
     return true;
 }
 

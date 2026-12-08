@@ -75,6 +75,7 @@ add_library(mometal_runtime STATIC
 )
 
 add_library(mometal_models STATIC
+    src/core/runtime.mm
     src/models/dflash.mm
     src/models/qwen4/qwen4_branches.mm
     src/models/qwen4/qwen4_load.mm
@@ -151,7 +152,8 @@ configure_file(
 )
 
 add_executable(mometal
-    src/cli/main.mm
+    src/cli/main.cpp
+    src/cli/cli_eval.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/generated/version.cpp"
 )
 
