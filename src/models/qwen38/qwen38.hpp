@@ -16,6 +16,7 @@
 #include "model.hpp"
 #include "radix_kv.hpp"
 #include "safetensors.hpp"
+#include "tile_cache.hpp"
 #include "suffix_cache.hpp"
 #include "vision.hpp"
 #include "wide_dag.hpp"
@@ -107,6 +108,7 @@ private:
         TensorView w;
         TensorView s;
         TensorView b;
+        TensorView tile;
         uint32_t out_dim = 0;
         uint32_t in_dim = 0;
     };
@@ -176,6 +178,7 @@ private:
 
     MetalContext& ctx_;
     SafetensorsStore store_;
+    TileQ4Cache tile_cache_;
     SafetensorsStore mtp_store_;
     SafetensorsStore embed_store_; // Separate store for embed_tokens, used when the table must be a Metal buffer
     CpuMmapQ4Weight cpu_embed_;    // CPU lookup in the mmapped Q4 table, used when no GPU path needs embed_tokens
@@ -644,7 +647,7 @@ private:
 
     id encode_draft_lm_head(id enc, uint32_t B, uint32_t& out_V, uint32_t& out_n_parts);
 
-    static Q4Weight as_q4(const DFlashQ4Weight& w) { return Q4Weight{w.w, w.s, w.b, w.out_dim, w.in_dim}; }
+    static Q4Weight as_q4(const DFlashQ4Weight& w) { return Q4Weight{w.w, w.s, w.b, TensorView{}, w.out_dim, w.in_dim}; }
     // expect_out / expect_in are the sizes config.json implies; 0 leaves that side unchecked.
     Q4Weight load_q4(const SafetensorsStore& st, const std::string& prefix, int expect_out = 0, int expect_in = 0);
 
@@ -675,6 +678,9 @@ private:
     // the warm-up. Runs before load_weight_store: when every layer is shared it adds the MLP prefixes to skip_prefixes.
     void init_ane(const std::string& resolved_ane, const std::string& effective_tag, int ane_share_layers,
                   const std::string& shader_dir, std::vector<std::string>& skip_prefixes);
+    // Opens or builds the MAP_SHARED lane-interleaved Q4 tile cache (Tile288 / Tile576) and adds covered
+    // safetensors prefixes to skip_prefixes so raw weight pages are never faulted into RAM.
+    void init_tile_cache(const std::string& model_dir, std::vector<std::string>& skip_prefixes);
     // Maps the main weight store without skip_prefixes and loads final_norm_, lm_head_ and, for a weight-tied
     // model, embed_tokens_. Returns the tensor name prefix of the language model.
     std::string load_weight_store(const std::string& model_dir, const std::vector<std::string>& skip_prefixes,
@@ -786,7 +792,8 @@ private:
     // Generated prefill projections: per (N, K, residual, aligned) the 64-row tiled and 8/16/24-row kernels.
     id pso_gen_ab8_ = nil;
     id pso_gen_ab16_ = nil;
-    id pso_tfc_out_red_p1_ = nil;       // tfc_lin_reduce_add_sumsq for SK=2 out_proj / o_proj (M=2..8)
+    id pso_tfc_out_red_p1_ = nil;
+    id pso_tfc_red1_norm_skm_ = nil;       // tfc_lin_reduce_add_sumsq for SK=2 out_proj / o_proj (M=2..8)
     id pso_tfc_gdn_qkvz_[2] = {nil, nil}; // [0]=unaligned, [1]=aligned16 fused GDN qkv+z (M=4..8)
     id pso_tfc_fa_qkv_[2]   = {nil, nil}; // [0]=unaligned, [1]=aligned16 fused FA q+k+v (M=4..8)
     void init_gen_proj();

@@ -3673,7 +3673,50 @@ inline void unified_attn_p1_reg4d_impl(
     }
 }
 
-// Grid: (ceil_div(M * gqa, 8 * NQ8), Hkv, num_splits), TG: (128, 1, 1). Threadgroup memory: 1,312 to 3,936 bytes.
+// Grid: (ceil_div(M * gqa, 8 * NQ8), Hkv, num_splits), TG: (128, 1, 1).
+// Specialized per NQ8 so each PSO reserves only its own threadgroup memory (1,312 / 2,624 / 3,936 B).
+template <uint NQ8>
+kernel void mometal_unified_attn_p1_reg4d_tpl(
+    const device void*          Q_raw        [[buffer(0)]],
+    const device uchar*         K_cache      [[buffer(1)]],
+    const device uchar*         V_cache      [[buffer(2)]],
+    const device half2*         K_sb         [[buffer(3)]],
+    const device half2*         V_sb         [[buffer(4)]],
+    const device float*         Z_gate       [[buffer(5)]],
+    device void*                Out_or_PartO [[buffer(6)]],
+    device float*               Part_LSE     [[buffer(7)]],
+    constant UnifiedAttnParams& p            [[buffer(8)]],
+    const device uint*          dag_masks    [[buffer(9)]],
+    const device uint*          page_table   [[buffer(10)]],
+    const device uint*          page_counts  [[buffer(11)]],
+    const device half*          K_extra      [[buffer(12)]],
+    const device half*          V_extra      [[buffer(13)]],
+    uint3                       tgid         [[threadgroup_position_in_grid]],
+    uint                        tid          [[thread_index_in_threadgroup]],
+    uint                        lane         [[thread_index_in_simdgroup]],
+    uint                        sg           [[simdgroup_index_in_threadgroup]]
+) {
+    (void)K_sb; (void)V_sb; (void)K_extra; (void)V_extra;
+    threadgroup half  sR[4u * (8u * NQ8) * 16u];
+    threadgroup half  sP[(8u * NQ8) * 16u];
+    threadgroup float sA[8u * NQ8];
+    unified_attn_p1_reg4d_impl<NQ8>(Q_raw, K_cache, V_cache, Z_gate, Out_or_PartO, Part_LSE, p, dag_masks, page_table, page_counts, tgid, tid, lane, sg, sR, sP, sA);
+}
+
+template [[host_name("mometal_unified_attn_p1_reg4d_nq1")]] kernel void mometal_unified_attn_p1_reg4d_tpl<1u>(
+    const device void*, const device uchar*, const device uchar*, const device half2*, const device half2*,
+    const device float*, device void*, device float*, constant UnifiedAttnParams&, const device uint*,
+    const device uint*, const device uint*, const device half*, const device half*, uint3, uint, uint, uint);
+template [[host_name("mometal_unified_attn_p1_reg4d_nq2")]] kernel void mometal_unified_attn_p1_reg4d_tpl<2u>(
+    const device void*, const device uchar*, const device uchar*, const device half2*, const device half2*,
+    const device float*, device void*, device float*, constant UnifiedAttnParams&, const device uint*,
+    const device uint*, const device uint*, const device half*, const device half*, uint3, uint, uint, uint);
+template [[host_name("mometal_unified_attn_p1_reg4d_nq3")]] kernel void mometal_unified_attn_p1_reg4d_tpl<3u>(
+    const device void*, const device uchar*, const device uchar*, const device half2*, const device half2*,
+    const device float*, device void*, device float*, constant UnifiedAttnParams&, const device uint*,
+    const device uint*, const device uint*, const device half*, const device half*, uint3, uint, uint, uint);
+
+// Legacy FC_REG4D_NQ8 entry point (retained for direct unit tests).
 kernel void mometal_unified_attn_p1_reg4d(
     const device void*          Q_raw        [[buffer(0)]],
     const device uchar*         K_cache      [[buffer(1)]],
@@ -3695,15 +3738,15 @@ kernel void mometal_unified_attn_p1_reg4d(
     uint                        sg           [[simdgroup_index_in_threadgroup]]
 ) {
     (void)K_sb; (void)V_sb; (void)K_extra; (void)V_extra;
+    threadgroup half sR[4 * 24 * 16];
+    threadgroup half sP[24 * 16];
+    threadgroup float sA[24];
     const uint NQ8 = (is_function_constant_defined(FC_REG4D_NQ8) && FC_REG4D_NQ8 > 0u) ? FC_REG4D_NQ8 : 3u;
     if (NQ8 == 1u) {
-        threadgroup half sR[4 * 8 * 16], sP[8 * 16]; threadgroup float sA[8];
         unified_attn_p1_reg4d_impl<1u>(Q_raw, K_cache, V_cache, Z_gate, Out_or_PartO, Part_LSE, p, dag_masks, page_table, page_counts, tgid, tid, lane, sg, sR, sP, sA);
     } else if (NQ8 == 2u) {
-        threadgroup half sR[4 * 16 * 16], sP[16 * 16]; threadgroup float sA[16];
         unified_attn_p1_reg4d_impl<2u>(Q_raw, K_cache, V_cache, Z_gate, Out_or_PartO, Part_LSE, p, dag_masks, page_table, page_counts, tgid, tid, lane, sg, sR, sP, sA);
     } else {
-        threadgroup half sR[4 * 24 * 16], sP[24 * 16]; threadgroup float sA[24];
         unified_attn_p1_reg4d_impl<3u>(Q_raw, K_cache, V_cache, Z_gate, Out_or_PartO, Part_LSE, p, dag_masks, page_table, page_counts, tgid, tid, lane, sg, sR, sP, sA);
     }
 }

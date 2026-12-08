@@ -1105,7 +1105,7 @@ void Qwen38Model::collect_keep_warm_buffers() {
     };
     auto add_tv = [&](const TensorView& tv) { add_buf(tv.buffer); };
     auto add_q4 = [&](const Q4Weight& q) {
-        add_tv(q.w); add_tv(q.s); add_tv(q.b);
+        add_tv(q.w); add_tv(q.s); add_tv(q.b); add_tv(q.tile);
     };
     auto add_df_q4 = [&](const DFlashQ4Weight& q) {
         add_tv(q.w); add_tv(q.s); add_tv(q.b);

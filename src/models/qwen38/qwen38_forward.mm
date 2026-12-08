@@ -56,6 +56,23 @@ void Qwen38Model::encode_sk_reduce_norm_mt(
                                              : pso_mma_sk_reduce_rmsnorm_mt_p2_ != nil) &&
                         (buf_sk_part_sq_ != nil) &&
                         (static_cast<size_t>(M) * n_tiles * sizeof(float) <= [(id<MTLBuffer>)buf_sk_part_sq_ length]);
+    static const bool use_1pass_norm = []() {
+        const char* v = std::getenv("MOMETAL_TFC_1PASS_NORM");
+        return !(v != nullptr && std::strcmp(v, "0") == 0);
+    }();
+    if (use_1pass_norm && M >= 1u && M <= 8u && dual_out_f32 == nil &&
+        N == static_cast<uint32_t>(hidden_size_) && N <= 8192u && (N & 3u) == 0u) {
+        id p1_pso = (sk == 2u) ? pso_gen_gemv_[2] : ((sk == gen_mlp_sk_) ? pso_tfc_red1_norm_skm_ : nil);
+        if (p1_pso != nil && clamp_tg_width(p1_pso, 1024u) == 1024u) {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)p1_pso];
+            bind_buffers(enc, {part_y_buf, {hid_buf, hid_off}, next_norm, out_f16_buf});
+            const struct { uint32_t N; float eps; } nr{N, rms_eps_};
+            [enc setBytes:&nr length:sizeof(nr) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            return;
+        }
+    }
     const bool use_tfc_red = (M >= 2u) && (dual_out_f32 == nil) && (N == static_cast<uint32_t>(hidden_size_)) &&
                              ((N % 512u) == 0u) && (pso_gen_mlp_[3] != nil) &&
                              (buf_sk_part_sq_ != nil) &&
@@ -117,6 +134,15 @@ bool Qwen38Model::encode_gen_mlp_small(id enc_id, const LayerWeights& lw, uint32
     const uint32_t tiles = H / 512u;
     if (gen_gemv_uses_[M]++ == 0) std::fprintf(stderr, "[gen-gemv] first use, M=%u\n", M);
     const auto& g = lw.gate_proj; const auto& u = lw.up_proj; const auto& dn = lw.down_proj;
+    if (g.tile.buffer != nil && dn.tile.buffer != nil) {
+        encode_swiglu(enc, g, u, buf_normed_, 0, buf_mlp_gate_, M);
+        barrier();
+        const uint32_t dn_sk = (M == 1u) ? 2u : sk;
+        encode_qmm_partials(enc, dn, buf_mlp_gate_, 0, M, dn_sk);
+        barrier();
+        encode_sk_reduce_norm_mt(enc, buf_sk_part_, buf_hidden_, hid_off, next_norm, nil, buf_normed_, M, H, I, dn_sk);
+        return true;
+    }
     if (M == 1u) {
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_gemv_[0]];
         bind_buffers(enc, {g.w, g.s, g.b, u.w, u.s, u.b, buf_normed_, buf_mlp_gate_});
@@ -165,6 +191,7 @@ bool Qwen38Model::encode_gen_mlp_small(id enc_id, const LayerWeights& lw, uint32
 
 // The down projection with residual add for M > 8, with the engine's tile choice. Returns false when not covered.
 bool Qwen38Model::encode_gen_down_big(id enc_id, const LayerWeights& lw, uint32_t M, size_t hid_off) {
+    if (lw.down_proj.tile.buffer != nil) return false;
     if (pso_gen_nb_[2] == nil || pso_gen_tiled_[1] == nil || M <= 8u) return false;
     const uint32_t H = static_cast<uint32_t>(hidden_size_), I = static_cast<uint32_t>(intermediate_size_);
     if (lw.down_proj.out_dim != H || lw.down_proj.in_dim != I) return false;
@@ -202,9 +229,13 @@ bool Qwen38Model::encode_gen_down_big(id enc_id, const LayerWeights& lw, uint32_
 // One-row output projection (K = value heads x value dim) with split-K, then reduce + residual + the next RMSNorm.
 void Qwen38Model::encode_gen_d1_outproj(id enc_id, const Q4Weight& w, id x_buf, const TensorView& norm) {
     id<MTLComputeCommandEncoder> enc = enc_id;
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_d1_[5]];
-    bind_buffers(enc, {w.w, w.s, w.b, x_buf, buf_sk_part_});
-    [enc dispatchThreadgroups:MTLSizeMake(w.out_dim / 8u, 1, 2) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    if (w.tile.buffer != nil) {
+        encode_qmm_partials(enc, w, x_buf, 0, 1u, 2u);
+    } else {
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_d1_[5]];
+        bind_buffers(enc, {w.w, w.s, w.b, x_buf, buf_sk_part_});
+        [enc dispatchThreadgroups:MTLSizeMake(w.out_dim / 8u, 1, 2) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    }
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     const struct { uint32_t N; float eps; } nr{w.out_dim, rms_eps_};
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_d1_[6]];
@@ -219,6 +250,15 @@ void Qwen38Model::encode_gen_mlp(id enc_id, const LayerWeights& lw, uint32_t M, 
     auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
     const uint32_t H = static_cast<uint32_t>(hidden_size_), I = static_cast<uint32_t>(intermediate_size_);
     const uint32_t tiles = H / 512u;
+    if (lw.gate_proj.tile.buffer != nil && lw.down_proj.tile.buffer != nil) {
+        if (gen_mlp_uses_++ == 0) std::fprintf(stderr, "[gen-mlp] first use, M=%u, Tile576/Tile288\n", M);
+        encode_swiglu(enc, lw.gate_proj, lw.up_proj, buf_normed_, 0, buf_mlp_gate_, M);
+        barrier();
+        encode_qmm_partials(enc, lw.down_proj, buf_mlp_gate_, 0, M, gen_mlp_sk_);
+        barrier();
+        encode_sk_reduce_norm_mt(enc, buf_sk_part_, buf_hidden_, hid_off, next_norm, nil, buf_normed_, M, H, I, gen_mlp_sk_);
+        return;
+    }
     const int sw_i = q4_pair_aligned16(lw.gate_proj, lw.up_proj) ? 0 : 4;
     const int dn_i = q4_is_aligned16(lw.down_proj) ? 1 : 5;
     if (gen_mlp_uses_++ == 0) std::fprintf(stderr, "[gen-mlp] first use, M=%u, gate/up %s, down %s\n", M,
@@ -508,7 +548,8 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
     } else {
         encode_swiglu(enc, lw.gate_proj, lw.up_proj, buf_normed_, 0, buf_mlp_gate_, M);
         const uint32_t gH = static_cast<uint32_t>(hidden_size_), gI = static_cast<uint32_t>(intermediate_size_);
-        const bool gen_tiled_shape = (pso_gen_tiled_[1] != nil) && lw.gate_proj.out_dim == gI && lw.gate_proj.in_dim == gH &&
+        const bool gen_tiled_shape = (lw.down_proj.tile.buffer == nil) && (pso_gen_tiled_[1] != nil) &&
+                                     lw.gate_proj.out_dim == gI && lw.gate_proj.in_dim == gH &&
                                      lw.down_proj.out_dim == gH && lw.down_proj.in_dim == gI;
         barrier();
 
@@ -2238,7 +2279,11 @@ void Qwen38Model::encode_full_attn_layer(
                          (lw.o_proj.in_dim == gen_out_k_) && (lw.o_proj.out_dim == static_cast<uint32_t>(hidden_size_));
     if (gen_fa1 && gen_d1_uses_[1]++ == 0) std::fprintf(stderr, "[gen-d1] first use (attention layer)\n");
     // Q with gate, K and V projections, dispatched together.
-    if (gen_fa1) {
+    if (lw.q_proj.tile.buffer != nil && lw.k_proj.tile.buffer != nil && lw.v_proj.tile.buffer != nil) {
+        qmm(lw.q_proj, buf_normed_, 0, buf_qkv_, 0, false);
+        qmm(lw.k_proj, buf_normed_, 0, buf_k_,   0, false);
+        qmm(lw.v_proj, buf_normed_, 0, buf_v_,   0, false);
+    } else if (gen_fa1) {
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_d1_[2]];
         bind_buffers(enc, {lw.q_proj.w, lw.q_proj.s, lw.q_proj.b, buf_normed_, buf_qkv_});
         [enc dispatchThreadgroups:MTLSizeMake(lw.q_proj.out_dim / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
@@ -2500,19 +2545,25 @@ void Qwen38Model::encode_chunk(
         id b_dst   = record_gdn ? rec_b_[cur_rec_slot][i]   : buf_b_;
 
         if (gen_d1) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_d1_[0]];
-            bind_buffers(enc, {lw.in_proj_qkv.w, lw.in_proj_qkv.s, lw.in_proj_qkv.b, buf_normed_, qkv_dst});
-            [enc dispatchThreadgroups:MTLSizeMake(lw.in_proj_qkv.out_dim / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_d1_[1]];
-            bind_buffers(enc, {lw.in_proj_z.w, lw.in_proj_z.s, lw.in_proj_z.b, buf_normed_, buf_z_});
-            [enc dispatchThreadgroups:MTLSizeMake(lw.in_proj_z.out_dim / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            if (lw.in_proj_qkv.tile.buffer != nil && lw.in_proj_z.tile.buffer != nil) {
+                qmm(lw.in_proj_qkv, buf_normed_, 0, qkv_dst, 0, false);
+                qmm(lw.in_proj_z,   buf_normed_, 0, buf_z_,  0, false);
+            } else {
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_d1_[0]];
+                bind_buffers(enc, {lw.in_proj_qkv.w, lw.in_proj_qkv.s, lw.in_proj_qkv.b, buf_normed_, qkv_dst});
+                [enc dispatchThreadgroups:MTLSizeMake(lw.in_proj_qkv.out_dim / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_d1_[1]];
+                bind_buffers(enc, {lw.in_proj_z.w, lw.in_proj_z.s, lw.in_proj_z.b, buf_normed_, buf_z_});
+                [enc dispatchThreadgroups:MTLSizeMake(lw.in_proj_z.out_dim / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            }
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gen_d1_[4]];
             bind_buffers(enc, {lw.in_proj_a.w, lw.in_proj_a.s, lw.in_proj_a.b, lw.in_proj_b.w, lw.in_proj_b.s, lw.in_proj_b.b,
                                buf_normed_, a_dst, b_dst});
             { QmmParams qp{M, lw.in_proj_a.out_dim, lw.in_proj_a.in_dim, 0u}; [enc setBytes:&qp length:sizeof(qp) atIndex:9]; }
             [enc dispatchThreadgroups:MTLSizeMake(2u * lw.in_proj_a.out_dim / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
-        if (M >= 4u && M <= 8u && pso_tfc_gdn_qkvz_[0] != nil &&
+        if (lw.in_proj_qkv.tile.buffer == nil && lw.in_proj_z.tile.buffer == nil &&
+            M >= 4u && M <= 8u && pso_tfc_gdn_qkvz_[0] != nil &&
             lw.in_proj_qkv.out_dim == static_cast<uint32_t>(lin_conv_dim_) &&
             lw.in_proj_z.out_dim == static_cast<uint32_t>(lin_num_v_heads_ * lin_head_v_dim_) &&
             lw.in_proj_qkv.in_dim == static_cast<uint32_t>(hidden_size_)) {

@@ -140,7 +140,7 @@ static inline uint32_t kv_bits_to_quant_mode(int bits) {
 
 template <typename Q4T>
 static inline blocks::Q4MatRef as_q4_ref(const Q4T& w) noexcept {
-    return blocks::Q4MatRef{w.w, w.s, w.b, w.out_dim, w.in_dim};
+    return blocks::Q4MatRef{w.w, w.s, w.b, w.out_dim, w.in_dim, w.tile};
 }
 
 template<typename TreeT>
@@ -192,6 +192,7 @@ inline uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
 
 template <typename W>
 static inline bool q4_is_aligned16(const W& w) {
+    if (w.tile.buffer != nil) return true;
     return ((w.w.offset & 15u) == 0u) && ((w.s.offset & 1u) == 0u) && ((w.b.offset & 1u) == 0u) &&
            ((w.in_dim & 31u) == 0u);
 }

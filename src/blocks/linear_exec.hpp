@@ -20,10 +20,14 @@ struct Q4MatRef {
     TensorView b;
     uint32_t out_dim = 0;
     uint32_t in_dim  = 0;
+    TensorView tile;  // Optional lane-interleaved Tile288 (single linear) or Tile576 (paired gate+up on gate)
 
-    bool valid() const noexcept { return w.buffer != nil && out_dim > 0u && in_dim > 0u; }
+    bool valid() const noexcept { return (w.buffer != nil || tile.buffer != nil) && out_dim > 0u && in_dim > 0u; }
+    bool has_tile288() const noexcept { return tile.buffer != nil && (out_dim & 31u) == 0u && (in_dim & 63u) == 0u; }
+    bool has_tile576() const noexcept { return tile.buffer != nil && (out_dim & 31u) == 0u && (in_dim & 63u) == 0u; }
 
     bool aligned16() const noexcept {
+        if (tile.buffer != nil) return true;
         return (w.offset & 15u) == 0u &&
                (s.offset & 1u)  == 0u &&
                (b.offset & 1u)  == 0u &&
@@ -40,6 +44,7 @@ struct LinearExecConfig {
     bool enable_metal4_nax = false;
     bool enable_smalln_fallback = false; // qmm_q4_smalln_f16x from qwen38_m30.metallib (N <= 64)
     bool enable_q4d_gemv1 = false;       // tfc_q4d_gemv from tfc_q4dec_m30.metallib (M == 1 store)
+    bool enable_tile_q4 = false;         // Tile288 / Tile576 lane-interleaved Q4 kernels
     bool want_m4_lmhead_base = false;
     bool want_m4_lmhead_a16 = false;
     uint32_t q4d_g1_r = 1u;
@@ -110,14 +115,28 @@ private:
         bool a16 = false;
         id pso[mi::LIN_COUNT] = {};
         id g1 = nil;
+        id t288_gemv1 = nil;
+        id t288_gemv1_p = nil;
+        id t288_nb1 = nil;
+        id t288_nb1_p = nil;
+        id t288_nb1_p8 = nil;
+        id t288_nb2 = nil;
+        id t288_nb3 = nil;
+        id t288_tiled = nil;
     };
     struct SwSet {
         uint32_t n = 0;
         uint32_t k = 0;
         id pso[mi::SW_COUNT] = {};
+        id t576_gemv1 = nil;
+        id t576_nb1 = nil;
+        id t576_nb2 = nil;
+        id t576_nb3 = nil;
+        id t576_tiled = nil;
     };
 
     const LinSet* find_lin(uint32_t n, uint32_t k, bool a16) const noexcept;
+    const LinSet* find_lin_tile(uint32_t n, uint32_t k) const noexcept;
     const SwSet*  find_sw(uint32_t n, uint32_t k) const noexcept;
 
     std::vector<LinSet> lins_;

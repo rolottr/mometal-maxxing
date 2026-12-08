@@ -100,9 +100,10 @@ void LinearExec::init(id dev_id,
             }
         }
 
-        const PipelineHints sw_hints  = PipelineHints::immutable_buffers(0x3Fu, true);
-        const PipelineHints lin_hints = PipelineHints::immutable_buffers(cfg.imm_mask ? cfg.imm_mask : 0x7u, true);
-        const PipelineHints red_hints = PipelineHints::immutable_buffers(0x0u, true);
+        const PipelineHints sw_hints   = PipelineHints::immutable_buffers(0x3Fu, true);
+        const PipelineHints lin_hints  = PipelineHints::immutable_buffers(cfg.imm_mask ? cfg.imm_mask : 0x7u, true);
+        const PipelineHints tile_hints = PipelineHints::immutable_buffers(0x1u, true);
+        const PipelineHints red_hints  = PipelineHints::immutable_buffers(0x0u, true);
         auto make_fc = [&](id<MTLLibrary> target_lib, const char* fn,
                            const std::vector<std::pair<uint32_t, uint32_t>>& u32s,
                            const std::vector<std::pair<uint32_t, bool>>& bs,
@@ -120,6 +121,16 @@ void LinearExec::init(id dev_id,
                 const mi::TfcLinearArgs a = mi::swiglu_tfc_args(r, N, K);
                 s.pso[r] = make_fc(lib, a.fn, a.u32, a.b, sw_hints);
             }
+            if (cfg.enable_tile_q4 && (N % 32u) == 0u && (K % 64u) == 0u) {
+                const std::vector<std::pair<uint32_t, uint32_t>> nk = {
+                    {mi::fc::FC_DIM_N, N}, {mi::fc::FC_DIM_K, K}
+                };
+                s.t576_gemv1 = make_fc(lib, "tfc_sw_t576_gemv1", {{mi::fc::FC_DIM_K, K}}, {}, tile_hints);
+                s.t576_nb1   = make_fc(lib, "tfc_sw_t576_nb1",   nk, {}, tile_hints);
+                s.t576_nb2   = make_fc(lib, "tfc_sw_t576_nb2",   nk, {}, tile_hints);
+                s.t576_nb3   = make_fc(lib, "tfc_sw_t576_nb3",   nk, {}, tile_hints);
+                s.t576_tiled = make_fc(lib, "tfc_sw_t576_tiled", nk, {}, tile_hints);
+            }
             sws_.push_back(s);
         }
 
@@ -134,6 +145,32 @@ void LinearExec::init(id dev_id,
                     const mi::TfcLinearArgs a = mi::linear_tfc_args(r, ls.N, ls.K, ls.a16);
                     const bool is_red = (r == mi::LIN_RED || r == mi::LIN_RED1 || r == mi::LIN_RED8);
                     s.pso[r] = make_fc(lib, a.fn, a.u32, a.b, is_red ? red_hints : lin_hints);
+                }
+            }
+            if (cfg.enable_tile_q4 && ls.a16 && (ls.N % 64u) == 0u && (ls.K % 64u) == 0u) {
+                const std::vector<std::pair<uint32_t, uint32_t>> nk = {
+                    {mi::fc::FC_DIM_N, ls.N}, {mi::fc::FC_DIM_K, ls.K}
+                };
+                s.t288_gemv1 = make_fc(lib, "tfc_lin_t288_gemv1", {{mi::fc::FC_DIM_K, ls.K}}, {}, tile_hints);
+                s.t288_nb1   = make_fc(lib, "tfc_lin_t288_nb1",   nk, {}, tile_hints);
+                s.t288_nb2   = make_fc(lib, "tfc_lin_t288_nb2",   nk, {}, tile_hints);
+                s.t288_nb3   = make_fc(lib, "tfc_lin_t288_nb3",   nk, {}, tile_hints);
+                s.t288_tiled = make_fc(lib, "tfc_lin_t288_tiled", nk, {}, tile_hints);
+                if ((ls.roles >> mi::LIN1_P) & 1u) {
+                    s.t288_gemv1_p = make_fc(lib, "tfc_lin_t288_gemv1_part",
+                                             {{mi::fc::FC_DIM_N, ls.N}, {mi::fc::FC_DIM_K, ls.K}, {mi::fc::FC_SPLIT_K, 2u}},
+                                             {}, tile_hints);
+                }
+                if ((ls.roles >> mi::LIN8_P) & 1u) {
+                    s.t288_nb1_p = make_fc(lib, "tfc_lin_t288_nb1_part",
+                                           {{mi::fc::FC_DIM_N, ls.N}, {mi::fc::FC_DIM_K, ls.K},
+                                            {mi::fc::FC_SPLIT_K, mi::linear_sk(ls.K)}},
+                                           {}, tile_hints);
+                }
+                if ((ls.roles >> mi::LIN8_P8) & 1u) {
+                    s.t288_nb1_p8 = make_fc(lib, "tfc_lin_t288_nb1_part",
+                                            {{mi::fc::FC_DIM_N, ls.N}, {mi::fc::FC_DIM_K, ls.K}, {mi::fc::FC_SPLIT_K, 8u}},
+                                            {}, tile_hints);
                 }
             }
             if (q4d_lib != nil) {
@@ -199,6 +236,13 @@ const LinearExec::LinSet* LinearExec::find_lin(uint32_t n, uint32_t k, bool a16)
     return nullptr;
 }
 
+const LinearExec::LinSet* LinearExec::find_lin_tile(uint32_t n, uint32_t k) const noexcept {
+    for (const auto& s : lins_) {
+        if (s.n == n && s.k == k && s.t288_nb1 != nil) return &s;
+    }
+    return nullptr;
+}
+
 const LinearExec::SwSet* LinearExec::find_sw(uint32_t n, uint32_t k) const noexcept {
     for (const auto& s : sws_) {
         if (s.n == n && s.k == k) return &s;
@@ -242,6 +286,25 @@ void LinearExec::encode_partials(id enc_id, const Q4MatRef& w,
     id<MTLComputeCommandEncoder> enc = enc_id;
     const uint32_t N = w.out_dim, K = w.in_dim;
     const QmmSkParamsHost sp{M, N, K, 1u, sk};
+    if (w.has_tile288()) {
+        const LinSet* s = find_lin_tile(N, K);
+        if (s != nullptr) {
+            if (M == 1u && sk == 2u && s->t288_gemv1_p != nil) {
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)s->t288_gemv1_p];
+                bind_buffers(enc, {w.tile, {x_buf, x_off}, buf_sk_part});
+                [enc dispatchThreadgroups:MTLSizeMake(N / 32u, 1, sk) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                return;
+            }
+            id pso = (sk == 8u) ? s->t288_nb1_p8 : s->t288_nb1_p;
+            if (M >= 1u && M <= 8u && pso != nil) {
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
+                bind_buffers(enc, {w.tile, {x_buf, x_off}, buf_sk_part});
+                [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(N / 32u, 1, sk) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                return;
+            }
+        }
+    }
     int role;
     MTLSize grid, tg;
     if (M == 1u) {
@@ -288,6 +351,69 @@ void LinearExec::encode_linear(id enc_id, const Q4MatRef& w,
         [enc dispatchThreads:MTLSizeMake(M * N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier_if_concurrent(enc);
         return;
+    }
+
+    if (w.has_tile288()) {
+        const LinSet* ts = find_lin_tile(N, K);
+        if (ts != nullptr) {
+            if (M == 1u && ts->t288_gemv1 != nil) {
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)ts->t288_gemv1];
+                bind_buffers(enc, {w.tile, {x_buf, x_off}, {y_buf, y_off}});
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(N / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                return;
+            }
+            if (M <= 8u) {
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)ts->t288_nb1];
+                bind_buffers(enc, {w.tile, {x_buf, x_off}, {y_buf, y_off}});
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(N / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                return;
+            }
+            auto tblock = [&](uint32_t m, size_t xo, size_t yo) {
+                const QmmParamsHost pb{m, N, K, add_res ? 1u : 0u};
+                id pso = nil;
+                MTLSize grid;
+                if (m <= 8u) {
+                    pso  = ts->t288_nb1;
+                    grid = MTLSizeMake(N / 32u, 1, 1);
+                } else if (m <= 16u || (m >= 25u && m <= 32u)) {
+                    pso  = ts->t288_nb2;
+                    grid = MTLSizeMake(N / 32u, ceil_div(m, 16u), 1);
+                } else {
+                    pso  = ts->t288_nb3;
+                    grid = MTLSizeMake(N / 16u, ceil_div(m, 24u), 1);
+                }
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
+                bind_buffers(enc, {w.tile, {x_buf, xo}, {y_buf, yo}});
+                [enc setBytes:&pb length:sizeof(pb) atIndex:3];
+                [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            };
+            if (M > 64u && (M & 63u) != 0u && (M & 63u) <= 48u && ts->t288_tiled != nil) {
+                const uint32_t main_m = M & ~63u;
+                const QmmParamsHost pm{main_m, N, K, add_res ? 1u : 0u};
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)ts->t288_tiled];
+                bind_buffers(enc, {w.tile, {x_buf, x_off}, {y_buf, y_off}});
+                [enc setBytes:&pm length:sizeof(pm) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(N / 64u, main_m / 64u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                tblock(M - main_m,
+                       x_off + static_cast<size_t>(main_m) * K * sizeof(uint16_t),
+                       y_off + static_cast<size_t>(main_m) * N * sizeof(float));
+                return;
+            }
+            const bool large_w = (static_cast<uint64_t>(N) * static_cast<uint64_t>(K) >= 32ull * 1024ull * 1024ull);
+            if (M <= 48u || (M <= 64u && !large_w) || ts->t288_tiled == nil) {
+                tblock(M, x_off, y_off);
+                return;
+            }
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)ts->t288_tiled];
+            bind_buffers(enc, {w.tile, {x_buf, x_off}, {y_buf, y_off}});
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(N / 64u, ceil_div(M, 64u), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
     }
 
     if (M == 1u && !add_res && enable_q4d_gemv1_) {
@@ -399,8 +525,38 @@ void LinearExec::encode_swiglu(id enc_id, const Q4MatRef& g, const Q4MatRef& u,
         throw std::runtime_error("LinearExec: no SwiGLU kernels for N=" + std::to_string(g.out_dim) +
                                  " K=" + std::to_string(g.in_dim));
     }
-    const bool a16 = Q4MatRef::pair_aligned16(g, u);
     const uint32_t N = g.out_dim;
+    if (g.has_tile576() && set->t576_nb1 != nil) {
+        const QmmParamsHost qp{M, N, g.in_dim, 0u};
+        if (M == 1u && set->t576_gemv1 != nil) {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)set->t576_gemv1];
+            bind_buffers(enc, {g.tile, {x_buf, x_off}, y_buf});
+            [enc dispatchThreadgroups:MTLSizeMake(N / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
+        id pso = nil;
+        MTLSize grid, tg = MTLSizeMake(256, 1, 1);
+        if (M <= 8u) {
+            pso  = set->t576_nb1;
+            grid = MTLSizeMake(N / 32u, 1, 1);
+        } else if (M <= 16u || (M >= 25u && M <= 32u)) {
+            pso  = set->t576_nb2;
+            grid = MTLSizeMake(N / 16u, ceil_div(M, 16u), 1);
+        } else if (M <= 48u || set->t576_tiled == nil) {
+            pso  = set->t576_nb3;
+            grid = MTLSizeMake(N / 8u, ceil_div(M, 24u), 1);
+        } else {
+            pso  = set->t576_tiled;
+            grid = MTLSizeMake(N / 32u, ceil_div(M, 64u), 1);
+            tg   = MTLSizeMake(128, 1, 1);
+        }
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
+        bind_buffers(enc, {g.tile, {x_buf, x_off}, y_buf});
+        [enc setBytes:&qp length:sizeof(qp) atIndex:3];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        return;
+    }
+    const bool a16 = Q4MatRef::pair_aligned16(g, u);
     int role;
     MTLSize grid, tg;
     if (M == 1u) {

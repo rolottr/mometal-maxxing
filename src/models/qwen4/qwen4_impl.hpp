@@ -92,7 +92,7 @@ inline void barrier(id<MTLComputeCommandEncoder> enc) {
 }
 
 inline mi::blocks::Q4MatRef as_q4_ref(const Q4W& w) noexcept {
-    return mi::blocks::Q4MatRef{w.w, w.s, w.b, w.out, w.in};
+    return mi::blocks::Q4MatRef{w.w, w.s, w.b, w.out, w.in, {}};
 }
 
 inline bool aligned16(const Q4W& w) {

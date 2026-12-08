@@ -250,6 +250,7 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         skip_prefixes.push_back("mtp.");
     }
     init_ane(ane_st.resolved_ane, ane_st.effective_tag, ane_share_layers, shader_dir, skip_prefixes);
+    init_tile_cache(model_dir, skip_prefixes);
 
     std::string model_pfx = load_weight_store(model_dir, skip_prefixes, tie_word_embeddings);
     size_t kv_bytes = load_layers(model_pfx);
@@ -743,6 +744,64 @@ void Qwen38Model::init_ane(const std::string& resolved_ane, const std::string& e
     }
 }
 
+void Qwen38Model::init_tile_cache(const std::string& model_dir,
+                                  std::vector<std::string>& skip_prefixes) {
+    if (std::getenv("MOMETAL_NO_TILE_CACHE") != nullptr &&
+        std::string(std::getenv("MOMETAL_NO_TILE_CACHE")) == "1") {
+        return;
+    }
+    const std::string model_pfx = TileQ4Cache::detect_key_prefix(
+        model_dir, "norm.weight", {"language_model.model.", "model.language_model.", "model."});
+    if (model_pfx.empty()) return;
+
+    std::vector<TileSpec> specs;
+    std::vector<std::string> tile_skip;
+    const uint32_t H = static_cast<uint32_t>(hidden_size_);
+    const uint32_t I = static_cast<uint32_t>(intermediate_size_);
+    const uint32_t C = static_cast<uint32_t>(lin_conv_dim_);
+    const uint32_t Z = static_cast<uint32_t>(lin_num_v_heads_ * lin_head_v_dim_);
+    const uint32_t QN = 2u * static_cast<uint32_t>(num_heads_ * head_dim_);
+    const uint32_t KVN = static_cast<uint32_t>(num_kv_heads_ * head_dim_);
+    const uint32_t OK = static_cast<uint32_t>(num_heads_ * head_dim_);
+
+    auto add_t288 = [&](const std::string& key, const std::string& pfx, uint32_t N, uint32_t K) {
+        if (N == 0u || K == 0u || (N % 64u) != 0u || (K % 64u) != 0u) return;
+        specs.push_back(TileSpec{key, pfx, "", N, K, TileKind::TILE288});
+        tile_skip.push_back(pfx + ".");
+    };
+    auto add_t576 = [&](const std::string& key, const std::string& pfx0, const std::string& pfx1, uint32_t N, uint32_t K) {
+        if (N == 0u || K == 0u || (N % 32u) != 0u || (K % 64u) != 0u) return;
+        specs.push_back(TileSpec{key, pfx0, pfx1, N, K, TileKind::TILE576});
+        tile_skip.push_back(pfx0 + ".");
+        tile_skip.push_back(pfx1 + ".");
+    };
+
+    for (int i = 0; i < num_layers_; ++i) {
+        const std::string lp = model_pfx + "layers." + std::to_string(i) + ".";
+        const std::string kp = "L" + std::to_string(i) + ".";
+        const bool is_linear = ((i + 1) % full_attn_interval_) != 0;
+        if (is_linear) {
+            add_t288(kp + "gdn.qkv", lp + "linear_attn.in_proj_qkv", C, H);
+            add_t288(kp + "gdn.z",   lp + "linear_attn.in_proj_z",   Z, H);
+            add_t288(kp + "gdn.out", lp + "linear_attn.out_proj",    H, Z);
+        } else {
+            add_t288(kp + "fa.q", lp + "self_attn.q_proj", QN,  H);
+            add_t288(kp + "fa.k", lp + "self_attn.k_proj", KVN, H);
+            add_t288(kp + "fa.v", lp + "self_attn.v_proj", KVN, H);
+            add_t288(kp + "fa.o", lp + "self_attn.o_proj", H,   OK);
+        }
+        if (!(ane_share_ && ane_share_->has_layer(i))) {
+            add_t576(kp + "mlp.gu", lp + "mlp.gate_proj", lp + "mlp.up_proj", I, H);
+            add_t288(kp + "mlp.dn", lp + "mlp.down_proj", H, I);
+        }
+    }
+    if (specs.empty()) return;
+
+    if (tile_cache_.open_or_build(ctx_.device(), model_dir, specs, /*prefetch_now=*/true)) {
+        skip_prefixes.insert(skip_prefixes.end(), tile_skip.begin(), tile_skip.end());
+    }
+}
+
 std::string Qwen38Model::load_weight_store(const std::string& model_dir,
                                            const std::vector<std::string>& skip_prefixes,
                                            bool tie_word_embeddings) {
@@ -783,8 +842,22 @@ size_t Qwen38Model::load_layers(const std::string& model_pfx) {
     kv_cap_ = std::min(max_seq_len_, 1024);
     size_t kv_bytes = 0;
 
+    auto load_q4_or_tile = [&](const std::string& tkey, const std::string& pfx,
+                               int expect_out = 0, int expect_in = 0) -> Q4Weight {
+        if (tile_cache_.ready() && tile_cache_.has(tkey)) {
+            TensorView tv = tile_cache_.get(tkey);
+            Q4Weight q;
+            q.tile    = tv;
+            q.out_dim = static_cast<uint32_t>(tv.shape[0]);
+            q.in_dim  = static_cast<uint32_t>(tv.shape[1]);
+            return q;
+        }
+        return load_q4(store_, pfx, expect_out, expect_in);
+    };
+
     for (int i = 0; i < num_layers_; ++i) {
         std::string lp = model_pfx + "layers." + std::to_string(i) + ".";
+        std::string kp = "L" + std::to_string(i) + ".";
         LayerWeights& lw = layers_[i];
         lw.is_linear = ((i + 1) % full_attn_interval_) != 0;
         lw.input_norm     = store_.get(lp + "input_layernorm.weight");
@@ -792,11 +865,11 @@ size_t Qwen38Model::load_layers(const std::string& model_pfx) {
 
         if (lw.is_linear) {
             lin_layer_index_[static_cast<size_t>(i)] = num_lin_layers_++;
-            lw.in_proj_qkv = load_q4(store_, lp + "linear_attn.in_proj_qkv", 0, hidden_size_);
-            lw.in_proj_z   = load_q4(store_, lp + "linear_attn.in_proj_z", 0, hidden_size_);
+            lw.in_proj_qkv = load_q4_or_tile(kp + "gdn.qkv", lp + "linear_attn.in_proj_qkv", 0, hidden_size_);
+            lw.in_proj_z   = load_q4_or_tile(kp + "gdn.z",   lp + "linear_attn.in_proj_z", 0, hidden_size_);
             lw.in_proj_b   = load_q4(store_, lp + "linear_attn.in_proj_b", 0, hidden_size_);
             lw.in_proj_a   = load_q4(store_, lp + "linear_attn.in_proj_a", 0, hidden_size_);
-            lw.out_proj    = load_q4(store_, lp + "linear_attn.out_proj", hidden_size_, 0);
+            lw.out_proj    = load_q4_or_tile(kp + "gdn.out", lp + "linear_attn.out_proj", hidden_size_, 0);
             lw.conv1d_w    = store_.get(lp + "linear_attn.conv1d.weight");
             lw.A_log       = store_.get(lp + "linear_attn.A_log");
             lw.dt_bias     = store_.get(lp + "linear_attn.dt_bias");
@@ -808,10 +881,10 @@ size_t Qwen38Model::load_layers(const std::string& model_pfx) {
             states_[i].ssm_state  = ctx_.alloc_private(ss_bytes);
             kv_bytes += cs_bytes + ss_bytes;
         } else {
-            lw.q_proj = load_q4(store_, lp + "self_attn.q_proj", 0, hidden_size_);
-            lw.k_proj = load_q4(store_, lp + "self_attn.k_proj", 0, hidden_size_);
-            lw.v_proj = load_q4(store_, lp + "self_attn.v_proj", 0, hidden_size_);
-            lw.o_proj = load_q4(store_, lp + "self_attn.o_proj", hidden_size_, 0);
+            lw.q_proj = load_q4_or_tile(kp + "fa.q", lp + "self_attn.q_proj", 0, hidden_size_);
+            lw.k_proj = load_q4_or_tile(kp + "fa.k", lp + "self_attn.k_proj", 0, hidden_size_);
+            lw.v_proj = load_q4_or_tile(kp + "fa.v", lp + "self_attn.v_proj", 0, hidden_size_);
+            lw.o_proj = load_q4_or_tile(kp + "fa.o", lp + "self_attn.o_proj", hidden_size_, 0);
             lw.q_norm = store_.get(lp + "self_attn.q_norm.weight");
             lw.k_norm = store_.get(lp + "self_attn.k_norm.weight");
 
@@ -851,9 +924,20 @@ size_t Qwen38Model::load_layers(const std::string& model_pfx) {
                 lw.post_attn_norm_share = lw.post_attn_norm;
             }
         } else {
-            lw.gate_proj = load_q4(store_, lp + "mlp.gate_proj", intermediate_size_, hidden_size_);
-            lw.up_proj   = load_q4(store_, lp + "mlp.up_proj", intermediate_size_, hidden_size_);
-            lw.down_proj = load_q4(store_, lp + "mlp.down_proj", hidden_size_, intermediate_size_);
+            if (tile_cache_.ready() && tile_cache_.has(kp + "mlp.gu")) {
+                TensorView tv = tile_cache_.get(kp + "mlp.gu");
+                lw.gate_proj = Q4Weight{};
+                lw.gate_proj.tile    = tv;
+                lw.gate_proj.out_dim = static_cast<uint32_t>(tv.shape[0]);
+                lw.gate_proj.in_dim  = static_cast<uint32_t>(tv.shape[1]);
+                lw.up_proj = Q4Weight{};
+                lw.up_proj.out_dim = lw.gate_proj.out_dim;
+                lw.up_proj.in_dim  = lw.gate_proj.in_dim;
+            } else {
+                lw.gate_proj = load_q4(store_, lp + "mlp.gate_proj", intermediate_size_, hidden_size_);
+                lw.up_proj   = load_q4(store_, lp + "mlp.up_proj", intermediate_size_, hidden_size_);
+            }
+            lw.down_proj = load_q4_or_tile(kp + "mlp.dn", lp + "mlp.down_proj", hidden_size_, intermediate_size_);
         }
     }
     return kv_bytes;
@@ -1475,12 +1559,16 @@ void Qwen38Model::fill_model_info(const std::string& model_dir, size_t kv_bytes)
         info_.quant_desc += " + DFlash2(b" + std::to_string(dcfg.block_size) + ", " +
                             std::to_string(dcfg.num_layers) + "L, " + fp_buf + ")";
     }
+    if (tile_cache_.ready()) {
+        info_.quant_desc += " + TileQ4";
+    }
     info_.vocab_size = vocab_size_;
     info_.hidden_size = hidden_size_;
     info_.num_layers = num_layers_;
     info_.num_visits = num_layers_;
     info_.max_seq_len = max_seq_len_;
-    info_.mapped_weight_bytes = store_.total_mapped_bytes() + mtp_store_.total_mapped_bytes() + embed_store_.total_mapped_bytes()
+    info_.mapped_weight_bytes = store_.total_mapped_bytes() + tile_cache_.mapped_bytes()
+                              + mtp_store_.total_mapped_bytes() + embed_store_.total_mapped_bytes()
                               + (dflash_loaded_ ? dflash_->gpu_weight_bytes() : 0ull);
     info_.kv_cache_bytes = kv_bytes;
     mem_shedder_id_ = MemoryGovernor::instance().register_shedder([this](MemoryPressureLevel lvl) -> size_t {
@@ -1547,6 +1635,7 @@ Qwen38Model::~Qwen38Model() {
         dflash_.reset();
         ane_.reset();
         vision_.reset();
+        tile_cache_.release();
     }
 }
 
@@ -1742,7 +1831,7 @@ void Qwen38Model::init_kgen_mlp() {
     const uint32_t H = static_cast<uint32_t>(hidden_size_), I = static_cast<uint32_t>(intermediate_size_);
     std::vector<std::pair<uint32_t, uint32_t>> shapes;
     auto want = [&](const Q4Weight& g) {
-        if (g.w.buffer == nil) return;
+        if (g.w.buffer == nil && g.tile.buffer == nil) return;
         const std::pair<uint32_t, uint32_t> nk{g.out_dim, g.in_dim};
         if (std::find(shapes.begin(), shapes.end(), nk) == shapes.end()) shapes.push_back(nk);
     };
@@ -1763,7 +1852,7 @@ void Qwen38Model::init_kgen_mlp() {
     // Linear sets: one per (N, K, alignment), with the roles its weights' call sites can pick.
     std::vector<mi::LinearShape> lin;
     auto want_lin = [&](const Q4Weight& w, uint32_t roles) {
-        if (w.w.buffer == nil || !mi::linear_supported(w.out_dim, w.in_dim)) return;
+        if ((w.w.buffer == nil && w.tile.buffer == nil) || !mi::linear_supported(w.out_dim, w.in_dim)) return;
         const bool a16 = q4_is_aligned16(w);
         for (auto& x : lin) if (x.N == w.out_dim && x.K == w.in_dim && x.a16 == a16) { x.roles |= roles; return; }
         lin.push_back(mi::LinearShape{w.out_dim, w.in_dim, a16, roles});
@@ -1802,6 +1891,7 @@ void Qwen38Model::init_kgen_mlp() {
     lcfg.cache_tag = "tfc_lin_q38";
     lcfg.enable_metal4_nax = metal4_nax_active_;
     lcfg.enable_smalln_fallback = true;
+    lcfg.enable_tile_q4 = tile_cache_.ready();
     lcfg.want_m4_lmhead_base = (dflash_loaded_ && pld_enabled_ && !lmh_a16);
     lcfg.want_m4_lmhead_a16  = (dflash_loaded_ && pld_enabled_ && lmh_a16);
     lcfg.imm_mask = 0x7u;
@@ -1853,6 +1943,9 @@ void Qwen38Model::init_kgen_mlp() {
             pso_gen_gemv_[0] = lin_exec_.pso_swiglu(I, H, mi::SW1);
             pso_gen_gemv_[1] = make_fc("tfc_lin_gemv1_part", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_DIM_K, I}, {mi::fc::FC_SPLIT_K, 2u}}, {}, 0x7u, true);
             pso_gen_gemv_[2] = make_fc("tfc_lin_reduce1_norm", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_SPLIT_K, 2u}}, {}, 0x4u, true);
+            pso_tfc_red1_norm_skm_ = (sk == 2u)
+                ? pso_gen_gemv_[2]
+                : make_fc("tfc_lin_reduce1_norm", {{mi::fc::FC_DIM_N, H}, {mi::fc::FC_SPLIT_K, sk}}, {}, 0x4u, true);
             pso_gen_gemv_[3] = lin_exec_.pso_swiglu(I, H, mi::SW2);
             pso_gen_gemv_[4] = lin_exec_.pso_swiglu(I, H, mi::SW3);
             pso_gen_gemv_[5] = lin_exec_.pso_swiglu(I, H, mi::SW4);

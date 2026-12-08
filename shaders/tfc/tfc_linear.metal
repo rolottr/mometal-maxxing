@@ -1272,16 +1272,20 @@ kernel void tfc_lin_reduce_add_sumsq(
     }
 }
 
-// Single-row fused split-K residual add + RMSNorm (TG = 1024, N <= 8192).
+// Fused 1-pass split-K residual add + RMSNorm for 1..M rows (grid=(M,1,1), TG=1024, N <= 8192).
 kernel void tfc_lin_reduce1_norm(
     const device float4* part [[buffer(0)]],
     device float4*       h    [[buffer(1)]],
     const device ushort* nw   [[buffer(2)]],
     device half4*        x    [[buffer(3)]],
     constant TfcLinNormRt& nr [[buffer(4)]],
-    uint tid [[thread_position_in_threadgroup]]
+    uint row    [[threadgroup_position_in_grid]],
+    uint n_rows [[threadgroups_per_grid]],
+    uint tid    [[thread_position_in_threadgroup]]
 ) {
     const uint N4 = FC_LIN_N >> 2u, SK = FC_LIN_SK;
+    const uint TOTAL4 = n_rows * N4;
+    const uint base = row * N4;
     constexpr uint TG = 1024u, NSG = 32u;
     threadgroup float smem[32];
     const uint sg = tid >> 5u, lane = tid & 31u;
@@ -1289,19 +1293,19 @@ kernel void tfc_lin_reduce1_norm(
     float sq = 0.0f;
     const uint tid1 = tid + TG;
     if (tid < N4) {
-        const uint i = tid;
+        const uint i = base + tid;
         float4 acc = h[i];
-        if (SK == 2u) acc += part[i] + part[N4 + i];
-        else for (uint s = 0u; s < SK; ++s) acc += part[s * N4 + i];
+        if (SK == 2u) acc += part[i] + part[TOTAL4 + i];
+        else for (uint s = 0u; s < SK; ++s) acc += part[s * TOTAL4 + i];
         h[i] = acc;
         v0 = acc;
         sq = fma(acc.x, acc.x, fma(acc.y, acc.y, fma(acc.z, acc.z, fma(acc.w, acc.w, sq))));
     }
     if (tid1 < N4) {
-        const uint i = tid1;
+        const uint i = base + tid1;
         float4 acc = h[i];
-        if (SK == 2u) acc += part[i] + part[N4 + i];
-        else for (uint s = 0u; s < SK; ++s) acc += part[s * N4 + i];
+        if (SK == 2u) acc += part[i] + part[TOTAL4 + i];
+        else for (uint s = 0u; s < SK; ++s) acc += part[s * TOTAL4 + i];
         h[i] = acc;
         v1 = acc;
         sq = fma(acc.x, acc.x, fma(acc.y, acc.y, fma(acc.z, acc.z, fma(acc.w, acc.w, sq))));
@@ -1317,11 +1321,11 @@ kernel void tfc_lin_reduce1_norm(
     const float inv_rms = smem[0];
     if (tid < N4) {
         const packed_ushort4 wb = *(const device packed_ushort4*)(nw + tid * 4u);
-        x[tid] = tfc_clamp_h4(v0 * (inv_rms * float4(tfc_bf16f(wb.x), tfc_bf16f(wb.y), tfc_bf16f(wb.z), tfc_bf16f(wb.w))));
+        x[base + tid] = tfc_clamp_h4(v0 * (inv_rms * float4(tfc_bf16f(wb.x), tfc_bf16f(wb.y), tfc_bf16f(wb.z), tfc_bf16f(wb.w))));
     }
     if (tid1 < N4) {
         const packed_ushort4 wb = *(const device packed_ushort4*)(nw + tid1 * 4u);
-        x[tid1] = tfc_clamp_h4(v1 * (inv_rms * float4(tfc_bf16f(wb.x), tfc_bf16f(wb.y), tfc_bf16f(wb.z), tfc_bf16f(wb.w))));
+        x[base + tid1] = tfc_clamp_h4(v1 * (inv_rms * float4(tfc_bf16f(wb.x), tfc_bf16f(wb.y), tfc_bf16f(wb.z), tfc_bf16f(wb.w))));
     }
 }
 
@@ -1422,6 +1426,853 @@ kernel void tfc_proj_edit(
             for (uint st = 0u; st < HC; ++st) {
                 device float* hrow = H + (ulong(m) * HC + st) * D + d;
                 *(device float4*)hrow += delta * inj_v[st];
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. Canonical Lane-Order Q4_g64 Tile288 / Tile576 Kernels (100% bit-exact MLX 4-bit)
+// Layout on disk (MAP_SHARED, zero extra bytes, 16B-aligned per tile):
+//   [N / 32][K / 64][4] where each tile holds 8 rows x 64 cols in exact MMA lane order:
+//   for lane in 0..31: qid=lane>>2, fm=(qid&4)+((lane>>1)&3), fn=(qid&2)*2+(lane&1)*2, b=fn>>1;
+//   w[lane] = 2 uint32 words (16 nibbles) at row (n0 + 8*t + fm), group g, sub-block b.
+//   sb[fm]  = ushort2(scale_bf16, bias_bf16) for row (n0 + 8*t + fm), group g.
+// ============================================================================
+struct TfcTile288 {
+    uint2   w[32];
+    ushort2 sb[8];
+};
+
+struct TfcTile576 {
+    uint2   w0[32];
+    uint2   w1[32];
+    ushort2 sb0[8];
+    ushort2 sb1[8];
+};
+
+inline float tfc_dot16_q4_f16_regs(uint2 wq, half4 x0, half4 x1, half4 x2, half4 x3) {
+    half4 ql0, qh0, ql1, qh1;
+    tfc_lin_unpack8_h4(wq.x, ql0, qh0);
+    tfc_lin_unpack8_h4(wq.y, ql1, qh1);
+    float4 acc = fma(float4(ql0), float4(x0), float4(qh0) * float4(x1));
+    acc        = fma(float4(ql1), float4(x2), fma(float4(qh1), float4(x3), acc));
+    return (acc.x + acc.y) + (acc.z + acc.w);
+}
+
+// 6A. M=1 GEMV (Tile288 linear store/res, split-K part; Tile576 SwiGLU)
+kernel void tfc_lin_t288_gemv1(
+    const device TfcTile288* TILES [[buffer(0)]],
+    const device half*       X     [[buffer(1)]],
+    device float*            Y     [[buffer(2)]],
+    constant TfcLinQmmParams& p    [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint K = FC_LIN_K, G = K >> 6u;
+    constexpr uint TN = 4u, KS = 8u;
+    threadgroup float red[KS][TN * 8u];
+    const uint n0 = tgid.x * 32u;
+    const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint b = fn >> 1u;
+    float a[TN] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const device TfcTile288* tg_base = TILES + ulong(tgid.x) * G * TN;
+    for (uint g = sg; g < G; g += KS) {
+        const device TfcTile288* gp = tg_base + ulong(g) * TN;
+        const device half4* xp = (const device half4*)(X + 64u * g + 16u * b);
+        const half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+        const float xs = ((float(x0.x) + float(x0.y)) + (float(x0.z) + float(x0.w)))
+                       + ((float(x1.x) + float(x1.y)) + (float(x1.z) + float(x1.w)))
+                       + ((float(x2.x) + float(x2.y)) + (float(x2.z) + float(x2.w)))
+                       + ((float(x3.x) + float(x3.y)) + (float(x3.z) + float(x3.w)));
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < TN; ++t) {
+            const uint2 q = gp[t].w[lane];
+            const ushort2 u = gp[t].sb[fm];
+            a[t] = fma(tfc_bf16f(u.x), tfc_dot16_q4_f16_regs(q, x0, x1, x2, x3), fma(tfc_bf16f(u.y), xs, a[t]));
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < TN; ++t) {
+        float v = a[t];
+        v += simd_shuffle_xor(v, 1);
+        v += simd_shuffle_xor(v, 8);
+        if (b == 0u) red[sg][t * 8u + fm] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint tid = sg * 32u + lane;
+    if (tid < 32u) {
+        float v = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < KS; ++k) v += red[k][tid];
+        const uint o = n0 + tid;
+        Y[o] = (p.add_residual != 0u) ? (Y[o] + v) : v;
+    }
+}
+
+kernel void tfc_lin_t288_gemv1_part(
+    const device TfcTile288* TILES [[buffer(0)]],
+    const device half*       X     [[buffer(1)]],
+    device float*            Y     [[buffer(2)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint N = FC_LIN_N, K = FC_LIN_K, G = K >> 6u, SK = FC_LIN_SK;
+    constexpr uint TN = 4u, KS = 8u;
+    threadgroup float red[KS][TN * 8u];
+    const uint n0 = tgid.x * 32u;
+    const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint b = fn >> 1u;
+    float a[TN] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const device TfcTile288* tg_base = TILES + ulong(tgid.x) * G * TN;
+    const uint g_slice = (G + SK - 1u) / SK;
+    const uint g_lo = min(G, tgid.z * g_slice);
+    const uint g_hi = min(G, g_lo + g_slice);
+    for (uint g = g_lo + sg; g < g_hi; g += KS) {
+        const device TfcTile288* gp = tg_base + ulong(g) * TN;
+        const device half4* xp = (const device half4*)(X + 64u * g + 16u * b);
+        const half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+        const float xs = ((float(x0.x) + float(x0.y)) + (float(x0.z) + float(x0.w)))
+                       + ((float(x1.x) + float(x1.y)) + (float(x1.z) + float(x1.w)))
+                       + ((float(x2.x) + float(x2.y)) + (float(x2.z) + float(x2.w)))
+                       + ((float(x3.x) + float(x3.y)) + (float(x3.z) + float(x3.w)));
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < TN; ++t) {
+            const uint2 q = gp[t].w[lane];
+            const ushort2 u = gp[t].sb[fm];
+            a[t] = fma(tfc_bf16f(u.x), tfc_dot16_q4_f16_regs(q, x0, x1, x2, x3), fma(tfc_bf16f(u.y), xs, a[t]));
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < TN; ++t) {
+        float v = a[t];
+        v += simd_shuffle_xor(v, 1);
+        v += simd_shuffle_xor(v, 8);
+        if (b == 0u) red[sg][t * 8u + fm] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint tid = sg * 32u + lane;
+    if (tid < 32u) {
+        float v = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < KS; ++k) v += red[k][tid];
+        Y[ulong(tgid.z) * N + n0 + tid] = v;
+    }
+}
+
+kernel void tfc_sw_t576_gemv1(
+    const device TfcTile576* TILES [[buffer(0)]],
+    const device half*       X     [[buffer(1)]],
+    device half*             Y     [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint K = FC_LIN_K, G = K >> 6u;
+    constexpr uint TN = 4u, KS = 8u;
+    threadgroup float red[2][KS][TN * 8u];
+    const uint n0 = tgid.x * 32u;
+    const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint b = fn >> 1u;
+    float a0[TN] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float a1[TN] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const device TfcTile576* tg_base = TILES + ulong(tgid.x) * G * TN;
+    for (uint g = sg; g < G; g += KS) {
+        const device TfcTile576* gp = tg_base + ulong(g) * TN;
+        const device half4* xp = (const device half4*)(X + 64u * g + 16u * b);
+        const half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+        const float xs = ((float(x0.x) + float(x0.y)) + (float(x0.z) + float(x0.w)))
+                       + ((float(x1.x) + float(x1.y)) + (float(x1.z) + float(x1.w)))
+                       + ((float(x2.x) + float(x2.y)) + (float(x2.z) + float(x2.w)))
+                       + ((float(x3.x) + float(x3.y)) + (float(x3.z) + float(x3.w)));
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < TN; ++t) {
+            const uint2 q0 = gp[t].w0[lane], q1 = gp[t].w1[lane];
+            const ushort2 u0 = gp[t].sb0[fm], u1 = gp[t].sb1[fm];
+            a0[t] = fma(tfc_bf16f(u0.x), tfc_dot16_q4_f16_regs(q0, x0, x1, x2, x3), fma(tfc_bf16f(u0.y), xs, a0[t]));
+            a1[t] = fma(tfc_bf16f(u1.x), tfc_dot16_q4_f16_regs(q1, x0, x1, x2, x3), fma(tfc_bf16f(u1.y), xs, a1[t]));
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < TN; ++t) {
+        float v0 = a0[t]; v0 += simd_shuffle_xor(v0, 1); v0 += simd_shuffle_xor(v0, 8);
+        float v1 = a1[t]; v1 += simd_shuffle_xor(v1, 1); v1 += simd_shuffle_xor(v1, 8);
+        if (b == 0u) {
+            red[0][sg][t * 8u + fm] = v0;
+            red[1][sg][t * 8u + fm] = v1;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint tid = sg * 32u + lane;
+    if (tid < 32u) {
+        float gv = 0.0f, uv = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < KS; ++k) { gv += red[0][k][tid]; uv += red[1][k][tid]; }
+        Y[n0 + tid] = tfc_clamp_h(tfc_silu(gv) * uv);
+    }
+}
+
+// 6B. Register-MMA 8/16/24-Row Blocks (Tile288 linear + split-K part, Tile576 SwiGLU)
+template <uint NB, uint TN>
+kernel void tfc_lin_t288_nb_impl(
+    const device TfcTile288* TILES [[buffer(0)]],
+    const device half*       X     [[buffer(1)]],
+    device float*            Y     [[buffer(2)]],
+    constant TfcLinQmmParams& p    [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint N = FC_LIN_N, K = FC_LIN_K, G = K >> 6u;
+    constexpr uint KS = 8u, BM = 8u * NB;
+    threadgroup float red[KS][TN][NB * 64u];
+    const uint n0 = tgid.x * (8u * TN), m0 = tgid.y * BM;
+    if (m0 >= p.M) return;
+    const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint sb = fm >> 1u, se = fm & 1u;
+
+    float acc0[TN][NB][2];
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < TN; ++t)
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < NB; ++c) { acc0[t][c][0] = 0.0f; acc0[t][c][1] = 0.0f; }
+
+    bool mok[NB][2];
+    const device half* xr[NB][2];
+    #pragma clang loop unroll(full)
+    for (uint c = 0u; c < NB; ++c)
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 2u; ++r) {
+            const uint gm = m0 + 8u * c + fn + r;
+            mok[c][r] = gm < p.M;
+            xr[c][r] = X + ulong(mok[c][r] ? gm : 0u) * K;
+        }
+
+    const uint slab_x = (TN == 4u) ? tgid.x : (tgid.x >> 1u);
+    const uint t_off  = (TN == 4u) ? 0u : ((tgid.x & 1u) * 2u);
+    const device TfcTile288* tg_base = TILES + ulong(slab_x) * G * 4u;
+
+    for (uint g = sg; g < G; g += KS) {
+        const device TfcTile288* gp = tg_base + ulong(g) * 4u + t_off;
+        uint2 wq0[TN]; float sc0[TN], bi0[TN];
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < TN; ++t) {
+            wq0[t] = gp[t].w[lane];
+            const ushort2 u = gp[t].sb[fm];
+            sc0[t] = tfc_bf16f(u.x);
+            bi0[t] = tfc_bf16f(u.y);
+        }
+        const uint kx = 64u * g + 16u * sb + 4u * se;
+        simdgroup_half8x8 Bm[NB][8];
+        float xs[NB][2];
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < NB; ++c) {
+            const half4 a0 = mok[c][0] ? *(const device half4*)(xr[c][0] + kx)      : half4(0.0h);
+            const half4 a1 = mok[c][0] ? *(const device half4*)(xr[c][0] + kx + 8u) : half4(0.0h);
+            const half4 c0 = mok[c][1] ? *(const device half4*)(xr[c][1] + kx)      : half4(0.0h);
+            const half4 c1 = mok[c][1] ? *(const device half4*)(xr[c][1] + kx + 8u) : half4(0.0h);
+            float s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
+                     + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
+            float s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
+                     + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
+            s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
+            s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
+            s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
+            xs[c][0] = s0; xs[c][1] = s1;
+            Bm[c][0].thread_elements()[0] = a0.x; Bm[c][0].thread_elements()[1] = c0.x;
+            Bm[c][1].thread_elements()[0] = a0.y; Bm[c][1].thread_elements()[1] = c0.y;
+            Bm[c][2].thread_elements()[0] = a0.z; Bm[c][2].thread_elements()[1] = c0.z;
+            Bm[c][3].thread_elements()[0] = a0.w; Bm[c][3].thread_elements()[1] = c0.w;
+            Bm[c][4].thread_elements()[0] = a1.x; Bm[c][4].thread_elements()[1] = c1.x;
+            Bm[c][5].thread_elements()[0] = a1.y; Bm[c][5].thread_elements()[1] = c1.y;
+            Bm[c][6].thread_elements()[0] = a1.z; Bm[c][6].thread_elements()[1] = c1.z;
+            Bm[c][7].thread_elements()[0] = a1.w; Bm[c][7].thread_elements()[1] = c1.w;
+        }
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < TN; ++t) {
+            const uint2 wq = wq0[t];
+            const float sc = sc0[t], bi = bi0[t] - 1024.0f * sc;
+            simdgroup_float8x8 C[NB];
+            #pragma clang loop unroll(full)
+            for (uint c = 0u; c < NB; ++c) C[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 2u; ++i) {
+                const uint wv = (i == 0u) ? wq.x : wq.y;
+                #pragma clang loop unroll(full)
+                for (uint tt = 0u; tt < 4u; ++tt) {
+                    simdgroup_half8x8 A;
+                    const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
+                    #pragma clang loop unroll(full)
+                    for (uint c = 0u; c < NB; ++c) simdgroup_multiply_accumulate(C[c], A, Bm[c][4u * i + tt], C[c]);
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint c = 0u; c < NB; ++c) {
+                acc0[t][c][0] = fma(sc, C[c].thread_elements()[0], fma(bi, xs[c][0], acc0[t][c][0]));
+                acc0[t][c][1] = fma(sc, C[c].thread_elements()[1], fma(bi, xs[c][1], acc0[t][c][1]));
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < TN; ++t)
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < NB; ++c) {
+            red[sg][t][c * 64u + fm * 8u + fn]      = acc0[t][c][0];
+            red[sg][t][c * 64u + fm * 8u + fn + 1u] = acc0[t][c][1];
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool add_res = (p.add_residual != 0u);
+    for (uint e = lane + 32u * sg; e < TN * NB * 64u; e += 32u * KS) {
+        const uint tile64 = e >> 6u;
+        const uint c_idx = (NB == 1u) ? 0u : (tile64 % NB);
+        const uint t     = (NB == 1u) ? tile64 : (tile64 / NB);
+        const uint r = (e >> 3u) & 7u, m = e & 7u;
+        const uint gm = m0 + 8u * c_idx + m, gn = n0 + 8u * t + r;
+        if (gm < p.M) {
+            float v0 = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < KS; ++k) v0 += red[k][t][c_idx * 64u + r * 8u + m];
+            const ulong idx = ulong(gm) * N + gn;
+            Y[idx] = add_res ? (Y[idx] + v0) : v0;
+        }
+    }
+}
+
+template [[host_name("tfc_lin_t288_nb1")]] kernel void tfc_lin_t288_nb_impl<1u, 4u>(
+    const device TfcTile288*, const device half*, device float*, constant TfcLinQmmParams&, uint2, uint, uint);
+template [[host_name("tfc_lin_t288_nb2")]] kernel void tfc_lin_t288_nb_impl<2u, 4u>(
+    const device TfcTile288*, const device half*, device float*, constant TfcLinQmmParams&, uint2, uint, uint);
+template [[host_name("tfc_lin_t288_nb3")]] kernel void tfc_lin_t288_nb_impl<3u, 2u>(
+    const device TfcTile288*, const device half*, device float*, constant TfcLinQmmParams&, uint2, uint, uint);
+
+kernel void tfc_lin_t288_nb1_part(
+    const device TfcTile288*    TILES [[buffer(0)]],
+    const device half*          X     [[buffer(1)]],
+    device float*               Y     [[buffer(2)]],
+    constant TfcLinQmmSkParams& p     [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint N = FC_LIN_N, K = FC_LIN_K, G = K >> 6u, SK = FC_LIN_SK;
+    constexpr uint TN = 4u, KS = 8u;
+    threadgroup float red[KS][TN][64u];
+    const uint n0 = tgid.x * 32u, m0 = tgid.y * 8u;
+    if (m0 >= p.M) return;
+    const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint sb = fm >> 1u, se = fm & 1u;
+
+    float acc0[TN][2];
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < TN; ++t) { acc0[t][0] = 0.0f; acc0[t][1] = 0.0f; }
+
+    const uint gm0 = m0 + fn, gm1 = gm0 + 1u;
+    const bool mok0 = gm0 < p.M, mok1 = gm1 < p.M;
+    const device half* xr0 = X + ulong(mok0 ? gm0 : 0u) * K;
+    const device half* xr1 = X + ulong(mok1 ? gm1 : 0u) * K;
+
+    const device TfcTile288* tg_base = TILES + ulong(tgid.x) * G * TN;
+    const uint g_slice = (G + SK - 1u) / SK;
+    const uint g_lo = min(G, tgid.z * g_slice);
+    const uint g_hi = min(G, g_lo + g_slice);
+    for (uint g = g_lo + sg; g < g_hi; g += KS) {
+        const device TfcTile288* gp = tg_base + ulong(g) * TN;
+        uint2 wq0[TN]; float sc0[TN], bi0[TN];
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < TN; ++t) {
+            wq0[t] = gp[t].w[lane];
+            const ushort2 u = gp[t].sb[fm];
+            sc0[t] = tfc_bf16f(u.x);
+            bi0[t] = tfc_bf16f(u.y);
+        }
+        const uint kx = 64u * g + 16u * sb + 4u * se;
+        const half4 a0 = mok0 ? *(const device half4*)(xr0 + kx)      : half4(0.0h);
+        const half4 a1 = mok0 ? *(const device half4*)(xr0 + kx + 8u) : half4(0.0h);
+        const half4 c0 = mok1 ? *(const device half4*)(xr1 + kx)      : half4(0.0h);
+        const half4 c1 = mok1 ? *(const device half4*)(xr1 + kx + 8u) : half4(0.0h);
+        float s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
+                 + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
+        float s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
+                 + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
+        s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
+        s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
+        s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
+
+        simdgroup_half8x8 Bm[8];
+        Bm[0].thread_elements()[0] = a0.x; Bm[0].thread_elements()[1] = c0.x;
+        Bm[1].thread_elements()[0] = a0.y; Bm[1].thread_elements()[1] = c0.y;
+        Bm[2].thread_elements()[0] = a0.z; Bm[2].thread_elements()[1] = c0.z;
+        Bm[3].thread_elements()[0] = a0.w; Bm[3].thread_elements()[1] = c0.w;
+        Bm[4].thread_elements()[0] = a1.x; Bm[4].thread_elements()[1] = c1.x;
+        Bm[5].thread_elements()[0] = a1.y; Bm[5].thread_elements()[1] = c1.y;
+        Bm[6].thread_elements()[0] = a1.z; Bm[6].thread_elements()[1] = c1.z;
+        Bm[7].thread_elements()[0] = a1.w; Bm[7].thread_elements()[1] = c1.w;
+
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < TN; ++t) {
+            const uint2 wq = wq0[t];
+            const float sc = sc0[t], bi = bi0[t] - 1024.0f * sc;
+            simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 2u; ++i) {
+                const uint wv = (i == 0u) ? wq.x : wq.y;
+                #pragma clang loop unroll(full)
+                for (uint tt = 0u; tt < 4u; ++tt) {
+                    simdgroup_half8x8 A;
+                    const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
+                    simdgroup_multiply_accumulate(C, A, Bm[4u * i + tt], C);
+                }
+            }
+            acc0[t][0] = fma(sc, C.thread_elements()[0], fma(bi, s0, acc0[t][0]));
+            acc0[t][1] = fma(sc, C.thread_elements()[1], fma(bi, s1, acc0[t][1]));
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < TN; ++t) {
+        red[sg][t][fm * 8u + fn]      = acc0[t][0];
+        red[sg][t][fm * 8u + fn + 1u] = acc0[t][1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint e = lane + 32u * sg; e < TN * 64u; e += 32u * KS) {
+        const uint t = e >> 6u, r = (e >> 3u) & 7u, m = e & 7u;
+        const uint gm = m0 + m, gn = n0 + 8u * t + r;
+        if (gm < p.M) {
+            float v0 = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < KS; ++k) v0 += red[k][t][r * 8u + m];
+            Y[ulong(tgid.z) * (ulong(p.M) * N) + ulong(gm) * N + gn] = v0;
+        }
+    }
+}
+
+template <uint NB, uint TN>
+kernel void tfc_sw_t576_nb_impl(
+    const device TfcTile576* TILES [[buffer(0)]],
+    const device half*       X     [[buffer(1)]],
+    device half*             Y     [[buffer(2)]],
+    constant TfcLinQmmParams& p    [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint N = FC_LIN_N, K = FC_LIN_K, G = K >> 6u;
+    constexpr uint KS = 8u, BM = 8u * NB;
+    threadgroup float red[2][KS][TN][NB * 64u];
+    const uint n0 = tgid.x * (8u * TN), m0 = tgid.y * BM;
+    if (m0 >= p.M) return;
+    const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint sb = fm >> 1u, se = fm & 1u;
+
+    float acc0[TN][NB][2], acc1[TN][NB][2];
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < TN; ++t)
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < NB; ++c) {
+            acc0[t][c][0] = 0.0f; acc0[t][c][1] = 0.0f;
+            acc1[t][c][0] = 0.0f; acc1[t][c][1] = 0.0f;
+        }
+
+    bool mok[NB][2];
+    const device half* xr[NB][2];
+    #pragma clang loop unroll(full)
+    for (uint c = 0u; c < NB; ++c)
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 2u; ++r) {
+            const uint gm = m0 + 8u * c + fn + r;
+            mok[c][r] = gm < p.M;
+            xr[c][r] = X + ulong(mok[c][r] ? gm : 0u) * K;
+        }
+
+    const uint slab_x = (TN == 4u) ? tgid.x : ((TN == 2u) ? (tgid.x >> 1u) : (tgid.x >> 2u));
+    const uint t_off  = (TN == 4u) ? 0u     : ((TN == 2u) ? ((tgid.x & 1u) * 2u) : (tgid.x & 3u));
+    const device TfcTile576* tg_base = TILES + ulong(slab_x) * G * 4u;
+
+    for (uint g = sg; g < G; g += KS) {
+        const device TfcTile576* gp = tg_base + ulong(g) * 4u + t_off;
+        uint2 wq0[TN], wq1[TN];
+        float sc0[TN], bi0[TN], sc1[TN], bi1[TN];
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < TN; ++t) {
+            wq0[t] = gp[t].w0[lane];
+            wq1[t] = gp[t].w1[lane];
+            const ushort2 u0 = gp[t].sb0[fm], u1 = gp[t].sb1[fm];
+            sc0[t] = tfc_bf16f(u0.x); bi0[t] = tfc_bf16f(u0.y);
+            sc1[t] = tfc_bf16f(u1.x); bi1[t] = tfc_bf16f(u1.y);
+        }
+        const uint kx = 64u * g + 16u * sb + 4u * se;
+        simdgroup_half8x8 Bm[NB][8];
+        float xs[NB][2];
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < NB; ++c) {
+            const half4 a0 = mok[c][0] ? *(const device half4*)(xr[c][0] + kx)      : half4(0.0h);
+            const half4 a1 = mok[c][0] ? *(const device half4*)(xr[c][0] + kx + 8u) : half4(0.0h);
+            const half4 c0 = mok[c][1] ? *(const device half4*)(xr[c][1] + kx)      : half4(0.0h);
+            const half4 c1 = mok[c][1] ? *(const device half4*)(xr[c][1] + kx + 8u) : half4(0.0h);
+            float s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
+                     + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
+            float s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
+                     + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
+            s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
+            s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
+            s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
+            xs[c][0] = s0; xs[c][1] = s1;
+            Bm[c][0].thread_elements()[0] = a0.x; Bm[c][0].thread_elements()[1] = c0.x;
+            Bm[c][1].thread_elements()[0] = a0.y; Bm[c][1].thread_elements()[1] = c0.y;
+            Bm[c][2].thread_elements()[0] = a0.z; Bm[c][2].thread_elements()[1] = c0.z;
+            Bm[c][3].thread_elements()[0] = a0.w; Bm[c][3].thread_elements()[1] = c0.w;
+            Bm[c][4].thread_elements()[0] = a1.x; Bm[c][4].thread_elements()[1] = c1.x;
+            Bm[c][5].thread_elements()[0] = a1.y; Bm[c][5].thread_elements()[1] = c1.y;
+            Bm[c][6].thread_elements()[0] = a1.z; Bm[c][6].thread_elements()[1] = c1.z;
+            Bm[c][7].thread_elements()[0] = a1.w; Bm[c][7].thread_elements()[1] = c1.w;
+        }
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < TN; ++t) {
+            {
+                const uint2 wq = wq0[t];
+                const float sc = sc0[t], bi = bi0[t] - 1024.0f * sc;
+                simdgroup_float8x8 C[NB];
+                #pragma clang loop unroll(full)
+                for (uint c = 0u; c < NB; ++c) C[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 2u; ++i) {
+                    const uint wv = (i == 0u) ? wq.x : wq.y;
+                    #pragma clang loop unroll(full)
+                    for (uint tt = 0u; tt < 4u; ++tt) {
+                        simdgroup_half8x8 A;
+                        const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                        A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
+                        #pragma clang loop unroll(full)
+                        for (uint c = 0u; c < NB; ++c) simdgroup_multiply_accumulate(C[c], A, Bm[c][4u * i + tt], C[c]);
+                    }
+                }
+                #pragma clang loop unroll(full)
+                for (uint c = 0u; c < NB; ++c) {
+                    acc0[t][c][0] = fma(sc, C[c].thread_elements()[0], fma(bi, xs[c][0], acc0[t][c][0]));
+                    acc0[t][c][1] = fma(sc, C[c].thread_elements()[1], fma(bi, xs[c][1], acc0[t][c][1]));
+                }
+            }
+            {
+                const uint2 wq = wq1[t];
+                const float sc = sc1[t], bi = bi1[t] - 1024.0f * sc;
+                simdgroup_float8x8 C[NB];
+                #pragma clang loop unroll(full)
+                for (uint c = 0u; c < NB; ++c) C[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 2u; ++i) {
+                    const uint wv = (i == 0u) ? wq.x : wq.y;
+                    #pragma clang loop unroll(full)
+                    for (uint tt = 0u; tt < 4u; ++tt) {
+                        simdgroup_half8x8 A;
+                        const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                        A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
+                        #pragma clang loop unroll(full)
+                        for (uint c = 0u; c < NB; ++c) simdgroup_multiply_accumulate(C[c], A, Bm[c][4u * i + tt], C[c]);
+                    }
+                }
+                #pragma clang loop unroll(full)
+                for (uint c = 0u; c < NB; ++c) {
+                    acc1[t][c][0] = fma(sc, C[c].thread_elements()[0], fma(bi, xs[c][0], acc1[t][c][0]));
+                    acc1[t][c][1] = fma(sc, C[c].thread_elements()[1], fma(bi, xs[c][1], acc1[t][c][1]));
+                }
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < TN; ++t)
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < NB; ++c) {
+            red[0][sg][t][c * 64u + fm * 8u + fn]      = acc0[t][c][0];
+            red[0][sg][t][c * 64u + fm * 8u + fn + 1u] = acc0[t][c][1];
+            red[1][sg][t][c * 64u + fm * 8u + fn]      = acc1[t][c][0];
+            red[1][sg][t][c * 64u + fm * 8u + fn + 1u] = acc1[t][c][1];
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint e = lane + 32u * sg; e < TN * NB * 64u; e += 32u * KS) {
+        const uint tile64 = e >> 6u;
+        const uint c_idx = (NB == 1u) ? 0u : (tile64 % NB);
+        const uint t     = (NB == 1u) ? tile64 : (tile64 / NB);
+        const uint r = (e >> 3u) & 7u, m = e & 7u;
+        const uint gm = m0 + 8u * c_idx + m, gn = n0 + 8u * t + r;
+        if (gm < p.M) {
+            float v0 = 0.0f, v1 = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < KS; ++k) {
+                v0 += red[0][k][t][c_idx * 64u + r * 8u + m];
+                v1 += red[1][k][t][c_idx * 64u + r * 8u + m];
+            }
+            Y[ulong(gm) * N + gn] = tfc_clamp_h(tfc_silu(v0) * v1);
+        }
+    }
+}
+
+template [[host_name("tfc_sw_t576_nb1")]] kernel void tfc_sw_t576_nb_impl<1u, 4u>(
+    const device TfcTile576*, const device half*, device half*, constant TfcLinQmmParams&, uint2, uint, uint);
+template [[host_name("tfc_sw_t576_nb2")]] kernel void tfc_sw_t576_nb_impl<2u, 2u>(
+    const device TfcTile576*, const device half*, device half*, constant TfcLinQmmParams&, uint2, uint, uint);
+template [[host_name("tfc_sw_t576_nb3")]] kernel void tfc_sw_t576_nb_impl<3u, 1u>(
+    const device TfcTile576*, const device half*, device half*, constant TfcLinQmmParams&, uint2, uint, uint);
+
+// 6C. 64-Row Prefill Tiled GEMM (Tile288 linear 64x64 + Tile576 SwiGLU 64x32, 16KB TG mem)
+kernel void tfc_lin_t288_tiled(
+    const device TfcTile288* TILES [[buffer(0)]],
+    const device half*       X     [[buffer(1)]],
+    device float*            Y     [[buffer(2)]],
+    constant TfcLinQmmParams& p    [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 n_tg [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint N = FC_LIN_N, K = FC_LIN_K, G = K >> 6u;
+    constexpr uint GROUP_M = 8u;
+    const uint linear_id = tgid.y * n_tg.x + tgid.x, tiles_per_strip = n_tg.x * GROUP_M;
+    const uint strip_id = linear_id / tiles_per_strip, first_m = strip_id * GROUP_M, cur_gm = min(GROUP_M, n_tg.y - first_m);
+    const uint rem = linear_id - strip_id * tiles_per_strip, n_tile = rem / cur_gm, m_tile = first_m + (rem - n_tile * cur_gm);
+    const uint m0 = m_tile * 64u, n0 = n_tile * 64u;
+    if (m0 >= p.M) return;
+
+    threadgroup half sA[64][64];
+    threadgroup half sB[64][64];
+    simdgroup_float8x8 acc[4][4];
+    #pragma clang loop unroll(full)
+    for (uint im = 0u; im < 4u; ++im)
+        #pragma clang loop unroll(full)
+        for (uint in_ = 0u; in_ < 4u; ++in_) acc[im][in_] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint sg_m = (sg >> 1u) * 32u, sg_n = (sg & 1u) * 32u;
+    const uint ar = tid >> 1u, ac = (tid & 1u) * 32u;
+    const uint gm_ld = m0 + ar;
+    const bool gm_ok = gm_ld < p.M;
+    const device half* x_base = X + ulong(gm_ok ? gm_ld : 0u) * K;
+
+    const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint b = fn >> 1u;
+    const device TfcTile288* slab0 = TILES + ulong(2u * n_tile) * G * 4u;
+    const device TfcTile288* slab1 = slab0 + ulong(G) * 4u;
+
+    // Prime g = 0
+    {
+        threadgroup half4* sa_dst = (threadgroup half4*)(&sA[ar][ac]);
+        if (gm_ok) {
+            const device half4* xp = (const device half4*)(x_base + ac);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) sa_dst[j] = xp[j];
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) sa_dst[j] = half4(0.0h);
+        }
+        const uint2 q0 = slab0[sg].w[lane]; const ushort2 u0 = slab0[sg].sb[fm];
+        const uint2 q1 = slab1[sg].w[lane]; const ushort2 u1 = slab1[sg].sb[fm];
+        tfc_tiled_dequant_store(q0, half2(half(tfc_bf16f(u0.x))), half2(half(tfc_bf16f(u0.y))),
+                                (threadgroup half4*)(&sB[sg * 8u + fm][b * 16u]));
+        tfc_tiled_dequant_store(q1, half2(half(tfc_bf16f(u1.x))), half2(half(tfc_bf16f(u1.y))),
+                                (threadgroup half4*)(&sB[32u + sg * 8u + fm][b * 16u]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint g = 0u; g < G; ++g) {
+        const bool has_nxt = (g + 1u) < G;
+        half4 nx[8];
+        uint2 nq0 = uint2(0u), nq1 = uint2(0u);
+        ushort2 nu0 = ushort2(0u), nu1 = ushort2(0u);
+        if (has_nxt) {
+            const uint g_nxt = g + 1u;
+            if (gm_ok) {
+                const device half4* xp = (const device half4*)(x_base + g_nxt * 64u + ac);
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 8u; ++j) nx[j] = xp[j];
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 8u; ++j) nx[j] = half4(0.0h);
+            }
+            nq0 = slab0[ulong(g_nxt) * 4u + sg].w[lane]; nu0 = slab0[ulong(g_nxt) * 4u + sg].sb[fm];
+            nq1 = slab1[ulong(g_nxt) * 4u + sg].w[lane]; nu1 = slab1[ulong(g_nxt) * 4u + sg].sb[fm];
+        }
+        {
+            simdgroup_half8x8 a[4], bm[4];
+            #pragma clang loop unroll(full)
+            for (uint im = 0u; im < 4u; ++im) simdgroup_load(a[im], &sA[sg_m + 8u * im][0], 64);
+            #pragma clang loop unroll(full)
+            for (uint in_ = 0u; in_ < 4u; ++in_) simdgroup_load(bm[in_], &sB[sg_n + 8u * in_][0], 64, ulong2(0, 0), true);
+            #pragma clang loop unroll(full)
+            for (uint kk = 0u; kk < 64u; kk += 8u) {
+                simdgroup_half8x8 an[4], bn[4];
+                if (kk < 56u) {
+                    #pragma clang loop unroll(full)
+                    for (uint im = 0u; im < 4u; ++im) simdgroup_load(an[im], &sA[sg_m + 8u * im][kk + 8u], 64);
+                    #pragma clang loop unroll(full)
+                    for (uint in_ = 0u; in_ < 4u; ++in_) simdgroup_load(bn[in_], &sB[sg_n + 8u * in_][kk + 8u], 64, ulong2(0, 0), true);
+                }
+                #pragma clang loop unroll(full)
+                for (uint im = 0u; im < 4u; ++im)
+                    #pragma clang loop unroll(full)
+                    for (uint in_ = 0u; in_ < 4u; ++in_) simdgroup_multiply_accumulate(acc[im][in_], a[im], bm[in_], acc[im][in_]);
+                if (kk < 56u) {
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0u; i < 4u; ++i) { a[i] = an[i]; bm[i] = bn[i]; }
+                }
+            }
+        }
+        if (has_nxt) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup half4* sa_dst = (threadgroup half4*)(&sA[ar][ac]);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) sa_dst[j] = nx[j];
+            tfc_tiled_dequant_store(nq0, half2(half(tfc_bf16f(nu0.x))), half2(half(tfc_bf16f(nu0.y))),
+                                    (threadgroup half4*)(&sB[sg * 8u + fm][b * 16u]));
+            tfc_tiled_dequant_store(nq1, half2(half(tfc_bf16f(nu1.x))), half2(half(tfc_bf16f(nu1.y))),
+                                    (threadgroup half4*)(&sB[32u + sg * 8u + fm][b * 16u]));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const bool add_res = (p.add_residual != 0u);
+    #pragma clang loop unroll(full)
+    for (uint im = 0u; im < 4u; ++im) {
+        const uint gm = m0 + sg_m + 8u * im + fm;
+        if (gm < p.M) {
+            device float* yr = Y + ulong(gm) * N;
+            #pragma clang loop unroll(full)
+            for (uint in_ = 0u; in_ < 4u; ++in_) {
+                const uint gn0 = n0 + sg_n + 8u * in_ + fn;
+                const float2 vv = float2(acc[im][in_].thread_elements()[0], acc[im][in_].thread_elements()[1]);
+                device float2* yp = (device float2*)(yr + gn0);
+                *yp = add_res ? (*yp + vv) : vv;
+            }
+        }
+    }
+}
+
+kernel void tfc_sw_t576_tiled(
+    const device TfcTile576* TILES [[buffer(0)]],
+    const device half*       X     [[buffer(1)]],
+    device half*             Y     [[buffer(2)]],
+    constant TfcLinQmmParams& p    [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 n_tg [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint N = FC_LIN_N, K = FC_LIN_K, G = K >> 6u;
+    constexpr uint GROUP_M = 8u;
+    const uint linear_id = tgid.y * n_tg.x + tgid.x, tiles_per_strip = n_tg.x * GROUP_M;
+    const uint strip_id = linear_id / tiles_per_strip, first_m = strip_id * GROUP_M, cur_gm = min(GROUP_M, n_tg.y - first_m);
+    const uint rem = linear_id - strip_id * tiles_per_strip, n_tile = rem / cur_gm, m_tile = first_m + (rem - n_tile * cur_gm);
+    const uint m0 = m_tile * 64u, n0 = n_tile * 32u;
+    if (m0 >= p.M) return;
+
+    threadgroup half sA[64][64];
+    threadgroup half sBg[32][64];
+    threadgroup half sBu[32][64];
+    simdgroup_float8x8 ag[4][2], au[4][2];
+    #pragma clang loop unroll(full)
+    for (uint im = 0u; im < 4u; ++im)
+        #pragma clang loop unroll(full)
+        for (uint in_ = 0u; in_ < 2u; ++in_) {
+            ag[im][in_] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            au[im][in_] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+
+    const uint sg_m = (sg >> 1u) * 32u, sg_n = (sg & 1u) * 16u;
+    const uint ar = tid >> 1u, ac = (tid & 1u) * 32u;
+    const uint gm_ld = m0 + ar;
+    const bool gm_ok = gm_ld < p.M;
+    const device half* x_base = X + ulong(gm_ok ? gm_ld : 0u) * K;
+
+    const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint b = fn >> 1u;
+    const device TfcTile576* slab = TILES + ulong(n_tile) * G * 4u;
+
+    {
+        threadgroup half4* sa_dst = (threadgroup half4*)(&sA[ar][ac]);
+        if (gm_ok) {
+            const device half4* xp = (const device half4*)(x_base + ac);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) sa_dst[j] = xp[j];
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) sa_dst[j] = half4(0.0h);
+        }
+        const uint2 q0 = slab[sg].w0[lane]; const ushort2 u0 = slab[sg].sb0[fm];
+        const uint2 q1 = slab[sg].w1[lane]; const ushort2 u1 = slab[sg].sb1[fm];
+        tfc_tiled_dequant_store(q0, half2(half(tfc_bf16f(u0.x))), half2(half(tfc_bf16f(u0.y))),
+                                (threadgroup half4*)(&sBg[sg * 8u + fm][b * 16u]));
+        tfc_tiled_dequant_store(q1, half2(half(tfc_bf16f(u1.x))), half2(half(tfc_bf16f(u1.y))),
+                                (threadgroup half4*)(&sBu[sg * 8u + fm][b * 16u]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint g = 0u; g < G; ++g) {
+        const bool has_nxt = (g + 1u) < G;
+        half4 nx[8];
+        uint2 nq0 = uint2(0u), nq1 = uint2(0u);
+        ushort2 nu0 = ushort2(0u), nu1 = ushort2(0u);
+        if (has_nxt) {
+            const uint g_nxt = g + 1u;
+            if (gm_ok) {
+                const device half4* xp = (const device half4*)(x_base + g_nxt * 64u + ac);
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 8u; ++j) nx[j] = xp[j];
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 8u; ++j) nx[j] = half4(0.0h);
+            }
+            nq0 = slab[ulong(g_nxt) * 4u + sg].w0[lane]; nu0 = slab[ulong(g_nxt) * 4u + sg].sb0[fm];
+            nq1 = slab[ulong(g_nxt) * 4u + sg].w1[lane]; nu1 = slab[ulong(g_nxt) * 4u + sg].sb1[fm];
+        }
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 a[4], bg[2], bu[2];
+            #pragma clang loop unroll(full)
+            for (uint im = 0u; im < 4u; ++im) simdgroup_load(a[im], &sA[sg_m + 8u * im][kk], 64);
+            simdgroup_load(bg[0], &sBg[sg_n][kk],      64, ulong2(0, 0), true);
+            simdgroup_load(bg[1], &sBg[sg_n + 8u][kk], 64, ulong2(0, 0), true);
+            simdgroup_load(bu[0], &sBu[sg_n][kk],      64, ulong2(0, 0), true);
+            simdgroup_load(bu[1], &sBu[sg_n + 8u][kk], 64, ulong2(0, 0), true);
+            #pragma clang loop unroll(full)
+            for (uint im = 0u; im < 4u; ++im) {
+                simdgroup_multiply_accumulate(ag[im][0], a[im], bg[0], ag[im][0]);
+                simdgroup_multiply_accumulate(ag[im][1], a[im], bg[1], ag[im][1]);
+                simdgroup_multiply_accumulate(au[im][0], a[im], bu[0], au[im][0]);
+                simdgroup_multiply_accumulate(au[im][1], a[im], bu[1], au[im][1]);
+            }
+        }
+        if (has_nxt) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup half4* sa_dst = (threadgroup half4*)(&sA[ar][ac]);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) sa_dst[j] = nx[j];
+            tfc_tiled_dequant_store(nq0, half2(half(tfc_bf16f(nu0.x))), half2(half(tfc_bf16f(nu0.y))),
+                                    (threadgroup half4*)(&sBg[sg * 8u + fm][b * 16u]));
+            tfc_tiled_dequant_store(nq1, half2(half(tfc_bf16f(nu1.x))), half2(half(tfc_bf16f(nu1.y))),
+                                    (threadgroup half4*)(&sBu[sg * 8u + fm][b * 16u]));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint im = 0u; im < 4u; ++im) {
+        const uint gm = m0 + sg_m + 8u * im + fm;
+        if (gm < p.M) {
+            device half* yr = Y + ulong(gm) * N;
+            #pragma clang loop unroll(full)
+            for (uint in_ = 0u; in_ < 2u; ++in_) {
+                const uint gn0 = n0 + sg_n + 8u * in_ + fn;
+                const float g0 = ag[im][in_].thread_elements()[0], g1 = ag[im][in_].thread_elements()[1];
+                const float u0 = au[im][in_].thread_elements()[0], u1 = au[im][in_].thread_elements()[1];
+                *(device half2*)(yr + gn0) = tfc_clamp_h2(float2(tfc_silu(g0) * u0, tfc_silu(g1) * u1));
             }
         }
     }

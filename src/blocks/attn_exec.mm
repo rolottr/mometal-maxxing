@@ -73,13 +73,17 @@ void AttnExec::init(id dev_id, const AttnExecConfig& cfg) {
             }
             if (cfg.enable_p1_reg4d) {
                 const PipelineHints reg4d_h{true, 128u, 0u};
-                constexpr uint32_t kNq8[3] = {1u, 2u, 3u};
+                constexpr const char* kReg4dFn[3] = {
+                    "mometal_unified_attn_p1_reg4d_nq1",
+                    "mometal_unified_attn_p1_reg4d_nq2",
+                    "mometal_unified_attn_p1_reg4d_nq3"
+                };
+                const std::vector<std::pair<uint32_t, uint32_t>> r_u32 = {
+                    {20u, 256u}, {21u, gqa}, {22u, qm}
+                };
                 for (int ri = 0; ri < 3; ++ri) {
-                    const std::vector<std::pair<uint32_t, uint32_t>> r_u32 = {
-                        {20u, 256u}, {21u, gqa}, {22u, qm}, {23u, kNq8[ri]}
-                    };
                     pso_p1_reg4d_[ri] = MetalContext::pipeline_fc_cached(
-                        dev, cfg.cache_tag, uattn_lib, "mometal_unified_attn_p1_reg4d", r_u32, {}, reg4d_h);
+                        dev, cfg.cache_tag, uattn_lib, kReg4dFn[ri], r_u32, {}, reg4d_h);
                 }
             }
         }
