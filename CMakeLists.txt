@@ -66,6 +66,7 @@ add_library(mometal_runtime STATIC
     src/ane/ane_mlp.mm
     src/ane/ane_share.mm
     src/ane/ane_builder.mm
+    src/spec/logit_compact.mm
 )
 
 add_library(mometal_models STATIC

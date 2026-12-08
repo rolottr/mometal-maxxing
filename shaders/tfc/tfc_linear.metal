@@ -18,8 +18,6 @@ struct TfcLinQmmParams   { uint M; uint N; uint K; uint add_residual; };
 struct TfcLinNormRt      { uint N; float eps; };
 struct TfcLinQmmSkParams { uint M; uint N; uint K; uint add_residual; uint sk; };
 struct TfcProjEditParams { uint M; uint D; uint R; uint HC; uint slot_off; uint also_h; float scale; uint _pad; };
-struct TfcLogitCand      { float val; uint id; };
-struct TfcVCompactParams { uint V; uint max_cands; float margin; float repeat_penalty; };
 
 inline void tfc_lin_unpack8_h4(uint u, thread half4& qlo, thread half4& qhi) {
     const half2 h0 = as_type<half2>(( u         & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
@@ -1425,83 +1423,6 @@ kernel void tfc_proj_edit(
                 device float* hrow = H + (ulong(m) * HC + st) * D + d;
                 *(device float4*)hrow += delta * inj_v[st];
             }
-        }
-    }
-}
-
-// Utility: GPU candidate compaction for sampled speculative verify (unified with v2_logit_compact in Step 6).
-kernel void tfc_vcompact_clear(
-    device uint* cand_cnt [[buffer(0)]],
-    constant uint& M      [[buffer(1)]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    if (tid < M) cand_cnt[tid] = 0u;
-}
-
-kernel void tfc_vcompact_scan(
-    const device float*  logits   [[buffer(0)]],
-    const device uint*   vargmax  [[buffer(1)]],
-    device TfcLogitCand* cands    [[buffer(2)]],
-    device atomic_uint*  cand_cnt [[buffer(3)]],
-    constant TfcVCompactParams& p [[buffer(4)]],
-    uint2 tgid    [[threadgroup_position_in_grid]],
-    uint  tid     [[thread_index_in_threadgroup]],
-    uint2 tg_size [[threads_per_threadgroup]],
-    uint2 n_tg    [[threadgroups_per_grid]]
-) {
-    constexpr uint LOCAL_CAP = 256u;
-    threadgroup TfcLogitCand s_cands[LOCAL_CAP];
-    threadgroup atomic_uint s_cnt;
-    threadgroup uint s_base[1];
-
-    if (tid == 0u) atomic_store_explicit(&s_cnt, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint row = tgid.y;
-    const device float* lr = logits + ulong(row) * p.V;
-    const uint am = vargmax[row];
-    const float rm = (am < p.V) ? lr[am] : -INFINITY;
-    const float rp = p.repeat_penalty;
-    float cut;
-    if (rp > 1.0f) {
-        cut = ((rm > 0.0f) ? (rm / rp) : (rm * rp)) - p.margin;
-    } else if (rp > 0.0f && rp < 1.0f) {
-        const float t = rm - p.margin;
-        cut = (t > 0.0f) ? (t * rp) : (t / rp);
-    } else {
-        cut = rm - p.margin;
-    }
-
-    device TfcLogitCand* cr = cands + ulong(row) * p.max_cands;
-    const uint stride = tg_size.x * n_tg.x;
-    if (tfc_is_finite(rm)) {
-        for (uint i = tgid.x * tg_size.x + tid; i < p.V; i += stride) {
-            const float v = lr[i];
-            if (tfc_is_finite(v) && v >= cut) {
-                const uint local_slot = atomic_fetch_add_explicit(&s_cnt, 1u, memory_order_relaxed);
-                if (local_slot < LOCAL_CAP) {
-                    s_cands[local_slot].val = v;
-                    s_cands[local_slot].id = i;
-                } else {
-                    const uint slot = atomic_fetch_add_explicit(&cand_cnt[row], 1u, memory_order_relaxed);
-                    if (slot < p.max_cands) {
-                        cr[slot].val = v;
-                        cr[slot].id = i;
-                    }
-                }
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint n = min(atomic_load_explicit(&s_cnt, memory_order_relaxed), LOCAL_CAP);
-    if (n > 0u) {
-        if (tid == 0u) s_base[0] = atomic_fetch_add_explicit(&cand_cnt[row], n, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint gbase = s_base[0];
-        for (uint j = tid; j < n; j += tg_size.x) {
-            const uint slot = gbase + j;
-            if (slot < p.max_cands) cr[slot] = s_cands[j];
         }
     }
 }

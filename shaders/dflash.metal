@@ -1726,7 +1726,7 @@ kernel void dflash_candidate_select(
     const device uchar* succ_cb [[buffer(1)]],
     const device DFlashLogitCand* topk_cands [[buffer(2)]],
     const device half* sel_h [[buffer(3)]],
-    const device uchar* seen_mask [[buffer(4)]],
+    const device uint* seen_bitset [[buffer(4)]],
     device int* out_token_ids [[buffer(5)]],
     device DFlashDraftDist* out_draft_dists [[buffer(6)]],
     constant DFlashSelectorParams& p [[buffer(7)]],
@@ -1814,7 +1814,8 @@ kernel void dflash_candidate_select(
             if (lane == 0u) {
                 float sc = cand.val + dot;
                 if (has_pen) {
-                    bool is_seen = (has_seen_mask && raw_id < p.seen_mask_len && seen_mask[raw_id] != 0u) ||
+                    bool is_seen = (has_seen_mask && raw_id < p.seen_mask_len &&
+                                    ((seen_bitset[raw_id >> 5u] >> (raw_id & 31u)) & 1u) != 0u) ||
                                    (p.anchor_token >= 0 && raw_id == uint(p.anchor_token));
                     for (uint prev = 0u; !is_seen && prev < pos; ++prev) {
                         if (raw_id == s_chosen[prev]) is_seen = true;

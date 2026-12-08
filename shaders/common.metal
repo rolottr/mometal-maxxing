@@ -2301,12 +2301,15 @@ kernel void qmv_q4_g64_f16x_max_unified(
 // GPU logit threshold compaction and sampled MTP drafting
 // ============================================================================
 
-// Stage 2 for sampled verify: reduces the argmax_stage1 partials to row_max[row] and zeroes cand_cnt[row].
+// Stage 2 for sampled verify: reduces argmax_stage1 partials to row_max[row], zeroes cand_cnt[row]
+// (and z_fixed_lo/hi[row] when FC_HAS_PENALTIES is enabled).
 kernel void logit_max_stage2(
     const device ArgmaxOut* parts     [[buffer(0)]],
     device float*           row_max   [[buffer(1)]],
     device uint*            cand_cnt  [[buffer(2)]],
     constant VerifyCompactParams& p   [[buffer(3)]],
+    device uint*            z_lo      [[buffer(4), function_constant(FC_HAS_PENALTIES)]],
+    device uint*            z_hi      [[buffer(5), function_constant(FC_HAS_PENALTIES)]],
     uint2 tgid                        [[threadgroup_position_in_grid]],
     uint  tid                         [[thread_index_in_threadgroup]],
     uint2 tg_size                     [[threads_per_threadgroup]]
@@ -2335,88 +2338,41 @@ kernel void logit_max_stage2(
         if (lane == 0u) {
             row_max[row] = m;
             cand_cnt[row] = 0u;
+            if (FC_HAS_PENALTIES) {
+                z_lo[row] = 0u;
+                z_hi[row] = 0u;
+            }
         }
     }
 }
 
-// Compacts all logits in [cut, row_max] into cands[row, max_cands]. cut allows for repeat_penalty lowering the maximum.
-// Each threadgroup gathers up to LOCAL_CAP candidates locally and reserves their slots with one atomic add.
-kernel void logit_compact_scan(
-    const device float*        logits   [[buffer(0)]],
-    const device float*        row_max  [[buffer(1)]],
-    device LogitCand*          cands    [[buffer(2)]],
-    device atomic_uint*        cand_cnt [[buffer(3)]],
-    constant VerifyCompactParams& p     [[buffer(4)]],
-    uint2 tgid                          [[threadgroup_position_in_grid]],
-    uint  tid                           [[thread_index_in_threadgroup]],
-    uint2 tg_size                       [[threads_per_threadgroup]],
-    uint2 n_tg                          [[threadgroups_per_grid]]
+// Prep stage for models that already have per-row argmax IDs (e.g. Qwen4): reads row_max[row] from
+// logits[row * V + argmax_ids[row]] and zeroes cand_cnt[row] (plus z_lo/z_hi when FC_HAS_PENALTIES).
+kernel void v2_logit_compact_prep_argmax(
+    const device float* logits     [[buffer(0)]],
+    const device uint*  argmax_ids [[buffer(1)]],
+    device float*       row_max    [[buffer(2)]],
+    device uint*        cand_cnt   [[buffer(3)]],
+    constant uint2&     vm         [[buffer(4)]], // x = V, y = M
+    device uint*        z_lo       [[buffer(5), function_constant(FC_HAS_PENALTIES)]],
+    device uint*        z_hi       [[buffer(6), function_constant(FC_HAS_PENALTIES)]],
+    uint                tid        [[thread_position_in_grid]]
 ) {
-    constexpr uint LOCAL_CAP = 256u;
-    threadgroup LogitCand   s_cands[LOCAL_CAP];
-    threadgroup atomic_uint s_cnt;
-    threadgroup uint        s_base[1];
-
-    if (tid == 0u) atomic_store_explicit(&s_cnt, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint row = tgid.y;
-    const float rm = row_max[row];
-    const float rp = p.repeat_penalty;
-    float cut;
-    if (rp > 1.0f) {
-        cut = ((rm > 0.0f) ? (rm / rp) : (rm * rp)) - p.margin;
-    } else if (rp > 0.0f && rp < 1.0f) {
-        const float t = rm - p.margin;
-        cut = (t > 0.0f) ? (t * rp) : (t / rp);
-    } else {
-        cut = rm - p.margin;
-    }
-
-    const device float* lr = logits + (ulong)row * p.V;
-    device LogitCand* cr = cands + (ulong)row * p.max_cands;
-    const uint stride = tg_size.x * n_tg.x;
-    if (is_finite_f32(rm)) {
-        for (uint i = tgid.x * tg_size.x + tid; i < p.V; i += stride) {
-            float v = lr[i];
-            if (is_finite_f32(v) && v >= cut) {
-                uint local_slot = atomic_fetch_add_explicit(&s_cnt, 1u, memory_order_relaxed);
-                if (local_slot < LOCAL_CAP) {
-                    s_cands[local_slot].val = v;
-                    s_cands[local_slot].id  = i;
-                } else {
-                    uint slot = atomic_fetch_add_explicit(&cand_cnt[row], 1u, memory_order_relaxed);
-                    if (slot < p.max_cands) {
-                        cr[slot].val = v;
-                        cr[slot].id  = i;
-                    }
-                }
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint n = min(atomic_load_explicit(&s_cnt, memory_order_relaxed), LOCAL_CAP);
-    if (n > 0u) {
-        if (tid == 0u) {
-            s_base[0] = atomic_fetch_add_explicit(&cand_cnt[row], n, memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint gbase = s_base[0];
-        for (uint j = tid; j < n; j += tg_size.x) {
-            const uint slot = gbase + j;
-            if (slot < p.max_cands) {
-                cr[slot] = s_cands[j];
-            }
-        }
+    if (tid >= vm.y) return;
+    const uint am = argmax_ids[tid];
+    row_max[tid] = (am < vm.x) ? logits[(ulong)tid * vm.x + am] : -INFINITY;
+    cand_cnt[tid] = 0u;
+    if (FC_HAS_PENALTIES) {
+        z_lo[tid] = 0u;
+        z_hi[tid] = 0u;
     }
 }
 
-// Phase 3C: Penalty-aware logit compaction specialized by FC_HAS_PENALTIES (slot 38).
+// Penalty-aware logit compaction specialized by FC_HAS_PENALTIES (slot 38).
 // - FC_HAS_PENALTIES == false: 1-pass unpenalized fast path (cut = rm - margin).
 // - FC_HAS_PENALTIES == true : reads 31 KB packed uint32 SeenBitset, computes exact post-penalty logits,
 //   filters strictly against post-penalty cutoff, and accumulates relaxed-math-immune 64-bit unsigned
-//   fixed-point Z_global (Q32.32, stored as split lo/hi uint32 words in z_fixed_out[row*2..+1]).
+//   fixed-point Z_global (Q32.32, stored in z_fixed_lo/hi[row]).
 kernel void v2_logit_compact_scan(
     const device float*           logits       [[buffer(0)]],
     const device float*           row_max      [[buffer(1)]],
@@ -2450,13 +2406,14 @@ kernel void v2_logit_compact_scan(
 
     float cut = rm - p.margin;
     if (FC_HAS_PENALTIES) {
+        const float rm_p = rm - abs(pp);
         if (rp > 1.0f) {
-            cut = ((rm > 0.0f) ? (rm / rp) : (rm * rp)) - abs(pp) - p.margin;
+            cut = ((rm_p > 0.0f) ? (rm_p / rp) : (rm_p * rp)) - p.margin;
         } else if (rp > 0.0f && rp < 1.0f) {
-            const float t = rm - abs(pp) - p.margin;
-            cut = (t > 0.0f) ? (t * rp) : (t / rp);
+            const float t = rm_p - p.margin;
+            cut = min(t, (t > 0.0f) ? (t * rp) : (t / rp));
         } else {
-            cut = rm - abs(pp) - p.margin;
+            cut = rm_p - p.margin;
         }
     }
 

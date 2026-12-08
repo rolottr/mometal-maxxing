@@ -95,9 +95,9 @@ struct DFlashGpuSelectArgs {
     size_t   out_token_ids_off   = 0;
     id       out_draft_dists_buf = nil; // optional DraftDist [P] (written iff non-nil)
     size_t   out_draft_dists_off = 0;
-    id       seen_mask_buf       = nil; // optional uint8 [seen_mask_len]
+    id       seen_mask_buf       = nil; // optional packed uint32 SeenBitset [(seen_mask_len + 31) / 32]
     size_t   seen_mask_off       = 0;
-    uint32_t seen_mask_len       = 0;
+    uint32_t seen_mask_len       = 0;   // vocab size (in bits) covered by seen_mask_buf
     int      anchor_token        = 0;
     bool     sampled             = false;
     bool     write_anchor_at_0   = true;
@@ -309,8 +309,8 @@ public:
                        int* out_draft_ids,
                        float repeat_penalty = 1.0f,
                        float presence_penalty = 0.0f,
-                       const uint8_t* seen_mask = nullptr,
-                       size_t seen_mask_len = 0,
+                       const uint32_t* seen_bitset = nullptr,
+                       size_t seen_bitset_bits = 0,
                        int cand_k = 0) const;
 
     // Sampled CandidateSelector on the CPU (greedy when temperature <= 0):
@@ -329,8 +329,8 @@ public:
                         float top_p = 1.0f,
                         float repeat_penalty = 1.0f,
                         float presence_penalty = 0.0f,
-                        const uint8_t* seen_mask = nullptr,
-                        size_t seen_mask_len = 0,
+                        const uint32_t* seen_bitset = nullptr,
+                        size_t seen_bitset_bits = 0,
                         int cand_k = 0) const;
 
 private:

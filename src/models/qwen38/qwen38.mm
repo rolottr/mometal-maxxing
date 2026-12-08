@@ -642,8 +642,6 @@ void Qwen38Model::load_base_pipelines(const std::string& shader_dir) {
     pso_copy_            = ctx_.pipeline("common", "vec_copy_f32");
     pso_argmax1_         = ctx_.pipeline("common", "argmax_stage1");
     pso_argmax2_         = ctx_.pipeline("common", "argmax_stage2");
-    pso_logit_max2_      = ctx_.pipeline("common", "logit_max_stage2");
-    pso_logit_compact_   = ctx_.pipeline("common", "logit_compact_scan");
 
     pso_gdn_prework_fused_            = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_prework_unified", "dec_f32", {}, {{5u, false}, {6u, false}});
     pso_gdn_prework_tree_             = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_prework_tree_unified",   "narrow", {}, {{7u, false}});
@@ -1590,9 +1588,7 @@ void Qwen38Model::alloc_verify_buffers(size_t& kv_bytes) {
         }
         buf_mtp_logits_     = ctx_.alloc_private(16ull * vocab_size_ * sizeof(float));
         buf_mtp_argmax_     = ctx_.alloc_shared(16ull * sizeof(uint32_t));
-        buf_verify_row_max_ = ctx_.alloc_private(16ull * sizeof(float));
-        buf_verify_cands_   = ctx_.alloc_shared(16ull * MAX_VERIFY_CANDS * sizeof(LogitCand));
-        buf_verify_cnt_     = ctx_.alloc_shared(16ull * sizeof(uint32_t));
+        compactor_.init(ctx_, static_cast<uint32_t>(vocab_size_), 16u, MAX_VERIFY_CANDS);
         buf_draft_dists_    = ctx_.alloc_shared(16ull * sizeof(DraftDist));
     }
 }
@@ -1788,11 +1784,6 @@ void Qwen38Model::alloc_scratch_buffers(size_t C_mlp, size_t C_attn) {
     buf_tree_params_        = ctx_.alloc_shared(sizeof(TreeParams));
     buf_gdn_tree_wy_params_ = ctx_.alloc_shared(sizeof(GdnTreeWyParams));
     buf_dag_masks_          = ctx_.alloc_shared(192ull * 8ull * sizeof(uint32_t));
-    seen_tok_mask_.assign(static_cast<size_t>(vocab_size_), 0u);
-    if (dflash_loaded_) {
-        buf_seen_tok_mask_ = ctx_.alloc_shared(static_cast<size_t>(vocab_size_));
-        std::memset([(id<MTLBuffer>)buf_seen_tok_mask_ contents], 0, static_cast<size_t>(vocab_size_));
-    }
     if (sparse_kv_budget_ > 0) {
         buf_quest_scores_ = ctx_.alloc_private(static_cast<size_t>(num_kv_heads_) * 7ull * QUEST_SCORE_STRIDE * sizeof(float));
         buf_quest_pages_  = ctx_.alloc_private(static_cast<size_t>(num_kv_heads_) * QUEST_MAX_ACTIVE_PAGES * sizeof(uint32_t));
@@ -2735,12 +2726,7 @@ void Qwen38Model::reset() {
     draft_miss_mask_ = 0u;
     reset_draft_row_map();
     token_history_.clear();
-    if (!seen_tok_mask_.empty()) {
-        std::fill(seen_tok_mask_.begin(), seen_tok_mask_.end(), uint8_t(0));
-    }
-    if (buf_seen_tok_mask_ != nil) {
-        std::memset([(id<MTLBuffer>)buf_seen_tok_mask_ contents], 0, static_cast<size_t>(vocab_size_));
-    }
+    compactor_.reset_seen();
     suffix_cache_.begin_turn();
 }
 
@@ -5837,7 +5823,7 @@ void Qwen38Model::encode_full_attn_layer(
 void Qwen38Model::encode_chunk(
     id enc_id, int M_int, int start_pos, bool compute_logits, bool compute_argmax,
     bool verify_all_logits, bool record_gdn, float compact_margin, bool use_tree_buf,
-    int df_cap_src_row, int df_cap_n_rows, float repeat_penalty
+    int df_cap_src_row, int df_cap_n_rows, const Sampler* compact_sampler
 ) {
     id<MTLComputeCommandEncoder> enc = enc_id;
     uint32_t M = static_cast<uint32_t>(M_int);
@@ -6280,8 +6266,8 @@ void Qwen38Model::encode_chunk(
             bind_buffers(enc, {buf_argmax_parts_, buf_mtp_argmax_});
             [enc setBytes:&n_tg_am length:sizeof(n_tg_am) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        } else if (compact_margin > 0.0f) {
-            // Compact the candidates within compact_margin of each row's maximum, on the GPU.
+        } else if (compact_margin > 0.0f && compact_sampler != nullptr && compactor_.ready()) {
+            // Compact the candidates within compact_margin of each row's maximum, on the GPU (penalty-aware).
             barrier();
             if (!fused_lmh_max) {
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_argmax1_];
@@ -6290,18 +6276,7 @@ void Qwen38Model::encode_chunk(
                 [enc dispatchThreadgroups:MTLSizeMake(n_tg_am, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 barrier();
             }
-            VerifyCompactParams vcp{V, n_tg_am, MAX_VERIFY_CANDS, compact_margin, repeat_penalty};
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_logit_max2_];
-            bind_buffers(enc, {buf_argmax_parts_, buf_verify_row_max_, buf_verify_cnt_});
-            [enc setBytes:&vcp length:sizeof(vcp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            barrier();
-
-            uint32_t n_tg_comp = 128u;
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_logit_compact_];
-            bind_buffers(enc, {buf_mtp_logits_, buf_verify_row_max_, buf_verify_cands_, buf_verify_cnt_});
-            [enc setBytes:&vcp length:sizeof(vcp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(n_tg_comp, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            compactor_.encode_from_parts(enc, buf_mtp_logits_, buf_argmax_parts_, n_tg_am, M, compact_sampler);
         }
         return;
     }
@@ -6835,9 +6810,6 @@ void Qwen38Model::encode_gdn_replay_compute(id enc_id, int accepted_plus_one, co
 void Qwen38Model::push_history_tokens_batch(const int* tokens, size_t n, bool deduplicate_suffix) {
     if (!tokens || n == 0) return;
     token_history_.reserve(token_history_.size() + n);
-    uint8_t* gpu_seen = (buf_seen_tok_mask_ != nil)
-        ? reinterpret_cast<uint8_t*>([(id<MTLBuffer>)buf_seen_tok_mask_ contents]) : nullptr;
-    const size_t seen_sz = seen_tok_mask_.size();
     uint32_t* rm = buf_draft_row_map_
         ? reinterpret_cast<uint32_t*>([(id<MTLBuffer>)buf_draft_row_map_ contents]) : nullptr;
     const size_t rm_sz = draft_in_map_.size();
@@ -6850,10 +6822,6 @@ void Qwen38Model::push_history_tokens_batch(const int* tokens, size_t n, bool de
         token_history_.push_back(tok);
         if (tok < 0) continue;
         const uint32_t utok = static_cast<uint32_t>(tok);
-        if (utok < seen_sz) {
-            seen_tok_mask_[utok] = 1u;
-            if (gpu_seen) gpu_seen[utok] = 1u;
-        }
         if (rm && utok < rm_sz && !draft_in_map_[utok] && draft_row_count_ < draft_row_map_cap_) {
             draft_in_map_[utok] = 1u;
             rm[draft_row_count_++] = utok;
@@ -6880,12 +6848,6 @@ void Qwen38Model::push_history_token(int tok) {
     if (suffix_cache_.compact_epoch() != last_suffix_compact_epoch_) {
         last_suffix_compact_epoch_ = suffix_cache_.compact_epoch();
         if (last_suffix_from_sess_) last_suffix_src_pos_ = -1;
-    }
-    if (tok >= 0 && static_cast<size_t>(tok) < seen_tok_mask_.size()) {
-        seen_tok_mask_[static_cast<size_t>(tok)] = 1u;
-        if (buf_seen_tok_mask_ != nil) {
-            reinterpret_cast<uint8_t*>([(id<MTLBuffer>)buf_seen_tok_mask_ contents])[tok] = 1u;
-        }
     }
     token_history_.push_back(tok);
 }
@@ -7739,7 +7701,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
     const float draft_temp = is_greedy ? 1.0f : (scfg_temp * 0.85f);
     const float draft_top_p = scfg_topp;
     const float v_margin = is_greedy ? 0.0f : sampler->compact_margin();
-    const float v_rp = is_greedy ? 1.0f : sampler->config().repeat_penalty;
+    const Sampler* compact_s = is_greedy ? nullptr : sampler;
     const uint64_t round_seed = is_greedy ? 0x123456789ABCDEF0ull : sampler->next_seed();
     const uint64_t cb1_seed   = is_greedy ? (round_seed ^ 0x55AA55AA55AA55AAull) : sampler->next_seed();
     const uint64_t cb2a_seed  = is_greedy ? (round_seed ^ 0xA5A5A5A55A5A5A5Aull) : sampler->next_seed();
@@ -7848,7 +7810,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encode_root_sync(enc, 1, -1, -1, false);
             pre_draft_mtp_pos = mtp_pos_;
-            encode_chunk(enc, M, pre_pos, true, is_greedy, true, true, v_margin, false, -1, 0, v_rp);
+            encode_chunk(enc, M, pre_pos, true, is_greedy, true, true, v_margin, false, -1, 0, compact_s);
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -7904,7 +7866,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
                     cur_tree_ = dummy_tp;
                 }
                 encode_chunk(enc_pre, pre_M, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/pre_tree,
-                             -1, 0, v_rp);
+                             -1, 0, compact_s);
                 cur_tree_ = TreeParams{};
                 [enc_pre endEncoding];
             }
@@ -8346,7 +8308,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
                 id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 if (!linear_fast) cur_tree_ = final_tp;
                 encode_chunk(enc2, M, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/false,
-                             -1, 0, v_rp);
+                             -1, 0, compact_s);
                 cur_tree_ = TreeParams{};
                 [enc2 endEncoding];
                 [cb2 commit];
@@ -8413,8 +8375,8 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
     }
 
     const uint32_t* preds = reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_mtp_argmax_ contents]);
-    const LogitCand* all_cands = reinterpret_cast<const LogitCand*>([(id<MTLBuffer>)buf_verify_cands_ contents]);
-    const uint32_t* cand_cnts = reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_verify_cnt_ contents]);
+    const LogitCand* all_cands = compactor_.cands_host();
+    const uint32_t* cand_cnts = compactor_.counts_host();
     const DraftDist* draft_dists = reinterpret_cast<const DraftDist*>([(id<MTLBuffer>)buf_draft_dists_ contents]);
     auto lazy_row_logits = [&](int row_idx) -> const float* {
         if (v_margin > 0.0f && cand_cnts[row_idx] > 0u && cand_cnts[row_idx] <= MAX_VERIFY_CANDS) return nullptr;
@@ -9362,7 +9324,7 @@ void Qwen38Model::encode_wide_dag_attn_gdn(
 }
 
 void Qwen38Model::encode_wide_dag_lmhead_verify(
-    id enc_id, id hid_buf, uint32_t M, bool is_greedy, float compact_margin, float repeat_penalty
+    id enc_id, id hid_buf, uint32_t M, bool is_greedy, float compact_margin, const Sampler* compact_sampler
 ) {
     id<MTLComputeCommandEncoder> enc = enc_id;
     auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
@@ -9429,27 +9391,16 @@ void Qwen38Model::encode_wide_dag_lmhead_verify(
             [enc setBytes:&n_tg_am length:sizeof(n_tg_am) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(1, rm, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             if (r0 + rm < M) barrier();
-        } else if (compact_margin > 0.0f) {
+        } else if (compact_margin > 0.0f && compact_sampler != nullptr && compactor_.ready()) {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_argmax1_];
             bind_buffers(enc, {buf_wide_logits_, buf_wide_am_parts_});
             [enc setBytes:&V length:sizeof(V) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(n_tg_am, rm, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             barrier();
 
-            VerifyCompactParams vcp{V, n_tg_am, MAX_VERIFY_CANDS, compact_margin, repeat_penalty};
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_logit_max2_];
-            bind_buffers(enc, {buf_wide_am_parts_, {buf_wide_row_max_, static_cast<size_t>(r0) * sizeof(float)},
-                               {buf_wide_cnt_, static_cast<size_t>(r0) * sizeof(uint32_t)}});
-            [enc setBytes:&vcp length:sizeof(vcp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(1, rm, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            barrier();
-
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_logit_compact_];
-            bind_buffers(enc, {buf_wide_logits_, {buf_wide_row_max_, static_cast<size_t>(r0) * sizeof(float)},
-                               {buf_wide_cands_, static_cast<size_t>(r0) * MAX_VERIFY_CANDS * sizeof(LogitCand)},
-                               {buf_wide_cnt_, static_cast<size_t>(r0) * sizeof(uint32_t)}});
-            [enc setBytes:&vcp length:sizeof(vcp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(128, rm, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            compactor_.encode_from_parts_into(enc, buf_wide_logits_, buf_wide_am_parts_, n_tg_am,
+                                              buf_wide_row_max_, buf_wide_cands_, buf_wide_cnt_,
+                                              rm, compact_sampler, r0);
             if (r0 + rm < M) barrier();
         }
     }
@@ -9768,7 +9719,7 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
 
     const bool is_greedy = (sampler == nullptr || sampler->is_greedy());
     const float v_margin = is_greedy ? 0.0f : sampler->compact_margin();
-    const float v_rp     = sampler ? sampler->config().repeat_penalty : 1.0f;
+    const Sampler* compact_s = is_greedy ? nullptr : sampler;
 
     if (suffix_cache_.compact_epoch() != last_suffix_compact_epoch_) {
         last_suffix_compact_epoch_ = suffix_cache_.compact_epoch();
@@ -9988,7 +9939,7 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
             }
         }
 
-        encode_wide_dag_lmhead_verify(enc, buf_hidden_, M, is_greedy, v_margin, v_rp);
+        encode_wide_dag_lmhead_verify(enc, buf_hidden_, M, is_greedy, v_margin, compact_s);
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -10419,7 +10370,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
     const int spec_cap = (max_spec_tokens_ > 0) ? max_spec_tokens_ : B;
     const bool is_greedy = (sampler == nullptr || sampler->is_greedy());
     const float v_margin = is_greedy ? 0.0f : sampler->compact_margin();
-    const float v_rp     = sampler ? sampler->config().repeat_penalty : 1.0f;
+    const Sampler* compact_s = is_greedy ? nullptr : sampler;
     const int pre_pos = pos_;
     const int verify_B_cap = std::min(B, std::max(1, spec_cap));
     std::vector<RadixKvPool::CowCopyOp> cow_ops;
@@ -10726,7 +10677,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             }
             encode_cow_page_copies(enc, cow_ops);
             encode_chunk(enc, verify_B, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/false,
-                         /*df_cap_src_row=*/0, /*df_cap_n_rows=*/verify_B, v_rp);
+                         /*df_cap_src_row=*/0, /*df_cap_n_rows=*/verify_B, compact_s);
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -10803,7 +10754,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 cur_tree_.mask_base_pos = static_cast<uint32_t>(pre_pos);
                 cur_tree_.pad0 = pre_pad0; // GDN fork slots: picks the 1-slot or 2-slot kernel (unused with Tree-WY)
                 encode_chunk(enc2, cand_M, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/true,
-                             /*df_cap_src_row=*/0, /*df_cap_n_rows=*/cand_M, v_rp);
+                             /*df_cap_src_row=*/0, /*df_cap_n_rows=*/cand_M, compact_s);
                 cur_tree_ = TreeParams{};
                 [enc2 endEncoding];
                 out_rec_slot = rec_slot_;
@@ -10867,9 +10818,10 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             const uint32_t df_R         = static_cast<uint32_t>(dcfg.selector_rank);
             const uint32_t df_V         = static_cast<uint32_t>(vocab_size_);
 
-            const uint8_t* seen_ptr = seen_tok_mask_.empty() ? nullptr : seen_tok_mask_.data();
-            const size_t seen_len   = seen_tok_mask_.size();
-            const bool apply_pen = (sel_rp != 1.0f || sel_pp != 0.0f) && seen_ptr != nullptr;
+            const bool apply_pen = (sampler != nullptr && sampler->has_penalties() && compactor_.ready());
+            if (apply_pen) compactor_.sync_seen(sampler);
+            const uint32_t* seen_words = apply_pen ? compactor_.seen_bitset_words() : nullptr;
+            const size_t seen_len = apply_pen ? static_cast<size_t>(vocab_size_) : 0u;
             const float rel_raw = std::clamp(df_ema_d0_hit_ / std::max(df_ema_d0_pred_, 0.15f), 0.30f, 1.0f);
             const float rel_norm = (sampled_sel && df_ema_acc_ >= 0.28f)
                 ? 1.0f
@@ -10889,7 +10841,8 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 if (apply_pen) {
                     for (uint32_t j = 0u; j < nv; ++j) {
                         const uint32_t cid = scored[j].id;
-                        const bool is_s = (cid < seen_len && seen_ptr[cid] != 0u) ||
+                        const bool is_s = (seen_words != nullptr && cid < seen_len &&
+                                           ((seen_words[cid >> 5u] >> (cid & 31u)) & 1u) != 0u) ||
                                           (anchor_token >= 0 && cid == static_cast<uint32_t>(anchor_token)) ||
                                           (parent_tok >= 0 && cid == static_cast<uint32_t>(parent_tok));
                         if (is_s) {
@@ -10930,7 +10883,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                                         df_temp, sampler->next_seed(),
                                         draft, df_dists,
                                         df_topk, df_topp,
-                                        sel_rp, sel_pp, seen_ptr, seen_len,
+                                        sel_rp, sel_pp, seen_words, seen_len,
                                         static_cast<int>(df_K));
                 active_df_dists = df_dists;
                 use_sampled_q = true;
@@ -11071,7 +11024,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 encode_cow_page_copies(enc2, cow_ops);
                 cur_tree_ = is_linear_m8 ? TreeParams{} : final_tp;
                 encode_chunk(enc2, M8, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/false,
-                             /*df_cap_src_row=*/0, /*df_cap_n_rows=*/M8, v_rp);
+                             /*df_cap_src_row=*/0, /*df_cap_n_rows=*/M8, compact_s);
                 cur_tree_ = TreeParams{};
                 if (prof_round) { enc2 = (id<MTLComputeCommandEncoder>)prof_cur_enc_; }
                 [enc2 endEncoding];
@@ -11136,8 +11089,11 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             sargs.sel_h_f16_buf       = buf_df_sel_h_;
             sargs.out_token_ids_buf   = buf_token_ids_;
             sargs.out_draft_dists_buf = sampled_sel ? buf_draft_dists_ : nil;
-            sargs.seen_mask_buf       = ((sel_rp != 1.0f || sel_pp != 0.0f) && buf_seen_tok_mask_ != nil) ? buf_seen_tok_mask_ : nil;
-            sargs.seen_mask_len       = sargs.seen_mask_buf ? static_cast<uint32_t>(vocab_size_) : 0u;
+            if (sampler != nullptr && sampler->has_penalties() && compactor_.ready()) {
+                compactor_.sync_seen(sampler);
+                sargs.seen_mask_buf = compactor_.seen_bitset_buffer();
+                sargs.seen_mask_len = static_cast<uint32_t>(vocab_size_);
+            }
             sargs.anchor_token        = anchor_token;
             sargs.sampled             = sampled_sel;
             sargs.write_anchor_at_0   = true;
@@ -11157,7 +11113,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             encode_dflash_draft_step(enc, pre_pos);
             dflash_->encode_candidate_select(enc, df_pso_.cand_select, sargs);
             encode_chunk(enc, verify_B, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/false,
-                         /*df_cap_src_row=*/0, /*df_cap_n_rows=*/verify_B, v_rp);
+                         /*df_cap_src_row=*/0, /*df_cap_n_rows=*/verify_B, compact_s);
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -11205,7 +11161,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 encode_cow_page_copies(enc2, cow_ops);
                 encode_chunk(enc2, verify_B, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/false,
-                             /*df_cap_src_row=*/0, /*df_cap_n_rows=*/verify_B, v_rp);
+                             /*df_cap_src_row=*/0, /*df_cap_n_rows=*/verify_B, compact_s);
                 [enc2 endEncoding];
             }
 
@@ -11220,8 +11176,10 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             const auto ts0 = std::chrono::steady_clock::now();
             const LogitCand* topk_cands = reinterpret_cast<const LogitCand*>([(id<MTLBuffer>)buf_df_topk_out_ contents]);
             const uint16_t* sel_h_f16   = reinterpret_cast<const uint16_t*>([(id<MTLBuffer>)buf_df_sel_h_ contents]);
-            const uint8_t* seen_ptr = seen_tok_mask_.empty() ? nullptr : seen_tok_mask_.data();
-            const size_t seen_len   = seen_tok_mask_.size();
+            const bool use_seen_bits = (sampler != nullptr && sampler->has_penalties() && compactor_.ready());
+            if (use_seen_bits) compactor_.sync_seen(sampler);
+            const uint32_t* seen_ptr = use_seen_bits ? compactor_.seen_bitset_words() : nullptr;
+            const size_t seen_len    = use_seen_bits ? static_cast<size_t>(vocab_size_) : 0u;
             if (!sampled_sel) {
                 dflash_->select_greedy(anchor_token, topk_cands, sel_h_f16, draft,
                                        sel_rp, sel_pp, seen_ptr, seen_len,
@@ -11250,7 +11208,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 encode_cow_page_copies(enc2, cow_ops);
                 encode_chunk(enc2, verify_B, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/false,
-                             /*df_cap_src_row=*/0, /*df_cap_n_rows=*/verify_B, v_rp);
+                             /*df_cap_src_row=*/0, /*df_cap_n_rows=*/verify_B, compact_s);
                 [enc2 endEncoding];
             }
 
@@ -11291,8 +11249,8 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             vr = verify_wide_dag_greedy_argmax(m8_dag, i_preds);
         } else {
             const bool has_pen = (sampler->config().presence_penalty != 0.0f || sampler->config().repeat_penalty != 1.0f);
-            const LogitCand* all_cands = (v_margin > 0.0f) ? reinterpret_cast<const LogitCand*>([(id<MTLBuffer>)buf_verify_cands_ contents]) : nullptr;
-            const uint32_t* cand_cnts  = (v_margin > 0.0f) ? reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_verify_cnt_ contents]) : nullptr;
+            const LogitCand* all_cands = (v_margin > 0.0f && compactor_.ready()) ? compactor_.cands_host() : nullptr;
+            const uint32_t* cand_cnts  = (v_margin > 0.0f && compactor_.ready()) ? compactor_.counts_host() : nullptr;
             bool need_full = (all_cands == nullptr || cand_cnts == nullptr);
             if (!need_full) {
                 for (uint32_t r = 0; r < m8_dag.n_nodes; ++r) {
@@ -11352,8 +11310,8 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
         for (int j = 0; j <= accepted; ++j) win_path[j] = static_cast<uint32_t>(j);
     } else if (use_sampled_q) {
         // Linear block verification (Sun et al. 2024, Algorithm 2).
-        const LogitCand* all_cands = (v_margin > 0.0f) ? reinterpret_cast<const LogitCand*>([(id<MTLBuffer>)buf_verify_cands_ contents]) : nullptr;
-        const uint32_t* cand_cnts  = (v_margin > 0.0f) ? reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_verify_cnt_ contents]) : nullptr;
+        const LogitCand* all_cands = (v_margin > 0.0f && compactor_.ready()) ? compactor_.cands_host() : nullptr;
+        const uint32_t* cand_cnts  = (v_margin > 0.0f && compactor_.ready()) ? compactor_.counts_host() : nullptr;
         bool need_full = (all_cands == nullptr || cand_cnts == nullptr);
         if (!need_full) {
             for (int d = 0; d <= verify_K; ++d) {
@@ -11387,8 +11345,8 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
         for (int j = 0; j < accepted; ++j) committed_toks[j + 1] = draft[j];
         for (int j = 0; j <= accepted; ++j) win_path[j] = static_cast<uint32_t>(j);
     } else {
-        const LogitCand* all_cands = reinterpret_cast<const LogitCand*>([(id<MTLBuffer>)buf_verify_cands_ contents]);
-        const uint32_t* cand_cnts  = reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_verify_cnt_ contents]);
+        const LogitCand* all_cands = compactor_.cands_host();
+        const uint32_t* cand_cnts  = compactor_.counts_host();
         auto lazy_df_row_lg = [&](int row_idx) -> const float* {
             if (v_margin > 0.0f && cand_cnts[row_idx] > 0u && cand_cnts[row_idx] <= MAX_VERIFY_CANDS) return nullptr;
             return read_private_verify_row(buf_mtp_logits_, static_cast<uint32_t>(row_idx));
@@ -11480,8 +11438,8 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
         }
         float bonus_H = -1.0f;
         if (!is_greedy) {
-            const LogitCand* all_cands = (v_margin > 0.0f) ? reinterpret_cast<const LogitCand*>([(id<MTLBuffer>)buf_verify_cands_ contents]) : nullptr;
-            const uint32_t* cand_cnts  = (v_margin > 0.0f) ? reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_verify_cnt_ contents]) : nullptr;
+            const LogitCand* all_cands = (v_margin > 0.0f && compactor_.ready()) ? compactor_.cands_host() : nullptr;
+            const uint32_t* cand_cnts  = (v_margin > 0.0f && compactor_.ready()) ? compactor_.counts_host() : nullptr;
             auto lazy_cal_row_lg = [&](uint32_t r_idx) -> const float* {
                 if (all_cands && cand_cnts && cand_cnts[r_idx] > 0u && cand_cnts[r_idx] <= MAX_VERIFY_CANDS) return nullptr;
                 return read_private_verify_row(buf_mtp_logits_, r_idx);
@@ -12120,6 +12078,9 @@ void Qwen38Model::collect_keep_warm_buffers() {
     add_buf(buf_hidden_alt_);
     add_buf(buf_kv_page_table_);
     add_buf(buf_sk_part_sq_);
+    if (compactor_.ready()) {
+        for (id b : compactor_.buffers()) add_buf(b);
+    }
     if (ctx_.supports_residency_set()) {
         std::vector<id> required_allocs;
         if (scratch_heap_ != nil) required_allocs.push_back(scratch_heap_);
@@ -12502,12 +12463,7 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
     last_m8_pad0_ = 1u;
 
     token_history_.clear();
-    if (!seen_tok_mask_.empty()) {
-        std::fill(seen_tok_mask_.begin(), seen_tok_mask_.end(), uint8_t(0));
-    }
-    if (buf_seen_tok_mask_ != nil) {
-        std::memset([(id<MTLBuffer>)buf_seen_tok_mask_ contents], 0, static_cast<size_t>(vocab_size_));
-    }
+    compactor_.reset_seen();
     suffix_cache_.begin_turn();
     reset_draft_row_map();
     token_history_.reserve(out_tokens.size() + 256);
@@ -12833,12 +12789,7 @@ bool Qwen38Model::load_state_from_file(const std::string& path, std::vector<int>
     last_m8_chosen_ = 0;
     last_m8_pad0_ = 1u;
     token_history_.clear();
-    if (!seen_tok_mask_.empty()) {
-        std::fill(seen_tok_mask_.begin(), seen_tok_mask_.end(), uint8_t(0));
-    }
-    if (buf_seen_tok_mask_ != nil) {
-        std::memset([(id<MTLBuffer>)buf_seen_tok_mask_ contents], 0, static_cast<size_t>(vocab_size_));
-    }
+    compactor_.reset_seen();
     suffix_cache_.begin_turn();
     reset_draft_row_map();
     token_history_.reserve(out_tokens.size() + 256);

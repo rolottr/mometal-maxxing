@@ -11,6 +11,7 @@
 #include "ane_share.hpp"
 #include "compute_pass.hpp"
 #include "embedded_metallib.hpp"
+#include "logit_compact.hpp"
 #include "metal_arena.hpp"
 #include "metal_ctx.hpp"
 #include "mometal_abi.h"
@@ -312,7 +313,8 @@ void test_v2_penalty_compaction_and_z_fixed(const std::string& shader_dir) {
                            static_cast<uint64_t>(*static_cast<const uint32_t*>([b_zlo contents]));
     const double z_gpu = static_cast<double>(z_q32) / 4294967296.0;
     double z_ref = 0.0;
-    const float cut = (rm / rp) - pp - margin;
+    const float rm_p = rm - std::fabs(pp);
+    const float cut = ((rm_p > 0.0f) ? (rm_p / rp) : (rm_p * rp)) - margin;
     for (uint32_t i = 0; i < V; ++i) {
         float ev = logits[i];
         if (i == 10u || i == 1000u || i == 9999u) {
@@ -323,6 +325,47 @@ void test_v2_penalty_compaction_and_z_fixed(const std::string& shader_dir) {
     }
     const double rel_err = std::fabs(z_gpu - z_ref) / std::max(z_ref, 1e-12);
     check(rel_err < 1e-4, "v2_compact_z_fixed_q32_matches_fp64");
+
+    // Verify unified LogitCompactor::encode_from_argmax on ALL-NEGATIVE logits + penalties (regression check for rm <= 0).
+    {
+        mi::spec::LogitCompactor comp;
+        comp.init(ctx, V, 2u, MAX_CANDS);
+        std::vector<float> neg_logits(2u * V, -40.0f);
+        neg_logits[0 * V + 10] = -1.0f;   // seen argmax -> eff = (-1 - 1.5)*1.25 = -3.125
+        neg_logits[0 * V + 55] = -2.0f;   // unseen -> eff = -2.0 (true winner!)
+        neg_logits[0 * V + 99] = -6.0f;   // unseen within margin
+        neg_logits[1 * V + 77] = -2.5f;   // unseen argmax
+        neg_logits[1 * V + 10] = -3.0f;   // seen
+        const uint32_t am_ids[2] = {10u, 77u};
+        id<MTLBuffer> b_nl = (id<MTLBuffer>)ctx.alloc_shared_copy(neg_logits.data(), neg_logits.size() * sizeof(float));
+        id<MTLBuffer> b_am = (id<MTLBuffer>)ctx.alloc_shared_copy(am_ids, sizeof(am_ids));
+
+        id<MTLCommandBuffer> ccb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+        id<MTLComputeCommandEncoder> cenc = [ccb computeCommandEncoder];
+        comp.encode_from_argmax(cenc, b_nl, b_am, 2u, &sampler);
+        [cenc endEncoding];
+        [ccb commit];
+        [ccb waitUntilCompleted];
+        mi::MetalContext::check_command_buffer(ccb, "LogitCompactor::encode_from_argmax");
+
+        double max_l1 = 0.0;
+        for (uint32_t r = 0; r < 2u; ++r) {
+            std::vector<int> i_f, i_g;
+            std::vector<double> p_f, p_g;
+            sampler.extract_target_distribution(nullptr, 0u, 0u, neg_logits.data() + r * V, static_cast<int>(V), i_f, p_f);
+            sampler.extract_target_distribution(comp.cands_host() + r * MAX_CANDS, comp.counts_host()[r], MAX_CANDS,
+                                                nullptr, static_cast<int>(V), i_g, p_g);
+            double rl1 = (i_f.size() == i_g.size()) ? 0.0 : 1.0;
+            if (rl1 == 0.0) {
+                for (size_t k = 0; k < i_f.size(); ++k) {
+                    if (i_f[k] != i_g[k]) rl1 += 1.0;
+                    rl1 += std::fabs(p_f[k] - p_g[k]);
+                }
+            }
+            max_l1 = std::max(max_l1, rl1);
+        }
+        check(max_l1 < 1e-12, "logit_compactor_negative_logits_penalty_parity_l1_1e12");
+    }
 }
 
 void test_embedded_metallibs_and_tfc_ops() {

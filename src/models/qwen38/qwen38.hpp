@@ -5,6 +5,7 @@
 #include "ane_mlp.hpp"
 #include "ane_share.hpp"
 #include "dflash.hpp"
+#include "logit_compact.hpp"
 #include "metal_ctx.hpp"
 #include "model.hpp"
 #include "radix_kv.hpp"
@@ -252,8 +253,6 @@ private:
     int mtp_pos_ = 0;
     bool mtp_seeded_ = false;
     std::vector<int> token_history_;
-    std::vector<uint8_t> seen_tok_mask_;
-    id buf_seen_tok_mask_ = nil; // shared uint8 [vocab_size], mirrors seen_tok_mask_ for the GPU DFlash selector
     static constexpr uint32_t HIER_MIN_M = 256u;
     size_t max_split_slots_ = 49152ull;
     SuffixCache suffix_cache_;
@@ -271,9 +270,7 @@ private:
     id buf_mtp_sync_ids_ = nil;   // shared int [MAX_VERIFY + 10]: token ids for the deferred sync
     // GPU verify candidate compaction and sampled MTP draft distributions
     static constexpr uint32_t MAX_VERIFY_CANDS = 4096u;
-    id buf_verify_row_max_ = nil; // private f32 [16]
-    id buf_verify_cands_ = nil;   // shared LogitCand [16, MAX_VERIFY_CANDS]
-    id buf_verify_cnt_ = nil;     // shared uint32 [16]
+    mi::spec::LogitCompactor compactor_;
     id buf_draft_dists_ = nil;    // shared DraftDist [16]
     // Deferred MTP sync state: a round's sync is encoded into the next round's command buffer.
     bool pending_sync_ = false;
@@ -624,8 +621,6 @@ private:
     id pso_copy_hid_path_ = nil;
     id pso_argmax1_ = nil;
     id pso_argmax2_ = nil;
-    id pso_logit_max2_ = nil;
-    id pso_logit_compact_ = nil;
     id pso_mtp_sample_draft_ = nil;
     id pso_mtp_sample_draft_batch_ = nil;
     id pso_mtp_embed_concat_gather_f16_ = nil;
@@ -876,7 +871,7 @@ private:
     void encode_chunk(id enc, int M, int start_pos, bool compute_logits, bool compute_argmax,
                       bool verify_all_logits = false, bool record_gdn = false, float compact_margin = 0.0f,
                       bool use_tree_buf = false, int df_cap_src_row = -1, int df_cap_n_rows = 0,
-                      float repeat_penalty = 1.0f);
+                      const Sampler* compact_sampler = nullptr);
     void encode_final_norm_and_mtp(id enc, id hid_buf, id tok_buf, size_t tok_off, uint32_t M, int start_pos,
                                    bool compute_logits, bool compute_argmax);
     void forward_ane_chunk(const int* tokens, int n_chunk, bool is_last, bool compute_argmax,
@@ -895,7 +890,7 @@ private:
     void encode_wide_dag_attn_gdn(id enc, int layer_idx, id hid_buf, const WideDag& dag,
                                   const HlDfsPlan& hl_plan, int pre_pos, uint32_t min_q_pos, uint32_t max_kv_pos);
     void encode_wide_dag_lmhead_verify(id enc, id hid_buf, uint32_t M,
-                                       bool is_greedy, float compact_margin, float repeat_penalty = 1.0f);
+                                       bool is_greedy, float compact_margin, const Sampler* compact_sampler = nullptr);
     bool try_forward_wide_dag(int anchor_token, Sampler* sampler, std::vector<int>& out_tokens, StepStats* stats,
                               SuffixResult* out_sr = nullptr);
     void encode_mtp_kv_prime(id enc, id tok_buf, size_t tok_off, id hid_buf, size_t hid_off, int M, int start_pos);

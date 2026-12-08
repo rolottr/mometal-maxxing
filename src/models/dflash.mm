@@ -470,8 +470,8 @@ void run_candidate_selector(
     float top_p = 1.0f,
     float repeat_penalty = 1.0f,
     float presence_penalty = 0.0f,
-    const uint8_t* seen_mask = nullptr,
-    size_t seen_mask_len = 0,
+    const uint32_t* seen_bitset = nullptr,
+    size_t seen_bitset_bits = 0,
     int cand_k = 0
 ) {
     const int n_pos = cfg.block_size - 1;
@@ -577,7 +577,8 @@ void run_candidate_selector(
             }
             float sc = row_cands[k].val + dot;
             if (has_pen) {
-                bool is_seen = (seen_mask != nullptr && raw_id < seen_mask_len && seen_mask[raw_id] != 0u) ||
+                bool is_seen = (seen_bitset != nullptr && raw_id < seen_bitset_bits &&
+                                ((seen_bitset[raw_id >> 5u] >> (raw_id & 31u)) & 1u) != 0u) ||
                                (anchor_token >= 0 && raw_id == static_cast<uint32_t>(anchor_token));
                 for (int prev = 0; !is_seen && prev < p; ++prev) {
                     if (out_draft_ids[prev] >= 0 && raw_id == static_cast<uint32_t>(out_draft_ids[prev])) {
@@ -2081,13 +2082,13 @@ void DFlashEngine::select_greedy(int anchor_token,
                                  int* out_draft_ids,
                                  float repeat_penalty,
                                  float presence_penalty,
-                                 const uint8_t* seen_mask,
-                                 size_t seen_mask_len,
+                                 const uint32_t* seen_bitset,
+                                 size_t seen_bitset_bits,
                                  int cand_k) const {
     run_candidate_selector(cfg_, pred_cb_bytes_, succ_cb_bytes_, anchor_token,
                            topk_cands, sel_h_f16, nullptr, false, 0.0f, 0ull,
                            out_draft_ids, nullptr, 0, 1.0f,
-                           repeat_penalty, presence_penalty, seen_mask, seen_mask_len,
+                           repeat_penalty, presence_penalty, seen_bitset, seen_bitset_bits,
                            cand_k);
 }
 
@@ -2102,13 +2103,13 @@ void DFlashEngine::select_sampled(int anchor_token,
                                   float top_p,
                                   float repeat_penalty,
                                   float presence_penalty,
-                                  const uint8_t* seen_mask,
-                                  size_t seen_mask_len,
+                                  const uint32_t* seen_bitset,
+                                  size_t seen_bitset_bits,
                                   int cand_k) const {
     run_candidate_selector(cfg_, pred_cb_bytes_, succ_cb_bytes_, anchor_token,
                            topk_cands, sel_h_f16, nullptr, true, temperature, seed,
                            out_draft_ids, out_draft_dists, top_k, top_p,
-                           repeat_penalty, presence_penalty, seen_mask, seen_mask_len,
+                           repeat_penalty, presence_penalty, seen_bitset, seen_bitset_bits,
                            cand_k);
 }
 

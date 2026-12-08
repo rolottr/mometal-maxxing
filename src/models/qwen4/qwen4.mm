@@ -18,6 +18,7 @@
 #include "dflash.hpp"
 #include "json.hpp"
 #include "linear_roles.hpp"
+#include "logit_compact.hpp"
 #include "metal_bind.hpp"
 #include "mometal_fc.h"
 #include "prefix_cache.hpp"
@@ -83,7 +84,6 @@ struct GdnNormRt { uint32_t M, Hv, Dv; float eps; };
 struct GdnWyRt { uint32_t M, Hk, Hv, Dk, Dv, num_chunks, sr_salt, flags; };
 struct Q4GdnCoreRtHost { float eps_qk, eps_norm; uint32_t Dk, Dv, M, flush_keep, flags, _pad; };
 struct ProjEditParams { uint32_t M, D, R, HC, slot_off, also_h; float scale; uint32_t _pad; };
-struct VCompactParams { uint32_t V, max_cands; float margin, repeat_penalty; };
 struct FullAttnParams {
     uint32_t M, Hq, Hkv, D, rotary_dim, pos, kv_len;
     float rope_theta, eps, scale;
@@ -1746,8 +1746,6 @@ struct Qwen4Model::Impl {
         std::vector<q4m::GdnVerify> gv;   // per recurrent layer
         static constexpr uint32_t kMaxVerifyCands = 4096u;
         id vlogits = nil, vargmax = nil;  // verify: logits float [kVerifyRows, V] (GPU-private), argmax uint [kVerifyRows] (shared)
-        id vcands = nil, vcnt = nil;      // verify sampled candidate compaction: LogitCand [kVerifyRows, kMaxVerifyCands], uint [kVerifyRows]
-        id p_vc_clear = nil, p_vc_scan = nil;
         // Draft head on one row of x: BitScreen (kgen_head: sign bits of the first bs_vocab lm_head rows, a popcount
         // screen against 3 bitplanes of x, up to 256 candidates rescored with the Q4 weights, the argmax of those), or
         // the full Q4 LM head (MOMETAL_QWEN4_MTP_HEAD=q4). The draft is a proposal only: the verify decides.
@@ -1787,10 +1785,6 @@ struct Qwen4Model::Impl {
         id buf_q = nil, buf_k = nil, buf_v = nil, buf_q_h = nil, buf_kn = nil, buf_vn = nil, buf_attn_out = nil;
         id buf_split_o = nil, buf_split_lse = nil, buf_mlp_mid = nil, buf_sk_part = nil;
         id buf_topk_part = nil, buf_topk_out = nil, buf_sel_h = nil, buf_draft_ids = nil, buf_draft_dists = nil, buf_dummy = nil;
-        id buf_seen_mask = nil;
-        std::vector<int> seen_mask_set;
-        uint64_t seen_mask_sampler_id = 0, seen_mask_epoch = 0;
-        size_t seen_mask_synced_n = 0;
         int suffix_buf[SuffixBranch::MAX_CONT] = {};
         int suffix_pos = 0, suffix_len = 0, suffix_expect_anchor = -1;
         uint32_t small_vocab = 0u, small_rows = 0u, normal_vocab = 0u;
@@ -1843,9 +1837,10 @@ struct Qwen4Model::Impl {
     void load_edit(id<MTLDevice> dev, const q4m::EditOptions& opt, int n_layers);
     void encode_edit(id<MTLComputeCommandEncoder> enc, int32_t slot, float scale, id y_buf, id h_buf, id inj_buf, uint32_t M) const;
 
+    mi::spec::LogitCompactor compactor;
     void load_dflash(const std::string& model_dir, const std::string& dflash_dir);
     void init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int vocab);
-    void init_verify_compact(id<MTLDevice> dev);
+    void init_verify_compact();
     const float* read_private_vlogits_row(uint32_t row) const {
         if (mtp.vlogits == nil || logits == nil) return nullptr;
         const size_t row_bytes = size_t(info.vocab_size) * sizeof(float);
@@ -1883,14 +1878,13 @@ struct Qwen4Model::Impl {
     void encode_df_context_commit(id<MTLComputeCommandEncoder> enc, uint32_t cap_row_off, uint32_t n_rows,
                                   uint32_t pos_start) const;
     void flush_df_pending_commit();
-    void sync_df_seen_mask(const Sampler* sampler);
     void encode_df_draft_step(id<MTLComputeCommandEncoder> enc, int start_pos, int anchor_token, Sampler* sampler);
 
     // verify: a speculative verify call (see run_chunk). before_commit: called after the first command buffer is
     // recorded and before its commit (the CPU-side inputs it reads may still be changed then).
     void run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify = false,
                    const std::function<void()>& before_commit = nullptr, bool write_vlogits = true,
-                   float compact_margin = 0.0f, float compact_rp = 1.0f);
+                   const Sampler* compact_sampler = nullptr);
     double enc_ms = 0.0;   // CPU time of the last run_chunk up to its last commit (MOMETAL_QWEN4_MTP_TRACE)
     bool alloc_kv_slab(uint32_t slab_idx, uint32_t num_pages, bool is_mtp);
     void trim_empty_kv_slabs(uint32_t min_keep_slabs, bool is_mtp);
@@ -2498,7 +2492,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         T.argmax = buf(16, true);
         T.vlogits = buf(size_t(q4m::Branches::kVerifyRows) * vocab * 4, false);
         T.vargmax = buf(size_t(q4m::Branches::kVerifyRows) * 4, true);
-        I.init_verify_compact(dev);
+        I.init_verify_compact();
         // BitScreen draft head over the first bs_vocab rows (all whole 2048-row blocks) and the first bs_small rows, the
         // EOS ids past them as extra candidates (see Mtp::bs_small).
         const char* head_env = std::getenv("MOMETAL_QWEN4_MTP_HEAD");
@@ -2668,7 +2662,6 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 push_list(state_allocs, {I.mtp.kv.buf_slab_table, I.mtp.kv.idx.ring,
                            I.mtp.e, I.mtp.ne, I.mtp.fe, I.mtp.nh, I.mtp.fh, I.mtp.h, I.mtp.hin, I.mtp.hlast, I.mtp.hpend,
                            I.mtp.logits, I.mtp.argmax, I.mtp.dtok, I.mtp.nacc, I.mtp.vlogits, I.mtp.vargmax,
-                           I.mtp.vcands, I.mtp.vcnt,
                            I.mtp.bs_w, I.mtp.bs_meta, I.mtp.bs_w_small, I.mtp.bs_meta_small,
                            I.mtp.bs_xbp, I.mtp.bs_xpc, I.mtp.bs_top2, I.mtp.bs_cands, I.mtp.bs_cnt, I.mtp.bs_ex, I.mtp.bs_y, I.mtp.bs_parts});
                 for (const q4m::GdnVerify& gv : I.mtp.gv) push_list(state_allocs, {gv.qkv[0], gv.qkv[1], gv.tape[0], gv.tape[1]});
@@ -2680,12 +2673,13 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                            I.df.buf_q, I.df.buf_k, I.df.buf_v, I.df.buf_q_h, I.df.buf_kn, I.df.buf_vn, I.df.buf_attn_out,
                            I.df.buf_split_o, I.df.buf_split_lse, I.df.buf_mlp_mid, I.df.buf_sk_part,
                            I.df.buf_topk_part, I.df.buf_topk_out, I.df.buf_sel_h, I.df.buf_draft_ids, I.df.buf_draft_dists,
-                           I.df.buf_dummy, I.df.buf_seen_mask, I.df.buf_row_map,
+                           I.df.buf_dummy, I.df.buf_row_map,
                            I.df.bs_w, I.df.bs_meta, I.df.bs_w_small, I.df.bs_meta_small,
                            I.df.bs_xbp, I.df.bs_xpc, I.df.bs_top2, I.df.bs_cands, I.df.bs_cnt, I.df.bs_ex, I.df.bs_y, I.df.bs_parts,
-                           I.mtp.vlogits, I.mtp.vargmax, I.mtp.vcands, I.mtp.vcnt});
+                           I.mtp.vlogits, I.mtp.vargmax});
                 for (const q4m::GdnVerify& gv : I.mtp.gv) push_list(state_allocs, {gv.qkv[0], gv.qkv[1], gv.tape[0], gv.tape[1]});
             }
+            if (I.compactor.ready()) push_vec(state_allocs, I.compactor.buffers());
             if (I.edit.on && I.edit.buf_b != nil) push_list(state_allocs, {I.edit.buf_b});
             I.res_allocs.reserve(state_allocs.size() + weight_allocs.size());
             I.res_allocs.insert(I.res_allocs.end(), state_allocs.begin(), state_allocs.end());
@@ -2895,14 +2889,7 @@ void Qwen4Model::Impl::reset_state() {
     df.suffix_len = 0;
     df.suffix_expect_anchor = -1;
     df.dyn.reset_cal();
-    if (df.buf_seen_mask != nil && !df.seen_mask_set.empty()) {
-        uint8_t* mask = static_cast<uint8_t*>([(id<MTLBuffer>)df.buf_seen_mask contents]);
-        for (int tok : df.seen_mask_set) mask[tok] = 0u;
-    }
-    df.seen_mask_set.clear();
-    df.seen_mask_sampler_id = 0;
-    df.seen_mask_epoch = 0;
-    df.seen_mask_synced_n = 0;
+    compactor.reset_seen();
     dump.seq = 0;
     update_kv_cache_bytes();
 }
@@ -2923,7 +2910,7 @@ void Qwen4Model::Impl::fail_reset() {
 // call made known (encode_mtp_sync), in the same command buffer.
 void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify,
                                  const std::function<void()>& before_commit, bool write_vlogits,
-                                 float compact_margin, float compact_rp) {
+                                 const Sampler* compact_sampler) {
     const auto tc0 = std::chrono::steady_clock::now();
     const uint32_t D = dims.D, HC = dims.HC;
     const bool dumping = !dump.dir.empty() && !verify;
@@ -3204,21 +3191,12 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
             const int df_slot = df.engine->target_capture_slot(static_cast<int>(layers.size()) - 1);
             if (df_slot >= 0) encode_df_capture(enc, x, df_cap_src0, 0u, df_cap_n, static_cast<uint32_t>(df_slot));
         }
-        const bool do_compact = write_vlogits && compact_margin > 0.0f && mtp.p_vc_clear != nil && mtp.p_vc_scan != nil;
-        if (do_compact) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)mtp.p_vc_clear];
-            [enc setBuffer:(id<MTLBuffer>)mtp.vcnt offset:0 atIndex:0];
-            [enc setBytes:&M length:sizeof(M) atIndex:1];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        }
+        const bool do_compact = write_vlogits && compact_sampler != nullptr && !compact_sampler->is_greedy() &&
+                                compact_sampler->compact_margin() > 0.0f && compactor.ready();
         br.encode_head_argmax_rows(enc, lm_head, x, mtp.vlogits, mtp.vargmax, M, write_vlogits);
         if (do_compact) {
             q4m::barrier(enc);
-            const q4m::VCompactParams vcp{static_cast<uint32_t>(V), Impl::Mtp::kMaxVerifyCands, compact_margin, compact_rp};
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)mtp.p_vc_scan];
-            bind_buffers(enc, {mtp.vlogits, mtp.vargmax, mtp.vcands, mtp.vcnt});
-            [enc setBytes:&vcp length:sizeof(vcp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(128, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            compactor.encode_from_argmax(enc, mtp.vlogits, mtp.vargmax, M, compact_sampler);
         }
     } else {
         const int df_last_slot = (df.on && df_cap_n > 0u)
@@ -4748,7 +4726,7 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     for (int j = 0; j < n_gdn; ++j) mtp.gv.push_back(br.new_gdn_verify());
     mtp.vlogits = buf(size_t(q4m::Branches::kVerifyRows) * vocab * 4u, false);
     mtp.vargmax = buf(size_t(q4m::Branches::kVerifyRows) * 4u, true);
-    init_verify_compact(dev);
+    init_verify_compact();
     df.dyn.init_priors(static_cast<int>(exec_steps.size()), static_cast<int>(layers.size()));
 
     const size_t ring_sz = size_t(Hkv) * win * Dh * sizeof(uint16_t);
@@ -4784,8 +4762,6 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     df.buf_draft_ids   = buf(size_t(B) * sizeof(int), true);
     df.buf_draft_dists = buf(size_t(P) * sizeof(DraftDist), true);
     df.buf_dummy       = buf(std::max<size_t>(256u, sizeof(DraftDist)), false);
-    df.buf_seen_mask   = buf(static_cast<size_t>(vocab), true);
-    std::memset([(id<MTLBuffer>)df.buf_seen_mask contents], 0, static_cast<size_t>(vocab));
     df.mask_embed.resize(H);
     {
         const int mid = c.mask_token_id;
@@ -4860,20 +4836,9 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     }
 }
 
-void Qwen4Model::Impl::init_verify_compact(id<MTLDevice> dev) {
-    if (mtp.p_vc_scan != nil) return;
-    mtp.vcands = [dev newBufferWithLength:size_t(q4m::Branches::kVerifyRows) * Mtp::kMaxVerifyCands * sizeof(LogitCand)
-                                  options:MTLResourceStorageModeShared];
-    mtp.vcnt = [dev newBufferWithLength:size_t(q4m::Branches::kVerifyRows) * sizeof(uint32_t)
-                                options:MTLResourceStorageModeShared];
-    if (mtp.vcands == nil || mtp.vcnt == nil) throw std::runtime_error("qwen4: failed to allocate verify compact buffers");
-    @autoreleasepool {
-        id<MTLLibrary> lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_linear_m30.metallib");
-        if (lib == nil) throw std::runtime_error("qwen4: embedded tfc_linear_m30.metallib unavailable for verify compact");
-        mtp.p_vc_clear = q4m::make_pipeline(dev, lib, "tfc_vcompact_clear", 0u);
-        mtp.p_vc_scan = q4m::make_pipeline(dev, lib, "tfc_vcompact_scan", 0u);
-        if ([(id<MTLComputePipelineState>)mtp.p_vc_scan maxTotalThreadsPerThreadgroup] < 256u) mtp.p_vc_scan = nil;
-    }
+void Qwen4Model::Impl::init_verify_compact() {
+    if (compactor.ready()) return;
+    compactor.init(ctx, static_cast<uint32_t>(info.vocab_size), q4m::Branches::kVerifyRows, Mtp::kMaxVerifyCands);
 }
 
 void Qwen4Model::Impl::encode_df_capture(id<MTLComputeCommandEncoder> enc, id src_f16, uint32_t src_row_off,
@@ -5033,38 +4998,6 @@ void Qwen4Model::Impl::flush_df_pending_commit() {
     }
     df.kv_len = df.pending_pos + df.pending_commit;
     df.pending_commit = 0;
-}
-
-void Qwen4Model::Impl::sync_df_seen_mask(const Sampler* sampler) {
-    if (sampler == nullptr || df.buf_seen_mask == nil) return;
-    const int V = info.vocab_size;
-    const auto& st = sampler->seen_tokens();
-    const uint64_t sid = sampler->instance_id();
-    const uint64_t sep = sampler->seen_epoch();
-    uint8_t* mask = static_cast<uint8_t*>([(id<MTLBuffer>)df.buf_seen_mask contents]);
-    if (df.seen_mask_sampler_id == sid && df.seen_mask_epoch == sep && st.size() >= df.seen_mask_synced_n) {
-        for (size_t i = df.seen_mask_synced_n; i < st.size(); ++i) {
-            const int tok = st[i];
-            if (tok >= 0 && tok < V) {
-                mask[tok] = 1u;
-                df.seen_mask_set.push_back(tok);
-            }
-        }
-        df.seen_mask_synced_n = st.size();
-        return;
-    }
-    for (int tok : df.seen_mask_set) mask[tok] = 0u;
-    df.seen_mask_set.clear();
-    df.seen_mask_set.reserve(st.size());
-    for (int tok : st) {
-        if (tok >= 0 && tok < V) {
-            mask[tok] = 1u;
-            df.seen_mask_set.push_back(tok);
-        }
-    }
-    df.seen_mask_sampler_id = sid;
-    df.seen_mask_epoch = sep;
-    df.seen_mask_synced_n = st.size();
 }
 
 void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, int start_pos, int anchor_token, Sampler* sampler) {
@@ -5271,9 +5204,9 @@ void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, in
             sa.repeat_penalty   = sc.repeat_penalty;
             sa.presence_penalty = sc.presence_penalty;
             sa.seed             = sampler->next_seed();
-            if (sampler->has_penalties() && df.buf_seen_mask != nil) {
-                sync_df_seen_mask(sampler);
-                sa.seen_mask_buf = df.buf_seen_mask;
+            if (sampler->has_penalties() && compactor.ready()) {
+                compactor.sync_seen(sampler);
+                sa.seen_mask_buf = compactor.seen_bitset_buffer();
                 sa.seen_mask_len = static_cast<uint32_t>(info.vocab_size);
             }
         }
@@ -6046,16 +5979,16 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
             std::vector<int> cpu_ids(static_cast<size_t>(P), 0);
             const auto* cands = static_cast<const LogitCand*>([(id<MTLBuffer>)D.buf_topk_out contents]);
             const auto* sel_h = static_cast<const uint16_t*>([(id<MTLBuffer>)D.buf_sel_h contents]);
-            const uint8_t* seen_ptr = nullptr;
+            const uint32_t* seen_ptr = nullptr;
             size_t seen_len = 0;
             float rp = 1.0f, pp = 0.0f;
             if (sampler != nullptr) {
                 const SamplerConfig& sc = sampler->config();
                 rp = sc.repeat_penalty;
                 pp = sc.presence_penalty;
-                if (sampler->has_penalties() && D.buf_seen_mask != nil) {
-                    I.sync_df_seen_mask(sampler);
-                    seen_ptr = static_cast<const uint8_t*>([(id<MTLBuffer>)D.buf_seen_mask contents]);
+                if (sampler->has_penalties() && I.compactor.ready()) {
+                    I.compactor.sync_seen(sampler);
+                    seen_ptr = I.compactor.seen_bitset_words();
                     seen_len = static_cast<size_t>(V);
                 }
             }
@@ -6099,8 +6032,8 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     I.prof_verify = prof_env != nullptr && std::string(prof_env) == "2";
     if (I.prof_verify) std::fill(std::begin(I.prof_ms), std::end(I.prof_ms), 0.0);
     const float v_margin = is_greedy ? 0.0f : sampler->compact_margin();
-    const float v_rp = is_greedy ? 1.0f : sampler->config().repeat_penalty;
-    I.run_chunk(vt.data(), M, true, &ms, /*verify=*/true, nullptr, /*write_vlogits=*/!is_greedy, v_margin, v_rp);
+    I.run_chunk(vt.data(), M, true, &ms, /*verify=*/true, nullptr, /*write_vlogits=*/!is_greedy,
+                is_greedy ? nullptr : sampler);
     if (I.prof_verify) {
         static const char* names[Impl::kProfCount] = {"commit", "tile", "ple", "loop", "hc mix", "gdn", "attn", "hc inject", "moe", "head", "mtp"};
         double sum = 0.0;
@@ -6139,10 +6072,9 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     } else if (!used_pld) {
         // Linear block verification (Sun et al. 2024, Algorithm 2) with GPU-compacted target candidates.
         const DraftDist* dds = static_cast<const DraftDist*>([(id<MTLBuffer>)D.buf_draft_dists contents]);
-        const bool has_vc = (v_margin > 0.0f && I.mtp.vcands != nil && I.mtp.vcnt != nil &&
-                             I.mtp.p_vc_clear != nil && I.mtp.p_vc_scan != nil);
-        const LogitCand* all_cands = has_vc ? static_cast<const LogitCand*>([(id<MTLBuffer>)I.mtp.vcands contents]) : nullptr;
-        const uint32_t* cand_cnts = has_vc ? static_cast<const uint32_t*>([(id<MTLBuffer>)I.mtp.vcnt contents]) : nullptr;
+        const bool has_vc = (v_margin > 0.0f && I.compactor.ready());
+        const LogitCand* all_cands = has_vc ? I.compactor.cands_host() : nullptr;
+        const uint32_t* cand_cnts = has_vc ? I.compactor.counts_host() : nullptr;
         bool need_full = (all_cands == nullptr || cand_cnts == nullptr);
         if (!need_full) {
             for (int j = 0; j <= k; ++j) {
@@ -6174,10 +6106,9 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         out_tokens.push_back(lbr.bonus_token);
         hit_eos_stop = lbr.stopped_at_eos || is_eos(lbr.bonus_token);
     } else {
-        const bool has_vc = (v_margin > 0.0f && I.mtp.vcands != nil && I.mtp.vcnt != nil &&
-                             I.mtp.p_vc_clear != nil && I.mtp.p_vc_scan != nil);
-        const LogitCand* all_cands = has_vc ? static_cast<const LogitCand*>([(id<MTLBuffer>)I.mtp.vcands contents]) : nullptr;
-        const uint32_t* cand_cnts = has_vc ? static_cast<const uint32_t*>([(id<MTLBuffer>)I.mtp.vcnt contents]) : nullptr;
+        const bool has_vc = (v_margin > 0.0f && I.compactor.ready());
+        const LogitCand* all_cands = has_vc ? I.compactor.cands_host() : nullptr;
+        const uint32_t* cand_cnts = has_vc ? I.compactor.counts_host() : nullptr;
         auto lazy_row_lg = [&](int row_idx) -> const float* {
             if (all_cands && cand_cnts && cand_cnts[row_idx] > 0u && cand_cnts[row_idx] <= Impl::Mtp::kMaxVerifyCands) return nullptr;
             return I.read_private_vlogits_row(static_cast<uint32_t>(row_idx));
@@ -6418,8 +6349,8 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
     I.prof_verify = prof_env != nullptr && std::string(prof_env) == "2";
     if (I.prof_verify) std::fill(std::begin(I.prof_ms), std::end(I.prof_ms), 0.0);
     const float v_margin = (sampler != nullptr && !sampler->is_greedy()) ? sampler->compact_margin() : 0.0f;
-    const float v_rp = (sampler != nullptr) ? sampler->config().repeat_penalty : 1.0f;
-    I.run_chunk(vt.data(), M, true, &ms, /*verify=*/true, fill_last, /*write_vlogits=*/(sampler != nullptr), v_margin, v_rp);
+    I.run_chunk(vt.data(), M, true, &ms, /*verify=*/true, fill_last, /*write_vlogits=*/(sampler != nullptr),
+                (sampler != nullptr && !sampler->is_greedy()) ? sampler : nullptr);
     if (I.prof_verify) {
         static const char* names[Impl::kProfCount] = {"commit", "tile", "ple", "loop", "hc mix", "gdn", "attn", "hc inject", "moe", "head", "mtp"};
         double sum = 0.0;
@@ -6460,10 +6391,9 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
             T.c1 = I.draft_conf();
         }
     } else {
-        const bool has_vc = (v_margin > 0.0f && T.vcands != nil && T.vcnt != nil &&
-                             T.p_vc_clear != nil && T.p_vc_scan != nil);
-        const LogitCand* all_cands = has_vc ? static_cast<const LogitCand*>([(id<MTLBuffer>)T.vcands contents]) : nullptr;
-        const uint32_t* cand_cnts = has_vc ? static_cast<const uint32_t*>([(id<MTLBuffer>)T.vcnt contents]) : nullptr;
+        const bool has_vc = (v_margin > 0.0f && I.compactor.ready());
+        const LogitCand* all_cands = has_vc ? I.compactor.cands_host() : nullptr;
+        const uint32_t* cand_cnts = has_vc ? I.compactor.counts_host() : nullptr;
         auto lazy_mtp_row_lg = [&](int row_idx) -> const float* {
             if (all_cands && cand_cnts && cand_cnts[row_idx] > 0u && cand_cnts[row_idx] <= Impl::Mtp::kMaxVerifyCands) return nullptr;
             return I.read_private_vlogits_row(static_cast<uint32_t>(row_idx));
