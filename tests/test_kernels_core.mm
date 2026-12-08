@@ -200,6 +200,7 @@ struct GpuCtx {
     id<MTLLibrary> lib_inkling2 = nil;
     id<MTLLibrary> lib_tfc_gdn = nil;
     id<MTLLibrary> lib_tfc_linear = nil;
+    id<MTLLibrary> lib_tfc_head = nil;
     std::string shader_dir;
 };
 
@@ -306,9 +307,10 @@ bool test_compile_all_shaders(GpuCtx& g) {
         {"inkling2.metal",       false},
         {"tfc/tfc_gdn.metal",    false},
         {"tfc/tfc_linear.metal", false},
+        {"tfc/tfc_head.metal",   false},
     };
-    id<MTLLibrary> libs[10] = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
-    for (int i = 0; i < 10; ++i) {
+    id<MTLLibrary> libs[11] = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
+    for (int i = 0; i < 11; ++i) {
         const auto& t = targets[i];
         if (t.use_m31 && !has_apple9) continue;
         double ms = 0.0;
@@ -328,6 +330,7 @@ bool test_compile_all_shaders(GpuCtx& g) {
     g.lib_inkling2   = libs[7];
     g.lib_tfc_gdn    = libs[8];
     g.lib_tfc_linear = libs[9];
+    g.lib_tfc_head   = libs[10];
     return true;
 }
 
@@ -1014,16 +1017,16 @@ bool test_bf16_stochastic_rounding_decay(GpuCtx& g) {
 // ============================================================================
 
 bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
-    // R == 1 end to end: bitscreen_score_unified with FC_BS_NB = 1, then bitscreen_select_cands.
+    // R == 1 end to end on tfc/tfc_head.metal: tfc_bs_score_p1_nsg2 + tfc_bs_select.
     {
-        uint32_t fc_d = 128u; // bs_kw = 4
-        uint32_t fc_nb = 1u;
+        id<MTLLibrary> lib_head = g.lib_tfc_head;
+        CHECK(lib_head != nil, "failed to load tfc/tfc_head.metal");
+        uint32_t fc_d = 128u; // bs_kw = 4 -> nsg = 1 -> cap = 2
         MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
-        [fcv setConstantValue:&fc_nb type:MTLDataTypeUInt atIndex:6];
-        [fcv setConstantValue:&fc_d  type:MTLDataTypeUInt atIndex:10];
-        id<MTLComputePipelineState> pso_score = make_pso(g.dev, g.lib_common, "bitscreen_score_unified", fcv);
-        id<MTLComputePipelineState> pso_sel   = make_pso(g.dev, g.lib_common, "bitscreen_select_cands");
-        CHECK(pso_score && pso_sel, "failed to create bitscreen PSOs");
+        [fcv setConstantValue:&fc_d type:MTLDataTypeUInt atIndex:mi::fc::FC_DIM_D];
+        id<MTLComputePipelineState> pso_score = make_pso(g.dev, lib_head, "tfc_bs_score_p1_nsg2", fcv);
+        id<MTLComputePipelineState> pso_sel   = make_pso(g.dev, lib_head, "tfc_bs_select");
+        CHECK(pso_score && pso_sel, "failed to create tfc_head bitscreen PSOs");
 
         constexpr uint32_t V = 2048u, B = 1u, R = 1u, n_extra = 8u, bs_kw = 4u;
         constexpr uint32_t target_row = 1337u;
@@ -1081,8 +1084,9 @@ bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
 
     // The top bin overflows amid -INF and NaN: the argmax must come first and the second pass must keep the best ties.
     {
-        id<MTLComputePipelineState> pso_sel = make_pso(g.dev, g.lib_common, "bitscreen_select_cands");
-        CHECK(pso_sel != nil, "failed to create bitscreen_select_cands PSO");
+        id<MTLLibrary> lib_head = g.lib_tfc_head;
+        id<MTLComputePipelineState> pso_sel = make_pso(g.dev, lib_head, "tfc_bs_select");
+        CHECK(pso_sel != nil, "failed to create tfc_bs_select PSO");
 
         constexpr uint32_t n_extra = 16u;
         constexpr uint32_t winner_id = 12345u;

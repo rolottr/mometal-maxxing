@@ -4,7 +4,9 @@
 
 #include "ane_mlp.hpp"
 #include "ane_share.hpp"
+#include "bitscreen_head.hpp"
 #include "dflash.hpp"
+#include "dyn_horizon.hpp"
 #include "logit_compact.hpp"
 #include "metal_ctx.hpp"
 #include "model.hpp"
@@ -236,20 +238,14 @@ private:
     uint32_t draft_row_count_ = 0u;
     id buf_draft_row_map_ = nil; // shared uint32 [draft_row_map_cap_]
     std::vector<uint8_t> draft_in_map_;
-    // BitScreen draft lm_head: a 1-bit sign(W) x 3-bitplane(X) pre-filter, then a Q4 rescore of the top 256.
+    // Unified BitScreen draft head (offline tfc_head_m30.metallib, shared across MTP and 248k DFlash)
     bool     bs_enabled_ = false;
     uint32_t bs_vocab_ = 0u;
     uint32_t bs_extra_base_ = 0u;
     uint32_t bs_extra_count_ = 0u;
     std::vector<uint8_t> bs_in_extra_;
-    id buf_bs_w_        = nil; // private uint [bs_vocab, hidden_size/32], rows interleaved with stride 2048
-    id buf_bs_meta_     = nil; // private float2 [bs_vocab]
-    id buf_bs_xbp_      = nil; // private uint [8, 3, hidden_size/32]
-    id buf_bs_xpc_      = nil; // private float [8]
-    id buf_bs_top2_     = nil; // private ArgmaxOut [8, 4096]: top-2 of each of 2048 simdgroups per row
-    id buf_bs_cands_    = nil; // private uint [8, 256]
-    id buf_bs_cand_cnt_ = nil; // private uint [8]
-    id buf_bs_extra_    = nil; // shared uint [128]: special and session token IDs >= bs_vocab
+    mi::spec::BitScreenHead bitscreen_;
+    mi::spec::DynHorizon df_dyn_horizon_;
     int mtp_pos_ = 0;
     bool mtp_seeded_ = false;
     std::vector<int> token_history_;
@@ -646,13 +642,6 @@ private:
     id pso_ane_hf4_down_m16_sk4_bf16_ = nil;
     id pso_ane_hf4_swiglu_m24_bf16_ = nil;
     id pso_ane_hf4_down_m24_sk4_bf16_ = nil;
-    id pso_lmh_build_bitscreen_ = nil;
-    id pso_bs_quant_x_ = nil;
-    id pso_bs_score_b1_ = nil;
-    id pso_bs_score_b2_ = nil;
-    id pso_bs_score_b3_ = nil;
-    id pso_bs_select_cands_ = nil;
-    id pso_bs_rescore_q4_ = nil;
     // Wide-DAG (M <= 192): heavy-light tree GDN, wide replay and compaction, Quest per block of 8 rows
     id pso_gdn_prework_tree_wide_ = nil;
     id pso_gdn_rec_tree_hl_bf16_s4_ = nil;

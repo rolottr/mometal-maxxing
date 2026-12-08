@@ -23,6 +23,7 @@
 #include "mometal_fc.h"
 #include "prefix_cache.hpp"
 #include "spec_engine.hpp"
+#include "spec_runner.hpp"
 #include "state_bank.hpp"
 #include "state_io.hpp"
 #include "qwen4_ane.hpp"
@@ -113,12 +114,6 @@ inline void barrier(id<MTLComputeCommandEncoder> enc) {
 
 inline bool aligned16(const Q4W& w) {
     return (w.w.offset & 15u) == 0u && (w.s.offset & 1u) == 0u && (w.b.offset & 1u) == 0u && (w.in & 31u) == 0u;
-}
-
-inline std::string tfc_bs_score_name(uint32_t D, uint32_t NB) {
-    const uint32_t nsg = ((D / 32u) + 31u) / 32u;
-    const uint32_t cap = (nsg <= 2u) ? 2u : ((nsg <= 4u) ? 4u : 8u);
-    return "tfc_bs_score_p" + std::to_string(NB) + "_nsg" + std::to_string(cap);
 }
 
 id make_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name, uint32_t imm_mask = 0u, bool tg_mult32 = true) {
@@ -1639,9 +1634,7 @@ struct Qwen4Model::Impl {
             suffix_from_sess = true;
             suffix_streak = 0;
             suffix_stale_steps = 0;
-            df.suffix_pos = 0;
-            df.suffix_len = 0;
-            df.suffix_expect_anchor = -1;
+            df.suffix_stream.reset();
         }
         if (suffix.compact_epoch() != suffix_compact_epoch) {
             suffix_compact_epoch = suffix.compact_epoch();
@@ -1766,10 +1759,7 @@ struct Qwen4Model::Impl {
                 }
         }
         bool use_small() const { return bs_small != 0 && n_high * 64u <= n_seen; }
-        // bs_ex: the EOS ids past bs_small (or bs_vocab), largest first: the first bs_extra of them are past bs_vocab.
-        id bs_w = nil, bs_meta = nil, bs_xbp = nil, bs_xpc = nil, bs_top2 = nil, bs_cands = nil, bs_cnt = nil, bs_ex = nil,
-           bs_y = nil, bs_parts = nil, bs_w_small = nil, bs_meta_small = nil;
-        id p_quant = nil, p_score = nil, p_select = nil, p_rescore = nil, p_argmax = nil;
+        mi::spec::BitScreenHead bs_head;
     } mtp;
 
     // DFlash 2 block-diffusion speculative drafter (replaces MTP when loaded).
@@ -1785,17 +1775,14 @@ struct Qwen4Model::Impl {
         id buf_q = nil, buf_k = nil, buf_v = nil, buf_q_h = nil, buf_kn = nil, buf_vn = nil, buf_attn_out = nil;
         id buf_split_o = nil, buf_split_lse = nil, buf_mlp_mid = nil, buf_sk_part = nil;
         id buf_topk_part = nil, buf_topk_out = nil, buf_sel_h = nil, buf_draft_ids = nil, buf_draft_dists = nil, buf_dummy = nil;
-        int suffix_buf[SuffixBranch::MAX_CONT] = {};
-        int suffix_pos = 0, suffix_len = 0, suffix_expect_anchor = -1;
+        mi::spec::SuffixStreamState suffix_stream;
         uint32_t small_vocab = 0u, small_rows = 0u, normal_vocab = 0u;
         uint64_t n_seen = 0, n_high = 0;
         id buf_row_map = nil;
         bool bs = false;
         int bs_mode = 1;   // 0 = q4, 1 = auto (exact Q4 for small_vocab, BitScreen for full vocab), 2 = always BitScreen
         uint32_t bs_vocab = 0u, bs_extra = 0u, bs_small = 0u, bs_extra_small = 0u;
-        id bs_w = nil, bs_meta = nil, bs_w_small = nil, bs_meta_small = nil;
-        id bs_xbp = nil, bs_xpc = nil, bs_top2 = nil, bs_cands = nil, bs_cnt = nil, bs_ex = nil, bs_y = nil, bs_parts = nil;
-        id p_bs_quant = nil, p_bs_score = nil, p_bs_select = nil, p_bs_rescore = nil, p_bs_topk = nil;
+        mi::spec::BitScreenHead bs_head;
         void note(const int* t, size_t n) {
             const uint32_t lim = (bs && bs_mode == 2) ? bs_vocab : normal_vocab;
             const uint32_t thr = (bs && bs_mode == 2) ? bs_small : small_vocab;
@@ -1807,7 +1794,7 @@ struct Qwen4Model::Impl {
                 }
         }
         bool use_small() const { return small_vocab != 0u && small_rows != 0u && buf_row_map != nil && n_high * 64u <= n_seen; }
-        bool use_bs_small() const { return bs && bs_small != 0u && bs_w_small != nil && n_high * 64u <= n_seen; }
+        bool use_bs_small() const { return bs && bs_small != 0u && bs_head.has_small_table() && n_high * 64u <= n_seen; }
         DFlashPipelines pso;
         id pso_sw8 = nil;
         __strong id pso_fc[mi::LIN_COUNT] = {};
@@ -1919,9 +1906,9 @@ struct Qwen4Model::Impl {
     double run_mtp_rows(uint32_t h_row0, uint32_t rows, const int* next_tokens);
     // The last draft's probability under the softmax over its rescored BitScreen candidates (1 with the Q4 head).
     float draft_conf() const {
-        if (!mtp.bs) return 1.0f;
-        const float* l = static_cast<const float*>([(id<MTLBuffer>)mtp.bs_y contents]);
-        const uint32_t n = std::min<uint32_t>(256u, *static_cast<const uint32_t*>([(id<MTLBuffer>)mtp.bs_cnt contents]));
+        if (!mtp.bs || !mtp.bs_head.ready()) return 1.0f;
+        const float* l = mtp.bs_head.y_host();
+        const uint32_t n = std::min<uint32_t>(256u, *mtp.bs_head.counts_host());
         float mx = -INFINITY;
         for (uint32_t i = 0; i < n; ++i) mx = std::max(mx, l[i]);
         if (!(mx > -INFINITY)) return 0.0f;
@@ -2502,7 +2489,6 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         if (const char* e = std::getenv("MOMETAL_QWEN4_MTP_BS_VOCAB"))
             T.bs_small = std::max<uint32_t>(static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) / 2048u * 2048u, 4096u);
         if (T.bs_small >= T.bs_vocab) T.bs_small = 0;
-        const uint32_t KW = dm.D / 32u;
         @autoreleasepool {
             id<MTLLibrary> tfc_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_ops_m30.metallib");
             if (tfc_lib == nil) throw std::runtime_error("qwen4: embedded tfc_ops_m30.metallib unavailable for MTP helpers");
@@ -2524,43 +2510,17 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 dev, tfc_lib, "tfc_mtp_pick",
                 {{mi::fc::FC_DIM_D, static_cast<uint32_t>(D)}, {mi::fc::FC_HC_BRANCHES, dm.HC}});
             if (T.bs) {
-                id<MTLLibrary> tfc_head_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_head_m30.metallib");
-                if (tfc_head_lib == nil) throw std::runtime_error("qwen4: embedded tfc_head_m30.metallib unavailable for MTP BitScreen");
-                T.p_quant = q4m::make_tfc_pipeline(dev, tfc_head_lib, "tfc_bs_quant_x", {{mi::fc::FC_DIM_D, dm.D}});
-                T.p_score = q4m::make_tfc_pipeline(dev, tfc_head_lib, q4m::tfc_bs_score_name(dm.D, 1u), {{mi::fc::FC_DIM_D, dm.D}});
-                T.p_select = q4m::make_pipeline(dev, tfc_head_lib, "tfc_bs_select");
-                T.p_rescore = q4m::make_tfc_pipeline(dev, tfc_head_lib, "tfc_bs_rescore", {{mi::fc::FC_DIM_K, dm.D}});
-                T.p_argmax = q4m::make_pipeline(dev, tfc_head_lib, "tfc_argmax2");
-                T.bs_w = buf(size_t(T.bs_vocab) * KW * 4, false);
-                T.bs_meta = buf(size_t(T.bs_vocab) * 8, false);
-                if (T.bs_small != 0) {
-                    T.bs_w_small = buf(size_t(T.bs_small) * KW * 4, false);
-                    T.bs_meta_small = buf(size_t(T.bs_small) * 8, false);
-                }
-                T.bs_xbp = buf(size_t(3) * KW * 4, false);
-                T.bs_xpc = buf(16, false);
-                T.bs_top2 = buf(size_t(4096) * 8, false);
-                T.bs_cands = buf(size_t(256) * 4, false);
-                T.bs_cnt = buf(16, true);
-                T.bs_ex = buf(size_t(128) * 4, true);
-                T.bs_y = buf(size_t(256) * 4, true);
-                T.bs_parts = buf(size_t(64) * 8, false);
-                // sign(W) bits and row statistics of each table, once (the layout depends on the row count).
-                id<MTLComputePipelineState> build = (id<MTLComputePipelineState>)q4m::make_tfc_pipeline(
-                    dev, tfc_head_lib, "tfc_bs_build", {{mi::fc::FC_DIM_D, dm.D}});
-                id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:build];
-                for (int t = 0; t < (T.bs_small != 0 ? 2 : 1); ++t) {
-                    const uint32_t rows = t == 0 ? T.bs_vocab : T.bs_small;
-                    bind_buffers(enc, {I.lm_head.w, I.lm_head.s, I.lm_head.b, t == 0 ? T.bs_w : T.bs_w_small, t == 0 ? T.bs_meta : T.bs_meta_small});
-                    [enc setBytes:&rows length:sizeof(uint32_t) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(q4m::ceil_div(rows, 4u), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-                }
-                [enc endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
-                MetalContext::check_command_buffer(cb, "qwen4 MTP BitScreen build");
+                mi::spec::BitScreenHead::InitOptions bso{};
+                bso.hidden_size = dm.D;
+                bso.bs_vocab = T.bs_vocab;
+                bso.bs_small = T.bs_small;
+                bso.max_batch_p = 1u;
+                bso.need_argmax = true;
+                bso.shared_rescore_out = true;
+                bso.p_mask = 1u;
+                T.bs_head.init(ctx, I.lm_head.w.buffer, I.lm_head.w.offset,
+                               I.lm_head.s.buffer, I.lm_head.s.offset,
+                               I.lm_head.b.buffer, I.lm_head.b.offset, bso);
             }
         }
     }
@@ -2661,9 +2621,8 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 }
                 push_list(state_allocs, {I.mtp.kv.buf_slab_table, I.mtp.kv.idx.ring,
                            I.mtp.e, I.mtp.ne, I.mtp.fe, I.mtp.nh, I.mtp.fh, I.mtp.h, I.mtp.hin, I.mtp.hlast, I.mtp.hpend,
-                           I.mtp.logits, I.mtp.argmax, I.mtp.dtok, I.mtp.nacc, I.mtp.vlogits, I.mtp.vargmax,
-                           I.mtp.bs_w, I.mtp.bs_meta, I.mtp.bs_w_small, I.mtp.bs_meta_small,
-                           I.mtp.bs_xbp, I.mtp.bs_xpc, I.mtp.bs_top2, I.mtp.bs_cands, I.mtp.bs_cnt, I.mtp.bs_ex, I.mtp.bs_y, I.mtp.bs_parts});
+                           I.mtp.logits, I.mtp.argmax, I.mtp.dtok, I.mtp.nacc, I.mtp.vlogits, I.mtp.vargmax});
+                if (I.mtp.bs_head.ready()) push_vec(state_allocs, I.mtp.bs_head.buffers());
                 for (const q4m::GdnVerify& gv : I.mtp.gv) push_list(state_allocs, {gv.qkv[0], gv.qkv[1], gv.tape[0], gv.tape[1]});
             }
             if (I.df.on) {
@@ -2674,9 +2633,8 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                            I.df.buf_split_o, I.df.buf_split_lse, I.df.buf_mlp_mid, I.df.buf_sk_part,
                            I.df.buf_topk_part, I.df.buf_topk_out, I.df.buf_sel_h, I.df.buf_draft_ids, I.df.buf_draft_dists,
                            I.df.buf_dummy, I.df.buf_row_map,
-                           I.df.bs_w, I.df.bs_meta, I.df.bs_w_small, I.df.bs_meta_small,
-                           I.df.bs_xbp, I.df.bs_xpc, I.df.bs_top2, I.df.bs_cands, I.df.bs_cnt, I.df.bs_ex, I.df.bs_y, I.df.bs_parts,
                            I.mtp.vlogits, I.mtp.vargmax});
+                if (I.df.bs_head.ready()) push_vec(state_allocs, I.df.bs_head.buffers());
                 for (const q4m::GdnVerify& gv : I.mtp.gv) push_list(state_allocs, {gv.qkv[0], gv.qkv[1], gv.tape[0], gv.tape[1]});
             }
             if (I.compactor.ready()) push_vec(state_allocs, I.compactor.buffers());
@@ -2780,13 +2738,13 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             for (size_t i = 0; i < q4_ex.size(); ++i) rmap[I.df.small_vocab + i] = q4_ex[i];
             I.df.small_rows = I.df.small_vocab + static_cast<uint32_t>(q4_ex.size());
         }
-        if (I.df.bs && I.df.bs_ex != nil) {
+        if (I.df.bs && I.df.bs_head.ready()) {
             std::vector<uint32_t> bs_ids;
             for (uint32_t t : extra)
                 if (t >= bs_lo) bs_ids.push_back(t);
             std::sort(bs_ids.rbegin(), bs_ids.rend());   // largest first: IDs >= bs_vocab form a prefix
             if (bs_ids.size() > 128u) bs_ids.resize(128u);
-            if (!bs_ids.empty()) std::memcpy([(id<MTLBuffer>)I.df.bs_ex contents], bs_ids.data(), bs_ids.size() * 4u);
+            if (!bs_ids.empty()) std::memcpy(I.df.bs_head.extra_ids_host(), bs_ids.data(), bs_ids.size() * 4u);
             I.df.bs_extra_small = static_cast<uint32_t>(bs_ids.size());
             I.df.bs_extra = static_cast<uint32_t>(
                 std::count_if(bs_ids.begin(), bs_ids.end(), [&](uint32_t t) { return t >= I.df.bs_vocab; }));
@@ -2816,7 +2774,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     }
     if (I.mtp.on) {   // the EOS ids past the screened rows join every BitScreen candidate list
         Impl::Mtp& T = I.mtp;
-        if (T.bs) {
+        if (T.bs && T.bs_head.ready()) {
             const uint32_t lo = T.bs_small != 0 ? T.bs_small : T.bs_vocab;
             std::vector<uint32_t> ids;
             for (int t : info.eos_token_ids)
@@ -2824,7 +2782,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                     ids.push_back(static_cast<uint32_t>(t));
             std::sort(ids.rbegin(), ids.rend());   // largest first: the ids past bs_vocab are a prefix
             if (ids.size() > 128u) ids.resize(128u);
-            std::memcpy([(id<MTLBuffer>)T.bs_ex contents], ids.data(), ids.size() * 4u);
+            if (!ids.empty()) std::memcpy(T.bs_head.extra_ids_host(), ids.data(), ids.size() * 4u);
             T.bs_extra_small = static_cast<uint32_t>(ids.size());
             T.bs_extra = static_cast<uint32_t>(std::count_if(ids.begin(), ids.end(), [&](uint32_t t) { return t >= T.bs_vocab; }));
         }
@@ -2885,9 +2843,7 @@ void Qwen4Model::Impl::reset_state() {
     df.pending_commit = 0;
     df.pending_pos = 0;
     df.n_seen = df.n_high = 0;
-    df.suffix_pos = 0;
-    df.suffix_len = 0;
-    df.suffix_expect_anchor = -1;
+    df.suffix_stream.reset();
     df.dyn.reset_cal();
     compactor.reset_seen();
     dump.seq = 0;
@@ -3606,9 +3562,7 @@ void Qwen4Model::Impl::rebuild_suffix_from_history() {
     suffix_streak = 0;
     suffix_stale_steps = 0;
     suffix_compact_epoch = suffix.compact_epoch();
-    df.suffix_pos = 0;
-    df.suffix_len = 0;
-    df.suffix_expect_anchor = -1;
+    df.suffix_stream.reset();
     df.dyn.reset_cal();
 }
 
@@ -4791,48 +4745,16 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
         df.buf_row_map = buf(size_t(df.small_vocab + 256u) * sizeof(uint32_t), true);
     }
     if (df.bs) {
-        const uint32_t KW = H / 32u;
-        @autoreleasepool {
-            id<MTLLibrary> tfc_head_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_head_m30.metallib");
-            if (tfc_head_lib == nil) throw std::runtime_error("qwen4: embedded tfc_head_m30.metallib unavailable for DFlash BitScreen");
-            df.p_bs_quant = q4m::make_tfc_pipeline(dev, tfc_head_lib, "tfc_bs_quant_x", {{mi::fc::FC_DIM_D, H}});
-            df.p_bs_score = q4m::make_tfc_pipeline(dev, tfc_head_lib, q4m::tfc_bs_score_name(H, P), {{mi::fc::FC_DIM_D, H}});
-            df.p_bs_select = q4m::make_pipeline(dev, tfc_head_lib, "tfc_bs_select");
-            df.p_bs_rescore = q4m::make_tfc_pipeline(dev, tfc_head_lib, "tfc_bs_rescore", {{mi::fc::FC_DIM_K, H}});
-            df.p_bs_topk = q4m::make_pipeline(dev, tfc_head_lib, "tfc_df_bs_topk");
-            df.bs_w = buf(size_t(df.bs_vocab) * KW * 4u, false);
-            df.bs_meta = buf(size_t(df.bs_vocab) * 8u, false);
-            if (df.bs_small != 0u) {
-                df.bs_w_small = buf(size_t(df.bs_small) * KW * 4u, false);
-                df.bs_meta_small = buf(size_t(df.bs_small) * 8u, false);
-            }
-            df.bs_xbp = buf(size_t(P) * 3u * KW * 4u, false);
-            df.bs_xpc = buf(size_t(P) * 4u, false);
-            df.bs_top2 = buf(size_t(P) * 4096u * 8u, false);
-            df.bs_cands = buf(size_t(P) * 256u * 4u, false);
-            df.bs_cnt = buf(size_t(P) * 4u, false);
-            df.bs_ex = buf(size_t(128u) * 4u, true);
-            df.bs_y = buf(size_t(P) * 256u * 4u, false);
-            df.bs_parts = buf(size_t(P) * 64u * 8u, false);
-
-            id<MTLComputePipelineState> p_build = (id<MTLComputePipelineState>)q4m::make_tfc_pipeline(
-                dev, tfc_head_lib, "tfc_bs_build", {{mi::fc::FC_DIM_D, H}});
-            id<MTLCommandBuffer> bcb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
-            id<MTLComputeCommandEncoder> benc = [bcb computeCommandEncoder];
-            [benc setComputePipelineState:p_build];
-            for (int t = 0; t < (df.bs_small != 0u ? 2 : 1); ++t) {
-                const uint32_t rows = (t == 0) ? df.bs_vocab : df.bs_small;
-                bind_buffers(benc, {lm_head.w, lm_head.s, lm_head.b,
-                                    (t == 0) ? df.bs_w : df.bs_w_small,
-                                    (t == 0) ? df.bs_meta : df.bs_meta_small});
-                [benc setBytes:&rows length:sizeof(uint32_t) atIndex:5];
-                [benc dispatchThreadgroups:MTLSizeMake(q4m::ceil_div(rows, 4u), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-            }
-            [benc endEncoding];
-            [bcb commit];
-            [bcb waitUntilCompleted];
-            MetalContext::check_command_buffer(bcb, "qwen4 DFlash BitScreen build");
-        }
+        mi::spec::BitScreenHead::InitOptions bso{};
+        bso.hidden_size = H;
+        bso.bs_vocab = df.bs_vocab;
+        bso.bs_small = df.bs_small;
+        bso.max_batch_p = P;
+        bso.need_topk = true;
+        bso.p_mask = 1u << (P - 1u);
+        df.bs_head.init(ctx, lm_head.w.buffer, lm_head.w.offset,
+                        lm_head.s.buffer, lm_head.s.offset,
+                        lm_head.b.buffer, lm_head.b.offset, bso);
     }
 }
 
@@ -5137,41 +5059,15 @@ void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, in
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
     const bool small_v = df.use_small();
-    const bool run_bs = df.bs && (df.bs_mode == 2 || !small_v);
+    const bool run_bs = df.bs && df.bs_head.ready() && (df.bs_mode == 2 || !small_v);
     if (run_bs) {
-        const uint32_t KW = H / 32u;
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)df.p_bs_quant];
-        bind_buffers(enc, {df.buf_x, df.bs_xbp, df.bs_xpc});
-        [enc setBytes:&P length:sizeof(P) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake((KW + 31u) & ~31u, 1, 1)];
-        q4m::barrier(enc);
-        struct BitScreenParamsHost { uint32_t V, B, n_extra, R; };
         const bool small_bs = (df.bs_mode == 2) && df.use_bs_small();
-        const uint32_t bs_rows = small_bs ? df.bs_small : df.bs_vocab;
-        const BitScreenParamsHost bp{bs_rows, P, small_bs ? df.bs_extra_small : df.bs_extra, bs_rows >> 11};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)df.p_bs_score];
-        bind_buffers(enc, {small_bs ? df.bs_w_small : df.bs_w, small_bs ? df.bs_meta_small : df.bs_meta,
-                           df.bs_xbp, df.bs_xpc, df.bs_top2});
-        [enc setBytes:&bp length:sizeof(bp) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-        q4m::barrier(enc);
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)df.p_bs_select];
-        bind_buffers(enc, {df.bs_top2, df.bs_ex, df.bs_cands, df.bs_cnt});
-        [enc setBytes:&bp length:sizeof(bp) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        q4m::barrier(enc);
-        const q4m::QmmParams qp{P, 256u, H, 0u};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)df.p_bs_rescore];
-        bind_buffers(enc, {lm_head.w, lm_head.s, lm_head.b, df.buf_x, df.bs_cands, df.bs_cnt, df.bs_y, df.bs_parts});
-        [enc setBytes:&qp length:sizeof(qp) atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(64, P, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-        q4m::barrier(enc);
-        const q4m::DFlashBsTopkParams tkp{P, df.sel_top_k};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)df.p_bs_topk];
-        bind_buffers(enc, {df.bs_y, df.bs_cands, df.bs_cnt, df.buf_topk_out});
-        [enc setBytes:&tkp length:sizeof(tkp) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(1, P, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        q4m::barrier(enc);
+        df.bs_head.encode_topk(enc, df.buf_x,
+                               lm_head.w.buffer, lm_head.w.offset,
+                               lm_head.s.buffer, lm_head.s.offset,
+                               lm_head.b.buffer, lm_head.b.offset,
+                               P, small_bs, small_bs ? df.bs_extra_small : df.bs_extra,
+                               df.sel_top_k, df.buf_topk_out);
     } else {
         DFlashGpuLmHeadArgs lha{};
         lha.x_f16_buf       = df.buf_x;
@@ -5333,41 +5229,16 @@ void Qwen4Model::Impl::encode_draft_head(id<MTLComputeCommandEncoder> enc) {
     Mtp& T = mtp;
     hc.encode_final(enc, T.final_hc, T.hlast, x, 1u);
     q4m::barrier(enc);
-    if (!T.bs) {
+    if (!T.bs || !T.bs_head.ready()) {
         br.encode_head_argmax(enc, lm_head, x, 0, T.logits, T.argmax, 0, 0, /*skip_logits=*/true);
         return;
     }
-    const uint32_t B = 1u, KW = dims.D / 32u;
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)T.p_quant];   // x -> 3 bitplanes and their weighted popcount
-    bind_buffers(enc, {x, T.bs_xbp, T.bs_xpc});
-    [enc setBytes:&B length:sizeof(B) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake((KW + 31u) & ~31u, 1, 1)];
-    q4m::barrier(enc);
-    struct BitScreenParamsHost { uint32_t V, B, n_extra, R; };
     const bool small = T.use_small();
-    const uint32_t rows = small ? T.bs_small : T.bs_vocab;
-    const BitScreenParamsHost bp{rows, B, small ? T.bs_extra_small : T.bs_extra, rows >> 11};
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)T.p_score];   // per-simdgroup top 2 of the screen
-    bind_buffers(enc, {small ? T.bs_w_small : T.bs_w, small ? T.bs_meta_small : T.bs_meta, T.bs_xbp, T.bs_xpc, T.bs_top2});
-    [enc setBytes:&bp length:sizeof(bp) atIndex:5];
-    [enc dispatchThreadgroups:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-    q4m::barrier(enc);
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)T.p_select];  // up to 256 candidates, extras appended
-    bind_buffers(enc, {T.bs_top2, T.bs_ex, T.bs_cands, T.bs_cnt});
-    [enc setBytes:&bp length:sizeof(bp) atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    q4m::barrier(enc);
-    const q4m::QmmParams qp{B, 256u, dims.D, 0u};
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)T.p_rescore]; // Q4 logits of the candidates, 64 maxima
-    bind_buffers(enc, {lm_head.w, lm_head.s, lm_head.b, x, T.bs_cands, T.bs_cnt, T.bs_y, T.bs_parts});
-    [enc setBytes:&qp length:sizeof(qp) atIndex:8];
-    [enc dispatchThreadgroups:MTLSizeMake(64, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-    q4m::barrier(enc);
-    const uint32_t n_parts = 64u;
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)T.p_argmax];
-    bind_buffers(enc, {T.bs_parts, T.argmax});
-    [enc setBytes:&n_parts length:sizeof(n_parts) atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    T.bs_head.encode_argmax(enc, x,
+                            lm_head.w.buffer, lm_head.w.offset,
+                            lm_head.s.buffer, lm_head.s.offset,
+                            lm_head.b.buffer, lm_head.b.offset,
+                            1u, small, small ? T.bs_extra_small : T.bs_extra, T.argmax);
 }
 
 // Recorded behind a main-model call of M rows (tokens) at pos_before: the MTP layer on the pending row (if its next
@@ -5876,11 +5747,11 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         // 7-dispatch grouped-GEMV path, which is slower per token than M=8 even at 100% accept).
         const int pld_cap = 7;
         const int pld_max_k = std::min(spec_cap_k, pld_cap);
-        if (D.suffix_pos < D.suffix_len && anchor_token == D.suffix_expect_anchor &&
-            (D.suffix_len - D.suffix_pos) >= 2) {
-            const int take = std::min(pld_max_k, D.suffix_len - D.suffix_pos);
+        if (D.suffix_stream.pos < D.suffix_stream.len && anchor_token == D.suffix_stream.expect_anchor &&
+            (D.suffix_stream.len - D.suffix_stream.pos) >= 2) {
+            const int take = std::min(pld_max_k, D.suffix_stream.len - D.suffix_stream.pos);
             for (int j = 0; j < take; ++j) {
-                const int tok = D.suffix_buf[D.suffix_pos + j];
+                const int tok = D.suffix_stream.buf[D.suffix_stream.pos + j];
                 if (tok < 0 || tok >= V) break;
                 vt.push_back(tok);
             }
@@ -5889,12 +5760,10 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
                 from_suffix_stream = true;
             } else {
                 vt.resize(1);
-                D.suffix_pos = D.suffix_len = 0;
-                D.suffix_expect_anchor = -1;
+                D.suffix_stream.reset();
             }
         } else {
-            D.suffix_pos = D.suffix_len = 0;
-            D.suffix_expect_anchor = -1;
+            D.suffix_stream.reset();
             if (I.suffix.compact_epoch() != I.suffix_compact_epoch) {
                 I.suffix_compact_epoch = I.suffix.compact_epoch();
                 if (I.suffix_from_sess) I.suffix_cursor = -1;
@@ -5908,22 +5777,17 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
                                        top.best_pos >= I.suffix_cursor - 8 && top.best_pos <= I.suffix_cursor + 96);
                 const bool unambiguous = (sr0.n_branches == 1) || cur_near ||
                                          (top.match_len >= 6 && top.match_len >= sr0.b[1].match_len + 2);
-                // When DFlash 2 is active (already ~60-73% accept), only preempt it for high-confidence
-                // verbatim continuations (match_len >= 8, cont_len >= 5) so accidental short n-grams do not
-                // hijack DFlash rounds.
                 const int min_match = 8;
                 const int min_cont  = 5;
                 if (unambiguous && top.match_len >= min_match && top.cont_len >= min_cont) {
-                    D.suffix_len = std::min(top.cont_len, SuffixBranch::MAX_CONT);
-                    std::memcpy(D.suffix_buf, top.cont, static_cast<size_t>(D.suffix_len) * sizeof(int));
-                    D.suffix_pos = 0;
-                    D.suffix_expect_anchor = anchor_token;
+                    D.suffix_stream.load(top.cont, top.cont_len);
+                    D.suffix_stream.expect_anchor = anchor_token;
                     I.suffix_cursor = top.best_pos - 1;
                     I.suffix_from_sess = top.from_session;
                     I.suffix_stale_steps = 0;
-                    const int take = std::min(pld_max_k, D.suffix_len);
+                    const int take = std::min(pld_max_k, D.suffix_stream.len);
                     for (int j = 0; j < take; ++j) {
-                        const int tok = D.suffix_buf[j];
+                        const int tok = D.suffix_stream.buf[j];
                         if (tok < 0 || tok >= V) break;
                         vt.push_back(tok);
                     }
@@ -5932,15 +5796,13 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
                         from_suffix_stream = true;
                     } else {
                         vt.resize(1);
-                        D.suffix_pos = D.suffix_len = 0;
-                        D.suffix_expect_anchor = -1;
+                        D.suffix_stream.reset();
                     }
                 }
             }
         }
     } else {
-        D.suffix_pos = D.suffix_len = 0;
-        D.suffix_expect_anchor = -1;
+        D.suffix_stream.reset();
     }
 
     if (!used_pld) {
@@ -6049,26 +5911,9 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     auto is_eos = [&](int tok) { return std::find(eos.begin(), eos.end(), tok) != eos.end(); };
     if (is_greedy) {
         const uint32_t* a = static_cast<const uint32_t*>([(id<MTLBuffer>)I.mtp.vargmax contents]);
-        bool stopped = false;
-        for (int j = 0; j < k; ++j) {
-            const int tok = static_cast<int>(a[j]);
-            out_tokens.push_back(tok);
-            if (vt[static_cast<size_t>(j + 1)] != tok) {
-                stopped = true;
-                break;
-            }
-            if (is_eos(tok)) {
-                hit_eos_stop = true;
-                stopped = true;
-                break;
-            }
-            ++n;
-        }
-        if (!stopped) {
-            const int bonus = static_cast<int>(a[k]);
-            out_tokens.push_back(bonus);
-            if (is_eos(bonus)) hit_eos_stop = true;
-        }
+        const auto res = mi::spec::verify_greedy_linear(k, vt.data(), a, eos, out_tokens);
+        n = res.accepted;
+        hit_eos_stop = res.hit_eos;
     } else if (!used_pld) {
         // Linear block verification (Sun et al. 2024, Algorithm 2) with GPU-compacted target candidates.
         const DraftDist* dds = static_cast<const DraftDist*>([(id<MTLBuffer>)D.buf_draft_dists contents]);
@@ -6113,47 +5958,14 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
             if (all_cands && cand_cnts && cand_cnts[row_idx] > 0u && cand_cnts[row_idx] <= Impl::Mtp::kMaxVerifyCands) return nullptr;
             return I.read_private_vlogits_row(static_cast<uint32_t>(row_idx));
         };
-        bool stopped = false;
-        for (; n < k; ++n) {
-            const int d = vt[static_cast<size_t>(n + 1)];
-            bool ok = false;
-            const LogitCand* gc = all_cands ? (all_cands + static_cast<size_t>(n) * Impl::Mtp::kMaxVerifyCands) : nullptr;
-            const uint32_t cnt = cand_cnts ? cand_cnts[n] : 0u;
-            const int t = sampler->sample_or_accept_draft_dist(gc, cnt, all_cands ? Impl::Mtp::kMaxVerifyCands : 0u,
-                                                               lazy_row_lg(n), V, d, nullptr, ok);
-            out_tokens.push_back(t);
-            if (!ok) {
-                if (is_eos(t)) hit_eos_stop = true;
-                stopped = true;
-                break;
-            }
-            if (is_eos(d)) {
-                hit_eos_stop = true;
-                stopped = true;
-                break;
-            }
-            sampler->observe(d);
-        }
-        if (!stopped) {
-            const LogitCand* gc = all_cands ? (all_cands + static_cast<size_t>(k) * Impl::Mtp::kMaxVerifyCands) : nullptr;
-            const uint32_t cnt = cand_cnts ? cand_cnts[k] : 0u;
-            const int bonus = gc ? sampler->sample_from_cands(gc, cnt, Impl::Mtp::kMaxVerifyCands, lazy_row_lg(k), V)
-                                 : sampler->sample(lazy_row_lg(k), V);
-            out_tokens.push_back(bonus);
-            if (is_eos(bonus)) hit_eos_stop = true;
-        }
+        const auto res = mi::spec::verify_sampled_deterministic_linear(
+            k, vt.data(), *sampler, all_cands, cand_cnts, Impl::Mtp::kMaxVerifyCands, V, lazy_row_lg, eos, out_tokens);
+        n = res.accepted;
+        hit_eos_stop = res.hit_eos;
     }
 
     const int bonus_tok = out_tokens.back();
-    if (from_suffix_stream && n == k && !hit_eos_stop && !is_eos(bonus_tok) &&
-        (D.suffix_pos + k) < D.suffix_len && bonus_tok == D.suffix_buf[D.suffix_pos + k]) {
-        D.suffix_pos += k + 1;
-        D.suffix_expect_anchor = bonus_tok;
-    } else {
-        D.suffix_pos = 0;
-        D.suffix_len = 0;
-        D.suffix_expect_anchor = -1;
-    }
+    D.suffix_stream.advance_after_round(from_suffix_stream, k, n, hit_eos_stop, bonus_tok, eos);
 
     if (used_pld) {
         if (n > 0) {

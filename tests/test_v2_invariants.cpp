@@ -14,6 +14,7 @@
 #include "runtime.hpp"
 #include "sampler.hpp"
 #include "spec_engine.hpp"
+#include "spec_runner.hpp"
 
 #include <fstream>
 #include <sstream>
@@ -748,6 +749,44 @@ void test_wave5a_state_radix_and_io() {
               mi::default_ane_format_for_arch("h16g") == "hf4" &&
               mi::default_ane_format_for_arch("h17g") == "hf4",
               "ane_policy_unified_format_for_arch");
+    }
+
+    // 7. Shared SpecRunner: greedy verification + EOS truncation + SuffixStreamState continuation.
+    {
+        const int vt[5] = {10, 20, 30, 40, 50};
+        const uint32_t am_full[5] = {20u, 30u, 40u, 50u, 60u};
+        const std::vector<int> eos = {99};
+        std::vector<int> out;
+        auto r1 = mi::spec::verify_greedy_linear(4, vt, am_full, eos, out);
+        check(r1.accepted == 4 && !r1.hit_eos && out == std::vector<int>({20, 30, 40, 50, 60}),
+              "spec_runner_greedy_full_accept");
+
+        const int vt_eos[4] = {10, 20, 99, 40};
+        const uint32_t am_eos[4] = {20u, 99u, 40u, 50u};
+        out.clear();
+        auto r2 = mi::spec::verify_greedy_linear(3, vt_eos, am_eos, eos, out);
+        check(r2.accepted == 1 && r2.hit_eos && out == std::vector<int>({20, 99}),
+              "spec_runner_greedy_eos_stop");
+
+        mi::spec::SuffixStreamState ss;
+        const int cont[6] = {20, 30, 40, 50, 60, 70};
+        ss.load(cont, 6);
+        ss.expect_anchor = 10;
+        int drafts[3] = {};
+        check(ss.try_continue(10, 3, drafts) == 3 && drafts[0] == 20 && drafts[2] == 40,
+              "spec_runner_suffix_stream_continue");
+        ss.advance_after_round(true, 3, 3, false, 50, eos);
+        check(ss.expect_anchor == 50 && ss.pos == 4 && ss.try_continue(50, 3, drafts) == 2 && drafts[0] == 60,
+              "spec_runner_suffix_stream_advance");
+    }
+
+    // 8. Unified BitScreenHeadConfig kernel name selection across D=128..5120 and P=1..8.
+    {
+        check(mi::spec::BitScreenHeadConfig::score_kernel_name(128u, 1u) == "tfc_bs_score_p1_nsg2" &&
+              mi::spec::BitScreenHeadConfig::score_kernel_name(2048u, 7u) == "tfc_bs_score_p7_nsg2" &&
+              mi::spec::BitScreenHeadConfig::score_kernel_name(4096u, 8u) == "tfc_bs_score_p8_nsg4" &&
+              mi::spec::BitScreenHeadConfig::score_kernel_name(5120u, 3u) == "tfc_bs_score_p3_nsg8",
+              "bitscreen_score_kernel_name_mapping");
     }
 }
 

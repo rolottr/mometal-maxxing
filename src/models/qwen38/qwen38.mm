@@ -1797,55 +1797,38 @@ void Qwen38Model::alloc_scratch_buffers(size_t C_mlp, size_t C_attn) {
 }
 
 void Qwen38Model::init_bitscreen(size_t& kv_bytes) {
-    // BitScreen: a 1-bit sign(W) by 3-bitplane(X) pre-filter for the MTP draft lm_head, specialized on
-    // hidden_size_ through FC_BS_D. vocab_size_ >= 4096 keeps R = bs_vocab_ >> 11 at 2 or more; with R == 1
-    // a top-2 slot would stay at -INF.
-    bool want_bs = mtp_loaded_ && (vocab_size_ >= 4096) &&
-                   (hidden_size_ > 0 && (hidden_size_ % 64) == 0 && hidden_size_ <= 8192);
-    if (want_bs) {
-        const std::vector<std::pair<uint32_t, uint32_t>> bs_fc = {{10u, static_cast<uint32_t>(hidden_size_)}};
-        const std::string bs_sfx = "_d" + std::to_string(hidden_size_);
-        pso_lmh_build_bitscreen_ = ctx_.pipeline_u32_constants("common", "lmh_build_bitscreen", "lmh_build_bitscreen" + bs_sfx, bs_fc);
-        pso_bs_quant_x_          = ctx_.pipeline_u32_constants("common", "bitscreen_quant_x",   "bitscreen_quant_x" + bs_sfx,   bs_fc);
-        pso_bs_score_b1_         = ctx_.pipeline_u32_constants("common", "bitscreen_score_unified", "", {{10u, static_cast<uint32_t>(hidden_size_)}, {6u, 1u}});
-        pso_bs_score_b2_         = ctx_.pipeline_u32_constants("common", "bitscreen_score_unified", "", {{10u, static_cast<uint32_t>(hidden_size_)}, {6u, 2u}});
-        pso_bs_score_b3_         = ctx_.pipeline_u32_constants("common", "bitscreen_score_unified", "", {{10u, static_cast<uint32_t>(hidden_size_)}, {6u, 3u}});
-        pso_bs_select_cands_     = ctx_.pipeline("common", "bitscreen_select_cands");
-        pso_bs_rescore_q4_       = ctx_.pipeline("common", "bitscreen_rescore_q4");
-
-        const uint32_t max_v = static_cast<uint32_t>(vocab_size_);
-        const uint32_t min_v = std::min<uint32_t>(32768u, max_v);
-        bs_vocab_ = std::clamp(98304u, min_v, max_v);
-        bs_vocab_ = (bs_vocab_ / 2048u) * 2048u; // a multiple of the bucket stride, 2,048
-        const size_t bs_kw = static_cast<size_t>(hidden_size_) / 32ull;
-        buf_bs_w_        = ctx_.alloc_private(static_cast<size_t>(bs_vocab_) * bs_kw * sizeof(uint32_t));
-        buf_bs_meta_     = ctx_.alloc_private(static_cast<size_t>(bs_vocab_) * 2ull * sizeof(float));
-        buf_bs_xbp_      = ctx_.alloc_private(8ull * 3ull * bs_kw * sizeof(uint32_t));
-        buf_bs_xpc_      = ctx_.alloc_private(8ull * sizeof(float));
-        buf_bs_top2_     = ctx_.alloc_private(8ull * 4096ull * 8ull); // ArgmaxOut [8, 4096]
-        buf_bs_cands_    = ctx_.alloc_private(8ull * 256ull * sizeof(uint32_t));
-        buf_bs_cand_cnt_ = ctx_.alloc_private(8ull * sizeof(uint32_t));
-        buf_bs_extra_    = ctx_.alloc_shared(128ull * sizeof(uint32_t));
-        kv_bytes += static_cast<size_t>(bs_vocab_) * (bs_kw * 4ull + 8ull);
-
-        @autoreleasepool {
-            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_lmh_build_bitscreen_];
-            bind_buffers(enc, {lm_head_.w, lm_head_.s, lm_head_.b, buf_bs_w_, buf_bs_meta_});
-            [enc setBytes:&bs_vocab_ length:sizeof(bs_vocab_) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(bs_vocab_, 4u), 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.error) {
-                throw std::runtime_error(std::string("Metal BitScreen build error: ") +
-                                         [[cb.error localizedDescription] UTF8String]);
-            }
-        }
-        bs_enabled_ = true;
+    // Unified offline tfc_head_m30.metallib BitScreen head for BOTH MTP (B=1..3) and full-vocab 248k DFlash (P=1..8).
+    // vocab_size_ >= 4096 keeps R = bs_vocab_ >> 11 at 2 or more; with R == 1 a top-2 slot stays at -INF.
+    const bool want_bs = (mtp_loaded_ || dflash_loaded_) && (vocab_size_ >= 4096) &&
+                         (hidden_size_ > 0 && (hidden_size_ % 64) == 0 && hidden_size_ <= 8192);
+    if (dflash_loaded_) {
+        df_dyn_horizon_.init_priors(num_layers_, num_layers_, "MOMETAL_QWEN38_DYN_M");
+        df_dyn_horizon_.set_dense_profile();
     }
+    if (!want_bs) return;
+
+    const uint32_t max_v = static_cast<uint32_t>(vocab_size_);
+    mi::spec::BitScreenHead::InitOptions bso{};
+    bso.hidden_size = static_cast<uint32_t>(hidden_size_);
+    if (dflash_loaded_) {
+        const uint32_t P = static_cast<uint32_t>(std::clamp(dflash_->config().block_size - 1, 1, 8));
+        bs_vocab_ = (max_v / 2048u) * 2048u;
+        bso.bs_vocab = bs_vocab_;
+        bso.max_batch_p = P;
+        bso.need_topk = true;
+        bso.p_mask = 1u << (P - 1u);
+    } else {
+        const uint32_t min_v = std::min<uint32_t>(32768u, max_v);
+        bs_vocab_ = (std::clamp(98304u, min_v, max_v) / 2048u) * 2048u;
+        bso.bs_vocab = bs_vocab_;
+        bso.max_batch_p = 3u;
+        bso.p_mask = 0x7u;
+    }
+    bitscreen_.init(ctx_, lm_head_.w.buffer, lm_head_.w.offset,
+                    lm_head_.s.buffer, lm_head_.s.offset,
+                    lm_head_.b.buffer, lm_head_.b.offset, bso);
+    kv_bytes += bitscreen_.table_bytes();
+    bs_enabled_ = bitscreen_.ready();
 }
 
 void Qwen38Model::load_special_tokens(const Json& cfg, const Json& tc, const std::string& model_dir) {
@@ -2698,6 +2681,7 @@ void Qwen38Model::reset() {
     wide_hazard_est_.reset();
     m1_gate_.reset();
     temp_cal_.reset();
+    df_dyn_horizon_.reset_cal();
     last_bonus_entropy_ = -1.0f;
     turn_boundary_pending_ = false;
     last_suffix_src_pos_ = -1;
@@ -2756,9 +2740,9 @@ void Qwen38Model::init_draft_row_map() {
     draft_base_count_ = n;
     draft_row_count_ = n;
 
-    if (bs_enabled_ && buf_bs_extra_) {
+    if (bs_enabled_ && bitscreen_.extra_ids_host() != nullptr) {
         bs_in_extra_.assign(static_cast<size_t>(vocab_size_), 0u);
-        uint32_t* ex = reinterpret_cast<uint32_t*>([(id<MTLBuffer>)buf_bs_extra_ contents]);
+        uint32_t* ex = bitscreen_.extra_ids_host();
         uint32_t ne = 0u;
         for (uint32_t id : special_tok_ids_) {
             if (id < static_cast<uint32_t>(vocab_size_) && id >= bs_vocab_ && !bs_in_extra_[id] && ne < 128u) {
@@ -2784,8 +2768,8 @@ void Qwen38Model::reset_draft_row_map() {
         if (id < draft_in_map_.size()) draft_in_map_[id] = 0u;
     }
     draft_row_count_ = draft_base_count_;
-    if (bs_enabled_ && buf_bs_extra_ && !bs_in_extra_.empty()) {
-        uint32_t* ex = reinterpret_cast<uint32_t*>([(id<MTLBuffer>)buf_bs_extra_ contents]);
+    if (bs_enabled_ && bitscreen_.extra_ids_host() != nullptr && !bs_in_extra_.empty()) {
+        uint32_t* ex = bitscreen_.extra_ids_host();
         for (uint32_t i = bs_extra_base_; i < bs_extra_count_; ++i) {
             uint32_t id = ex[i];
             if (id < bs_in_extra_.size()) bs_in_extra_[id] = 0u;
@@ -2842,8 +2826,8 @@ void Qwen38Model::add_draft_token(int tok) {
     }
     if (bs_enabled_ && static_cast<uint32_t>(tok) >= bs_vocab_ &&
         static_cast<uint32_t>(tok) < bs_in_extra_.size() &&
-        buf_bs_extra_ && !bs_in_extra_[tok] && bs_extra_count_ < 128u) {
-        uint32_t* ex = reinterpret_cast<uint32_t*>([(id<MTLBuffer>)buf_bs_extra_ contents]);
+        bitscreen_.extra_ids_host() != nullptr && !bs_in_extra_[tok] && bs_extra_count_ < 128u) {
+        uint32_t* ex = bitscreen_.extra_ids_host();
         bs_in_extra_[tok] = 1u;
         ex[bs_extra_count_++] = static_cast<uint32_t>(tok);
     }
@@ -2853,44 +2837,16 @@ id Qwen38Model::encode_draft_lm_head(id enc_id, uint32_t B, uint32_t& out_V, uin
     id<MTLComputeCommandEncoder> enc = enc_id;
     auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
     // BitScreen covers bs_vocab_ tokens. Once draft_vocab_size_ grows past that, the Q4 path below is used.
-    if (bs_enabled_ && B >= 1u && B <= 3u && draft_vocab_size_ <= bs_vocab_) {
-        // 1. Quantize buf_normed_[0..B-1] (FP16) into 3 bitplanes.
-        const uint32_t bs_kw = static_cast<uint32_t>(hidden_size_) / 32u;
-        const uint32_t quant_tg = (bs_kw + 31u) & ~31u;
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_bs_quant_x_];
-        bind_buffers(enc, {buf_normed_, buf_bs_xbp_, buf_bs_xpc_});
-        [enc setBytes:&B length:sizeof(B) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(quant_tg, 1, 1)];
-        barrier();
-
-        // 2. Popcount screen of sign(W) against the bitplanes. Each simdgroup keeps its top 2.
-        BitScreenParams bsp{bs_vocab_, B, bs_extra_count_, bs_vocab_ >> 11};
-        id score_pso = (B == 1u) ? pso_bs_score_b1_ : ((B == 2u) ? pso_bs_score_b2_ : pso_bs_score_b3_);
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)score_pso];
-        bind_buffers(enc, {buf_bs_w_, buf_bs_meta_, buf_bs_xbp_, buf_bs_xpc_, buf_bs_top2_});
-        [enc setBytes:&bsp length:sizeof(bsp) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(512u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-        barrier();
-
-        // 3. Select the candidates from the 4,096 simdgroup results of each row.
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_bs_select_cands_];
-        bind_buffers(enc, {buf_bs_top2_, buf_bs_extra_, buf_bs_cands_, buf_bs_cand_cnt_});
-        [enc setBytes:&bsp length:sizeof(bsp) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        barrier();
-
-        // 4. Rescore up to 256 candidates per row with the Q4 lm_head weights.
-        QmmParams qp{B, 256u, lm_head_.in_dim, 0u};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_bs_rescore_q4_];
-        bind_buffers(enc, {lm_head_.w, lm_head_.s, lm_head_.b, buf_normed_, buf_bs_cands_, buf_bs_cand_cnt_,
-                           buf_mtp_logits_, buf_argmax_parts_});
-        [enc setBytes:&qp length:sizeof(qp) atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(64u, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-        barrier();
-
+    if (bs_enabled_ && !dflash_loaded_ && B >= 1u && B <= 3u && draft_vocab_size_ <= bs_vocab_) {
+        id cands = bitscreen_.encode_rescore(
+            enc, buf_normed_,
+            lm_head_.w.buffer, lm_head_.w.offset,
+            lm_head_.s.buffer, lm_head_.s.offset,
+            lm_head_.b.buffer, lm_head_.b.offset,
+            B, /*use_small=*/false, bs_extra_count_, buf_mtp_logits_, buf_argmax_parts_);
         out_V = 256u;
         out_n_parts = 64u;
-        return buf_bs_cands_;
+        return cands;
     }
 
     if (buf_draft_row_map_ != nil && draft_vocab_size_ > draft_vbase_) {
@@ -6813,8 +6769,8 @@ void Qwen38Model::push_history_tokens_batch(const int* tokens, size_t n, bool de
     uint32_t* rm = buf_draft_row_map_
         ? reinterpret_cast<uint32_t*>([(id<MTLBuffer>)buf_draft_row_map_ contents]) : nullptr;
     const size_t rm_sz = draft_in_map_.size();
-    uint32_t* ex = (bs_enabled_ && buf_bs_extra_)
-        ? reinterpret_cast<uint32_t*>([(id<MTLBuffer>)buf_bs_extra_ contents]) : nullptr;
+    uint32_t* ex = (bs_enabled_ && bitscreen_.extra_ids_host() != nullptr)
+        ? bitscreen_.extra_ids_host() : nullptr;
     const size_t ex_sz = bs_in_extra_.size();
 
     for (size_t i = 0; i < n; ++i) {
@@ -8980,6 +8936,15 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
     const bool use_rmap = (buf_draft_row_map_ != nil &&
                            draft_vocab_size_ < v_full &&
                            draft_vocab_size_ <= draft_vbase_ && draft_row_count_ > 0u);
+    if (!use_rmap && bs_enabled_ && bitscreen_.ready()) {
+        // Full-vocab (248k) multilingual DFlash drafting via unified BitScreen top-K head.
+        bitscreen_.encode_topk(enc, buf_df_x_,
+                               lm_head_.w.buffer, lm_head_.w.offset,
+                               lm_head_.s.buffer, lm_head_.s.offset,
+                               lm_head_.b.buffer, lm_head_.b.offset,
+                               P, /*use_small=*/false, bs_extra_count_, df_sel_top_k_, buf_df_topk_out_);
+        return;
+    }
     DFlashGpuLmHeadArgs lha{};
     lha.x_f16_buf       = buf_df_x_;
     lha.row_map_buf     = use_rmap ? buf_draft_row_map_ : nil;
@@ -9707,12 +9672,14 @@ void Qwen38Model::begin_decode_turn_if_needed() {
     wide_hazard_est_.reset();
     m1_gate_.reset();
     temp_cal_.reset();
+    df_dyn_horizon_.reset_cal();
     last_bonus_entropy_ = -1.0f;
 }
 
 bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::vector<int>& out_tokens,
                                        StepStats* stats, SuffixResult* out_sr) {
     const bool kWideProf = mometal_profile_enabled();
+    if (!spec_capabilities().supports_wide_dag()) return false;
     if (!pld_enabled_) return false;
     if (pos_ + 16 > max_seq_len_) return false;
     if (max_spec_tokens_ > 0 && max_spec_tokens_ < 16) return false;
@@ -11430,6 +11397,14 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
         } else {
             df_zero_streak_ = 0;
         }
+        if (!ran_m8_tree && use_sampled_q && active_df_dists != nullptr && verify_K > 0) {
+            float confs[8] = {};
+            const int nk = std::min(verify_K, 8);
+            for (int d = 0; d < nk; ++d) {
+                confs[d] = 0.5f * active_df_dists[d].q_top1 + 0.5f * active_df_dists[d].sampled_q;
+            }
+            df_dyn_horizon_.observe(nk, accepted, confs);
+        }
         if (ran_m8_tree && m8_raw_d0_pred >= 0.0f) {
             const int emitted_d0 = (accepted >= 1) ? committed_toks[1] : bonus_tok;
             const float d0_hit = (m8_d0_mode1_id >= 0 && emitted_d0 == m8_d0_mode1_id) ? 1.0f : 0.0f;
@@ -12081,6 +12056,9 @@ void Qwen38Model::collect_keep_warm_buffers() {
     if (compactor_.ready()) {
         for (id b : compactor_.buffers()) add_buf(b);
     }
+    if (bitscreen_.ready()) {
+        for (id b : bitscreen_.buffers()) add_buf(b);
+    }
     if (ctx_.supports_residency_set()) {
         std::vector<id> required_allocs;
         if (scratch_heap_ != nil) required_allocs.push_back(scratch_heap_);
@@ -12442,6 +12420,7 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
     wide_hazard_est_.reset();
     m1_gate_.reset();
     temp_cal_.reset();
+    df_dyn_horizon_.reset_cal();
     last_bonus_entropy_ = -1.0f;
     turn_boundary_pending_ = false;
     last_suffix_src_pos_ = -1;
@@ -12769,6 +12748,7 @@ bool Qwen38Model::load_state_from_file(const std::string& path, std::vector<int>
     wide_hazard_est_.reset();
     m1_gate_.reset();
     temp_cal_.reset();
+    df_dyn_horizon_.reset_cal();
     last_bonus_entropy_ = -1.0f;
     turn_boundary_pending_ = false;
     last_suffix_src_pos_ = -1;
