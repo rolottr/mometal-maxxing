@@ -500,6 +500,8 @@ struct Qwen4Model::Impl {
         mi::spec::DynHorizon dyn;
         float last_confs[8] = {};
         bool last_have_confs = false;
+        std::vector<DraftDist> hybrid_dds;
+        std::vector<int> hybrid_q_hist;
         std::vector<float> mask_embed;   // cached dequantized embedding of c.mask_token_id [H]
     } df;
 

@@ -7,6 +7,7 @@
 
 #include "../core/sampler.hpp"
 #include "../core/suffix_cache.hpp"
+#include "dyn_horizon.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -162,6 +163,34 @@ struct ContextCopyV2Policy {
     static constexpr int     kNearMinCont   = 3;
     static constexpr int     kColdMinMatch  = 8;
     static constexpr int     kColdMinCont   = 5;
+    static constexpr int     kMaxPldK       = 15; // fused M <= 16 decode verify
+
+    // Bayes-optimal PLD verify length k in [1, min(avail, kMaxPldK)] against measured M=1..16 cost curve.
+    // Automatically takes k up to 15 (M=16) on confirmed/long copy runs where M/T_verify(M) peaks at M=16,
+    // while capping at k <= 7 (M=8) if avail is only 8..9 (avoiding the M=9..10 step cost) or on unconfirmed
+    // sampled re-anchors.
+    static int choose_pld_cap(int avail, bool is_greedy, bool was_stream_cont, int streak,
+                              bool cur_near, int match_len, const DynHorizon& dyn) noexcept {
+        const int lim = std::min(avail, kMaxPldK);
+        if (lim <= 7) return std::max(lim, 0);
+        const float p_copy = is_greedy
+            ? ((was_stream_cont || streak >= 1) ? 0.985f : (((cur_near && match_len >= 6) || match_len >= 12) ? 0.97f : 0.90f))
+            : ((was_stream_cont || streak >= 1) ? 0.965f : (((cur_near && match_len >= 6) || match_len >= 12) ? 0.94f : 0.88f));
+        float S = 1.0f;
+        float exp_tok = 1.0f;
+        int best_k = 1;
+        float best_rate = -1.0f;
+        for (int k = 1; k <= lim; ++k) {
+            S *= p_copy;
+            exp_tok += S;
+            const float rate = exp_tok / dyn.scale_m16(k + 1);
+            if (rate > best_rate) {
+                best_rate = rate;
+                best_k = k;
+            }
+        }
+        return best_k;
+    }
 
     static bool is_pos_near(int32_t pos, bool from_sess, int32_t cursor, bool cursor_from_sess, int stale_steps) noexcept {
         return cursor >= 0 && stale_steps <= kMaxStaleSteps && from_sess == cursor_from_sess &&
@@ -227,6 +256,42 @@ struct ContextCopyV2Policy {
                 stale_steps = 0;
             }
         }
+    }
+};
+
+// Lossless Hybrid DFlash 2 + ContextCopy V2 tail planner (pure C++20, unit-testable).
+// After DFlash 2 selects k_df (<= 7) draft tokens, checks if appending k_tail ContextCopy tokens
+// (1 + k_df + k_tail <= 16) increases expected tok/ms over verifying the DFlash prefix alone.
+struct HybridTailPolicy {
+    static constexpr int   kMaxTotalK          = 15;    // M <= 16 fused verify
+    static constexpr float kMinSurvivalGreedy  = 0.25f;
+    static constexpr float kMinSurvivalSampled = 0.35f;
+    static constexpr float kMinGainRatio       = 1.02f; // require >= 2% net expected tok/ms gain
+
+    static int choose_tail_k(int k_df, float s_df_all, float exp_df_tok, int avail_tail, int max_total_k,
+                             bool is_greedy, bool cur_near, int match_len, const DynHorizon& dyn) noexcept {
+        const float min_surv = is_greedy ? kMinSurvivalGreedy : kMinSurvivalSampled;
+        const int cap_total = std::min(max_total_k, kMaxTotalK);
+        if (k_df < 1 || avail_tail < 1 || cap_total <= k_df || s_df_all < min_surv) return 0;
+        const int max_tail = std::min(avail_tail, cap_total - k_df);
+        const float base_rate = exp_df_tok / (dyn.rho_draft + dyn.scale_m16(1 + k_df));
+        const float p_tail = is_greedy
+            ? ((cur_near || match_len >= 6) ? 0.96f : 0.90f)
+            : (cur_near ? 0.92f : 0.85f);
+        float S_tail = s_df_all;
+        float exp_tok = exp_df_tok;
+        int best_tail = 0;
+        float best_rate = base_rate * kMinGainRatio;
+        for (int kt = 1; kt <= max_tail; ++kt) {
+            S_tail *= p_tail;
+            exp_tok += S_tail;
+            const float rate = exp_tok / (dyn.rho_draft + dyn.scale_m16(1 + k_df + kt));
+            if (rate > best_rate) {
+                best_rate = rate;
+                best_tail = kt;
+            }
+        }
+        return best_tail;
     }
 };
 

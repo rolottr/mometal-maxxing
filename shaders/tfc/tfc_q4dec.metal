@@ -247,6 +247,8 @@ kernel void tfc_q4d_gemv_rows_inj_impl(
     const bool is_g32 = is_function_constant_defined(kQ4dGroupSize) && (kQ4dGroupSize == 32u);
     const uint N = kQ4dN, K = kQ4dK, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u), HC = kQ4dHc;
     const uint M = p.M;
+    const uint m0 = tgid.y * MR;
+    if (m0 >= M) return;
     const uint o = tgid.x * 4u + sg;
     float acc[MR];
     Q4D_UNROLL for (uint m = 0u; m < MR; ++m) acc[m] = 0.0f;
@@ -256,10 +258,11 @@ kernel void tfc_q4d_gemv_rows_inj_impl(
         const float sc = tfc_bf16f(q4d_ld_u16(S0, (ulong)o * KG + g));
         const float bi = tfc_bf16f(q4d_ld_u16(B0, (ulong)o * KG + g));
         Q4D_UNROLL for (uint m = 0u; m < MR; ++m) {
-            if (m < M) {
+            const uint gm = m0 + m;
+            if (gm < M) {
                 half4 xv[8];
                 float xs = 0.0f;
-                const device half4* xp = (const device half4*)(X + (ulong)m * K + k0);
+                const device half4* xp = (const device half4*)(X + (ulong)gm * K + k0);
                 Q4D_UNROLL for (uint j = 0u; j < 8u; ++j) {
                     const half4 v = xp[j]; xv[j] = v;
                     xs += (float(v.x) + float(v.y)) + (float(v.z) + float(v.w));
@@ -269,13 +272,14 @@ kernel void tfc_q4d_gemv_rows_inj_impl(
         }
     }
     Q4D_UNROLL for (uint m = 0u; m < MR; ++m) {
-        if (m < M) {
+        const uint gm = m0 + m;
+        if (gm < M) {
             const float v = simd_sum(acc[m]);
             if (lane == 0u) {
-                Y[(ulong)m * N + o] = v;
+                Y[(ulong)gm * N + o] = v;
                 for (uint s = 0u; s < HC; ++s) {
-                    const ulong hi = ((ulong)m * HC + s) * N + o;
-                    H[hi] = H[hi] + v * INJ[m * HC + s];
+                    const ulong hi = ((ulong)gm * HC + s) * N + o;
+                    H[hi] = H[hi] + v * INJ[gm * HC + s];
                 }
             }
         }
@@ -297,13 +301,16 @@ kernel void tfc_q4d_mma_out_inj_m8_impl(
     constexpr uint KS = 8u;
     threadgroup float red[KS][TN][64];
     const uint n0 = tgid.x * (8u * TN);
+    const uint m0 = tgid.y * 8u;
+    if (m0 >= p.M) return;
     const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
     const uint b = fn >> 1u, sb = fm >> 1u, se = fm & 1u;
     float acc[TN][2];
     Q4D_UNROLL for (uint t = 0u; t < TN; ++t) { acc[t][0] = 0.0f; acc[t][1] = 0.0f; }
-    const bool mok0 = fn < p.M, mok1 = (fn + 1u) < p.M;
-    const device half* xr0 = X + (ulong)(mok0 ? fn : 0u) * K;
-    const device half* xr1 = X + (ulong)(mok1 ? (fn + 1u) : 0u) * K;
+    const uint gm0 = m0 + fn, gm1 = gm0 + 1u;
+    const bool mok0 = gm0 < p.M, mok1 = gm1 < p.M;
+    const device half* xr0 = X + (ulong)(mok0 ? gm0 : 0u) * K;
+    const device half* xr1 = X + (ulong)(mok1 ? gm1 : 0u) * K;
     const bool seg_a16 = is_function_constant_defined(kQ4dAligned16) ? kQ4dAligned16 : false;
     for (uint g = sg; g < G; g += KS) {
         const uint gs_idx = is_g32 ? ((g << 1u) + (b >> 1u)) : g;
@@ -370,14 +377,14 @@ kernel void tfc_q4d_mma_out_inj_m8_impl(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint e = lane + 32u * sg; e < TN * 64u; e += 32u * KS) {
         const uint t = e >> 6u, r = (e >> 3u) & 7u, m = e & 7u;
-        const uint gn = n0 + 8u * t + r;
-        if (m < p.M) {
+        const uint gm = m0 + m, gn = n0 + 8u * t + r;
+        if (gm < p.M) {
             float v = 0.0f;
             Q4D_UNROLL for (uint k = 0u; k < KS; ++k) v += red[k][t][r * 8u + m];
-            Y[(ulong)m * N + gn] = v;
+            Y[(ulong)gm * N + gn] = v;
             for (uint s = 0u; s < HC; ++s) {
-                const ulong ho = ((ulong)m * HC + s) * N + gn;
-                H[ho] = H[ho] + v * INJ[(ulong)m * HC + s];
+                const ulong ho = ((ulong)gm * HC + s) * N + gn;
+                H[ho] = H[ho] + v * INJ[(ulong)gm * HC + s];
             }
         }
     }
@@ -396,12 +403,15 @@ kernel void tfc_q4d_out_inj_t288_m8_tn1(
     constexpr uint KS = 4u;
     threadgroup float red[KS][64];
     const uint nb = tgid.x, slab = nb >> 2u, tsub = nb & 3u, n0 = nb * 8u;
+    const uint m0 = tgid.y * 8u;
+    if (m0 >= p.M) return;
     const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
     const uint sb = fm >> 1u, se = fm & 1u;
     float acc0 = 0.0f, acc1 = 0.0f;
-    const bool mok0 = fn < p.M, mok1 = (fn + 1u) < p.M;
-    const device half* xr0 = X + (ulong)(mok0 ? fn : 0u) * K;
-    const device half* xr1 = X + (ulong)(mok1 ? (fn + 1u) : 0u) * K;
+    const uint gm0 = m0 + fn, gm1 = gm0 + 1u;
+    const bool mok0 = gm0 < p.M, mok1 = gm1 < p.M;
+    const device half* xr0 = X + (ulong)(mok0 ? gm0 : 0u) * K;
+    const device half* xr1 = X + (ulong)(mok1 ? gm1 : 0u) * K;
     for (uint g = sg; g < G; g += KS) {
         const device uchar* tp = TILES + (((ulong)slab * G + g) * 4ul + tsub) * 288ul;
         const uint2 wq = ((const device uint2*)tp)[lane];
@@ -446,13 +456,13 @@ kernel void tfc_q4d_out_inj_t288_m8_tn1(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint e = lane + 32u * sg;
     if (e < 64u) {
-        const uint r = e >> 3u, m = e & 7u, gn = n0 + r;
-        if (m < p.M) {
+        const uint r = e >> 3u, m = e & 7u, gm = m0 + m, gn = n0 + r;
+        if (gm < p.M) {
             const float v = (red[0][r * 8u + m] + red[1][r * 8u + m]) + (red[2][r * 8u + m] + red[3][r * 8u + m]);
-            Y[(ulong)m * N + gn] = v;
+            Y[(ulong)gm * N + gn] = v;
             for (uint s = 0u; s < HC; ++s) {
-                const ulong ho = ((ulong)m * HC + s) * N + gn;
-                H[ho] = H[ho] + v * INJ[(ulong)m * HC + s];
+                const ulong ho = ((ulong)gm * HC + s) * N + gn;
+                H[ho] = H[ho] + v * INJ[(ulong)gm * HC + s];
             }
         }
     }
@@ -539,6 +549,99 @@ kernel void tfc_q4d_out_inj_t320_m8_impl(
 }
 
 template [[host_name("tfc_q4d_out_inj_t320_m8_tn1")]] kernel void tfc_q4d_out_inj_t320_m8_impl<1u, 4u>(const device uchar*, const device half*, device float*, device float*, const device float*, constant TfcQ4dQmmParams&, uint2, uint, uint);
+
+// Slab-major Tile320 (Q4_g32) Output Projection + Fused HC Inject (M=9..16):
+// Reads Tile320 weights ONCE and dequants A ONCE across 2x8 row tiles (rows 0..7 and 8..15).
+template <uint TN, uint KS>
+kernel void tfc_q4d_out_inj_t320_m16_impl(
+    const device uchar* TILES [[buffer(0)]], const device half* X [[buffer(1)]],
+    device float* Y [[buffer(2)]], device float* H [[buffer(3)]],
+    const device float* INJ [[buffer(4)]], constant TfcQ4dQmmParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint N = kQ4dN, K = kQ4dK, G = K >> 6u, HC = kQ4dHc;
+    constexpr uint BN = 8u * TN;
+    constexpr uint TPS = 4u / TN;
+    threadgroup float red[KS][TN][65];
+    const uint slab = tgid.x / TPS, tsub0 = (tgid.x % TPS) * TN, n0 = tgid.x * BN;
+    const uint m0 = tgid.y * 16u;
+    if (m0 >= p.M) return;
+    const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint sub = fn >> 2u, sb = fm >> 1u, se = fm & 1u;
+    simdgroup_float8x8 acc0[TN], acc1[TN];
+    Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {
+        acc0[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc1[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    const uint gm0a = m0 + fn, gm1a = gm0a + 1u;
+    const uint gm0b = m0 + 8u + fn, gm1b = gm0b + 1u;
+    const bool m0a = gm0a < p.M, m1a = gm1a < p.M;
+    const bool m0b = gm0b < p.M, m1b = gm1b < p.M;
+    const ulong ro0a = (ulong)(m0a ? gm0a : 0u) * K;
+    const ulong ro1a = (ulong)(m1a ? gm1a : 0u) * K;
+    const ulong ro0b = (ulong)(m0b ? gm0b : 0u) * K;
+    const ulong ro1b = (ulong)(m1b ? gm1b : 0u) * K;
+    for (uint g = sg; g < G; g += KS) {
+        const device uchar* gbase = TILES + (((ulong)slab * G + g) * 4ul + tsub0) * 320ul;
+        uint2 wq[TN];
+        half2 sv_h[TN], bv_h[TN];
+        Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {
+            const device uchar* tp = gbase + (ulong)t * 320ul;
+            wq[t] = ((const device uint2*)tp)[lane];
+            const ushort2 sb_u = ((const device ushort2*)(tp + 256u))[fm * 2u + sub];
+            sv_h[t] = half2(half(tfc_bf16f(sb_u.x)));
+            bv_h[t] = half2(half(tfc_bf16f(sb_u.y)));
+        }
+        const uint kx = 64u * g + 16u * sb + 4u * se;
+        Q4D_UNROLL for (uint i = 0u; i < 2u; ++i) {
+            const uint kxi = kx + 8u * i;
+            const half4 a = m0a ? *(const device half4*)(X + ro0a + kxi) : half4(0.0h);
+            const half4 c = m1a ? *(const device half4*)(X + ro1a + kxi) : half4(0.0h);
+            const half4 b = m0b ? *(const device half4*)(X + ro0b + kxi) : half4(0.0h);
+            const half4 d = m1b ? *(const device half4*)(X + ro1b + kxi) : half4(0.0h);
+            Q4D_UNROLL for (uint tt = 0u; tt < 4u; ++tt) {
+                simdgroup_half8x8 B0, B1;
+                B0.thread_elements()[0] = a[tt]; B0.thread_elements()[1] = c[tt];
+                B1.thread_elements()[0] = b[tt]; B1.thread_elements()[1] = d[tt];
+                Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {
+                    const uint wv = (i == 0u) ? wq[t].x : wq[t].y;
+                    simdgroup_half8x8 A;
+                    const half2 raw = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    const half2 hv = fma(raw - half2(1024.0h), sv_h[t], bv_h[t]);
+                    A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
+                    simdgroup_multiply_accumulate(acc0[t], A, B0, acc0[t]);
+                    simdgroup_multiply_accumulate(acc1[t], A, B1, acc1[t]);
+                }
+            }
+        }
+    }
+    for (uint h = 0u; h < 2u; ++h) {
+        if (h == 1u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {
+            red[sg][t][fm * 8u + fn]      = (h == 0u) ? acc0[t].thread_elements()[0] : acc1[t].thread_elements()[0];
+            red[sg][t][fm * 8u + fn + 1u] = (h == 0u) ? acc0[t].thread_elements()[1] : acc1[t].thread_elements()[1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint e = lane + 32u * sg; e < TN * 64u; e += 32u * KS) {
+            const uint r_all = e & (BN - 1u);
+            const uint m = e / BN;
+            const uint gm = m0 + h * 8u + m;
+            if (gm < p.M) {
+                const uint t = r_all >> 3u, r = r_all & 7u;
+                float v = 0.0f;
+                Q4D_UNROLL for (uint k = 0u; k < KS; ++k) v += red[k][t][r * 8u + m];
+                const uint gn = n0 + r_all;
+                Y[(ulong)gm * N + gn] = v;
+                for (uint s = 0u; s < HC; ++s) {
+                    const ulong ho = ((ulong)gm * HC + s) * N + gn;
+                    H[ho] = H[ho] + v * INJ[(ulong)gm * HC + s];
+                }
+            }
+        }
+    }
+}
+
+template [[host_name("tfc_q4d_out_inj_t320_m16_tn1")]] kernel void tfc_q4d_out_inj_t320_m16_impl<1u, 4u>(const device uchar*, const device half*, device float*, device float*, const device float*, constant TfcQ4dQmmParams&, uint2, uint, uint);
 
 // ============================================================================
 // 2. Fused 3/4-Segment Input Projections (M=1 GEMV4, M=2 GEMV4_M2, M=3..8 MMA)
@@ -938,6 +1041,107 @@ kernel void tfc_q4d_seg4_t320_m8_impl(
 
 template [[host_name("tfc_q4d_seg4_t320_m8_tn2")]] kernel void tfc_q4d_seg4_t320_m8_impl<2u, 8u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device float*, device float*, device float*, constant TfcQ4dQmmParams&, uint2, uint, uint);
 template [[host_name("tfc_q4d_seg4_t320_m8_tn4")]] kernel void tfc_q4d_seg4_t320_m8_impl<4u, 8u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device float*, device float*, device float*, constant TfcQ4dQmmParams&, uint2, uint, uint);
+
+// Slab-major Tile320 (Q4_g32) Fused 4-Segment Input Projection (M=9..16):
+// Reads Tile320 weights ONCE and dequants A ONCE across 2x8 row tiles (rows 0..7 and 8..15).
+template <uint TN, uint KS>
+kernel void tfc_q4d_seg4_t320_m16_impl(
+    const device uchar* T0 [[buffer(0)]], const device uchar* T1 [[buffer(1)]],
+    const device uchar* T2 [[buffer(2)]], const device uchar* T3 [[buffer(3)]],
+    const device half* X [[buffer(4)]],
+    device float* YA0 [[buffer(5)]], device float* YA1 [[buffer(6)]],
+    device float* YA2 [[buffer(7)]], device float* YA3 [[buffer(8)]],
+    constant TfcQ4dQmmParams& p [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
+{
+    constexpr uint BN = 8u * TN;
+    constexpr uint TPS = 4u / TN;
+    const uint K = kQ4dK, G = K >> 6u;
+    const uint N0 = kQ4dSeg0, N1 = kQ4dSeg1, N2 = kQ4dSeg2, N3 = kQ4dSeg3;
+    const uint t1 = N0 / BN, t2 = (N0 + N1) / BN, t3 = (N0 + N1 + N2) / BN;
+    uint tx = tgid.x;
+    const device uchar* TILES = T0;
+    device float* Y = YA0;
+    uint N = N0;
+    if (tgid.x >= t3 && N3 > 0u)      { tx = tgid.x - t3; TILES = T3; Y = YA3; N = N3; }
+    else if (tgid.x >= t2 && N2 > 0u) { tx = tgid.x - t2; TILES = T2; Y = YA2; N = N2; }
+    else if (tgid.x >= t1 && N1 > 0u) { tx = tgid.x - t1; TILES = T1; Y = YA1; N = N1; }
+
+    const uint m0 = tgid.y * 16u;
+    if (m0 >= p.M) return;
+    threadgroup float red[KS][TN][65];
+    const uint slab = tx / TPS, tsub0 = (tx % TPS) * TN, n0 = tx * BN;
+    const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint sub = fn >> 2u, sb = fm >> 1u, se = fm & 1u;
+    simdgroup_float8x8 acc0[TN], acc1[TN];
+    Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {
+        acc0[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc1[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    const uint gm0a = m0 + fn, gm1a = gm0a + 1u;
+    const uint gm0b = m0 + 8u + fn, gm1b = gm0b + 1u;
+    const bool m0a = gm0a < p.M, m1a = gm1a < p.M;
+    const bool m0b = gm0b < p.M, m1b = gm1b < p.M;
+    const ulong ro0a = (ulong)(m0a ? gm0a : 0u) * K;
+    const ulong ro1a = (ulong)(m1a ? gm1a : 0u) * K;
+    const ulong ro0b = (ulong)(m0b ? gm0b : 0u) * K;
+    const ulong ro1b = (ulong)(m1b ? gm1b : 0u) * K;
+
+    for (uint g = sg; g < G; g += KS) {
+        const device uchar* gbase = TILES + (((ulong)slab * G + g) * 4ul + tsub0) * 320ul;
+        uint2 wq[TN];
+        half2 sv_h[TN], bv_h[TN];
+        Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {
+            const device uchar* tp = gbase + (ulong)t * 320ul;
+            wq[t] = ((const device uint2*)tp)[lane];
+            const ushort2 sb_u = ((const device ushort2*)(tp + 256u))[fm * 2u + sub];
+            sv_h[t] = half2(half(tfc_bf16f(sb_u.x)));
+            bv_h[t] = half2(half(tfc_bf16f(sb_u.y)));
+        }
+        const uint kx = 64u * g + 16u * sb + 4u * se;
+        Q4D_UNROLL for (uint i = 0u; i < 2u; ++i) {
+            const uint kxi = kx + 8u * i;
+            const half4 a = m0a ? *(const device half4*)(X + ro0a + kxi) : half4(0.0h);
+            const half4 c = m1a ? *(const device half4*)(X + ro1a + kxi) : half4(0.0h);
+            const half4 b = m0b ? *(const device half4*)(X + ro0b + kxi) : half4(0.0h);
+            const half4 d = m1b ? *(const device half4*)(X + ro1b + kxi) : half4(0.0h);
+            Q4D_UNROLL for (uint tt = 0u; tt < 4u; ++tt) {
+                simdgroup_half8x8 B0, B1;
+                B0.thread_elements()[0] = a[tt]; B0.thread_elements()[1] = c[tt];
+                B1.thread_elements()[0] = b[tt]; B1.thread_elements()[1] = d[tt];
+                Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {
+                    const uint wv = (i == 0u) ? wq[t].x : wq[t].y;
+                    simdgroup_half8x8 A;
+                    const half2 raw = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    const half2 hv = fma(raw - half2(1024.0h), sv_h[t], bv_h[t]);
+                    A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
+                    simdgroup_multiply_accumulate(acc0[t], A, B0, acc0[t]);
+                    simdgroup_multiply_accumulate(acc1[t], A, B1, acc1[t]);
+                }
+            }
+        }
+    }
+    for (uint h = 0u; h < 2u; ++h) {
+        if (h == 1u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {
+            red[sg][t][fm * 8u + fn]      = (h == 0u) ? acc0[t].thread_elements()[0] : acc1[t].thread_elements()[0];
+            red[sg][t][fm * 8u + fn + 1u] = (h == 0u) ? acc0[t].thread_elements()[1] : acc1[t].thread_elements()[1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint e = lane + 32u * sg; e < TN * 64u; e += 32u * KS) {
+            const uint r_all = e & (BN - 1u), m = e / BN;
+            const uint gm = m0 + h * 8u + m;
+            if (gm < p.M) {
+                const uint t = r_all >> 3u, r = r_all & 7u;
+                float v = 0.0f;
+                Q4D_UNROLL for (uint k = 0u; k < KS; ++k) v += red[k][t][r * 8u + m];
+                Y[(ulong)gm * N + n0 + r_all] = v;
+            }
+        }
+    }
+}
+
+template [[host_name("tfc_q4d_seg4_t320_m16_tn2")]] kernel void tfc_q4d_seg4_t320_m16_impl<2u, 8u>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device float*, device float*, device float*, constant TfcQ4dQmmParams&, uint2, uint, uint);
 
 // ============================================================================
 // 3. Decode GQA FlashDecoding (M=1..8 and exact M=2), Flat or 32-Slab Paged

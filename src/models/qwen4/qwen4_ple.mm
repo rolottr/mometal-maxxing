@@ -1193,11 +1193,11 @@ void Ple::encode(id<MTLComputeCommandEncoder> enc, id h, uint32_t M) {
             bind_buffers(enc, {w.w, w.s, w.b, x, y, y});
             [enc setBytes:&qp length:sizeof(qp) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(N / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-        } else if (M <= 8 && I.pso[role8] != nil) {
+        } else if (M <= 16 && I.pso[role8] != nil) {
             [enc setComputePipelineState:I.pso[role8]];
             bind_buffers(enc, {w.w, w.s, w.b, x, y});
             [enc setBytes:&qp length:sizeof(qp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(N / m8_bn, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(N / m8_bn, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             [enc setComputePipelineState:I.pso[role_t]];
             bind_buffers(enc, {w.w, w.s, w.b, x, y});

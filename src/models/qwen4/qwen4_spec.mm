@@ -665,19 +665,22 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     vt.reserve(static_cast<size_t>(spec_cap_k + 1));
     vt.push_back(anchor_token);
 
+    const std::vector<int>& eos = I.info.eos_token_ids;
+    auto is_eos = [&](int tok) { return std::find(eos.begin(), eos.end(), tok) != eos.end(); };
+
     if (I.pld_enabled && spec_cap_k >= 2 && I.token_history.size() >= 2u) {
-        // Keep verify within the fused M <= 8 decode fast path (quiet-GPU M4 Max Q4_g32 + BF16 HC + Q8 head:
-        // M=8 = 13.22 ms -> 1.65 ms/tok [605 tok/s] vs M=12 = 31.42 ms [382 tok/s] and M=15 = 34.85 ms [430 tok/s],
-        // since M > 8 drops HC, GDN, Attn, MoE, and Q8 head out of their fused M <= 8 kernels).
-        const int pld_cap = 7;
-        const int pld_max_k = std::min(spec_cap_k, pld_cap);
+        // Fused M <= 16 decode verify lifts ContextCopy V2 up to pld_cap = 15 (M=16 = 20.66 ms -> 766 tok/s ideal).
+        const int pld_max_k = std::min(spec_cap_k, mi::spec::ContextCopyV2Policy::kMaxPldK);
         if (D.suffix_stream.pos < D.suffix_stream.len && anchor_token == D.suffix_stream.expect_anchor &&
             (D.suffix_stream.len - D.suffix_stream.pos) >= 2) {
-            const int take = std::min(pld_max_k, D.suffix_stream.len - D.suffix_stream.pos);
+            const int avail = std::min(pld_max_k, D.suffix_stream.len - D.suffix_stream.pos);
+            const int take = mi::spec::ContextCopyV2Policy::choose_pld_cap(
+                avail, is_greedy, /*was_stream_cont=*/true, I.suffix_streak, /*cur_near=*/true, /*match_len=*/16, D.dyn);
             for (int j = 0; j < take; ++j) {
                 const int tok = D.suffix_stream.buf[D.suffix_stream.pos + j];
                 if (tok < 0 || tok >= V) break;
                 vt.push_back(tok);
+                if (is_eos(tok)) break;
             }
             if (vt.size() >= 3u) {
                 used_pld = true;
@@ -692,19 +695,23 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
             const SuffixResult sr0 = I.suffix.lookup(
                 I.token_history, anchor_token, /*mtp_d1=*/-1, SuffixBranch::MAX_CONT,
                 I.suffix_cursor, I.suffix_from_sess);
+            bool cur_near0 = false;
             if (mi::spec::ContextCopyV2Policy::accept_lookup(
-                    sr0, I.suffix_cursor, I.suffix_from_sess, I.suffix_stale_steps)) {
+                    sr0, I.suffix_cursor, I.suffix_from_sess, I.suffix_stale_steps, &cur_near0)) {
                 const SuffixBranch& top = sr0.b[0];
                 D.suffix_stream.load(top.cont, top.cont_len);
                 D.suffix_stream.expect_anchor = anchor_token;
                 I.suffix_cursor = top.best_pos - 1;
                 I.suffix_from_sess = top.from_session;
                 I.suffix_stale_steps = 0;
-                const int take = std::min(pld_max_k, D.suffix_stream.len);
+                const int avail = std::min(pld_max_k, D.suffix_stream.len);
+                const int take = mi::spec::ContextCopyV2Policy::choose_pld_cap(
+                    avail, is_greedy, /*was_stream_cont=*/false, I.suffix_streak, cur_near0, top.match_len, D.dyn);
                 for (int j = 0; j < take; ++j) {
                     const int tok = D.suffix_stream.buf[j];
                     if (tok < 0 || tok >= V) break;
                     vt.push_back(tok);
+                    if (is_eos(tok)) break;
                 }
                 if (vt.size() >= 3u) {
                     used_pld = true;
@@ -721,6 +728,10 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     } else {
         D.suffix_stream.reset();
     }
+
+    int k_df = 0;
+    int k_tail = 0;
+    SuffixBranch hybrid_branch{};
 
     if (!used_pld) {
         // 1b. Gather anchor + cached MASK embeddings on CPU and run the DFlash 2 draft + candidate selection in one CB.
@@ -808,6 +819,60 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         // Stash confidences for post-verify online Beta calibration (see step 4 below).
         std::memcpy(D.last_confs, draft_confs, sizeof(draft_confs));
         D.last_have_confs = have_confs;
+        k_df = static_cast<int>(vt.size()) - 1;
+
+        // 1c. Lossless Hybrid DFlash 2 + ContextCopy V2 Tail (M <= 16):
+        // When position 0 missed ContextCopy (e.g. end of an edit hunk) and DFlash drafted tokens that
+        // re-enter prompt/session/repo context with high tail survival, append copied continuation tokens
+        // and verify the entire hybrid chain in one fused M <= 16 pass.
+        bool df_has_eos = false;
+        for (int j = 1; j <= k_df; ++j) {
+            if (is_eos(vt[static_cast<size_t>(j)])) { df_has_eos = true; break; }
+        }
+        if (I.pld_enabled && have_confs && !df_has_eos && k_df >= 1 &&
+            spec_cap_k > k_df && I.token_history.size() >= 2u) {
+            float s_df_all = 1.0f;
+            float exp_df_tok = 1.0f;
+            for (int j = 0; j < k_df; ++j) {
+                s_df_all *= D.dyn.prob_of_conf(draft_confs[j]);
+                exp_df_tok += s_df_all;
+            }
+            const float min_surv = is_greedy
+                ? mi::spec::HybridTailPolicy::kMinSurvivalGreedy
+                : mi::spec::HybridTailPolicy::kMinSurvivalSampled;
+            if (s_df_all >= min_surv) {
+                const size_t keep_hist = std::min<size_t>(I.token_history.size(), 32u);
+                D.hybrid_q_hist.clear();
+                D.hybrid_q_hist.reserve(keep_hist + static_cast<size_t>(k_df));
+                D.hybrid_q_hist.insert(D.hybrid_q_hist.end(),
+                                       I.token_history.end() - static_cast<ptrdiff_t>(keep_hist),
+                                       I.token_history.end());
+                for (int j = 0; j < k_df; ++j) D.hybrid_q_hist.push_back(vt[static_cast<size_t>(j)]);
+                const SuffixResult sr_tail = I.suffix.lookup(
+                    D.hybrid_q_hist, vt[static_cast<size_t>(k_df)], /*mtp_d1=*/-1, SuffixBranch::MAX_CONT,
+                    I.suffix_cursor, I.suffix_from_sess);
+                bool tail_cur_near = false;
+                if (mi::spec::ContextCopyV2Policy::accept_lookup(
+                        sr_tail, I.suffix_cursor, I.suffix_from_sess, I.suffix_stale_steps, &tail_cur_near)) {
+                    const SuffixBranch& top = sr_tail.b[0];
+                    int avail_tail = 0;
+                    const int max_scan = std::min(top.cont_len, mi::spec::HybridTailPolicy::kMaxTotalK - k_df);
+                    for (int j = 0; j < max_scan; ++j) {
+                        const int tok = top.cont[j];
+                        if (tok < 0 || tok >= V) break;
+                        ++avail_tail;
+                        if (is_eos(tok)) break;
+                    }
+                    k_tail = mi::spec::HybridTailPolicy::choose_tail_k(
+                        k_df, s_df_all, exp_df_tok, avail_tail, spec_cap_k,
+                        is_greedy, tail_cur_near, top.match_len, D.dyn);
+                    if (k_tail > 0) {
+                        for (int j = 0; j < k_tail; ++j) vt.push_back(top.cont[j]);
+                        hybrid_branch = top;
+                    }
+                }
+            }
+        }
     } else {
         D.last_have_confs = false;
     }
@@ -836,8 +901,6 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     // 3. Exact lossless acceptance (greedy, optimal linear block verify with DraftDist, or deterministic PLD verify).
     int n = 0;
     bool hit_eos_stop = false;
-    const std::vector<int>& eos = I.info.eos_token_ids;
-    auto is_eos = [&](int tok) { return std::find(eos.begin(), eos.end(), tok) != eos.end(); };
     if (is_greedy) {
         const uint32_t* a = static_cast<const uint32_t*>([(id<MTLBuffer>)I.mtp.vargmax contents]);
         const auto res = mi::spec::verify_greedy_linear(k, vt.data(), a, eos, out_tokens);
@@ -845,7 +908,16 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         hit_eos_stop = res.hit_eos;
     } else if (!used_pld) {
         // Linear block verification (Sun et al. 2024, Algorithm 2) with GPU-compacted target candidates.
-        const DraftDist* dds = static_cast<const DraftDist*>([(id<MTLBuffer>)D.buf_draft_dists contents]);
+        // For hybrid chains (k_tail > 0), steps [0..k_df-1] carry DFlash DraftDist while steps [k_df..k-1]
+        // carry count=0 deterministic delta distributions (exact telescoping lossless pass-through).
+        const DraftDist* raw_dds = static_cast<const DraftDist*>([(id<MTLBuffer>)D.buf_draft_dists contents]);
+        const DraftDist* dds = raw_dds;
+        if (k_tail > 0) {
+            D.hybrid_dds.resize(static_cast<size_t>(k));
+            for (int j = 0; j < k_df; ++j) D.hybrid_dds[static_cast<size_t>(j)] = raw_dds[j];
+            for (int j = k_df; j < k; ++j) D.hybrid_dds[static_cast<size_t>(j)] = DraftDist{};
+            dds = D.hybrid_dds.data();
+        }
         const bool has_vc = (v_margin > 0.0f && I.compactor.ready());
         const LogitCand* all_cands = has_vc ? I.compactor.cands_host() : nullptr;
         const uint32_t* cand_cnts = has_vc ? I.compactor.counts_host() : nullptr;
@@ -901,22 +973,46 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     }
 
     const int bonus_tok = out_tokens.back();
-    D.suffix_stream.advance_after_round(from_suffix_stream, k, n, hit_eos_stop, bonus_tok, eos);
-
-    mi::spec::ContextCopyV2Policy::update_after_round(
-        used_pld, was_stream_cont, k, n, prev_cursor, prev_from_sess, prev_stale,
-        I.suffix_cursor, I.suffix_from_sess, I.suffix_streak, I.suffix_stale_steps);
+    if (k_tail > 0 && n > k_df) {
+        // Hybrid DFlash + ContextCopy tail accepted >= 1 copied token: prime cursor & suffix stream for next round.
+        const int tail_acc = n - k_df;
+        I.suffix_cursor = hybrid_branch.best_pos + tail_acc;
+        I.suffix_from_sess = hybrid_branch.from_session;
+        if (n == k && !hit_eos_stop && !is_eos(bonus_tok) &&
+            k_tail < hybrid_branch.cont_len && bonus_tok == hybrid_branch.cont[k_tail]) {
+            D.suffix_stream.load(hybrid_branch.cont, hybrid_branch.cont_len);
+            D.suffix_stream.pos = k_tail + 1;
+            D.suffix_stream.expect_anchor = bonus_tok;
+            I.suffix_stale_steps = 0;
+            I.suffix_streak = std::min(I.suffix_streak + 1, 4);
+        } else {
+            D.suffix_stream.reset();
+            I.suffix_stale_steps = (n == k) ? 0 : 1;
+            I.suffix_streak = (tail_acc >= 4) ? std::max(1, I.suffix_streak) : 0;
+        }
+    } else {
+        D.suffix_stream.advance_after_round(from_suffix_stream, k, n, hit_eos_stop, bonus_tok, eos);
+        mi::spec::ContextCopyV2Policy::update_after_round(
+            used_pld, was_stream_cont, k, n, prev_cursor, prev_from_sess, prev_stale,
+            I.suffix_cursor, I.suffix_from_sess, I.suffix_streak, I.suffix_stale_steps);
+    }
 
     const auto w2 = std::chrono::steady_clock::now();
     const double draft_wall_ms = std::chrono::duration<double, std::milli>(w1 - w0).count();
     const double verify_wall_ms = std::chrono::duration<double, std::milli>(w2 - w1).count();
     if (!used_pld && D.last_have_confs) {
-        D.dyn.observe(k, n, D.last_confs);
+        D.dyn.observe(k_df, std::min(n, k_df), D.last_confs);
     }
     if (trace) {
-        std::fprintf(stderr, "[dflash] pos %d k %d accepted %d%s | draft wall %.3f gpu %.3f | verify wall %.3f gpu %.3f enc %.3f ms\n",
-                     old_pos, k, n, used_pld ? " [pld]" : "", draft_wall_ms, draft_gpu,
-                     verify_wall_ms, ms - draft_gpu, I.enc_ms);
+        if (k_tail > 0) {
+            std::fprintf(stderr, "[dflash] pos %d k %d accepted %d [hybrid %d+%d] | draft wall %.3f gpu %.3f | verify wall %.3f gpu %.3f enc %.3f ms\n",
+                         old_pos, k, n, k_df, k_tail, draft_wall_ms, draft_gpu,
+                         verify_wall_ms, ms - draft_gpu, I.enc_ms);
+        } else {
+            std::fprintf(stderr, "[dflash] pos %d k %d accepted %d%s | draft wall %.3f gpu %.3f | verify wall %.3f gpu %.3f enc %.3f ms\n",
+                         old_pos, k, n, used_pld ? " [pld]" : "", draft_wall_ms, draft_gpu,
+                         verify_wall_ms, ms - draft_gpu, I.enc_ms);
+        }
     }
 
     for (auto& p : I.ples) p->keep(static_cast<uint32_t>(n + 1));

@@ -1445,6 +1445,50 @@ void test_wave3_dyn_horizon_and_context_copy_v2() {
         check(ok && cur_near && sr.n_branches >= 1 && sr.b[0].best_pos == 122 && sr.b[0].cont[0] == 1123,
               "context_copy_v2_e2e_3gram_reanchor_beats_distant_decoy");
     }
+
+    // 5. M=16 DynHorizon::scale_m16, ContextCopyV2Policy::choose_pld_cap, and HybridTailPolicy gating.
+    {
+        mi::spec::DynHorizon dh;
+        dh.set_qwen4_g32_profile();
+        bool lut_mono = true;
+        for (int m = 1; m <= 8; ++m) {
+            if (std::fabs(dh.scale_m16(m) - dh.scale_m(m)) > 1e-6f) lut_mono = false;
+        }
+        for (int m = 9; m <= 16; ++m) {
+            if (!(dh.scale_m16(m) > dh.scale_m16(m - 1))) lut_mono = false;
+        }
+        const float ideal8  = 8.0f / dh.scale_m16(8);
+        const float ideal16 = 16.0f / dh.scale_m16(16);
+        check(lut_mono && ideal16 > ideal8 * 1.20f, "dyn_horizon_scale_m16_monotonic_and_peak_at_16", ideal16 / ideal8);
+
+        using P = mi::spec::ContextCopyV2Policy;
+        // Confirmed greedy & sampled copy streams with >= 15 tokens pick k=15 (M=16).
+        const int cap_g15 = P::choose_pld_cap(15, /*is_greedy=*/true, /*was_stream_cont=*/true, 2, true, 16, dh);
+        const int cap_s15 = P::choose_pld_cap(15, /*is_greedy=*/false, /*was_stream_cont=*/true, 2, true, 16, dh);
+        // Short 9-token continuation caps at k=7 (M=8) to avoid the M=9..10 step dip.
+        const int cap_g9  = P::choose_pld_cap(9,  /*is_greedy=*/true, /*was_stream_cont=*/true, 2, true, 16, dh);
+        // Unconfirmed cold 8-gram and unconfirmed sampled 3-gram stay conservative at k=7 (M=8) until confirmed.
+        const int cap_gc  = P::choose_pld_cap(15, /*is_greedy=*/true,  /*was_stream_cont=*/false, 0, false, 8, dh);
+        const int cap_su  = P::choose_pld_cap(15, /*is_greedy=*/false, /*was_stream_cont=*/false, 0, true,  3, dh);
+        check(cap_g15 == 15 && cap_s15 == 15 && cap_g9 == 7 && cap_gc == 7 && cap_su == 7,
+              "context_copy_v2_choose_pld_cap_m16_policy");
+
+        using H = mi::spec::HybridTailPolicy;
+        // Low survival rejected for both greedy and sampled.
+        check(H::choose_tail_k(7, 0.20f, 3.0f, 12, 15, true,  true, 4, dh) == 0 &&
+              H::choose_tail_k(7, 0.30f, 3.5f, 12, 15, false, true, 4, dh) == 0,
+              "hybrid_tail_rejects_low_survival");
+        // Marginal survival at k_df=7 where M=16 is net-negative in expected tok/ms is rejected.
+        check(H::choose_tail_k(7, 0.30f, 4.2f, 8, 15, true, true, 4, dh) == 0,
+              "hybrid_tail_rejects_net_negative_rate");
+        // High survival DFlash chain + cursor-near ContextCopy match extends cleanly to M=16 (or optimal M=8 under lower sampled p_tail).
+        const int kt_g7  = H::choose_tail_k(7, 0.72f, 6.5f, 12, 15, true,  true, 4, dh);
+        const int kt_g3  = H::choose_tail_k(3, 0.75f, 3.3f, 12, 15, true,  true, 4, dh);
+        const int kt_s3  = H::choose_tail_k(3, 0.65f, 3.2f, 12, 15, false, true, 4, dh);
+        const int kt_cap = H::choose_tail_k(7, 0.72f, 6.5f, 12, 11, true,  true, 4, dh);
+        check(kt_g7 == 8 && kt_g3 == 12 && kt_s3 == 4 && kt_cap == 4,
+              "hybrid_tail_extends_confident_chain_to_m16");
+    }
 }
 
 void test_wave4_ple_resident_budget_and_cli() {

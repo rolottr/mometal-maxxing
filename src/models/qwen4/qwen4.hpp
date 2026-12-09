@@ -187,7 +187,7 @@ public:
     // dst[0..n) = src[0..n) (float32, byte offsets).
     void encode_copy_f32(id<MTLComputeCommandEncoder> enc, id src, size_t src_off, id dst, size_t dst_off, uint32_t n);
 
-    static constexpr uint32_t kDecodeRows = 8;   // the largest M of the fused decode / speculative verify path
+    static constexpr uint32_t kDecodeRows = 16;   // the largest M of the fused decode / speculative verify path
 
 private:
     // Output projection y = x W^T of M rows; with h (M = 1 only), also h[s, :] += inject[s] * y.

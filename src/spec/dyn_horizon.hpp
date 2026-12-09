@@ -21,9 +21,16 @@ struct DynHorizon {
     float obs_decay = 0.96f;
     float rho_draft = 0.095f;  // dimensionless T_draft / T_verify(8)
     float scale_lut[9] = {0.0f, 0.420f, 0.517f, 0.602f, 0.681f, 0.757f, 0.830f, 0.901f, 1.000f};
+    // Measured fused M=9..16 verify cost ratios T_verify(M) / T_verify(8) on Qwen4 Q4_g32 + BF16 HC + Q8 head.
+    float scale_lut_hi[8] = {1.218f, 1.293f, 1.350f, 1.400f, 1.445f, 1.489f, 1.545f, 1.598f};
 
     float scale_m(int m) const noexcept {
         return scale_lut[std::clamp(m, 1, 8)];
+    }
+
+    float scale_m16(int m) const noexcept {
+        if (m <= 8) return scale_lut[std::clamp(m, 1, 8)];
+        return scale_lut_hi[std::clamp(m, 9, 16) - 9];
     }
 
     void init_priors(int n_visits, int n_layers, const char* env_toggle = "MOMETAL_QWEN4_DYN_M") {
@@ -80,6 +87,11 @@ struct DynHorizon {
         return std::clamp(b, 0, kBins - 1);
     }
 
+    float prob_of_conf(float conf) const noexcept {
+        const int b = bin_of(conf, bin_power);
+        return std::clamp(cal_acc[b] / std::max(cal_tot[b], 1e-4f), 0.02f, 0.99f);
+    }
+
     int choose_k(int max_k, const float* confs) const noexcept {
         if (!enabled || max_k <= 1 || confs == nullptr) return max_k;
         float S = 1.0f;
@@ -88,8 +100,7 @@ struct DynHorizon {
         float best_rate = -1.0f;
         const int lim = std::min(max_k, 7);
         for (int k = 1; k <= lim; ++k) {
-            const int b = bin_of(confs[k - 1], bin_power);
-            const float p = std::clamp(cal_acc[b] / std::max(cal_tot[b], 1e-4f), 0.02f, 0.99f);
+            const float p = prob_of_conf(confs[k - 1]);
             S *= p;
             exp_tok += S;
             const float rate = exp_tok / (rho_draft + scale_m(k + 1));

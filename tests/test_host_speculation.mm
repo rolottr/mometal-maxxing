@@ -1824,6 +1824,194 @@ bool test_lossless_sampled_pld_and_context_copy_v2() {
     return true;
 }
 
+// ============================================================================
+// 11. Hybrid DFlash (DraftDist) + ContextCopy (count=0 delta, data-dependent k_tail)
+//     200k-trial Monte Carlo chi-squared parity across pp=0, pp=1.5, and EOS in tail
+// ============================================================================
+bool test_hybrid_dflash_contextcopy_tail_mc() {
+    constexpr int V = 4;
+    // Context-dependent target logits so each step has distinct probabilities and real cross-seam coupling.
+    const std::vector<std::vector<float>> lg_table = {
+        {1.6f, 1.1f, 0.5f, -0.1f},
+        {0.4f, 1.8f, 0.9f,  0.1f},
+        {0.7f, 0.3f, 1.7f,  0.5f},
+        {1.2f, 0.8f, 0.2f,  1.5f},
+    };
+    const std::vector<std::vector<double>> q_table = {
+        {0.52, 0.26, 0.14, 0.08},
+        {0.15, 0.50, 0.25, 0.10},
+        {0.20, 0.15, 0.48, 0.17},
+        {0.35, 0.25, 0.15, 0.25},
+    };
+
+    auto target_step_dist = [&](const SamplerConfig& sc, int prev_tok, const std::vector<int>& seen) -> std::vector<double> {
+        Sampler ref(sc);
+        for (int tok : seen) ref.observe(tok);
+        std::vector<int> ids;
+        std::vector<double> probs;
+        ref.extract_target_distribution(nullptr, 0u, 0u, lg_table[static_cast<size_t>(prev_tok)].data(), V, ids, probs);
+        std::vector<double> full(V, 0.0);
+        for (size_t i = 0; i < ids.size(); ++i) full[static_cast<size_t>(ids[i])] = probs[i];
+        return full;
+    };
+
+    auto run_hybrid_mc = [&](float pp, int eos_tok, const char* label) -> bool {
+        SamplerConfig sc{};
+        sc.temperature = 0.7f;
+        sc.top_k = 0;
+        sc.top_p = 0.95f;
+        sc.presence_penalty = pp;
+        sc.repeat_penalty = 1.0f;
+
+        // Exact 4-token joint distribution P_target(y0, y1, y2, y3) (k_df = 2 stochastic DFlash + data-dependent tail!)
+        // When eos_tok >= 0, sequences terminate at first EOS (represented by padding remaining slots with eos_tok).
+        const int anchor0 = 0;
+        const size_t n_states = static_cast<size_t>(V * V * V * V);
+        std::vector<double> p_joint(n_states, 0.0);
+        const auto p0 = target_step_dist(sc, anchor0, {});
+        for (int y0 = 0; y0 < V; ++y0) {
+            if (p0[static_cast<size_t>(y0)] == 0.0) continue;
+            if (eos_tok >= 0 && y0 == eos_tok) {
+                p_joint[static_cast<size_t>(((y0 * V + eos_tok) * V + eos_tok) * V + eos_tok)] += p0[static_cast<size_t>(y0)];
+                continue;
+            }
+            const auto p1 = target_step_dist(sc, y0, {y0});
+            for (int y1 = 0; y1 < V; ++y1) {
+                const double w01 = p0[static_cast<size_t>(y0)] * p1[static_cast<size_t>(y1)];
+                if (w01 == 0.0) continue;
+                if (eos_tok >= 0 && y1 == eos_tok) {
+                    p_joint[static_cast<size_t>(((y0 * V + y1) * V + eos_tok) * V + eos_tok)] += w01;
+                    continue;
+                }
+                const auto p2 = target_step_dist(sc, y1, {y0, y1});
+                for (int y2 = 0; y2 < V; ++y2) {
+                    const double w012 = w01 * p2[static_cast<size_t>(y2)];
+                    if (w012 == 0.0) continue;
+                    if (eos_tok >= 0 && y2 == eos_tok) {
+                        p_joint[static_cast<size_t>(((y0 * V + y1) * V + y2) * V + eos_tok)] += w012;
+                        continue;
+                    }
+                    const auto p3 = target_step_dist(sc, y2, {y0, y1, y2});
+                    for (int y3 = 0; y3 < V; ++y3) {
+                        p_joint[static_cast<size_t>(((y0 * V + y1) * V + y2) * V + y3)] += w012 * p3[static_cast<size_t>(y3)];
+                    }
+                }
+            }
+        }
+
+        constexpr uint64_t N = 200000;
+        std::vector<uint64_t> cnt_joint(n_states, 0);
+        std::mt19937_64 draft_rng(77001ULL + (pp > 0.0f ? 1000ULL : 0ULL) + (eos_tok >= 0 ? 2000ULL : 0ULL));
+        Sampler s(sc);
+        uint64_t tail_accepts = 0;
+        uint64_t eos_tail_stops = 0;
+
+        for (uint64_t t = 0; t < N; ++t) {
+            s.reset(800000ULL + t + (pp > 0.0f ? 300000ULL : 0ULL) + (eos_tok >= 0 ? 600000ULL : 0ULL));
+
+            // 1. Sample k_df = 2 stochastic DFlash drafts (x0, x1) with exact DraftDist.
+            constexpr int k_df = 2;
+            const int x0 = sample_discrete(q_table[static_cast<size_t>(anchor0)], draft_rng);
+            const int x1 = sample_discrete(q_table[static_cast<size_t>(x0)], draft_rng);
+
+            int drafts[8] = {x0, x1, 0, 0, 0, 0, 0, 0};
+            DraftDist dds[8]{};
+            dds[0] = make_draft_dist(q_table[static_cast<size_t>(anchor0)], x0);
+            dds[1] = make_draft_dist(q_table[static_cast<size_t>(x0)], x1);
+
+            // 2. Data-dependent ContextCopy tail conditioned on (x0, x1):
+            //    k_tail varies in {0, 2, 3, 5} depending on (x0, x1), with count=0 deterministic delta DraftDist!
+            int k_tail = 0;
+            if (!(eos_tok >= 0 && (x0 == eos_tok || x1 == eos_tok))) {
+                const int h = (x0 * 3 + x1) & 3;
+                if (eos_tok >= 0) {
+                    // Place EOS inside the ContextCopy tail at step k_df + 1 (or k_df) depending on (x0, x1).
+                    k_tail = (h == 0) ? 0 : ((h == 1) ? 1 : 2);
+                    if (k_tail >= 1) drafts[k_df] = (h == 1) ? eos_tok : ((x1 + 1) % 3);
+                    if (k_tail >= 2) drafts[k_df + 1] = eos_tok;
+                } else {
+                    static constexpr int kLens[4] = {0, 2, 3, 5};
+                    k_tail = kLens[h];
+                    int cur = x1;
+                    for (int j = 0; j < k_tail; ++j) {
+                        cur = (cur + 1 + ((x0 + j) & 1)) % V;
+                        drafts[k_df + j] = cur;
+                    }
+                }
+            }
+            const int k = k_df + k_tail;
+            // Steps [k_df..k-1] already zero-initialized (count=0 -> deterministic delta in verify_linear_block).
+
+            // Build exact autoregressive target logit rows for [anchor0, drafts[0..k-1]].
+            const float* rows[9]{};
+            rows[0] = lg_table[static_cast<size_t>(anchor0)].data();
+            for (int j = 0; j < k; ++j) rows[j + 1] = lg_table[static_cast<size_t>(drafts[j])].data();
+
+            const LinearBlockVerifyResult lbr = s.verify_linear_block(
+                k, drafts, dds, rows, V, nullptr, nullptr, 0u, /*observe_tokens=*/true, eos_tok);
+
+            std::vector<int> seq;
+            seq.reserve(8);
+            for (int j = 0; j < lbr.accepted_count; ++j) seq.push_back(drafts[j]);
+            seq.push_back(lbr.bonus_token);
+            if (lbr.accepted_count > k_df) ++tail_accepts;
+            if (eos_tok >= 0 && lbr.stopped_at_eos && lbr.accepted_count >= k_df) ++eos_tail_stops;
+
+            // Verify EOS invariant: if stopped_at_eos, last emitted token MUST be eos_tok and no earlier token is eos_tok.
+            if (eos_tok >= 0) {
+                for (size_t j = 0; j + 1 < seq.size(); ++j) {
+                    CHECK(seq[j] != eos_tok, "%s: emitted token after EOS at j=%zu", label, j);
+                }
+                if (lbr.stopped_at_eos) {
+                    CHECK(seq.back() == eos_tok, "%s: stopped_at_eos but back=%d != eos=%d", label, seq.back(), eos_tok);
+                }
+            }
+
+            // Complete to 4 tokens from exact target (observing bonus_token if not EOS) to test full 4-token joint!
+            bool ended = (eos_tok >= 0 && seq.back() == eos_tok);
+            if (!ended) s.observe(seq.back());
+            while (seq.size() < 4u) {
+                if (ended) {
+                    seq.push_back(eos_tok);
+                } else {
+                    const int prev = seq.back();
+                    const int nxt = s.sample(lg_table[static_cast<size_t>(prev)].data(), V);
+                    seq.push_back(nxt);
+                    if (eos_tok >= 0 && nxt == eos_tok) ended = true;
+                    else s.observe(nxt);
+                }
+            }
+            const size_t idx4 = static_cast<size_t>(((seq[0] * V + seq[1]) * V + seq[2]) * V + seq[3]);
+            cnt_joint[idx4]++;
+        }
+
+        double chi2 = 0.0, tv = 0.0;
+        compute_chi2_tv(cnt_joint, p_joint, N, chi2, tv);
+        int active_cells = 0;
+        for (double p : p_joint) if (p > 0.0) ++active_cells;
+        const double crit = chi2_crit_1e5(std::max(1, active_cells - 1));
+        CHECK(tail_accepts > 5000u, "%s: expected >5000 hybrid tail accepts, got %llu",
+              label, static_cast<unsigned long long>(tail_accepts));
+        if (eos_tok >= 0) {
+            CHECK(eos_tail_stops > 1000u, "%s: expected >1000 EOS-in-tail stops, got %llu",
+                  label, static_cast<unsigned long long>(eos_tail_stops));
+        }
+        // Over ~150 active 4-token cells at N=200k, expected finite-sample multinomial TV is ~0.0085;
+        // enforce strict chi-squared (alpha=1e-5) on the full 4-token joint AND tight TV (< 0.015).
+        CHECK(tv < 0.015 && chi2 < crit,
+              "%s: 4-tok joint parity failed TV=%.5f chi2=%.2f (crit=%.2f, df=%d)",
+              label, tv, chi2, crit, active_cells - 1);
+        std::printf("  [OK] %s: 4-tok joint TV=%.5f chi2=%.2f (crit=%.2f, df=%d), tail_acc=%llu\n",
+                    label, tv, chi2, crit, active_cells - 1, static_cast<unsigned long long>(tail_accepts));
+        return true;
+    };
+
+    if (!run_hybrid_mc(0.0f, -1, "Hybrid DFlash+ContextCopy (T=0.7, pp=0.0, data-dep k_tail)")) return false;
+    if (!run_hybrid_mc(1.5f, -1, "Hybrid DFlash+ContextCopy (T=0.7, pp=1.5, data-dep k_tail)")) return false;
+    if (!run_hybrid_mc(1.5f,  3, "Hybrid DFlash+ContextCopy (T=0.7, pp=1.5, EOS in tail)")) return false;
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::printf("[RUN ] %s\n", name);
     const auto t0 = std::chrono::steady_clock::now();
@@ -1852,6 +2040,7 @@ int main() {
     run_test("8. PrefixCacheManager true-LRU (disk try_restore + RAM touch_prefix)", test_prefix_cache_true_lru);
     run_test("9. Adaptive M=2..8 cost curve + BayesRiskM1Gate t2_ms + monotonic cal", test_adaptive_m2_to_m8_cost_and_calibration);
     run_test("10. Lossless sampled PLD (q=delta, pp=0 & pp=1.5, 120k MC chi-squared)", test_lossless_sampled_pld_and_context_copy_v2);
+    run_test("11. Hybrid DFlash+ContextCopy tail (data-dep k_tail, pp=0/1.5, EOS, 200k MC)", test_hybrid_dflash_contextcopy_tail_mc);
 
     std::printf("=== Summary: %d passed, %d failed ===\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

@@ -83,14 +83,15 @@ struct Core {
     Dims d;
     MoeShape shape;
     id<MTLComputePipelineState> pso[MOE_COUNT] = {};
-    id<MTLComputePipelineState> f_router1[3] = {}, f_gu[3] = {}, f_dn[3] = {};  // M=1..8 decode (f_gu: M=5..8 fused-topk R=2, NSG=4) [0=a1, 1=a2, 2=a16]
+    id<MTLComputePipelineState> f_router1[3] = {}, f_gu[3] = {}, f_dn[3] = {};  // M=1..16 decode (f_gu: M=5..16 fused-topk R=2, NSG=4) [0=a1, 1=a2, 2=a16]
     id<MTLComputePipelineState> f_gu1[3] = {}, f_dn1[3] = {};                   // M=1 tuned decode (fused sh_gate/up + top-K) [0=a1, 1=a2, 2=a16]
     id<MTLComputePipelineState> f_gu_small[3] = {};                             // M=2..4 fused-topk gate/up (R=1, NSG=8) [0=a1, 1=a2, 2=a16]
-    // M = 2..8 multi-row router + shared-expert gate/up, specialized for MR in {2, 3, 4, 8}.
-    static constexpr uint32_t kRouterMBuckets = 4;
-    static constexpr uint32_t kRouterMMr[kRouterMBuckets] = {2, 3, 4, 8};
+    // M = 2..16 multi-row router + shared-expert gate/up, specialized for MR in {2, 3, 4, 8, 16}.
+    static constexpr uint32_t kRouterMBuckets = 5;
+    static constexpr uint32_t kRouterMMr[kRouterMBuckets] = {2, 3, 4, 8, 16};
     id<MTLComputePipelineState> f_router_m[3][kRouterMBuckets] = {};
-    id<MTLComputePipelineState> f_router_nb[3] = {};   // M = 3..8 register-direct MMA router + shared gate/up [0=a1, 1=a2, 2=a16]
+    id<MTLComputePipelineState> f_router_nb[3] = {};     // M = 3..8 register-direct MMA router + shared gate/up [0=a1, 1=a2, 2=a16]
+    id<MTLComputePipelineState> f_router_nb_m16[3] = {}; // M = 9..16 register-direct MMA router + shared gate/up [0=a1, 1=a2, 2=a16]
     // Its gate/up and down kernels: output rows per simdgroup and simdgroups per threadgroup.
     uint32_t gu_r = 2, gu_nsg = 4, dn_r = 4, dn_nsg = 4;
     uint32_t gu1_r = 1, gu1_nsg = 4, dn1_r = 2, dn1_nsg = 4;
@@ -121,7 +122,7 @@ struct Core {
         dev = device;
         d = dims;
         shape = MoeShape{d.D, d.E, d.K, d.I, d.SI, d.max_rows};
-        expect(shape.SI == shape.I && shape.max_rows >= MOE_DECODE_MAX_ROWS, "moe: SI must equal I and max_rows >= 8");
+        expect(shape.SI == shape.I && shape.max_rows >= 1u, "moe: SI must equal I and max_rows >= 1");
         expect(shape.D % 1024u == 0u && shape.E % 64u == 0u && shape.E <= 256u && (1024u % shape.E) == 0u &&
                shape.K >= 1u && shape.K <= 16u && (shape.K % 4u) == 0u &&
                shape.I % 64u == 0u && shape.I <= 1024u && (32u % (shape.I / 32u)) == 0u &&
@@ -232,6 +233,8 @@ struct Core {
                 if (has_router_nb) {
                     id<MTLComputePipelineState> p = mk_tfc("tfc_q4d_moe_router_nb" + sfx, a16_v, true, 0x3F39u, false);
                     if (p.maxTotalThreadsPerThreadgroup >= 256u) f_router_nb[tier] = p;
+                    id<MTLComputePipelineState> p16 = mk_tfc("tfc_q4d_moe_router_nb_m16", a16_v, true, 0x3F39u, false);
+                    if (p16.maxTotalThreadsPerThreadgroup >= 256u) f_router_nb_m16[tier] = p16;
                 }
             }
         }
@@ -313,7 +316,7 @@ struct Core {
                                          : (M <= MOE_DECODE_MAX_ROWS ? 1
                                                                      : (M <= MOE_GEMV_MAX_ROWS ? 3 : (M < kTiled64MinRows ? 2 : 4)));
         const bool decode = (path == 1), t64 = (path == 4);
-        expect(!decode || M <= MOE_DECODE_MAX_ROWS, "decode path takes at most 8 rows");
+        expect(!decode || M <= MOE_DECODE_MAX_ROWS, "decode path takes at most 16 rows");
         const uint32_t rt = M, K = d.K;
         int n_disp = 0;
         auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
@@ -350,7 +353,7 @@ struct Core {
 
         // Router logits.
         const bool r_al = a16({&w.router});
-        if (decode) {
+        if (decode && M <= 8u) {
             pick(MOE_ROUTER1_A16, r_al);
             tv(w.router, 0); [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:1]; b(logits, 2);
             [enc setBytes:&rt length:4 atIndex:3];
@@ -554,14 +557,20 @@ struct Core {
             [enc dispatchThreadgroups:MTLSizeMake(d.D / (dn1_nsg * dn1_r), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * dn1_nsg, 1, 1)];
             return true;
         }
-        if (M >= 3u && f_router_nb[r_tier] != nil) {
+        if (M >= 9u && f_router_nb_m16[r_tier] != nil) {
+            [enc setComputePipelineState:f_router_nb_m16[r_tier]];
+            bind_buffers(enc, {w.router, x, logits, w.sh_router.w, w.sh_router.s, w.sh_router.b, sg});
+            [enc setBytes:&rt length:4 atIndex:7];
+            bind_buffers(enc, {w.sh_gate.w, w.sh_gate.s, w.sh_gate.b, w.sh_up.w, w.sh_up.s, w.sh_up.b, mid}, 8);
+            [enc dispatchThreadgroups:MTLSizeMake(d.E / 8u + 1u + d.SI / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (M >= 3u && M <= 8u && f_router_nb[r_tier] != nil) {
             [enc setComputePipelineState:f_router_nb[r_tier]];
             bind_buffers(enc, {w.router, x, logits, w.sh_router.w, w.sh_router.s, w.sh_router.b, sg});
             [enc setBytes:&rt length:4 atIndex:7];
             bind_buffers(enc, {w.sh_gate.w, w.sh_gate.s, w.sh_gate.b, w.sh_up.w, w.sh_up.s, w.sh_up.b, mid}, 8);
             [enc dispatchThreadgroups:MTLSizeMake(d.E / 8u + 1u + d.SI / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
-            const uint32_t bi = (M <= 2u) ? 0u : (M <= 3u ? 1u : (M <= 4u ? 2u : 3u));
+            const uint32_t bi = (M <= 2u) ? 0u : (M <= 3u ? 1u : (M <= 4u ? 2u : (M <= 8u ? 3u : 4u)));
             const uint32_t router_tgs = (M == 2u) ? (d.E / 4u) : (d.E / MOE_R1_ROWS);
             [enc setComputePipelineState:f_router_m[r_tier][bi]];
             bind_buffers(enc, {w.router, x, logits, w.sh_router.w, w.sh_router.s, w.sh_router.b, sg});

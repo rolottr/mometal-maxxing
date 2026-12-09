@@ -56,6 +56,7 @@ enum HcRole : int {
     HC_DOWNV_BF16_M8_C, HC_DOWNV_BF16_M8_F, HC_UPV_BF16_M8,
     HC_DOWNV_Q8_ST_C1, HC_DOWNV_Q8_ST_F1, HC_UPV_Q8_FAP_C1, HC_UPV_Q8_FAP_F1,
     HC_DOWNV_Q8_M8_C, HC_DOWNV_Q8_M8_F, HC_UPV_Q8_M8,
+    HC_DOWNV_BF16_M16_C, HC_DOWNV_BF16_M16_F, HC_UPV_BF16_M16,
     HC_INJ_BF16, HC_DOWN_BF16_T, HC_UP_BF16_T,
     HC_COUNT
 };
@@ -157,6 +158,9 @@ HcGrid hc_grid(int role, const HcShape& s, const HcTune& t, uint32_t M) {
         case HC_DOWNV_Q8_M8_C: g.threads = 512u; g.x = (s.R + s.HC + 7u) / 8u; break;
         case HC_DOWNV_Q8_M8_F: g.threads = 512u; g.x = (s.R + 7u) / 8u; break;
         case HC_UPV_Q8_M8: g.threads = s.HC * 32u; g.x = s.D / 8u; break;
+        case HC_DOWNV_BF16_M16_C: g.threads = 512u; g.x = (s.R + s.HC + 7u) / 8u; break;
+        case HC_DOWNV_BF16_M16_F: g.threads = 512u; g.x = (s.R + 7u) / 8u; break;
+        case HC_UPV_BF16_M16: g.threads = s.HC * 32u; g.x = s.D / 8u; break;
         case HC_INJ_BF16: g.threads = 256u; g.x = M; g.y = s.HC; break;
         case HC_DOWN_BF16_T: g.threads = 128u; g.x = s.R / 64u; g.y = (M + 63u) / 64u; g.z = hc_split_k_t(s, M); break;
         case HC_UP_BF16_T: g.threads = 128u; g.x = s.D / (64u / s.HC); g.y = (M + 63u) / 64u; break;
@@ -299,9 +303,12 @@ struct HyperConn::Impl {
                 dispatch_pass(pass, HC_UPV_BF16_M1, al_u, M);
                 return;
             }
-            if (M >= 2u && M <= 8u && y_inj == nil) {
-                const int dn_role = combine ? HC_DOWNV_BF16_M8_C : HC_DOWNV_BF16_M8_F;
-                if (pso[al_dn ? 1 : 0][dn_role] != nil && pso[al_u ? 1 : 0][HC_UPV_BF16_M8] != nil) {
+            if (M >= 2u && M <= 16u && y_inj == nil) {
+                const bool m16 = (M > 8u);
+                const int dn_role = m16 ? (combine ? HC_DOWNV_BF16_M16_C : HC_DOWNV_BF16_M16_F)
+                                        : (combine ? HC_DOWNV_BF16_M8_C  : HC_DOWNV_BF16_M8_F);
+                const int up_role = m16 ? HC_UPV_BF16_M16 : HC_UPV_BF16_M8;
+                if (pso[al_dn ? 1 : 0][dn_role] != nil && pso[al_u ? 1 : 0][up_role] != nil) {
                     pass.bind_buffers({w.down.w, h, w.norm, a, inj, rinv});
                     pass.set_bytes(M, 6);
                     pass.set_bytes(d.eps, 7);
@@ -309,7 +316,7 @@ struct HyperConn::Impl {
                     pass.barrier();
                     pass.bind_buffers({w.up.w, a, h, w.norm, rinv, x});
                     pass.set_bytes(M, 6);
-                    dispatch_pass(pass, HC_UPV_BF16_M8, al_u, M);
+                    dispatch_pass(pass, up_role, al_u, M);
                     return;
                 }
             }
@@ -559,6 +566,16 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
                     I.pso[al][HC_DOWNV_BF16_M8_F] = p_dn_f;
                     I.pso[al][HC_UPV_BF16_M8]     = p_up;
                 }
+                id<MTLComputePipelineState> p_dn16_c = hc_tfc_pipeline(dev, lib, dom, "tfc_hc_downv_bf16_m16_m31", u32_bf16, b_al_c, 0x5u);
+                id<MTLComputePipelineState> p_dn16_f = hc_tfc_pipeline(dev, lib, dom, "tfc_hc_downv_bf16_m16_m31", u32_bf16, b_al_f, 0x5u);
+                id<MTLComputePipelineState> p_up16   = hc_tfc_pipeline(dev, lib, dom, "tfc_hc_upv_bf16_m16_m31",   u32_bf16, b_al,   0x9u);
+                if ([p_dn16_c maxTotalThreadsPerThreadgroup] >= 512u &&
+                    [p_dn16_f maxTotalThreadsPerThreadgroup] >= 512u &&
+                    [p_up16 maxTotalThreadsPerThreadgroup] >= d.HC * 32u) {
+                    I.pso[al][HC_DOWNV_BF16_M16_C] = p_dn16_c;
+                    I.pso[al][HC_DOWNV_BF16_M16_F] = p_dn16_f;
+                    I.pso[al][HC_UPV_BF16_M16]     = p_up16;
+                }
             }
             if (q8_m1_ok && p_q8_up1_c != nil && p_q8_up1_f != nil) {
                 id<MTLComputePipelineState> p_dn_c = hc_tfc_pipeline(dev, lib, dom, "tfc_hc_downv_q8_st_m1", u32_bf16, b_al_c, 0x5u);
@@ -648,9 +665,12 @@ void HyperConn::encode_inject_mix(id<MTLComputeCommandEncoder> enc, const HcWeig
     const bool use_q8 = w.down.is_bf16() && !I.force_bf16 && w.down.tile.valid() && w.up.tile.valid() &&
         ((M == 1u && I.pso[al_wn ? 1 : 0][HC_DOWNV_Q8_ST_C1] != nil && I.pso[0][HC_UPV_Q8_FAP_C1] != nil) ||
          (M >= 2u && M <= 8u && I.pso[al_wn ? 1 : 0][HC_DOWNV_Q8_M8_C] != nil && I.pso[0][HC_UPV_Q8_M8] != nil));
-    const bool use_m31_bf16 = w.down.is_bf16() && M >= 2u && M <= 8u &&
-        I.pso[Impl::aligned(w.down) && al_wn ? 1 : 0][HC_DOWNV_BF16_M8_C] != nil &&
-        I.pso[Impl::aligned(w.up) ? 1 : 0][HC_UPV_BF16_M8] != nil;
+    const bool m16 = (M > 8u);
+    const int dn_role = m16 ? HC_DOWNV_BF16_M16_C : HC_DOWNV_BF16_M8_C;
+    const int up_role = m16 ? HC_UPV_BF16_M16     : HC_UPV_BF16_M8;
+    const bool use_m31_bf16 = w.down.is_bf16() && M >= 2u && M <= 16u &&
+        I.pso[Impl::aligned(w.down) && al_wn ? 1 : 0][dn_role] != nil &&
+        I.pso[Impl::aligned(w.up) ? 1 : 0][up_role] != nil;
     if (M <= I.small_max || use_q8 || use_m31_bf16) {
         encode_inject(enc, h, y, inject, M);
         Impl::barrier(enc);
