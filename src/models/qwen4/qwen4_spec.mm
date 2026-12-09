@@ -194,10 +194,14 @@ void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, in
     const int valid_ctx = std::max(0, df.kv_len - df.ring_valid_from);
     const uint32_t eff_ctx = static_cast<uint32_t>(std::min(valid_ctx, c.sliding_window));
     const uint32_t gqa = Hq / std::max(1u, Hkv);
-    uint32_t num_splits = q4m::choose_splits(
-        eff_ctx + B, B, Hq, Hkv, Dh, static_cast<uint32_t>(std::max(1, ctx.estimated_gpu_cores())),
-        ctx.estimated_bandwidth_gbs(), Df::kMaxSplitSlots, 16u, 16u, 32u);
-    num_splits = std::clamp(num_splits, 1u, std::min(Df::kMaxSplitSlots / (B * Hq), std::max(1u, (eff_ctx + B + 31u) / 32u)));
+    const uint32_t n_qtiles = q4m::ceil_div(B * gqa, 32u);
+    const uint32_t base_tgs = std::max(1u, n_qtiles * Hkv);
+    const uint32_t total_v_tiles = std::max(1u, (eff_ctx + B + 31u) / 32u);
+    const uint32_t max_spl = std::min(Df::kMaxSplitSlots / std::max(1u, B * Hq), total_v_tiles);
+    const uint32_t target_tgs = static_cast<uint32_t>(std::max(1, ctx.estimated_gpu_cores())) * 2u;
+    const uint32_t num_splits = (total_v_tiles <= 2u)
+        ? 1u
+        : std::clamp(q4m::ceil_div(target_tgs, base_tgs), 1u, std::min(max_spl, 32u));
 
     const q4m::DFlashNormParams np_b{B, H, eps};
     const q4m::DFlashQkvPrepParams qkvp{B, Hq, Hkv, Dh, static_cast<uint32_t>(start_pos), c.rope_theta, eps, 0};
@@ -242,7 +246,7 @@ void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, in
         [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         q4m::barrier(enc);
 
-        const uint32_t n_qtiles = q4m::ceil_div(B * gqa, 16u);
+        const uint32_t n_qtiles = q4m::ceil_div(B * gqa, 32u);
         [enc setComputePipelineState:(id<MTLComputePipelineState>)df.pso.attn_p1];
         bind_buffers(enc, {df.buf_q_h, df.k_cache[static_cast<size_t>(l)], df.v_cache[static_cast<size_t>(l)],
                            df.buf_dummy, df.buf_dummy, df.buf_dummy,

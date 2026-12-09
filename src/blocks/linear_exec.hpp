@@ -28,7 +28,7 @@ struct Q4MatRef {
     bool has_tile576() const noexcept { return tile.buffer != nil && group_size == 64u && (out_dim & 31u) == 0u && (in_dim & 63u) == 0u; }
 
     bool aligned16() const noexcept {
-        if (tile.buffer != nil) return true;
+        if (has_tile288()) return true;
         return (w.offset & 15u) == 0u &&
                (s.offset & 1u)  == 0u &&
                (b.offset & 1u)  == 0u &&

@@ -1843,11 +1843,13 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
     const int valid_ctx    = std::max(0, df_kv_len_ - df_ring_valid_from_);
     const uint32_t eff_ctx = static_cast<uint32_t>(std::min(valid_ctx, dcfg.sliding_window));
     const uint32_t df_gqa  = Hq / std::max(1u, Hkv);
-    const uint32_t num_splits = choose_split_kv(
-        eff_ctx + B, B, Hq, Hkv, D_h, 0u,
-        static_cast<uint32_t>(std::max(1, ctx_.estimated_gpu_cores())),
-        ctx_.estimated_bandwidth_gbs(),
-        static_cast<uint32_t>(max_split_slots_));
+    const uint32_t df_base_tgs = std::max(1u, ceil_div(B * df_gqa, 32u) * Hkv);
+    const uint32_t df_v_tiles  = std::max(1u, (eff_ctx + B + 31u) / 32u);
+    const uint32_t df_max_spl  = std::min(static_cast<uint32_t>(max_split_slots_) / std::max(1u, B * Hq), df_v_tiles);
+    const uint32_t df_tgt_tgs  = static_cast<uint32_t>(std::max(1, ctx_.estimated_gpu_cores())) * 2u;
+    const uint32_t num_splits  = (df_v_tiles <= 2u)
+        ? 1u
+        : std::clamp(ceil_div(df_tgt_tgs, df_base_tgs), 1u, std::min(df_max_spl, 32u));
     const DFlashNormParams np_b{B, H, eps};
     const DFlashConvParams cp_prep{B, H, gs, 0u};
     const uint32_t conv_prep_x = ((H & 3u) == 0u && (gs & 3u) == 0u) ? (H >> 2u) : H;
@@ -1940,7 +1942,7 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos) {
         // 2c. Bidirectional sliding-window attention over the ring and the block rows. The block rows are read
         //     from buf_df_kn_ and buf_df_vn_ and are not written to the ring.
         {
-            const uint32_t df_n_qtiles = ceil_div(B * df_gqa, 16u);
+            const uint32_t df_n_qtiles = ceil_div(B * df_gqa, 32u);
             [enc setComputePipelineState:(id<MTLComputePipelineState>)df_pso_.attn_p1];
             bind_buffers(enc, {buf_df_q_h_, df_k_cache_[l], df_v_cache_[l], buf_dummy_, buf_dummy_, buf_dummy_});
             [enc setBuffer:(id<MTLBuffer>)((num_splits == 1u) ? buf_df_attn_out_ : buf_split_o_) offset:0 atIndex:6];

@@ -418,60 +418,105 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     }
     dm.q4_group_size = !I.layers.empty() ? I.layers[0].moe.gate.group_size : cfg_q4_gs;
     bd.q4_group_size = dm.q4_group_size;
-    // Optional disk-backed MAP_SHARED Tile288 weight cache for Qwen4's dense Q4_g64 weights (~1.19 GiB).
-    // Auto-disabled for g32 / Q8-head checkpoints or tight-RAM Macs; falls back cleanly to parameterized TFC kernels.
-    const bool allow_tile_cache = (dm.q4_group_size == 64u) && (I.lm_head.bits == 4u && I.lm_head.group_size == 64u) &&
+    // Optional disk-backed MAP_SHARED lane-interleaved weight cache:
+    //   - Q4_g64: Tile288 (~1.19 GiB) for lm_head, HC, GDN, and Attn dense projections
+    //   - Q4_g32: Tile320 (~0.75 GiB) for GDN and Attn dense projections (+ ~0.25 GiB page-aligned copies of
+    //     any unaligned BF16 HC weights so raw unaligned safetensors pages need not be faulted in)
+    const bool want_t320 = (dm.q4_group_size == 32u);
+    const bool want_t288 = (dm.q4_group_size == 64u) && (I.lm_head.bits == 4u && I.lm_head.group_size == 64u);
+    const bool allow_tile_cache = (want_t288 || want_t320 || dm.hc_bf16) &&
                                   ((ws_bytes == 0 || ws_bytes >= (22ull << 30)) || (std::getenv("MOMETAL_TILE_CACHE") != nullptr));
     if (allow_tile_cache && (std::getenv("MOMETAL_NO_TILE_CACHE") == nullptr || std::string(std::getenv("MOMETAL_NO_TILE_CACHE")) != "1")) {
         const std::string raw_pfx = TileQ4Cache::detect_key_prefix(model_dir, "lm_head.weight", {"", "language_model."});
         const bool hc_down_fused_on_disk = !I.store.has("model.layers.0.attn_hyper_connection.block_inject_weight.weight");
+        const uint32_t tile_gs = want_t320 ? 32u : 64u;
+        const TileKind tile_kind = want_t320 ? TileKind::TILE320 : TileKind::TILE288;
         std::vector<TileSpec> specs;
         specs.reserve(static_cast<size_t>(n_layers) * 9u + 4u);
-        auto add_t288 = [&](const std::string& key, const std::string& pfx, const q4m::Q4W& q) {
-            if (q.out == 0u || q.in == 0u || q.bits != 4u || q.group_size != 64u || q.is_bf16() || (q.in & 63u) != 0u) return;
-            specs.push_back(TileSpec{key, raw_pfx + pfx, "", q.out, q.in, TileKind::TILE288});
+        auto add_tile = [&](const std::string& key, const std::string& pfx, const q4m::Q4W& q) {
+            if (!want_t288 && !want_t320) return;
+            if (q.out == 0u || q.in == 0u || q.bits != 4u || q.group_size != tile_gs || q.is_bf16() || (q.in & 63u) != 0u) return;
+            specs.push_back(TileSpec{key, raw_pfx + pfx, "", q.out, q.in, tile_kind});
         };
-        add_t288("lm_head", "lm_head", I.lm_head);
-        add_t288("final_hc.down", "model.hyper_connection_mixer.input_mix_weight_down", I.final_hc.down);
-        add_t288("final_hc.up",   "model.hyper_connection_mixer.input_mix_weight_up",   I.final_hc.up);
+        auto add_bf16_aligned = [&](const std::string& key, const std::string& pfx, const q4m::Q4W& q) {
+            if (!q.is_bf16() || q.out == 0u || q.in == 0u || (q.in & 7u) != 0u) return;
+            if ((q.w.offset % 16u) == 0u) return;
+            specs.push_back(TileSpec{key, raw_pfx + pfx, "", q.out, q.in, TileKind::BF16_ALIGNED});
+        };
+        if (want_t288) {
+            add_tile("lm_head", "lm_head", I.lm_head);
+            add_tile("final_hc.down", "model.hyper_connection_mixer.input_mix_weight_down", I.final_hc.down);
+            add_tile("final_hc.up",   "model.hyper_connection_mixer.input_mix_weight_up",   I.final_hc.up);
+        }
+        if (dm.hc_bf16) {
+            add_bf16_aligned("final_hc.down.bf16", "model.hyper_connection_mixer.input_mix_weight_down", I.final_hc.down);
+            add_bf16_aligned("final_hc.up.bf16",   "model.hyper_connection_mixer.input_mix_weight_up",   I.final_hc.up);
+        }
         for (int i = 0; i < n_layers; ++i) {
             const Impl::Layer& L = I.layers[static_cast<size_t>(i)];
             const std::string p = "model.layers." + std::to_string(i);
             const std::string kp = "L" + std::to_string(i);
-            if (hc_down_fused_on_disk) {
-                add_t288(kp + ".ahc.dn", p + ".attn_hyper_connection.input_mix_weight_down", L.attn_hc.down);
-                add_t288(kp + ".mhc.dn", p + ".mlp_hyper_connection.input_mix_weight_down",  L.mlp_hc.down);
+            if (want_t288) {
+                if (hc_down_fused_on_disk) {
+                    add_tile(kp + ".ahc.dn", p + ".attn_hyper_connection.input_mix_weight_down", L.attn_hc.down);
+                    add_tile(kp + ".mhc.dn", p + ".mlp_hyper_connection.input_mix_weight_down",  L.mlp_hc.down);
+                }
+                add_tile(kp + ".ahc.up", p + ".attn_hyper_connection.input_mix_weight_up", L.attn_hc.up);
+                add_tile(kp + ".mhc.up", p + ".mlp_hyper_connection.input_mix_weight_up",  L.mlp_hc.up);
             }
-            add_t288(kp + ".ahc.up", p + ".attn_hyper_connection.input_mix_weight_up", L.attn_hc.up);
-            add_t288(kp + ".mhc.up", p + ".mlp_hyper_connection.input_mix_weight_up",  L.mlp_hc.up);
+            if (dm.hc_bf16) {
+                if (hc_down_fused_on_disk) {
+                    add_bf16_aligned(kp + ".ahc.dn.bf16", p + ".attn_hyper_connection.input_mix_weight_down", L.attn_hc.down);
+                    add_bf16_aligned(kp + ".mhc.dn.bf16", p + ".mlp_hyper_connection.input_mix_weight_down",  L.mlp_hc.down);
+                }
+                add_bf16_aligned(kp + ".ahc.up.bf16", p + ".attn_hyper_connection.input_mix_weight_up", L.attn_hc.up);
+                add_bf16_aligned(kp + ".mhc.up.bf16", p + ".mlp_hyper_connection.input_mix_weight_up",  L.mlp_hc.up);
+            }
             if (L.attn) {
-                add_t288(kp + ".q", p + ".self_attn.q_proj", L.at.q);
-                add_t288(kp + ".k", p + ".self_attn.k_proj", L.at.k);
-                add_t288(kp + ".v", p + ".self_attn.v_proj", L.at.v);
-                add_t288(kp + ".o", p + ".self_attn.o_proj", L.at.o);
-                if (L.at.idx.proj.out > 0u) add_t288(kp + ".idx", p + ".self_attn.indexer.index_qk_proj", L.at.idx.proj);
+                add_tile(kp + ".q", p + ".self_attn.q_proj", L.at.q);
+                add_tile(kp + ".k", p + ".self_attn.k_proj", L.at.k);
+                add_tile(kp + ".v", p + ".self_attn.v_proj", L.at.v);
+                add_tile(kp + ".o", p + ".self_attn.o_proj", L.at.o);
+                if (L.at.idx.proj.out > 0u) add_tile(kp + ".idx", p + ".self_attn.indexer.index_qk_proj", L.at.idx.proj);
             } else {
-                add_t288(kp + ".qkv", p + ".linear_attn.in_proj_qkv", L.gdn.qkv);
-                add_t288(kp + ".z",   p + ".linear_attn.in_proj_z",   L.gdn.z);
-                add_t288(kp + ".a",   p + ".linear_attn.in_proj_a",   L.gdn.a);
-                add_t288(kp + ".b",   p + ".linear_attn.in_proj_b",   L.gdn.b);
-                add_t288(kp + ".out", p + ".linear_attn.out_proj",    L.gdn.out);
+                add_tile(kp + ".qkv", p + ".linear_attn.in_proj_qkv", L.gdn.qkv);
+                add_tile(kp + ".z",   p + ".linear_attn.in_proj_z",   L.gdn.z);
+                add_tile(kp + ".a",   p + ".linear_attn.in_proj_a",   L.gdn.a);
+                add_tile(kp + ".b",   p + ".linear_attn.in_proj_b",   L.gdn.b);
+                add_tile(kp + ".out", p + ".linear_attn.out_proj",    L.gdn.out);
             }
         }
         if (I.tile_cache.open_or_build(dev, model_dir, specs, /*prefetch_now=*/true)) {
             auto bind_t = [&](const std::string& key, q4m::Q4W& q) {
                 if (I.tile_cache.has(key)) q.tile = I.tile_cache.get(key);
             };
-            bind_t("lm_head", I.lm_head);
-            bind_t("final_hc.down", I.final_hc.down);
-            bind_t("final_hc.up",   I.final_hc.up);
+            auto bind_bf16 = [&](const std::string& key, q4m::Q4W& q) {
+                if (I.tile_cache.has(key)) q.w = I.tile_cache.get(key);
+            };
+            if (want_t288) {
+                bind_t("lm_head", I.lm_head);
+                bind_t("final_hc.down", I.final_hc.down);
+                bind_t("final_hc.up",   I.final_hc.up);
+            }
+            if (dm.hc_bf16) {
+                bind_bf16("final_hc.down.bf16", I.final_hc.down);
+                bind_bf16("final_hc.up.bf16",   I.final_hc.up);
+            }
             for (int i = 0; i < n_layers; ++i) {
                 Impl::Layer& L = I.layers[static_cast<size_t>(i)];
                 const std::string kp = "L" + std::to_string(i);
-                bind_t(kp + ".ahc.dn", L.attn_hc.down);
-                bind_t(kp + ".mhc.dn", L.mlp_hc.down);
-                bind_t(kp + ".ahc.up", L.attn_hc.up);
-                bind_t(kp + ".mhc.up", L.mlp_hc.up);
+                if (want_t288) {
+                    bind_t(kp + ".ahc.dn", L.attn_hc.down);
+                    bind_t(kp + ".mhc.dn", L.mlp_hc.down);
+                    bind_t(kp + ".ahc.up", L.attn_hc.up);
+                    bind_t(kp + ".mhc.up", L.mlp_hc.up);
+                }
+                if (dm.hc_bf16) {
+                    bind_bf16(kp + ".ahc.dn.bf16", L.attn_hc.down);
+                    bind_bf16(kp + ".mhc.dn.bf16", L.mlp_hc.down);
+                    bind_bf16(kp + ".ahc.up.bf16", L.attn_hc.up);
+                    bind_bf16(kp + ".mhc.up.bf16", L.mlp_hc.up);
+                }
                 if (L.attn) {
                     bind_t(kp + ".q", L.at.q);
                     bind_t(kp + ".k", L.at.k);
@@ -482,7 +527,8 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                         const uint32_t k_lo = bd.qsa_dims.IH * bd.qsa_dims.ID;
                         const uint32_t k_n  = bd.qsa_dims.ID;
                         if (L.at.idx.proj.tile.valid() && (k_lo & 31u) == 0u && (k_n & 31u) == 0u) {
-                            const size_t slab_bytes = static_cast<size_t>(L.at.idx.proj.in / 64u) * 4u * 288u;
+                            const size_t tile_bytes = (L.at.idx.proj.group_size == 32u) ? 320u : 288u;
+                            const size_t slab_bytes = static_cast<size_t>(L.at.idx.proj.in / 64u) * 4u * tile_bytes;
                             TensorView tv = L.at.idx.proj.tile;
                             tv.offset += static_cast<size_t>(k_lo / 32u) * slab_bytes;
                             if (tv.host_ptr != nullptr) tv.host_ptr += static_cast<size_t>(k_lo / 32u) * slab_bytes;
@@ -498,7 +544,8 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                     bind_t(kp + ".out", L.gdn.out);
                 }
             }
-            std::fprintf(stderr, "[qwen4] Tile288 dense cache ready (%.2f GiB mapped, %zu entries)\n",
+            std::fprintf(stderr, "[qwen4] %s dense cache ready (%.2f GiB mapped, %zu entries)\n",
+                         want_t320 ? "Tile320" : "Tile288",
                          double(I.tile_cache.mapped_bytes()) / double(1ull << 30), specs.size());
         }
     }

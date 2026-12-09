@@ -1585,6 +1585,10 @@ kernel void dflash_lmhead_topk16_p2(
 // ============================================================================
 // 7. Draft-Step Sliding-Window + Block Attention (Pass 1 & Split Combine)
 // ============================================================================
+// 4-SG Register-Resident FlashAttention (BQ = 32, BK = 32, D = 128):
+// Each of the 4 SGs owns 8 Q-rows x full D = 128 in registers (Q_reg[16], O_acc[16]).
+// Eliminates sRed (6 KiB), sP (1.2 KiB), sAlpha, the sg==0 serial softmax bottleneck,
+// and halves KV traffic (BQ=32 vs BQ=16) with only 8.7 KiB threadgroup memory (sKV).
 kernel void dflash_attn_p1(
     const device half* Q [[buffer(0)]],
     const device half* K_ring [[buffer(1)]],
@@ -1599,7 +1603,7 @@ kernel void dflash_attn_p1(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint D = 128u, BQ = 16u, BK = 32u, KVS = 136u, PS = 36u, N_Q8 = 2u, N_K8 = 4u, D_SUB = 32u, N_D8 = 4u;
+    constexpr uint D = 128u, BQ = 32u, BK = 32u, KVS = 136u, N_K8 = 4u, N_D8 = 16u;
     const uint HQ  = is_function_constant_defined(FC_DF_HQ)     ? FC_DF_HQ     : p.num_q_heads;
     const uint HKV = is_function_constant_defined(FC_DF_HKV)    ? FC_DF_HKV    : p.num_kv_heads;
     const uint WIN = is_function_constant_defined(FC_DF_WIN)    ? FC_DF_WIN    : p.window_size;
@@ -1608,16 +1612,11 @@ kernel void dflash_attn_p1(
     const bool pow2 = ((WIN & (WIN - 1u)) == 0u);
 
     threadgroup half sKV[BK * KVS];
-    threadgroup float sRed[3u * BQ * BK];
-    threadgroup half sP[BQ * PS];
-    threadgroup float sAlpha[BQ];
 
     const uint kv_h = tgid.y, split_idx = tgid.z, q_row_base = tgid.x * BQ;
     const uint total_q_rows = p.Q_batch * GQA;
     if (kv_h >= HKV || split_idx >= p.num_splits || q_row_base >= total_q_rows) return;
 
-    const uint q_row_end = min(total_q_rows, q_row_base + BQ);
-    const uint qt_max = (q_row_end - 1u) / GQA;
     const uint ring_k_begin = max((p.min_q_pos + 1u > WIN) ? (p.min_q_pos + 1u - WIN) : 0u, p.sink_tokens);
     const uint n_ring = (p.kv_len > ring_k_begin) ? (p.kv_len - ring_k_begin) : 0u;
     const uint total_kv = n_ring + p.Q_batch;
@@ -1647,30 +1646,33 @@ kernel void dflash_attn_p1(
     const uint fm = (qid & 4u) + ((lane >> 1) & 3u);
     const uint fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
 
-    simdgroup_half8x8 Q_reg[N_Q8][N_D8];
-    simdgroup_float8x8 O_acc[N_Q8][N_D8];
+    const uint sg_q_base = q_row_base + sg * 8u;
+    const uint my_q_row = sg_q_base + fm;
+    const bool q_ok = (my_q_row < total_q_rows);
+    const uint my_qt = q_ok ? (my_q_row / GQA) : 0u;
+    const uint my_qh_loc = q_ok ? (my_q_row % GQA) : 0u;
+    const uint my_qp = p.q_start_pos + my_qt;
+    const uint my_q_min = max((my_qp + 1u > WIN) ? (my_qp + 1u - WIN) : 0u, p.sink_tokens);
+
+    const bool sg_full = (sg_q_base + 8u <= total_q_rows);
+    const uint sg_row_end = min(total_q_rows, sg_q_base + 8u);
+    const uint sg_qt_max = (sg_row_end > sg_q_base) ? ((sg_row_end - 1u) / GQA) : 0u;
+    const uint sg_q_min_max = max((p.q_start_pos + sg_qt_max + 1u > WIN) ? (p.q_start_pos + sg_qt_max + 1u - WIN) : 0u, p.sink_tokens);
+
+    simdgroup_half8x8 Q_reg[N_D8];
+    simdgroup_float8x8 O_acc[N_D8];
+    const device half* qsrc = Q + ((ulong)(kv_h * GQA + my_qh_loc) * 8ul + my_qt) * D + fn;
     #pragma clang loop unroll(full)
-    for (uint qi = 0u; qi < N_Q8; ++qi) {
-        const uint q_row = q_row_base + qi * 8u + fm;
-        const bool q_ok = q_row < total_q_rows;
-        const device half* qsrc = Q + ((ulong)(kv_h * GQA + (q_row % GQA)) * 8ul + (q_ok ? q_row / GQA : 0u)) * D + sg * D_SUB + fn;
-        #pragma clang loop unroll(full)
-        for (uint di = 0u; di < N_D8; ++di) {
-            half2 qv = half2(0.0h);
-            if (q_ok) qv = half2(float2(*(const device half2*)(qsrc + di * 8u)) * p.scale_log2);
-            Q_reg[qi][di].thread_elements()[0] = qv.x;
-            Q_reg[qi][di].thread_elements()[1] = qv.y;
-            O_acc[qi][di] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        }
+    for (uint di = 0u; di < N_D8; ++di) {
+        half2 qv = half2(0.0h);
+        if (q_ok) qv = half2(float2(*(const device half2*)(qsrc + di * 8u)) * p.scale_log2);
+        Q_reg[di].thread_elements()[0] = qv.x;
+        Q_reg[di].thread_elements()[1] = qv.y;
+        O_acc[di] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
 
-    threadgroup float* sRed0 = sRed;
-    threadgroup float* sRed1 = sRed + BQ * BK;
-    threadgroup float* sRed2 = sRed + 2u * BQ * BK;
-    float row_max[N_Q8], row_sum[N_Q8];
-    #pragma clang loop unroll(full)
-    for (uint qi = 0u; qi < N_Q8; ++qi) { row_max[qi] = -INFINITY; row_sum[qi] = 0.0f; }
-    const uint q_min_max = max((p.q_start_pos + qt_max + 1u > WIN) ? (p.q_start_pos + qt_max + 1u - WIN) : 0u, p.sink_tokens);
+    float row_max = -INFINITY;
+    float row_sum = 0.0f;
 
     for (uint vt = v_start; vt < v_end; ++vt) {
         const uint kv_base_tok = vt * BK;
@@ -1692,38 +1694,22 @@ kernel void dflash_attn_p1(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_float8x8 S_part[N_Q8][N_K8];
+        // Full D=128 QK^T in registers (all 4 SGs independent, zero sRed!)
+        simdgroup_float8x8 S[N_K8];
         #pragma clang loop unroll(full)
-        for (uint qi = 0u; qi < N_Q8; ++qi) {
-            #pragma clang loop unroll(full)
-            for (uint ki = 0u; ki < N_K8; ++ki) S_part[qi][ki] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        }
+        for (uint ki = 0u; ki < N_K8; ++ki) S[ki] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         #pragma clang loop unroll(full)
         for (uint di = 0u; di < N_D8; ++di) {
             #pragma clang loop unroll(full)
             for (uint ki = 0u; ki < N_K8; ++ki) {
                 simdgroup_half8x8 K_frag;
-                simdgroup_load(K_frag, sKV + (ki * 8u) * KVS + sg * D_SUB + di * 8u, KVS, ulong2(0, 0), true);
-                #pragma clang loop unroll(full)
-                for (uint qi = 0u; qi < N_Q8; ++qi) simdgroup_multiply_accumulate(S_part[qi][ki], Q_reg[qi][di], K_frag, S_part[qi][ki]);
-            }
-        }
-        if (sg > 0u) {
-            threadgroup float* my_red = sRed0 + (sg - 1u) * (BQ * BK);
-            #pragma clang loop unroll(full)
-            for (uint qi = 0u; qi < N_Q8; ++qi) {
-                const uint r = qi * 8u + fm;
-                #pragma clang loop unroll(full)
-                for (uint ki = 0u; ki < N_K8; ++ki) {
-                    const uint c = ki * 8u + fn;
-                    my_red[r * BK + c + 0u] = S_part[qi][ki].thread_elements()[0];
-                    my_red[r * BK + c + 1u] = S_part[qi][ki].thread_elements()[1];
-                }
+                simdgroup_load(K_frag, sKV + (ki * 8u) * KVS + di * 8u, KVS, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(S[ki], Q_reg[di], K_frag, S[ki]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Load V tile into sKV
+        // Load V tile into sKV (overlaps register softmax below before next barrier)
         #pragma clang loop unroll(full)
         for (uint it4 = 0u; it4 < 4u; ++it4) {
             const uint tk = it4 * 8u + (tid >> 4), idx = kv_base_tok + tk;
@@ -1737,152 +1723,119 @@ kernel void dflash_attn_p1(
             *(threadgroup uint4*)(sKV + tk * KVS + (tid & 15u) * 8u) = raw;
         }
 
-        if (sg == 0u) {
-            const bool interior = CAUSAL
-                ? ((tile_valid_k == BK) && (kv_base_tok + BK <= n_ring && (ring_k_begin + kv_base_tok) >= q_min_max))
-                : ((tile_valid_k == BK) && ((kv_base_tok >= n_ring) || (kv_base_tok + BK <= n_ring && (ring_k_begin + kv_base_tok) >= q_min_max)));
-            if (interior) {
+        // Parallel register-resident online softmax across all 4 SGs -> P_frag directly!
+        const bool interior = sg_full && (CAUSAL
+            ? ((tile_valid_k == BK) && (kv_base_tok + BK <= n_ring && (ring_k_begin + kv_base_tok) >= sg_q_min_max))
+            : ((tile_valid_k == BK) && ((kv_base_tok >= n_ring) || (kv_base_tok + BK <= n_ring && (ring_k_begin + kv_base_tok) >= sg_q_min_max))));
+
+        simdgroup_half8x8 P_frag[N_K8];
+        float alpha = 1.0f;
+        if (interior) {
+            float sc0[N_K8], sc1[N_K8];
+            float rmax = -INFINITY;
+            #pragma clang loop unroll(full)
+            for (uint ki = 0u; ki < N_K8; ++ki) {
+                sc0[ki] = S[ki].thread_elements()[0];
+                sc1[ki] = S[ki].thread_elements()[1];
+                rmax = max(rmax, max(sc0[ki], sc1[ki]));
+            }
+            rmax = max(rmax, simd_shuffle_xor(rmax, 1u));
+            rmax = max(rmax, simd_shuffle_xor(rmax, 8u));
+            const float m_prev = row_max;
+            const float m_new = max(m_prev, rmax);
+            alpha = (m_prev > -INFINITY) ? exp2(m_prev - m_new) : 0.0f;
+            float tile_l = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint ki = 0u; ki < N_K8; ++ki) {
+                const float p0 = exp2(sc0[ki] - m_new);
+                const float p1 = exp2(sc1[ki] - m_new);
+                tile_l += p0 + p1;
+                P_frag[ki].thread_elements()[0] = half(p0);
+                P_frag[ki].thread_elements()[1] = half(p1);
+            }
+            tile_l += simd_shuffle_xor(tile_l, 1u);
+            tile_l += simd_shuffle_xor(tile_l, 8u);
+            row_max = m_new;
+            row_sum = fma(row_sum, alpha, tile_l);
+        } else {
+            float sc0[N_K8], sc1[N_K8];
+            float rmax = -INFINITY;
+            #pragma clang loop unroll(full)
+            for (uint ki = 0u; ki < N_K8; ++ki) {
+                const uint c = ki * 8u + fn;
+                const uint v0 = kv_base_tok + c, v1 = v0 + 1u;
+                const bool ok0 = q_ok && (c < tile_valid_k) &&
+                    (CAUSAL ? (v0 >= n_ring ? ((v0 - n_ring) <= my_qt) : ((ring_k_begin + v0) >= my_q_min && (ring_k_begin + v0) < p.kv_len))
+                            : (v0 >= n_ring || ((ring_k_begin + v0) >= my_q_min && (ring_k_begin + v0) < p.kv_len)));
+                const bool ok1 = q_ok && (c + 1u < tile_valid_k) &&
+                    (CAUSAL ? (v1 >= n_ring ? ((v1 - n_ring) <= my_qt) : ((ring_k_begin + v1) >= my_q_min && (ring_k_begin + v1) < p.kv_len))
+                            : (v1 >= n_ring || ((ring_k_begin + v1) >= my_q_min && (ring_k_begin + v1) < p.kv_len)));
+                sc0[ki] = ok0 ? S[ki].thread_elements()[0] : -INFINITY;
+                sc1[ki] = ok1 ? S[ki].thread_elements()[1] : -INFINITY;
+                rmax = max(rmax, max(sc0[ki], sc1[ki]));
+            }
+            rmax = max(rmax, simd_shuffle_xor(rmax, 1u));
+            rmax = max(rmax, simd_shuffle_xor(rmax, 8u));
+            const float m_prev = row_max;
+            if (rmax > -INFINITY) {
+                const float m_new = max(m_prev, rmax);
+                alpha = (m_prev > -INFINITY) ? exp2(m_prev - m_new) : 0.0f;
+                float tile_l = 0.0f;
                 #pragma clang loop unroll(full)
-                for (uint qi = 0u; qi < N_Q8; ++qi) {
-                    const uint r = qi * 8u + fm;
-                    float sc0[N_K8], sc1[N_K8];
-                    float rmax = -INFINITY;
-                    #pragma clang loop unroll(full)
-                    for (uint ki = 0u; ki < N_K8; ++ki) {
-                        const uint idx0 = r * BK + ki * 8u + fn, idx1 = idx0 + 1u;
-                        sc0[ki] = S_part[qi][ki].thread_elements()[0] + sRed0[idx0] + sRed1[idx0] + sRed2[idx0];
-                        sc1[ki] = S_part[qi][ki].thread_elements()[1] + sRed0[idx1] + sRed1[idx1] + sRed2[idx1];
-                        rmax = max(rmax, max(sc0[ki], sc1[ki]));
-                    }
-                    rmax = max(rmax, simd_shuffle_xor(rmax, 1u));
-                    rmax = max(rmax, simd_shuffle_xor(rmax, 8u));
-                    const float m_prev = row_max[qi];
-                    const float m_new = max(m_prev, rmax);
-                    const float alpha = (m_prev > -INFINITY) ? exp2(m_prev - m_new) : 0.0f;
-                    float tile_l = 0.0f;
-                    #pragma clang loop unroll(full)
-                    for (uint ki = 0u; ki < N_K8; ++ki) {
-                        const float p0 = exp2(sc0[ki] - m_new);
-                        const float p1 = exp2(sc1[ki] - m_new);
-                        tile_l += p0 + p1;
-                        *(threadgroup half2*)(sP + r * PS + ki * 8u + fn) = half2(half(p0), half(p1));
-                    }
-                    tile_l += simd_shuffle_xor(tile_l, 1u);
-                    tile_l += simd_shuffle_xor(tile_l, 8u);
-                    row_max[qi] = m_new;
-                    row_sum[qi] = fma(row_sum[qi], alpha, tile_l);
-                    if (fn == 0u) sAlpha[r] = alpha;
+                for (uint ki = 0u; ki < N_K8; ++ki) {
+                    const float p0 = (sc0[ki] > -INFINITY) ? exp2(sc0[ki] - m_new) : 0.0f;
+                    const float p1 = (sc1[ki] > -INFINITY) ? exp2(sc1[ki] - m_new) : 0.0f;
+                    tile_l += p0 + p1;
+                    P_frag[ki].thread_elements()[0] = half(p0);
+                    P_frag[ki].thread_elements()[1] = half(p1);
                 }
+                tile_l += simd_shuffle_xor(tile_l, 1u);
+                tile_l += simd_shuffle_xor(tile_l, 8u);
+                row_max = m_new;
+                row_sum = fma(row_sum, alpha, tile_l);
             } else {
                 #pragma clang loop unroll(full)
-                for (uint qi = 0u; qi < N_Q8; ++qi) {
-                    const uint r = qi * 8u + fm;
-                    const uint q_row = q_row_base + r;
-                    const bool q_ok = (q_row < total_q_rows);
-                    const uint qt = q_ok ? (q_row / GQA) : 0u;
-                    const uint qp = p.q_start_pos + qt;
-                    const uint q_min = max((qp + 1u > WIN) ? (qp + 1u - WIN) : 0u, p.sink_tokens);
-                    float sc0[N_K8], sc1[N_K8];
-                    float rmax = -INFINITY;
-                    #pragma clang loop unroll(full)
-                    for (uint ki = 0u; ki < N_K8; ++ki) {
-                        const uint c = ki * 8u + fn;
-                        const uint idx0 = r * BK + c, idx1 = idx0 + 1u;
-                        const uint v0 = kv_base_tok + c, v1 = v0 + 1u;
-                        const bool ok0 = q_ok && (c < tile_valid_k) &&
-                            (CAUSAL ? (v0 >= n_ring ? ((v0 - n_ring) <= qt) : ((ring_k_begin + v0) >= q_min && (ring_k_begin + v0) < p.kv_len))
-                                    : (v0 >= n_ring || ((ring_k_begin + v0) >= q_min && (ring_k_begin + v0) < p.kv_len)));
-                        const bool ok1 = q_ok && (c + 1u < tile_valid_k) &&
-                            (CAUSAL ? (v1 >= n_ring ? ((v1 - n_ring) <= qt) : ((ring_k_begin + v1) >= q_min && (ring_k_begin + v1) < p.kv_len))
-                                    : (v1 >= n_ring || ((ring_k_begin + v1) >= q_min && (ring_k_begin + v1) < p.kv_len)));
-                        const float raw0 = S_part[qi][ki].thread_elements()[0] + sRed0[idx0] + sRed1[idx0] + sRed2[idx0];
-                        const float raw1 = S_part[qi][ki].thread_elements()[1] + sRed0[idx1] + sRed1[idx1] + sRed2[idx1];
-                        sc0[ki] = ok0 ? raw0 : -INFINITY;
-                        sc1[ki] = ok1 ? raw1 : -INFINITY;
-                        rmax = max(rmax, max(sc0[ki], sc1[ki]));
-                    }
-                    rmax = max(rmax, simd_shuffle_xor(rmax, 1u));
-                    rmax = max(rmax, simd_shuffle_xor(rmax, 8u));
-                    const float m_prev = row_max[qi];
-                    float alpha = 1.0f;
-                    if (rmax > -INFINITY) {
-                        const float m_new = max(m_prev, rmax);
-                        alpha = (m_prev > -INFINITY) ? exp2(m_prev - m_new) : 0.0f;
-                        float tile_l = 0.0f;
-                        #pragma clang loop unroll(full)
-                        for (uint ki = 0u; ki < N_K8; ++ki) {
-                            const float p0 = (sc0[ki] > -INFINITY) ? exp2(sc0[ki] - m_new) : 0.0f;
-                            const float p1 = (sc1[ki] > -INFINITY) ? exp2(sc1[ki] - m_new) : 0.0f;
-                            tile_l += p0 + p1;
-                            *(threadgroup half2*)(sP + r * PS + ki * 8u + fn) = half2(half(p0), half(p1));
-                        }
-                        tile_l += simd_shuffle_xor(tile_l, 1u);
-                        tile_l += simd_shuffle_xor(tile_l, 8u);
-                        row_max[qi] = m_new;
-                        row_sum[qi] = fma(row_sum[qi], alpha, tile_l);
-                    } else {
-                        #pragma clang loop unroll(full)
-                        for (uint ki = 0u; ki < N_K8; ++ki) *(threadgroup half2*)(sP + r * PS + ki * 8u + fn) = half2(0.0h);
-                    }
-                    if (fn == 0u) sAlpha[r] = alpha;
+                for (uint ki = 0u; ki < N_K8; ++ki) {
+                    P_frag[ki].thread_elements()[0] = half(0.0h);
+                    P_frag[ki].thread_elements()[1] = half(0.0h);
                 }
+            }
+        }
+        if (simd_any(alpha != 1.0f)) {
+            #pragma clang loop unroll(full)
+            for (uint di = 0u; di < N_D8; ++di) {
+                O_acc[di].thread_elements()[0] *= alpha;
+                O_acc[di].thread_elements()[1] *= alpha;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        #pragma clang loop unroll(full)
-        for (uint qi = 0u; qi < N_Q8; ++qi) {
-            const float alpha = sAlpha[qi * 8u + fm];
-            if (simd_any(alpha != 1.0f)) {
-                #pragma clang loop unroll(full)
-                for (uint di = 0u; di < N_D8; ++di) {
-                    O_acc[qi][di].thread_elements()[0] *= alpha;
-                    O_acc[qi][di].thread_elements()[1] *= alpha;
-                }
-            }
-        }
+        // O_acc += P_frag * V (directly from registers + sKV!)
         #pragma clang loop unroll(full)
         for (uint ki = 0u; ki < N_K8; ++ki) {
-            simdgroup_half8x8 P_frag[N_Q8];
-            #pragma clang loop unroll(full)
-            for (uint qi = 0u; qi < N_Q8; ++qi) simdgroup_load(P_frag[qi], sP + (qi * 8u) * PS + ki * 8u, PS);
             #pragma clang loop unroll(full)
             for (uint di = 0u; di < N_D8; ++di) {
                 simdgroup_half8x8 V_frag;
-                simdgroup_load(V_frag, sKV + (ki * 8u) * KVS + sg * D_SUB + di * 8u, KVS, ulong2(0, 0), false);
-                #pragma clang loop unroll(full)
-                for (uint qi = 0u; qi < N_Q8; ++qi) simdgroup_multiply_accumulate(O_acc[qi][di], P_frag[qi], V_frag, O_acc[qi][di]);
+                simdgroup_load(V_frag, sKV + (ki * 8u) * KVS + di * 8u, KVS, ulong2(0, 0), false);
+                simdgroup_multiply_accumulate(O_acc[di], P_frag[ki], V_frag, O_acc[di]);
             }
         }
     }
 
-    if (sg == 0u && fn == 0u) {
-        #pragma clang loop unroll(full)
-        for (uint qi = 0u; qi < N_Q8; ++qi) {
-            const uint r = qi * 8u + fm, q_row = q_row_base + r;
-            const float m = row_max[qi], l = row_sum[qi];
-            const bool valid_l = (l > 0.0f && m > -INFINITY);
-            sRed0[r] = valid_l ? (1.0f / l) : 0.0f;
-            if (p.num_splits > 1u && q_row < total_q_rows)
-                Part_LSE[((ulong)(q_row / GQA) * HQ + kv_h * GQA + (q_row % GQA)) * p.num_splits + split_idx] =
-                    valid_l ? (m + log2(l)) : -INFINITY;
+    if (q_ok) {
+        const bool valid_l = (row_sum > 0.0f && row_max > -INFINITY);
+        const float inv_l = valid_l ? (1.0f / row_sum) : 0.0f;
+        const ulong head_row = (ulong)my_qt * HQ + kv_h * GQA + my_qh_loc;
+        if (p.num_splits > 1u && fn == 0u) {
+            Part_LSE[head_row * p.num_splits + split_idx] = valid_l ? (row_max + log2(row_sum)) : -INFINITY;
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma clang loop unroll(full)
-    for (uint qi = 0u; qi < N_Q8; ++qi) {
-        const uint r = qi * 8u + fm, q_row = q_row_base + r;
-        if (q_row < total_q_rows) {
-            const ulong head_row = (ulong)(q_row / GQA) * HQ + kv_h * GQA + (q_row % GQA);
-            const float inv_l = sRed0[r];
-            device half* dst = Out_or_PartO + (head_row * p.num_splits + split_idx) * D;
-            #pragma clang loop unroll(full)
-            for (uint di = 0u; di < N_D8; ++di) {
-                const uint col = sg * D_SUB + di * 8u + fn;
-                *(device half2*)(dst + col) = clamp_f16x2(float2(
-                    O_acc[qi][di].thread_elements()[0] * inv_l,
-                    O_acc[qi][di].thread_elements()[1] * inv_l));
-            }
+        device half* dst = Out_or_PartO + (head_row * p.num_splits + split_idx) * D;
+        #pragma clang loop unroll(full)
+        for (uint di = 0u; di < N_D8; ++di) {
+            const uint col = di * 8u + fn;
+            *(device half2*)(dst + col) = clamp_f16x2(float2(
+                O_acc[di].thread_elements()[0] * inv_l,
+                O_acc[di].thread_elements()[1] * inv_l));
         }
     }
 }

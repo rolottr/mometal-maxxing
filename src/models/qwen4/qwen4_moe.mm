@@ -91,7 +91,7 @@ struct Core {
     id<MTLComputePipelineState> f_router_m[2][kRouterMBuckets] = {};
     id<MTLComputePipelineState> f_router_nb[2] = {};   // M = 3..8 register-direct MMA router + shared gate/up [aligned16]
     // Its gate/up and down kernels: output rows per simdgroup and simdgroups per threadgroup.
-    uint32_t gu_r = 1, gu_nsg = 8, dn_r = 4, dn_nsg = 2;
+    uint32_t gu_r = 2, gu_nsg = 4, dn_r = 4, dn_nsg = 4;
     uint32_t gu1_r = 1, gu1_nsg = 4, dn1_r = 2, dn1_nsg = 2;
     // Scratch (shared storage, sized for d.max_rows rows).
     id<MTLBuffer> logits = nil;   // float [M, E]
@@ -213,9 +213,9 @@ struct Core {
             for (int al = 0; al < 2; ++al) {
                 const bool a16_v = (al == 1);
                 f_router1[al] = mk_dec("tfc_q4d_moe_router1", a16_v, true, 0x3F39u, 128);
-                f_gu[al]      = mk_dec("tfc_q4d_moe_gu_r1_nsg8", a16_v, true, 0x3Fu, 32 * gu_nsg);
-                f_dn[al]      = mk_dec("tfc_q4d_moe_dn_np" + std::to_string(dec_np) + "_nsg2", a16_v, true, 0x3Fu, 32 * dn_nsg, true);
-                f_gu1[al]     = mk_dec("tfc_q4d_moe_gu_r1_nsg4", a16_v, true, 0x3Fu, 32 * gu1_nsg);
+                f_gu[al]      = mk_dec("tfc_q4d_moe_gu_r2_nsg4", a16_v, true, 0x3Fu, 32 * gu_nsg);
+                f_dn[al]      = mk_dec("tfc_q4d_moe_dn_np" + std::to_string(dec_np) + "_nsg4", a16_v, true, 0x3Fu, 32 * dn_nsg, true);
+                f_gu1[al]     = mk_dec("tfc_q4d_moe_gu_topk_r1_nsg4", a16_v, true, 0x3Fu, 32 * gu1_nsg);
                 f_dn1[al]     = mk_dec("tfc_q4d_moe_dn_np" + std::to_string(dec_np1) + "_nsg2", a16_v, true, 0x3Fu, 32 * dn1_nsg, true);
                 for (uint32_t bi = 0; bi < kRouterMBuckets; ++bi)
                     f_router_m[al][bi] = mk_dec("tfc_q4d_moe_router_m" + std::to_string(kRouterMMr[bi]), a16_v, true, 0x3F39u, 128);
@@ -514,13 +514,11 @@ struct Core {
             bind_buffers(enc, {w.sh_gate.w, w.sh_gate.s, w.sh_gate.b, w.sh_up.w, w.sh_up.s, w.sh_up.b, mid}, 8);
             [enc dispatchThreadgroups:MTLSizeMake(d.E / 4u + 1u + d.SI / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             barrier();
-            [enc setComputePipelineState:f_topk];
-            bind_buffers(enc, {logits, idx, wt});
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            barrier();
+            // M=1 fuses zero-array top-K directly into gate/up (3 dispatches, 2 barriers).
             [enc setComputePipelineState:f_gu1[gu_al]];
-            bind_buffers(enc, {w.gate.w, w.gate.s, w.gate.b, w.up.w, w.up.s, w.up.b, x, idx, mid});
+            bind_buffers(enc, {w.gate.w, w.gate.s, w.gate.b, w.up.w, w.up.s, w.up.b, x, logits, mid});
             [enc setBytes:&rt length:4 atIndex:9];
+            bind_buffers(enc, {idx, wt}, 10);
             [enc dispatchThreadgroups:MTLSizeMake(d.I / (gu1_nsg * gu1_r), K, 1) threadsPerThreadgroup:MTLSizeMake(32 * gu1_nsg, 1, 1)];
             barrier();
             [enc setComputePipelineState:f_dn1[dn_al]];

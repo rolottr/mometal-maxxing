@@ -1,5 +1,5 @@
-// Disk-backed MAP_SHARED lane-interleaved Q4_g64 weight cache (Tile288 / Tile576).
-// Repacks raw safetensors Q4_g64 weights once into canonical Apple-GPU simdgroup MMA lane order
+// Disk-backed MAP_SHARED lane-interleaved Q4 weight cache (Tile288 / Tile576 for Q4_g64, Tile320 for Q4_g32).
+// Repacks raw safetensors Q4 weights once into canonical Apple-GPU simdgroup MMA lane order
 // with zero extra weight bytes and 16-byte alignment per tile, then mmaps the cache via NoCopy
 // MTLBuffers so raw safetensors pages never need to be faulted into RAM during inference.
 #pragma once
@@ -16,8 +16,10 @@
 namespace mi {
 
 enum class TileKind : uint32_t {
-    TILE288 = 1u, // single Q4_g64 matrix: [N/32][K/64][4] * 288 B
-    TILE576 = 2u  // fused (gate, up) pair: [N/32][K/64][4] * 576 B
+    TILE288      = 1u, // single Q4_g64 matrix: [N/32][K/64][4] * 288 B
+    TILE576      = 2u, // fused (gate, up) pair: [N/32][K/64][4] * 576 B
+    TILE320      = 3u, // single Q4_g32 matrix: [N/32][K/64][4] * 320 B (256B nibbles + 64B interleaved sb)
+    BF16_ALIGNED = 4u  // raw row-major 2-D BF16 matrix: N * K * 2 B, page-aligned for 16B vector loads
 };
 
 struct TileSpec {
@@ -52,17 +54,24 @@ public:
     const std::string& cache_path() const noexcept { return cache_path_; }
     std::vector<id> mtl_buffers() const;
 
-    // Pure CPU repack helpers exposed for unit testing parity against raw MLX Q4_g64 weights.
+    // Pure CPU repack helpers exposed for unit testing parity against raw MLX Q4_g64 / Q4_g32 weights.
     static void repack_tile288(const uint8_t* w_bytes, const uint8_t* s_bytes, const uint8_t* b_bytes,
                                uint32_t N, uint32_t K, uint8_t* dst);
     static void repack_tile576(const uint8_t* w0_bytes, const uint8_t* s0_bytes, const uint8_t* b0_bytes,
                                const uint8_t* w1_bytes, const uint8_t* s1_bytes, const uint8_t* b1_bytes,
                                uint32_t N, uint32_t K, uint8_t* dst);
+    static void repack_tile320(const uint8_t* w_bytes, const uint8_t* s_bytes, const uint8_t* b_bytes,
+                               uint32_t N, uint32_t K, uint8_t* dst);
 
     static size_t tile_nbytes(uint32_t N, uint32_t K, TileKind kind) noexcept {
+        if (kind == TileKind::BF16_ALIGNED) {
+            return static_cast<size_t>(N) * static_cast<size_t>(K) * 2ull;
+        }
         const size_t n_slabs = (static_cast<size_t>(N) + 31u) / 32u;
         const size_t n_tiles = n_slabs * 4u * (static_cast<size_t>(K) / 64u);
-        return n_tiles * ((kind == TileKind::TILE576) ? 576ull : 288ull);
+        const size_t tile_sz = (kind == TileKind::TILE576) ? 576ull
+                             : ((kind == TileKind::TILE320) ? 320ull : 288ull);
+        return n_tiles * tile_sz;
     }
 
     // Fast lightweight prefix detection (reads index.json or first shard header only; no mmap of weights).

@@ -709,8 +709,11 @@ kernel void tfc_bs_quant_x(
     }
 }
 
-// Tier-1 MSL template on <NB, MAX_NSG> fixes register array bounds at compile time (zero register spills);
+// Tier-1 MSL template on <NB, MAX_NSG> fixes array bounds at compile time (zero register spills);
 // Tier-2 FC_HEAD_DIM_D lets AIR dead-code-eliminate unused NSG slots and fold KW tail checks.
+// For NB >= 2 && KW == 64 (e.g. DFlash P=7, D=2048): keeps X_bp in register uint2s (zero SRAM/barrier),
+// uses coalesced 64-bit uint2 loads for W_bits, and distributes top-2 state across lanes 0..NB-1
+// (cutting live registers from ~77 -> ~47 and running all NB top-2 updates in parallel).
 template <uint NB, uint MAX_NSG>
 kernel void tfc_bs_score_impl(
     const device uint*   W_bits [[buffer(0)]],
@@ -728,12 +731,55 @@ kernel void tfc_bs_score_impl(
     const uint s = tgid * 4u + sg;
     if (s >= 2048u) return;
 
+    if (NB >= 2u && KW == 64u) {
+        uint2 x0[NB], x1[NB], x2[NB];
+        #pragma clang loop unroll(full)
+        for (uint b = 0u; b < NB; ++b) {
+            const device uint* xb = X_bp + ulong(b) * 192u;
+            x0[b] = *(const device uint2*)(xb + lane * 2u);
+            x1[b] = *(const device uint2*)(xb + 64u + lane * 2u);
+            x2[b] = *(const device uint2*)(xb + 128u + lane * 2u);
+        }
+        const float my_xpc = (lane < NB) ? X_pc[lane] : 0.0f;
+        float my_v0 = -INFINITY, my_v1 = -INFINITY;
+        uint  my_i0 = 0u, my_i1 = 0u;
+        const uint slot0 = s * p.R;
+        for (uint r = 0u; r < p.R; ++r) {
+            const uint slot = slot0 + r;
+            const uint2 w2 = *(const device uint2*)(W_bits + ulong(slot) * 64u + lane * 2u);
+            const float2 meta = (lane < NB) ? W_meta[slot] : float2(0.0f);
+            const uint orig_row = r * 2048u + s;
+            uint my_tot = 0u;
+            #pragma clang loop unroll(full)
+            for (uint b = 0u; b < NB; ++b) {
+                const uint c0 = popcount(w2.x & x0[b].x) + popcount(w2.y & x0[b].y);
+                const uint c1 = popcount(w2.x & x1[b].x) + popcount(w2.y & x1[b].y);
+                const uint c2 = popcount(w2.x & x2[b].x) + popcount(w2.y & x2[b].y);
+                const uint tot = simd_sum(c0 + (c1 << 1u) + (c2 << 2u));
+                if (lane == b) my_tot = tot;
+            }
+            if (lane < NB) {
+                const float sc = (2.0f * float(my_tot) - my_xpc + meta.y) * meta.x;
+                if (sc > my_v0) {
+                    my_v1 = my_v0; my_i1 = my_i0;
+                    my_v0 = sc;    my_i0 = orig_row;
+                } else if (sc > my_v1) {
+                    my_v1 = sc;    my_i1 = orig_row;
+                }
+            }
+        }
+        if (lane < NB) {
+            const ulong dst = ulong(lane) * 4096u + ulong(s) * 2u;
+            top2[dst + 0u].idx = my_i0; top2[dst + 0u].val = my_v0;
+            top2[dst + 1u].idx = my_i1; top2[dst + 1u].val = my_v1;
+        }
+        return;
+    }
+
     uint x0[NB][MAX_NSG], x1[NB][MAX_NSG], x2[NB][MAX_NSG];
-    float xpc[NB];
     #pragma clang loop unroll(full)
     for (uint b = 0u; b < NB; ++b) {
         const device uint* xb = X_bp + ulong(b) * (3u * KW);
-        xpc[b] = X_pc[b];
         #pragma clang loop unroll(full)
         for (uint k = 0u; k < MAX_NSG; ++k) {
             if (k < NSG) {
@@ -748,10 +794,9 @@ kernel void tfc_bs_score_impl(
         }
     }
 
-    float v0[NB], v1[NB];
-    uint  i0[NB], i1[NB];
-    #pragma clang loop unroll(full)
-    for (uint b = 0u; b < NB; ++b) { v0[b] = -INFINITY; v1[b] = -INFINITY; i0[b] = 0u; i1[b] = 0u; }
+    const float my_xpc = (lane < NB) ? X_pc[lane] : 0.0f;
+    float my_v0 = -INFINITY, my_v1 = -INFINITY;
+    uint  my_i0 = 0u, my_i1 = 0u;
 
     const uint slot0 = s * p.R;
     for (uint r = 0u; r < p.R; ++r) {
@@ -767,8 +812,9 @@ kernel void tfc_bs_score_impl(
                 w[k] = 0u;
             }
         }
-        const float2 meta = (lane == 0u) ? W_meta[slot] : float2(0.0f);
+        const float2 meta = (lane < NB) ? W_meta[slot] : float2(0.0f);
         const uint orig_row = r * 2048u + s;
+        uint my_tot = 0u;
         #pragma clang loop unroll(full)
         for (uint b = 0u; b < NB; ++b) {
             uint c0 = 0u, c1 = 0u, c2 = 0u;
@@ -780,26 +826,24 @@ kernel void tfc_bs_score_impl(
                     c2 += popcount(w[k] & x2[b][k]);
                 }
             }
-            const float tot = float(simd_sum(c0 + (c1 << 1u) + (c2 << 2u)));
-            if (lane == 0u) {
-                const float sc = (2.0f * tot - xpc[b] + meta.y) * meta.x;
-                if (sc > v0[b]) {
-                    v1[b] = v0[b]; i1[b] = i0[b];
-                    v0[b] = sc;    i0[b] = orig_row;
-                } else if (sc > v1[b]) {
-                    v1[b] = sc;    i1[b] = orig_row;
-                }
+            const uint tot = simd_sum(c0 + (c1 << 1u) + (c2 << 2u));
+            if (lane == b) my_tot = tot;
+        }
+        if (lane < NB) {
+            const float sc = (2.0f * float(my_tot) - my_xpc + meta.y) * meta.x;
+            if (sc > my_v0) {
+                my_v1 = my_v0; my_i1 = my_i0;
+                my_v0 = sc;    my_i0 = orig_row;
+            } else if (sc > my_v1) {
+                my_v1 = sc;    my_i1 = orig_row;
             }
         }
     }
 
-    if (lane == 0u) {
-        #pragma clang loop unroll(full)
-        for (uint b = 0u; b < NB; ++b) {
-            const ulong dst = ulong(b) * 4096u + ulong(s) * 2u;
-            top2[dst + 0u].idx = i0[b]; top2[dst + 0u].val = v0[b];
-            top2[dst + 1u].idx = i1[b]; top2[dst + 1u].val = v1[b];
-        }
+    if (lane < NB) {
+        const ulong dst = ulong(lane) * 4096u + ulong(s) * 2u;
+        top2[dst + 0u].idx = my_i0; top2[dst + 0u].val = my_v0;
+        top2[dst + 1u].idx = my_i1; top2[dst + 1u].val = my_v1;
     }
 }
 

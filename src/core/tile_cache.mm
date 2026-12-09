@@ -30,9 +30,18 @@ namespace mi {
 
 namespace {
 
-constexpr char     kTileCacheMagic[16] = {'M','O','M','E','T','A','L','_','T','I','L','E','Q','4','V','1'};
-constexpr uint64_t kTileCacheVersion   = 1ull;
-constexpr uint64_t kMaxHeaderBytes     = 100ull * 1024ull * 1024ull;
+constexpr char     kTileCacheMagicV1[16] = {'M','O','M','E','T','A','L','_','T','I','L','E','Q','4','V','1'};
+constexpr uint64_t kTileCacheVersionV1   = 1ull;
+constexpr char     kTileCacheMagicV2[16] = {'M','O','M','E','T','A','L','_','T','I','L','E','Q','4','V','2'};
+constexpr uint64_t kTileCacheVersionV2   = 2ull;
+constexpr uint64_t kMaxHeaderBytes       = 100ull * 1024ull * 1024ull;
+
+inline bool specs_need_v2(const std::vector<TileSpec>& specs) noexcept {
+    for (const auto& sp : specs) {
+        if (sp.kind == TileKind::TILE320 || sp.kind == TileKind::BF16_ALIGNED) return true;
+    }
+    return false;
+}
 
 struct alignas(8) TileCacheHeader {
     char     magic[16];
@@ -137,6 +146,7 @@ struct ShardFingerprint {
 
 void compute_fingerprint(const std::vector<ShardFingerprint>& shards,
                          const std::vector<TileSpec>& specs,
+                         const char magic[16], uint64_t version,
                          uint64_t& fp_lo, uint64_t& fp_hi, std::string& hex16) {
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
@@ -149,8 +159,8 @@ void compute_fingerprint(const std::vector<ShardFingerprint>& shards,
         feed(s.data(), s.size());
     };
 
-    feed(kTileCacheMagic, sizeof(kTileCacheMagic));
-    feed(&kTileCacheVersion, sizeof(kTileCacheVersion));
+    feed(magic, 16);
+    feed(&version, sizeof(version));
     const uint32_t n_sh = static_cast<uint32_t>(shards.size());
     feed(&n_sh, sizeof(n_sh));
     for (const auto& s : shards) {
@@ -268,6 +278,7 @@ void advise_tile_readahead(int fd, size_t file_size, id<MTLDevice> device) {
 }
 
 bool validate_existing_cache(const std::string& path,
+                             const char magic[16], uint64_t version,
                              uint64_t fp_lo, uint64_t fp_hi,
                              const std::vector<TileSpec>& specs,
                              size_t page_size,
@@ -282,8 +293,8 @@ bool validate_existing_cache(const std::string& path,
 
     TileCacheHeader hdr{};
     if (pread(fd.fd, &hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr))) return false;
-    if (std::memcmp(hdr.magic, kTileCacheMagic, sizeof(kTileCacheMagic)) != 0) return false;
-    if (hdr.version != kTileCacheVersion) return false;
+    if (std::memcmp(hdr.magic, magic, 16) != 0) return false;
+    if (hdr.version != version) return false;
     if (hdr.fp_lo != fp_lo || hdr.fp_hi != fp_hi) return false;
     if (hdr.num_entries != specs.size()) return false;
     if (hdr.total_file_bytes != fsz) return false;
@@ -310,6 +321,7 @@ bool validate_existing_cache(const std::string& path,
 }
 
 bool build_cache_file(const std::string& cache_path,
+                      const char magic[16], uint64_t version,
                       const std::vector<ShardFingerprint>& shards,
                       const std::vector<TileSpec>& specs,
                       uint64_t fp_lo, uint64_t fp_hi,
@@ -362,7 +374,7 @@ bool build_cache_file(const std::string& cache_path,
         }
     }
 
-    auto find_q4 = [&](const std::string& pfx, uint32_t N, uint32_t K,
+    auto find_q4 = [&](const std::string& pfx, uint32_t N, uint32_t K, uint32_t group_size,
                        const RawTensorLoc*& out_w, const RawTensorLoc*& out_s, const RawTensorLoc*& out_b) -> bool {
         auto iw = raw_idx.find(pfx + ".weight");
         auto is = raw_idx.find(pfx + ".scales");
@@ -373,12 +385,25 @@ bool build_cache_file(const std::string& cache_path,
         const RawTensorLoc& b = ib->second;
         if (w.dtype != DType::U32 || s.dtype != DType::BF16 || b.dtype != DType::BF16) return false;
         if (w.shape.size() != 2 || s.shape.size() != 2 || b.shape.size() != 2) return false;
+        const uint32_t groups = K / group_size;
         if (static_cast<uint64_t>(w.shape[0]) != N || static_cast<uint64_t>(w.shape[1]) != K / 8u) return false;
-        if (static_cast<uint64_t>(s.shape[0]) != N || static_cast<uint64_t>(s.shape[1]) != K / 64u) return false;
-        if (static_cast<uint64_t>(b.shape[0]) != N || static_cast<uint64_t>(b.shape[1]) != K / 64u) return false;
+        if (static_cast<uint64_t>(s.shape[0]) != N || static_cast<uint64_t>(s.shape[1]) != groups) return false;
+        if (static_cast<uint64_t>(b.shape[0]) != N || static_cast<uint64_t>(b.shape[1]) != groups) return false;
         if (w.nbytes != size_t(N) * (K / 8u) * 4u) return false;
-        if (s.nbytes != size_t(N) * (K / 64u) * 2u || b.nbytes != s.nbytes) return false;
+        if (s.nbytes != size_t(N) * groups * 2u || b.nbytes != s.nbytes) return false;
         out_w = &w; out_s = &s; out_b = &b;
+        return true;
+    };
+
+    auto find_bf16 = [&](const std::string& pfx, uint32_t N, uint32_t K,
+                         const RawTensorLoc*& out_w) -> bool {
+        auto iw = raw_idx.find(pfx + ".weight");
+        if (iw == raw_idx.end()) return false;
+        const RawTensorLoc& w = iw->second;
+        if (w.dtype != DType::BF16 || w.shape.size() != 2) return false;
+        if (static_cast<uint64_t>(w.shape[0]) != N || static_cast<uint64_t>(w.shape[1]) != K) return false;
+        if (w.nbytes != static_cast<size_t>(N) * static_cast<size_t>(K) * 2u) return false;
+        out_w = &w;
         return true;
     };
 
@@ -401,13 +426,20 @@ bool build_cache_file(const std::string& cache_path,
 
     for (size_t i = 0; i < specs.size(); ++i) {
         const auto& sp = specs[i];
-        if (sp.N == 0u || sp.K == 0u || (sp.K & 63u) != 0u) return false;
-        if (sp.kind == TileKind::TILE576 && (sp.N & 31u) != 0u) return false;
+        if (sp.N == 0u || sp.K == 0u) return false;
         BuildJob job;
         job.spec_idx = i;
-        if (!find_q4(sp.src_prefix0, sp.N, sp.K, job.w0, job.s0, job.b0)) return false;
-        if (sp.kind == TileKind::TILE576) {
-            if (!find_q4(sp.src_prefix1, sp.N, sp.K, job.w1, job.s1, job.b1)) return false;
+        if (sp.kind == TileKind::BF16_ALIGNED) {
+            if ((sp.K & 7u) != 0u) return false;
+            if (!find_bf16(sp.src_prefix0, sp.N, sp.K, job.w0)) return false;
+        } else {
+            if ((sp.K & 63u) != 0u) return false;
+            if (sp.kind == TileKind::TILE576 && (sp.N & 31u) != 0u) return false;
+            const uint32_t gs = (sp.kind == TileKind::TILE320) ? 32u : 64u;
+            if (!find_q4(sp.src_prefix0, sp.N, sp.K, gs, job.w0, job.s0, job.b0)) return false;
+            if (sp.kind == TileKind::TILE576) {
+                if (!find_q4(sp.src_prefix1, sp.N, sp.K, 64u, job.w1, job.s1, job.b1)) return false;
+            }
         }
         const size_t nb = TileQ4Cache::tile_nbytes(sp.N, sp.K, sp.kind);
         TileEntryRecord rec{};
@@ -477,15 +509,21 @@ bool build_cache_file(const std::string& cache_path,
                 }
 
                 const uint8_t* w0 = reinterpret_cast<const uint8_t*>(maps[job.w0->shard_idx].ptr) + job.w0->byte_offset;
-                const uint8_t* s0 = reinterpret_cast<const uint8_t*>(maps[job.s0->shard_idx].ptr) + job.s0->byte_offset;
-                const uint8_t* b0 = reinterpret_cast<const uint8_t*>(maps[job.b0->shard_idx].ptr) + job.b0->byte_offset;
-                if (sp.kind == TileKind::TILE576) {
-                    const uint8_t* w1 = reinterpret_cast<const uint8_t*>(maps[job.w1->shard_idx].ptr) + job.w1->byte_offset;
-                    const uint8_t* s1 = reinterpret_cast<const uint8_t*>(maps[job.s1->shard_idx].ptr) + job.s1->byte_offset;
-                    const uint8_t* b1 = reinterpret_cast<const uint8_t*>(maps[job.b1->shard_idx].ptr) + job.b1->byte_offset;
-                    TileQ4Cache::repack_tile576(w0, s0, b0, w1, s1, b1, sp.N, sp.K, scratch.data());
+                if (sp.kind == TileKind::BF16_ALIGNED) {
+                    std::memcpy(scratch.data(), w0, rec.data_nbytes);
                 } else {
-                    TileQ4Cache::repack_tile288(w0, s0, b0, sp.N, sp.K, scratch.data());
+                    const uint8_t* s0 = reinterpret_cast<const uint8_t*>(maps[job.s0->shard_idx].ptr) + job.s0->byte_offset;
+                    const uint8_t* b0 = reinterpret_cast<const uint8_t*>(maps[job.b0->shard_idx].ptr) + job.b0->byte_offset;
+                    if (sp.kind == TileKind::TILE576) {
+                        const uint8_t* w1 = reinterpret_cast<const uint8_t*>(maps[job.w1->shard_idx].ptr) + job.w1->byte_offset;
+                        const uint8_t* s1 = reinterpret_cast<const uint8_t*>(maps[job.s1->shard_idx].ptr) + job.s1->byte_offset;
+                        const uint8_t* b1 = reinterpret_cast<const uint8_t*>(maps[job.b1->shard_idx].ptr) + job.b1->byte_offset;
+                        TileQ4Cache::repack_tile576(w0, s0, b0, w1, s1, b1, sp.N, sp.K, scratch.data());
+                    } else if (sp.kind == TileKind::TILE320) {
+                        TileQ4Cache::repack_tile320(w0, s0, b0, sp.N, sp.K, scratch.data());
+                    } else {
+                        TileQ4Cache::repack_tile288(w0, s0, b0, sp.N, sp.K, scratch.data());
+                    }
                 }
 
                 if (!pwrite_all(out_fd.fd, scratch.data(), padded_nb, static_cast<off_t>(rec.data_offset))) {
@@ -507,8 +545,8 @@ bool build_cache_file(const std::string& cache_path,
     // 5. Write header + entry table, fsync, and atomically rename into place.
     std::vector<uint8_t> hdr_page(data_start, 0u);
     TileCacheHeader hdr{};
-    std::memcpy(hdr.magic, kTileCacheMagic, sizeof(kTileCacheMagic));
-    hdr.version = kTileCacheVersion;
+    std::memcpy(hdr.magic, magic, 16);
+    hdr.version = version;
     hdr.fp_lo = fp_lo;
     hdr.fp_hi = fp_hi;
     hdr.num_entries = static_cast<uint32_t>(specs.size());
@@ -632,6 +670,51 @@ void TileQ4Cache::repack_tile576(const uint8_t* w0_bytes, const uint8_t* s0_byte
     }
 }
 
+void TileQ4Cache::repack_tile320(const uint8_t* w_bytes, const uint8_t* s_bytes, const uint8_t* b_bytes,
+                                 uint32_t N, uint32_t K, uint8_t* dst) {
+    const LaneLut& lut = lane_lut();
+    const uint32_t KW  = K >> 3u;
+    const uint32_t G64 = K >> 6u;
+    const uint32_t G32 = K >> 5u;
+    const uint32_t n_slabs = (N + 31u) >> 5u;
+
+    for (uint32_t slab = 0u; slab < n_slabs; ++slab) {
+        const uint32_t n0 = slab << 5u;
+        uint8_t* slab_dst = dst + (static_cast<size_t>(slab) * G64 * 4u) * 320u;
+        for (uint32_t g = 0u; g < G64; ++g) {
+            uint8_t* g_dst = slab_dst + (static_cast<size_t>(g) * 4u) * 320u;
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                uint8_t* tile = g_dst + static_cast<size_t>(t) * 320u;
+                const uint32_t rbase = n0 + (t << 3u);
+                for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                    const uint32_t r = rbase + lut.fm[lane];
+                    if (r < N) {
+                        const uint32_t b = lut.b[lane];
+                        const size_t woff = (static_cast<size_t>(r) * KW + (g << 3u) + (b << 1u)) << 2u;
+                        std::memcpy(tile + lane * 8u, w_bytes + woff, 8u);
+                    } else {
+                        std::memset(tile + lane * 8u, 0, 8u);
+                    }
+                }
+                uint8_t* sb_dst = tile + 256u;
+                for (uint32_t fm = 0u; fm < 8u; ++fm) {
+                    const uint32_t r = rbase + fm;
+                    if (r < N) {
+                        const size_t soff0 = (static_cast<size_t>(r) * G32 + (g << 1u)) << 1u;
+                        const size_t soff1 = soff0 + 2u;
+                        std::memcpy(sb_dst + (fm * 2u + 0u) * 4u + 0u, s_bytes + soff0, 2u);
+                        std::memcpy(sb_dst + (fm * 2u + 0u) * 4u + 2u, b_bytes + soff0, 2u);
+                        std::memcpy(sb_dst + (fm * 2u + 1u) * 4u + 0u, s_bytes + soff1, 2u);
+                        std::memcpy(sb_dst + (fm * 2u + 1u) * 4u + 2u, b_bytes + soff1, 2u);
+                    } else {
+                        std::memset(sb_dst + (fm * 2u) * 4u, 0, 8u);
+                    }
+                }
+            }
+        }
+    }
+}
+
 bool TileQ4Cache::open_or_build(id device_id, const std::string& model_dir,
                                 const std::vector<TileSpec>& specs, bool prefetch_now) {
     release();
@@ -661,11 +744,15 @@ bool TileQ4Cache::open_or_build(id device_id, const std::string& model_dir,
         });
     }
 
+    const bool use_v2 = specs_need_v2(specs);
+    const char* magic = use_v2 ? kTileCacheMagicV2 : kTileCacheMagicV1;
+    const uint64_t version = use_v2 ? kTileCacheVersionV2 : kTileCacheVersionV1;
+
     uint64_t fp_lo = 0, fp_hi = 0;
     std::string hex16;
-    compute_fingerprint(shards, specs, fp_lo, fp_hi, hex16);
+    compute_fingerprint(shards, specs, magic, version, fp_lo, fp_hi, hex16);
 
-    const std::string path = cache_dir + "/tileq4_" + hex16 + ".bin";
+    const std::string path = cache_dir + (use_v2 ? "/tileq4_t320_" : "/tileq4_") + hex16 + ".bin";
     const std::string lock_path = path + ".lock";
     const size_t page_size = static_cast<size_t>(getpagesize());
 
@@ -673,14 +760,14 @@ bool TileQ4Cache::open_or_build(id device_id, const std::string& model_dir,
     size_t fsz = 0;
 
     // Fast path: check existing cache without locking first; if missing/stale, take flock and double-check.
-    bool valid = validate_existing_cache(path, fp_lo, fp_hi, specs, page_size, records, fsz);
+    bool valid = validate_existing_cache(path, magic, version, fp_lo, fp_hi, specs, page_size, records, fsz);
     if (!valid) {
         ScopedFd lfd(open(lock_path.c_str(), O_RDWR | O_CREAT, 0644));
         if (lfd.fd < 0) return false;
         if (flock(lfd.fd, LOCK_EX) != 0) return false;
-        valid = validate_existing_cache(path, fp_lo, fp_hi, specs, page_size, records, fsz);
+        valid = validate_existing_cache(path, magic, version, fp_lo, fp_hi, specs, page_size, records, fsz);
         if (!valid) {
-            valid = build_cache_file(path, shards, specs, fp_lo, fp_hi, page_size, records, fsz);
+            valid = build_cache_file(path, magic, version, shards, specs, fp_lo, fp_hi, page_size, records, fsz);
         }
         flock(lfd.fd, LOCK_UN);
     }
@@ -751,7 +838,7 @@ bool TileQ4Cache::open_or_build(id device_id, const std::string& model_dir,
             tv.offset   = r.data_offset - sub_ranges_[sr_idx].offset;
             tv.nbytes   = r.data_nbytes;
             tv.host_ptr = reinterpret_cast<const uint8_t*>(ptr) + r.data_offset;
-            tv.dtype    = DType::U8;
+            tv.dtype    = (specs[i].kind == TileKind::BF16_ALIGNED) ? DType::BF16 : DType::U8;
             tv.shape    = {static_cast<int64_t>(r.N), static_cast<int64_t>(r.K)};
             views_.emplace(specs[i].key, std::move(tv));
         }
