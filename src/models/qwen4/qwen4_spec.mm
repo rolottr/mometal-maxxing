@@ -368,7 +368,12 @@ void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, in
             sa.repeat_penalty   = sc.repeat_penalty;
             sa.presence_penalty = sc.presence_penalty;
             sa.seed             = sampler->next_seed();
-            if (sampler->has_penalties() && compactor.ready()) {
+            // Keep in-block & anchor presence_penalty in DFlash cand_select; only pass the full
+            // historical seen_bitset when repeat_penalty != 1.0 (passing historical seen_bitset with
+            // presence_penalty over-penalizes BitScreen's pre-penalty top-16 candidates on code/bench;
+            // target verify still applies exact full presence_penalty losslessly).
+            const bool need_hist_mask = (sc.repeat_penalty != 1.0f);
+            if (need_hist_mask && compactor.ready()) {
                 compactor.sync_seen(sampler);
                 sa.seen_mask_buf = compactor.seen_bitset_buffer();
                 sa.seen_mask_len = static_cast<uint32_t>(info.vocab_size);
@@ -640,17 +645,30 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     static const bool trace = std::getenv("MOMETAL_QWEN4_MTP_TRACE") != nullptr;
     const auto w0 = std::chrono::steady_clock::now();
 
-    // 1. Suffix-cache fast path: when an unambiguous prompt/session/repo continuation matches, verify it
+    // 1. ContextCopy V2 suffix-cache fast path: when an unambiguous prompt/session/repo continuation matches
+    // (or a 3-gram re-anchors within [cursor - 4, cursor + 96] while editing a multi-hunk file), verify it
     // directly and skip the DFlash 2 draft CB (run_chunk flushes df.pending_commit before capturing new hiddens).
     bool used_pld = false;
     bool from_suffix_stream = false;
+    bool was_stream_cont = false;
+    if (I.suffix.compact_epoch() != I.suffix_compact_epoch) {
+        I.suffix_compact_epoch = I.suffix.compact_epoch();
+        if (I.suffix_from_sess) {
+            I.suffix_cursor = -1;
+            I.suffix_stale_steps = 0;
+        }
+    }
+    const int32_t prev_cursor = I.suffix_cursor;
+    const bool prev_from_sess = I.suffix_from_sess;
+    const int prev_stale = I.suffix_stale_steps;
     std::vector<int> vt;
     vt.reserve(static_cast<size_t>(spec_cap_k + 1));
     vt.push_back(anchor_token);
 
     if (I.pld_enabled && spec_cap_k >= 2 && I.token_history.size() >= 2u) {
-        // Keep MoE verify within the fused M <= 8 decode fast path (M=16 crosses into the
-        // 7-dispatch grouped-GEMV path, which is slower per token than M=8 even at 100% accept).
+        // Keep verify within the fused M <= 8 decode fast path (quiet-GPU M4 Max Q4_g32 + BF16 HC + Q8 head:
+        // M=8 = 13.22 ms -> 1.65 ms/tok [605 tok/s] vs M=12 = 31.42 ms [382 tok/s] and M=15 = 34.85 ms [430 tok/s],
+        // since M > 8 drops HC, GDN, Attn, MoE, and Q8 head out of their fused M <= 8 kernels).
         const int pld_cap = 7;
         const int pld_max_k = std::min(spec_cap_k, pld_cap);
         if (D.suffix_stream.pos < D.suffix_stream.len && anchor_token == D.suffix_stream.expect_anchor &&
@@ -664,46 +682,39 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
             if (vt.size() >= 3u) {
                 used_pld = true;
                 from_suffix_stream = true;
+                was_stream_cont = true;
             } else {
                 vt.resize(1);
                 D.suffix_stream.reset();
             }
         } else {
             D.suffix_stream.reset();
-            if (I.suffix.compact_epoch() != I.suffix_compact_epoch) {
-                I.suffix_compact_epoch = I.suffix.compact_epoch();
-                if (I.suffix_from_sess) I.suffix_cursor = -1;
-            }
             const SuffixResult sr0 = I.suffix.lookup(
                 I.token_history, anchor_token, /*mtp_d1=*/-1, SuffixBranch::MAX_CONT,
                 I.suffix_cursor, I.suffix_from_sess);
-            if (sr0.n_branches >= 1) {
+            if (mi::spec::ContextCopyV2Policy::accept_lookup(
+                    sr0, I.suffix_cursor, I.suffix_from_sess, I.suffix_stale_steps)) {
                 const SuffixBranch& top = sr0.b[0];
-                const bool cur_near = (I.suffix_cursor >= 0 && top.from_session == I.suffix_from_sess &&
-                                       top.best_pos >= I.suffix_cursor - 8 && top.best_pos <= I.suffix_cursor + 96);
-                const bool unambiguous = (sr0.n_branches == 1) || cur_near ||
-                                         (top.match_len >= 6 && top.match_len >= sr0.b[1].match_len + 2);
-                const int min_match = 8;
-                const int min_cont  = 5;
-                if (unambiguous && top.match_len >= min_match && top.cont_len >= min_cont) {
-                    D.suffix_stream.load(top.cont, top.cont_len);
-                    D.suffix_stream.expect_anchor = anchor_token;
-                    I.suffix_cursor = top.best_pos - 1;
-                    I.suffix_from_sess = top.from_session;
-                    I.suffix_stale_steps = 0;
-                    const int take = std::min(pld_max_k, D.suffix_stream.len);
-                    for (int j = 0; j < take; ++j) {
-                        const int tok = D.suffix_stream.buf[j];
-                        if (tok < 0 || tok >= V) break;
-                        vt.push_back(tok);
-                    }
-                    if (vt.size() >= 3u) {
-                        used_pld = true;
-                        from_suffix_stream = true;
-                    } else {
-                        vt.resize(1);
-                        D.suffix_stream.reset();
-                    }
+                D.suffix_stream.load(top.cont, top.cont_len);
+                D.suffix_stream.expect_anchor = anchor_token;
+                I.suffix_cursor = top.best_pos - 1;
+                I.suffix_from_sess = top.from_session;
+                I.suffix_stale_steps = 0;
+                const int take = std::min(pld_max_k, D.suffix_stream.len);
+                for (int j = 0; j < take; ++j) {
+                    const int tok = D.suffix_stream.buf[j];
+                    if (tok < 0 || tok >= V) break;
+                    vt.push_back(tok);
+                }
+                if (vt.size() >= 3u) {
+                    used_pld = true;
+                    from_suffix_stream = true;
+                } else {
+                    vt.resize(1);
+                    D.suffix_stream.reset();
+                    I.suffix_cursor = prev_cursor;
+                    I.suffix_from_sess = prev_from_sess;
+                    I.suffix_stale_steps = prev_stale;
                 }
             }
         }
@@ -754,7 +765,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
                 const SamplerConfig& sc = sampler->config();
                 rp = sc.repeat_penalty;
                 pp = sc.presence_penalty;
-                if (sampler->has_penalties() && I.compactor.ready()) {
+                if (rp != 1.0f && I.compactor.ready()) {
                     I.compactor.sync_seen(sampler);
                     seen_ptr = I.compactor.seen_bitset_words();
                     seen_len = static_cast<size_t>(V);
@@ -826,18 +837,25 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         const bool has_vc = (v_margin > 0.0f && I.compactor.ready());
         const LogitCand* all_cands = has_vc ? I.compactor.cands_host() : nullptr;
         const uint32_t* cand_cnts = has_vc ? I.compactor.counts_host() : nullptr;
-        bool need_full = (all_cands == nullptr || cand_cnts == nullptr);
-        if (!need_full) {
+        uint32_t overflow_mask = 0u;
+        if (all_cands == nullptr || cand_cnts == nullptr) {
+            overflow_mask = (1u << static_cast<uint32_t>(k + 1)) - 1u;
+        } else {
             for (int j = 0; j <= k; ++j) {
-                if (cand_cnts[j] == 0u || cand_cnts[j] > Impl::Mtp::kMaxVerifyCands) { need_full = true; break; }
+                if (cand_cnts[j] == 0u || cand_cnts[j] > Impl::Mtp::kMaxVerifyCands) {
+                    overflow_mask |= (1u << static_cast<uint32_t>(j));
+                }
             }
         }
-        id tmp_lg = nil;
-        const float* lg = need_full ? I.read_private_vlogits_tmp(static_cast<uint32_t>(k + 1), tmp_lg) : nullptr;
+        const float* lg = (overflow_mask != 0u)
+            ? I.read_private_vlogits_rows(overflow_mask, static_cast<uint32_t>(k + 1))
+            : nullptr;
         const float* lg_rows[q4m::Branches::kVerifyRows]{};
         const LogitCand* gc_rows[q4m::Branches::kVerifyRows]{};
         for (int j = 0; j <= k; ++j) {
-            lg_rows[j] = lg ? (lg + static_cast<size_t>(j) * V) : nullptr;
+            lg_rows[j] = (lg && (((overflow_mask >> static_cast<uint32_t>(j)) & 1u) != 0u))
+                ? (lg + static_cast<size_t>(j) * V)
+                : nullptr;
             gc_rows[j] = all_cands ? (all_cands + static_cast<size_t>(j) * Impl::Mtp::kMaxVerifyCands) : nullptr;
         }
         int eos_for_call = eos.empty() ? -1 : eos[0];
@@ -873,27 +891,9 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     const int bonus_tok = out_tokens.back();
     D.suffix_stream.advance_after_round(from_suffix_stream, k, n, hit_eos_stop, bonus_tok, eos);
 
-    if (used_pld) {
-        if (n > 0) {
-            if (I.suffix_cursor >= 0) {
-                I.suffix_cursor += static_cast<int32_t>(n + 1);
-                I.suffix_stale_steps = 0;
-            }
-            if (n == k) I.suffix_streak = std::min(I.suffix_streak + 1, 4);
-            else if (n >= 4) I.suffix_streak = std::max(1, I.suffix_streak);
-            else I.suffix_streak = 0;
-        } else {
-            I.suffix_cursor = -1;
-            I.suffix_streak = 0;
-            I.suffix_stale_steps = 0;
-        }
-    } else {
-        I.suffix_streak = 0;
-        if (I.suffix_cursor >= 0 && ++I.suffix_stale_steps >= 4) {
-            I.suffix_cursor = -1;
-            I.suffix_stale_steps = 0;
-        }
-    }
+    mi::spec::ContextCopyV2Policy::update_after_round(
+        used_pld, was_stream_cont, k, n, prev_cursor, prev_from_sess, prev_stale,
+        I.suffix_cursor, I.suffix_from_sess, I.suffix_streak, I.suffix_stale_steps);
 
     const auto w2 = std::chrono::steady_clock::now();
     const double draft_wall_ms = std::chrono::duration<double, std::milli>(w1 - w0).count();

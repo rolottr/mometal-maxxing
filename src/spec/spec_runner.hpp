@@ -150,4 +150,84 @@ struct SuffixStreamState {
     }
 };
 
+// ContextCopy V2 diff-aware cursor & fast 3-gram re-anchor policy (pure C++20, unit-testable).
+// Preserves the source cursor across multi-hunk edit rejections for up to `kMaxStaleSteps` rounds and
+// re-anchors on a 3-gram (`min_match = 3, min_cont = 3`) inside `[cursor - kLookback, cursor + kLookahead]`,
+// while keeping strict `min_match = 8, min_cont = 5` outside the cursor window to prevent false positives.
+struct ContextCopyV2Policy {
+    static constexpr int     kMaxStaleSteps = 24;
+    static constexpr int32_t kLookback      = 4;
+    static constexpr int32_t kLookahead     = 96;
+    static constexpr int     kNearMinMatch  = 3;
+    static constexpr int     kNearMinCont   = 3;
+    static constexpr int     kColdMinMatch  = 8;
+    static constexpr int     kColdMinCont   = 5;
+
+    static bool is_pos_near(int32_t pos, bool from_sess, int32_t cursor, bool cursor_from_sess, int stale_steps) noexcept {
+        return cursor >= 0 && stale_steps <= kMaxStaleSteps && from_sess == cursor_from_sess &&
+               pos >= cursor - kLookback && pos <= cursor + kLookahead;
+    }
+
+    static bool accept_lookup(const SuffixResult& sr, int32_t cursor, bool cursor_from_sess,
+                              int stale_steps, bool* out_cur_near = nullptr) noexcept {
+        if (sr.n_branches < 1) {
+            if (out_cur_near) *out_cur_near = false;
+            return false;
+        }
+        const SuffixBranch& top = sr.b[0];
+        const bool cur_near = is_pos_near(top.best_pos, top.from_session, cursor, cursor_from_sess, stale_steps);
+        if (out_cur_near) *out_cur_near = cur_near;
+        const bool b1_near = (sr.n_branches >= 2) &&
+                             is_pos_near(sr.b[1].best_pos, sr.b[1].from_session, cursor, cursor_from_sess, stale_steps);
+        const bool unambiguous = (sr.n_branches == 1) ||
+                                 (cur_near && (!b1_near || top.match_len >= sr.b[1].match_len + 2)) ||
+                                 (top.match_len >= 6 && top.match_len >= sr.b[1].match_len + 2);
+        const int min_match = cur_near ? kNearMinMatch : kColdMinMatch;
+        const int min_cont  = cur_near ? kNearMinCont  : kColdMinCont;
+        return unambiguous && top.match_len >= min_match && top.cont_len >= min_cont;
+    }
+
+    static void update_after_round(bool used_pld, bool was_stream_cont, int k, int accepted,
+                                   int32_t prev_cursor, bool prev_from_sess, int prev_stale,
+                                   int32_t& cursor, bool& cursor_from_sess, int& streak, int& stale_steps) noexcept {
+        if (used_pld) {
+            if (accepted > 0) {
+                if (cursor >= 0) {
+                    cursor += static_cast<int32_t>(accepted + 1);
+                    stale_steps = 0;
+                }
+                if (accepted == k) streak = std::min(streak + 1, 4);
+                else if (accepted >= 4) streak = std::max(1, streak);
+                else streak = 0;
+            } else {
+                streak = 0;
+                if (was_stream_cont && prev_cursor >= 0) {
+                    // Active copy stream hit an edit hunk: anchor matched at prev_cursor + 1; hold cursor for re-anchor.
+                    cursor = prev_cursor + 1;
+                    cursor_from_sess = prev_from_sess;
+                    stale_steps = 1;
+                } else if (prev_cursor >= 0) {
+                    // Speculative re-anchor missed: restore prior cursor without corrupting edit-hunk anchor.
+                    cursor = prev_cursor;
+                    cursor_from_sess = prev_from_sess;
+                    stale_steps = prev_stale + 1;
+                    if (stale_steps > kMaxStaleSteps) {
+                        cursor = -1;
+                        stale_steps = 0;
+                    }
+                } else {
+                    cursor = -1;
+                    stale_steps = 0;
+                }
+            }
+        } else {
+            streak = 0;
+            if (cursor >= 0 && ++stale_steps > kMaxStaleSteps) {
+                cursor = -1;
+                stale_steps = 0;
+            }
+        }
+    }
+};
+
 } // namespace mi::spec

@@ -372,6 +372,60 @@ void test_v2_penalty_compaction_and_z_fixed(const std::string& shader_dir) {
         }
         check(max_l1 < 1e-12, "logit_compactor_negative_logits_penalty_parity_l1_1e12");
     }
+
+    // Verify tight repeat_penalty == 1.0 presence_penalty margin (both pp = +1.5 and pp = -1.5),
+    // including tokens newly observed AFTER GPU compaction (S_j > S_0 during speculative verify blocks).
+    for (float test_pp : {1.5f, -1.5f}) {
+        mi::SamplerConfig psc{};
+        psc.temperature = 0.7f;
+        psc.top_k = 0;
+        psc.top_p = 0.95f;
+        psc.presence_penalty = test_pp;
+        psc.repeat_penalty = 1.0f;
+        mi::Sampler ps(psc);
+        ps.observe(10);
+        ps.observe(42);
+
+        std::vector<float> plog(V, -35.0f);
+        plog[10] = 14.0f;   // seen raw max
+        plog[42] = 13.4f;   // seen runner-up
+        plog[77] = 12.6f;   // unseen at compaction, will be newly observed in S_j
+        plog[88] = 11.8f;   // unseen
+        plog[99] = 4.2f;    // tail candidate near cutoff
+        plog[123] = -2.0f;  // below cutoff (should be filtered out)
+
+        const uint32_t am_id = 10u;
+        mi::spec::LogitCompactor comp;
+        comp.init(ctx, V, 1u, MAX_CANDS);
+        id<MTLBuffer> b_pl = (id<MTLBuffer>)ctx.alloc_shared_copy(plog.data(), plog.size() * sizeof(float));
+        id<MTLBuffer> b_am = (id<MTLBuffer>)ctx.alloc_shared_copy(&am_id, sizeof(am_id));
+
+        id<MTLCommandBuffer> pcb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
+        id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
+        comp.encode_from_argmax(penc, b_pl, b_am, 1u, &ps);
+        [penc endEncoding];
+        [pcb commit];
+        [pcb waitUntilCompleted];
+        mi::MetalContext::check_command_buffer(pcb, "LogitCompactor::pp_tight_margin");
+
+        // Now simulate mid-block acceptance observing token 77 (S_j > S_0) and check exact L1 parity!
+        ps.observe(77);
+        std::vector<int> i_f, i_g;
+        std::vector<double> p_f, p_g;
+        ps.extract_target_distribution(nullptr, 0u, 0u, plog.data(), static_cast<int>(V), i_f, p_f);
+        ps.extract_target_distribution(comp.cands_host(), comp.counts_host()[0], MAX_CANDS,
+                                       nullptr, static_cast<int>(V), i_g, p_g);
+        double rl1 = (i_f.size() == i_g.size()) ? 0.0 : 1.0;
+        if (rl1 == 0.0) {
+            for (size_t k = 0; k < i_f.size(); ++k) {
+                if (i_f[k] != i_g[k]) rl1 += 1.0;
+                rl1 += std::fabs(p_f[k] - p_g[k]);
+            }
+        }
+        check(comp.counts_host()[0] <= MAX_CANDS && rl1 < 1e-12,
+              (test_pp > 0.0f) ? "logit_compactor_rp1_pos_pp_midblock_parity_l1_1e12"
+                               : "logit_compactor_rp1_neg_pp_midblock_parity_l1_1e12");
+    }
 }
 
 void test_embedded_metallibs_and_tfc_ops() {

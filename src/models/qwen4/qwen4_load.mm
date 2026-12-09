@@ -707,7 +707,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         T.argmax = buf(16, true);
         T.vlogits = buf(size_t(q4m::Branches::kVerifyRows) * vocab * 4, false);
         T.vargmax = buf(size_t(q4m::Branches::kVerifyRows) * 4, true);
-        I.init_verify_compact();
+        I.init_verify_compact(vocab);
         // BitScreen draft head over the first bs_vocab rows (all whole 2048-row blocks) and the first bs_small rows, the
         // EOS ids past them as extra candidates (see Mtp::bs_small).
         const char* head_env = std::getenv("MOMETAL_QWEN4_MTP_HEAD");
@@ -1397,8 +1397,11 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     for (int j = 0; j < n_gdn; ++j) mtp.gv.push_back(br.new_gdn_verify());
     mtp.vlogits = buf(size_t(q4m::Branches::kVerifyRows) * vocab * 4u, false);
     mtp.vargmax = buf(size_t(q4m::Branches::kVerifyRows) * 4u, true);
-    init_verify_compact();
+    init_verify_compact(vocab);
     df.dyn.init_priors(static_cast<int>(exec_steps.size()), static_cast<int>(layers.size()));
+    if (dims.q4_group_size == 32u && (dims.hc_bf16 || lm_head.bits == 8u)) {
+        df.dyn.set_qwen4_g32_profile(static_cast<int>(exec_steps.size()), static_cast<int>(layers.size()));
+    }
 
     const size_t ring_sz = size_t(Hkv) * win * Dh * sizeof(uint16_t);
     df.k_cache.resize(static_cast<size_t>(c.num_layers), nil);
@@ -1484,9 +1487,9 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     }
 }
 
-void Qwen4Model::Impl::init_verify_compact() {
+void Qwen4Model::Impl::init_verify_compact(int vocab) {
     if (compactor.ready()) return;
-    compactor.init(ctx, static_cast<uint32_t>(info.vocab_size), q4m::Branches::kVerifyRows, Mtp::kMaxVerifyCands);
+    compactor.init(ctx, static_cast<uint32_t>(vocab), q4m::Branches::kVerifyRows, Mtp::kMaxVerifyCands);
 }
 
 

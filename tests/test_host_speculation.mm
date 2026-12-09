@@ -20,6 +20,7 @@
 
 #include "prefix_cache.hpp"
 #include "sampler.hpp"
+#include "spec_runner.hpp"
 #include "suffix_cache.hpp"
 #include "wide_dag.hpp"
 
@@ -1694,6 +1695,135 @@ bool test_adaptive_m2_to_m8_cost_and_calibration() {
     return true;
 }
 
+// ============================================================================
+// Lossless sampled PLD (q = delta(x_draft)) verification with and without presence_penalty
+// ============================================================================
+bool test_lossless_sampled_pld_and_context_copy_v2() {
+    constexpr int V = 4;
+    const std::vector<float> base_lg = {1.4f, 1.1f, 0.7f, 0.2f};
+
+    auto target_dist = [&](const SamplerConfig& sc, const std::vector<int>& seen) -> std::vector<double> {
+        Sampler ref(sc);
+        for (int tok : seen) ref.observe(tok);
+        std::vector<int> ids;
+        std::vector<double> probs;
+        ref.extract_target_distribution(nullptr, 0u, 0u, base_lg.data(), V, ids, probs);
+        std::vector<double> full(V, 0.0);
+        for (size_t i = 0; i < ids.size(); ++i) full[static_cast<size_t>(ids[i])] = probs[i];
+        return full;
+    };
+
+    auto run_pld_mc = [&](float pp, const char* label) -> bool {
+        SamplerConfig sc{};
+        sc.temperature = 0.7f;
+        sc.top_k = 0;
+        sc.top_p = 0.95f;
+        sc.presence_penalty = pp;
+        sc.repeat_penalty = 1.0f;
+
+        const std::vector<double> p0 = target_dist(sc, {});
+        std::vector<double> p_joint(V * V, 0.0);
+        for (int y0 = 0; y0 < V; ++y0) {
+            const std::vector<double> p1 = target_dist(sc, {y0});
+            for (int y1 = 0; y1 < V; ++y1) {
+                p_joint[static_cast<size_t>(y0 * V + y1)] = p0[static_cast<size_t>(y0)] * p1[static_cast<size_t>(y1)];
+            }
+        }
+
+        // Fixed deterministic PLD draft block: vt = [anchor, d0=1, d1=2, d2=0] (q = delta(x_draft)).
+        const int vt[4] = {3, 1, 2, 0};
+        const std::vector<int> eos;
+        constexpr uint64_t N = 120000;
+        std::vector<uint64_t> cnt_joint(V * V, 0);
+        uint64_t acc0_cnt = 0;
+        uint64_t rej0_emitted_d0 = 0;
+
+        Sampler s(sc);
+        for (uint64_t t = 0; t < N; ++t) {
+            s.reset(90000ULL + t + (pp != 0.0f ? 500000ULL : 0ULL));
+            std::vector<int> out;
+            auto row_lg = [&](int) -> const float* { return base_lg.data(); };
+            const auto res = mi::spec::verify_sampled_deterministic_linear(
+                /*k=*/3, vt, s, /*all_cands=*/nullptr, /*cand_cnts=*/nullptr,
+                /*max_cands=*/0u, V, row_lg, eos, out);
+            CHECK(!out.empty(), "%s: empty verify output", label);
+            const int y0 = out[0];
+            if (res.accepted >= 1) {
+                CHECK(y0 == vt[1], "%s: accepted y0 mismatch", label);
+                ++acc0_cnt;
+            } else if (y0 == vt[1]) {
+                ++rej0_emitted_d0;
+            }
+            int y1 = -1;
+            if (out.size() >= 2u) {
+                y1 = out[1];
+            } else {
+                // Rejected at position 0: observe emitted y0 and draw y1 from target to verify joint parity.
+                s.observe(y0);
+                y1 = s.sample(base_lg.data(), V);
+            }
+            CHECK(y0 >= 0 && y0 < V && y1 >= 0 && y1 < V, "%s: out-of-range emitted (%d, %d)", label, y0, y1);
+            cnt_joint[static_cast<size_t>(y0 * V + y1)]++;
+        }
+
+        // Exact residual property: rejecting d0 under q=delta(d0) zeroes p(d0), so d0 is NEVER emitted on rejection.
+        CHECK(rej0_emitted_d0 == 0u, "%s: rejected d0 emitted %llu times (residual must zero d0)",
+              label, static_cast<unsigned long long>(rej0_emitted_d0));
+
+        // Exact acceptance rate property: P(accept d0) == min(1, p0(d0)) = p0(d0).
+        const double emp_acc0 = static_cast<double>(acc0_cnt) / static_cast<double>(N);
+        CHECK(std::fabs(emp_acc0 - p0[static_cast<size_t>(vt[1])]) < 0.008,
+              "%s: accept rate %.5f != p0(d0)=%.5f", label, emp_acc0, p0[static_cast<size_t>(vt[1])]);
+
+        // Joint 2-token exact target distribution parity (chi-squared + TVD).
+        double chi2 = 0.0, tv = 0.0;
+        compute_chi2_tv(cnt_joint, p_joint, N, chi2, tv);
+        int active_cells = 0;
+        for (double p : p_joint) if (p > 0.0) ++active_cells;
+        CHECK(tv < 0.006 && chi2 < chi2_crit_1e5(std::max(1, active_cells - 1)),
+              "%s: joint parity failed TV=%.5f chi2=%.2f (df=%d)", label, tv, chi2, active_cells - 1);
+        std::printf("  [OK] %s: emp_acc0=%.4f (exact=%.4f), rej_d0=0, joint TV=%.5f chi2=%.2f\n",
+                    label, emp_acc0, p0[static_cast<size_t>(vt[1])], tv, chi2);
+        return true;
+    };
+
+    if (!run_pld_mc(0.0f, "Sampled PLD (T=0.7, top_p=0.95, pp=0.0)")) return false;
+    if (!run_pld_mc(1.5f, "Sampled PLD (T=0.7, top_p=0.95, pp=1.5)")) return false;
+
+    // Boundary checks: draft outside support (p(d0)=0 -> 0% accept) and point-mass target (p(d0)=1 -> 100% accept).
+    {
+        SamplerConfig sc{};
+        sc.temperature = 0.7f;
+        sc.top_k = 2;
+        sc.top_p = 1.0f;
+        Sampler s(sc);
+        const int vt_zero[2] = {0, 3}; // token 3 is outside top_k=2
+        const std::vector<int> eos;
+        auto row_lg = [&](int) -> const float* { return base_lg.data(); };
+        for (uint64_t t = 0; t < 200; ++t) {
+            s.reset(1000ULL + t);
+            std::vector<int> out;
+            const auto res = mi::spec::verify_sampled_deterministic_linear(
+                1, vt_zero, s, nullptr, nullptr, 0u, V, row_lg, eos, out);
+            CHECK(res.accepted == 0 && out.size() == 1u && (out[0] == 0 || out[0] == 1),
+                  "Zero-prob PLD draft should never accept");
+        }
+
+        const std::vector<float> sharp_lg = {30.0f, -30.0f, -30.0f, -30.0f};
+        auto sharp_row = [&](int) -> const float* { return sharp_lg.data(); };
+        const int vt_one[2] = {3, 0};
+        for (uint64_t t = 0; t < 200; ++t) {
+            s.reset(2000ULL + t);
+            std::vector<int> out;
+            const auto res = mi::spec::verify_sampled_deterministic_linear(
+                1, vt_one, s, nullptr, nullptr, 0u, V, sharp_row, eos, out);
+            CHECK(res.accepted == 1 && out.size() == 2u && out[0] == 0 && out[1] == 0,
+                  "Unit-prob PLD draft should always accept");
+        }
+    }
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::printf("[RUN ] %s\n", name);
     const auto t0 = std::chrono::steady_clock::now();
@@ -1721,6 +1851,7 @@ int main() {
     run_test("7. BayesRiskM1Gate + OnlineTempCalibrator causality & stability", test_bayes_risk_m1_gate_and_online_temp_calibrator);
     run_test("8. PrefixCacheManager true-LRU (disk try_restore + RAM touch_prefix)", test_prefix_cache_true_lru);
     run_test("9. Adaptive M=2..8 cost curve + BayesRiskM1Gate t2_ms + monotonic cal", test_adaptive_m2_to_m8_cost_and_calibration);
+    run_test("10. Lossless sampled PLD (q=delta, pp=0 & pp=1.5, 120k MC chi-squared)", test_lossless_sampled_pld_and_context_copy_v2);
 
     std::printf("=== Summary: %d passed, %d failed ===\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

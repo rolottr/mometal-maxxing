@@ -7,6 +7,7 @@
 
 #include "ane_policy.hpp"
 #include "attn_params.hpp"
+#include "dyn_horizon.hpp"
 #include "memory_governor.hpp"
 #include "mometal_abi.h"
 #include "mometal_fc.h"
@@ -1294,6 +1295,157 @@ void test_lfm3_chat_template_and_fsm() {
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+void test_wave3_dyn_horizon_and_context_copy_v2() {
+    // 1. DynHorizon legacy g64 defaults must remain intact.
+    {
+        mi::spec::DynHorizon dh_g64;
+        check(std::fabs(dh_g64.scale_lut[1] - 0.420f) < 1e-6f &&
+              std::fabs(dh_g64.scale_lut[8] - 1.000f) < 1e-6f &&
+              std::fabs(dh_g64.rho_draft - 0.095f) < 1e-6f &&
+              dh_g64.bin_power == 1 &&
+              std::fabs(dh_g64.prior_weight - 4.0f) < 1e-6f &&
+              std::fabs(dh_g64.obs_decay - 0.96f) < 1e-6f,
+              "dyn_horizon_legacy_g64_defaults_preserved");
+    }
+
+    // 2. DynHorizon Qwen4 g32 profile: LUT, convex c^3 binning, monotonicity, determinism & reset.
+    {
+        mi::spec::DynHorizon dh;
+        dh.set_qwen4_g32_profile();
+        check(std::fabs(dh.scale_lut[1] - 0.559f) < 1e-6f &&
+              std::fabs(dh.scale_lut[4] - 0.820f) < 1e-6f &&
+              std::fabs(dh.scale_lut[8] - 1.000f) < 1e-6f &&
+              std::fabs(dh.rho_draft - 0.085f) < 1e-6f &&
+              dh.bin_power == 3,
+              "dyn_horizon_qwen4_g32_profile_params");
+
+        // Convex c^3 binning compresses mid-range overconfidence into low bins while keeping top confidence separated.
+        const int b_mid = mi::spec::DynHorizon::bin_of(0.70f, dh.bin_power);
+        const int b_hi  = mi::spec::DynHorizon::bin_of(0.95f, dh.bin_power);
+        const int b_top = mi::spec::DynHorizon::bin_of(0.995f, dh.bin_power);
+        check(b_mid <= 5 && b_hi >= 13 && b_top == mi::spec::DynHorizon::kBins - 1,
+              "dyn_horizon_g32_convex_binning_separation");
+
+        const float flat_c[7]  = {0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f};
+        const float sharp_c[7] = {0.995f, 0.995f, 0.995f, 0.995f, 0.995f, 0.995f, 0.995f};
+        const int k_flat  = dh.choose_k(7, flat_c);
+        const int k_sharp = dh.choose_k(7, sharp_c);
+        check(k_flat <= 2 && k_sharp == 7 && k_flat < k_sharp,
+              "dyn_horizon_g32_monotonic_horizon_selection");
+
+        // Determinism and reset parity.
+        mi::spec::DynHorizon dh2;
+        dh2.set_qwen4_g32_profile();
+        const float mixed_c[7] = {0.92f, 0.85f, 0.65f, 0.45f, 0.30f, 0.20f, 0.15f};
+        for (int r = 0; r < 10; ++r) {
+            const int k1 = dh.choose_k(7, mixed_c);
+            const int k2 = dh2.choose_k(7, mixed_c);
+            check(k1 == k2, "dyn_horizon_g32_deterministic_choose");
+            dh.observe(k1, (r % 3 == 0) ? 1 : 0, mixed_c);
+            dh2.observe(k2, (r % 3 == 0) ? 1 : 0, mixed_c);
+        }
+        dh.reset_cal();
+        dh2.reset_cal();
+        check(dh.choose_k(7, flat_c) == k_flat && dh.choose_k(7, sharp_c) == k_sharp,
+              "dyn_horizon_g32_reset_exact");
+    }
+
+    // 3. ContextCopyV2Policy: 3-gram cursor re-anchor, stale window, ambiguity guard, and cursor preservation.
+    {
+        using P = mi::spec::ContextCopyV2Policy;
+        mi::SuffixResult sr{};
+        sr.n_branches = 1;
+        sr.b[0].match_len = 3;
+        sr.b[0].cont_len = 6;
+        sr.b[0].best_pos = 120;
+        sr.b[0].from_session = true;
+
+        // Cold lookup rejects 3-gram (and even 7-gram); requires >= 8 match and >= 5 cont.
+        bool near = true;
+        check(!P::accept_lookup(sr, -1, true, 0, &near) && !near, "context_copy_v2_cold_rejects_3gram");
+        sr.b[0].match_len = 7;
+        check(!P::accept_lookup(sr, -1, true, 0), "context_copy_v2_cold_rejects_7gram");
+        sr.b[0].match_len = 8;
+        sr.b[0].cont_len = 4;
+        check(!P::accept_lookup(sr, -1, true, 0), "context_copy_v2_cold_rejects_short_cont");
+        sr.b[0].cont_len = 5;
+        check(P::accept_lookup(sr, -1, true, 0), "context_copy_v2_cold_accepts_8gram");
+
+        // Cursor-near 3-gram inside [cursor - 4, cursor + 96] while stale_steps <= 24.
+        sr.b[0].match_len = 3;
+        sr.b[0].cont_len = 3;
+        sr.b[0].best_pos = 96;   // cursor - 4
+        check(P::accept_lookup(sr, 100, true, 24, &near) && near, "context_copy_v2_near_lower_bound_3gram");
+        sr.b[0].best_pos = 196;  // cursor + 96
+        check(P::accept_lookup(sr, 100, true, 24, &near) && near, "context_copy_v2_near_upper_bound_3gram");
+        sr.b[0].best_pos = 95;   // outside lookback
+        check(!P::accept_lookup(sr, 100, true, 1, &near) && !near, "context_copy_v2_outside_lookback_rejected");
+        sr.b[0].best_pos = 197;  // outside lookahead
+        check(!P::accept_lookup(sr, 100, true, 1, &near) && !near, "context_copy_v2_outside_lookahead_rejected");
+        sr.b[0].best_pos = 110;
+        check(!P::accept_lookup(sr, 100, true, 25, &near) && !near, "context_copy_v2_expired_stale_rejected");
+        check(!P::accept_lookup(sr, 100, false, 1, &near) && !near, "context_copy_v2_wrong_source_rejected");
+
+        // Ambiguity guard: stray non-near b[1] does not block near b[0], but another near b[1] with close match_len does.
+        sr.n_branches = 2;
+        sr.b[0].best_pos = 115; sr.b[0].match_len = 3; sr.b[0].cont_len = 4; sr.b[0].from_session = true;
+        sr.b[1].best_pos = 500; sr.b[1].match_len = 4; sr.b[1].cont_len = 4; sr.b[1].from_session = true;
+        check(P::accept_lookup(sr, 100, true, 5), "context_copy_v2_near_beats_distant_branch");
+        sr.b[1].best_pos = 130; sr.b[1].match_len = 3;
+        check(!P::accept_lookup(sr, 100, true, 5), "context_copy_v2_rejects_ambiguous_local_3gram");
+        sr.b[0].match_len = 5;
+        check(P::accept_lookup(sr, 100, true, 5), "context_copy_v2_accepts_dominant_local_match");
+
+        // Cursor preservation & expiration in update_after_round.
+        int32_t cur = 100;
+        bool from_sess = true;
+        int streak = 2;
+        int stale = 0;
+        // Stream hit rejection (e.g. start of an edited line): preserve cursor at prev + 1, stale = 1.
+        P::update_after_round(/*used_pld=*/true, /*was_stream_cont=*/true, /*k=*/7, /*accepted=*/0,
+                              100, true, 0, cur, from_sess, streak, stale);
+        check(cur == 101 && from_sess && streak == 0 && stale == 1, "context_copy_v2_stream_reject_holds_cursor");
+        // Failed speculative re-anchor at pos 140 must restore prev_cursor=101 (not poison cursor to 140).
+        cur = 140;
+        P::update_after_round(/*used_pld=*/true, /*was_stream_cont=*/false, /*k=*/7, /*accepted=*/0,
+                              101, true, 1, cur, from_sess, streak, stale);
+        check(cur == 101 && stale == 2, "context_copy_v2_spec_reject_restores_prev_cursor");
+        // Advance through 22 non-PLD steps -> stale reaches 24 (still valid); step 23 -> stale 25 resets cursor.
+        for (int s = 0; s < 22; ++s) {
+            P::update_after_round(false, false, 3, 2, cur, from_sess, stale, cur, from_sess, streak, stale);
+        }
+        check(cur == 101 && stale == 24, "context_copy_v2_cursor_survives_24_stale_steps");
+        P::update_after_round(false, false, 3, 2, cur, from_sess, stale, cur, from_sess, streak, stale);
+        check(cur == -1 && stale == 0, "context_copy_v2_cursor_expires_after_24_steps");
+    }
+
+    // 4. End-to-end SuffixCache + ContextCopyV2Policy 3-gram re-anchor across a 20-token edit hunk.
+    {
+        mi::SuffixCache sc;
+        sc.begin_turn();
+        // Push a 200-token file: tokens 1000..1199, plus an earlier decoy 3-gram at index 10..12
+        // matching post-hunk tokens [1120, 1121, 1122] -> followed by different decoy tokens.
+        std::vector<int> file_toks;
+        file_toks.reserve(200);
+        for (int i = 0; i < 200; ++i) file_toks.push_back(1000 + i);
+        // Place a decoy 4-gram far away at indices 10..13 matching [1119, 1120, 1121, 1122] -> 9001, 9002...
+        file_toks[10] = 1119; file_toks[11] = 1120; file_toks[12] = 1121; file_toks[13] = 1122;
+        file_toks[14] = 9001; file_toks[15] = 9002; file_toks[16] = 9003; file_toks[17] = 9004;
+        sc.push_session_tokens(file_toks.data(), file_toks.size());
+
+        // Simulate model copying up to pos 99, hitting an edited hunk [100..119] (20 replaced tokens),
+        // then emitting the first 3 unchanged post-hunk tokens [1120, 1121, 1122].
+        std::vector<int> hist = {5001, 5002, 5003, 1120, 1121};
+        const int anchor = 1122;
+        const int32_t cursor = 100; // held from pre-hunk rejection (stale_steps = 12)
+        const mi::SuffixResult sr = sc.lookup(hist, anchor, -1, mi::SuffixBranch::MAX_CONT, cursor, true);
+        bool cur_near = false;
+        const bool ok = mi::spec::ContextCopyV2Policy::accept_lookup(sr, cursor, true, /*stale_steps=*/12, &cur_near);
+        check(ok && cur_near && sr.n_branches >= 1 && sr.b[0].best_pos == 122 && sr.b[0].cont[0] == 1123,
+              "context_copy_v2_e2e_3gram_reanchor_beats_distant_decoy");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1311,6 +1463,7 @@ int main() {
     test_wave8a_pure_cpp_text_and_fsm();
     test_wave8b_pure_cpp_http_keepalive_and_tool_choice();
     test_lfm3_chat_template_and_fsm();
+    test_wave3_dyn_horizon_and_context_copy_v2();
     std::printf("test_v2_invariants: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

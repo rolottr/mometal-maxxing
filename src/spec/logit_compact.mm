@@ -21,11 +21,17 @@ inline PenaltyCompactParams make_compact_params(uint32_t V, uint32_t max_cands, 
     p.seen_words = seen_words;
     if (sampler != nullptr) {
         const SamplerConfig& sc = sampler->config();
-        p.margin = sampler->compact_margin();
         p.repeat_penalty = (std::isfinite(sc.repeat_penalty) && sc.repeat_penalty > 0.0f) ? sc.repeat_penalty : 1.0f;
         p.presence_penalty = std::isfinite(sc.presence_penalty) ? sc.presence_penalty : 0.0f;
         const float t = std::max(sc.temperature, 0.01f);
         p.inv_temp = 1.0f / t;
+        // v2_logit_compact_scan already applies presence_penalty to eff_v and subtracts |pp| from rm
+        // (cut = (rm - |pp|) - p.margin). For repeat_penalty == 1.0, eff_0[i] >= eff_j[i] - max(0, -pp)
+        // and max_t eff_j[t] >= rm - max(0, pp), so eff_j[i] >= M_j - 18.5*T implies
+        // eff_0[i] >= rm - |pp| - 18.5*T for all S_j >= S_0. Avoiding Sampler::compact_margin()'s extra
+        // 2*|pp| + 2.0 cushion (needed only for raw-logit pre-filtering) keeps compaction 100% lossless
+        // while eliminating false candidate-buffer overflows under presence_penalty.
+        p.margin = (p.repeat_penalty == 1.0f) ? (18.5f * t + 0.05f) : sampler->compact_margin();
     } else {
         p.margin = 0.0f;
         p.repeat_penalty = 1.0f;
@@ -38,6 +44,9 @@ inline PenaltyCompactParams make_compact_params(uint32_t V, uint32_t max_cands, 
 } // namespace
 
 void LogitCompactor::init(MetalContext& ctx, uint32_t vocab_size, uint32_t max_rows, uint32_t max_cands) {
+    if (vocab_size == 0u) {
+        throw std::invalid_argument("LogitCompactor::init: vocab_size must be > 0");
+    }
     vocab_size_ = vocab_size;
     max_rows_   = std::max<uint32_t>(max_rows, 1u);
     max_cands_  = std::max<uint32_t>(max_cands, 1u);
@@ -167,8 +176,8 @@ void LogitCompactor::encode_from_parts_into(id enc_id, id logits_buf, id argmax_
     const uint32_t z_off_rows = (row_offset + M <= max_rows_) ? row_offset : 0u;
     const size_t z_off = static_cast<size_t>(z_off_rows) * sizeof(uint32_t);
 
-    const VerifyCompactParams vcp{vocab_size_, n_parts, max_cands_, sampler->compact_margin(),
-                                  sampler->config().repeat_penalty};
+    const PenaltyCompactParams p = make_compact_params(vocab_size_, max_cands_, seen_words_, sampler);
+    const VerifyCompactParams vcp{vocab_size_, n_parts, max_cands_, p.margin, p.repeat_penalty};
     [enc setComputePipelineState:(id<MTLComputePipelineState>)(has_pen ? pso_max2_pen_ : pso_max2_fast_)];
     bind_buffers(enc, {argmax_parts_buf, {row_max_buf, r_f_off}, {cnt_buf, r_u_off}});
     [enc setBytes:&vcp length:sizeof(vcp) atIndex:3];
@@ -179,7 +188,6 @@ void LogitCompactor::encode_from_parts_into(id enc_id, id logits_buf, id argmax_
     [enc dispatchThreadgroups:MTLSizeMake(1u, M, 1) threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-    const PenaltyCompactParams p = make_compact_params(vocab_size_, max_cands_, seen_words_, sampler);
     [enc setComputePipelineState:(id<MTLComputePipelineState>)(has_pen ? pso_scan_pen_ : pso_scan_fast_)];
     bind_buffers(enc, {logits_buf, {row_max_buf, r_f_off}, {cands_buf, r_c_off}, {cnt_buf, r_u_off}});
     [enc setBytes:&p length:sizeof(p) atIndex:4];

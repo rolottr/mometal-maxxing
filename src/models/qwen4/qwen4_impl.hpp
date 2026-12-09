@@ -427,6 +427,7 @@ struct Qwen4Model::Impl {
         std::vector<q4m::GdnVerify> gv;   // per recurrent layer
         static constexpr uint32_t kMaxVerifyCands = 4096u;
         id vlogits = nil, vargmax = nil;  // verify: logits float [kVerifyRows, V] (GPU-private), argmax uint [kVerifyRows] (shared)
+        mutable id vlogits_fallback = nil;  // lazy persistent shared staging for rare candidate-buffer overflow rows
         // Draft head on one row of x: BitScreen (kgen_head: sign bits of the first bs_vocab lm_head rows, a popcount
         // screen against 3 bitplanes of x, up to 256 candidates rescored with the Q4 weights, the argmax of those), or
         // the full Q4 LM head (MOMETAL_QWEN4_MTP_HEAD=q4). The draft is a proposal only: the verify decides.
@@ -519,7 +520,7 @@ struct Qwen4Model::Impl {
     mi::spec::LogitCompactor compactor;
     void load_dflash(const std::string& model_dir, const std::string& dflash_dir);
     void init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int vocab);
-    void init_verify_compact();
+    void init_verify_compact(int vocab);
     const float* read_private_vlogits_row(uint32_t row) const {
         if (mtp.vlogits == nil || logits == nil) return nullptr;
         const size_t row_bytes = size_t(info.vocab_size) * sizeof(float);
@@ -535,20 +536,31 @@ struct Qwen4Model::Impl {
         }
         return static_cast<const float*>([(id<MTLBuffer>)logits contents]);
     }
-    const float* read_private_vlogits_tmp(uint32_t n_rows, __strong id& tmp_out) const {
-        if (mtp.vlogits == nil || n_rows == 0u) return nullptr;
-        const size_t bytes = size_t(n_rows) * size_t(info.vocab_size) * sizeof(float);
-        tmp_out = ctx.alloc_shared(bytes);
+    // Blits only the verify rows indicated by `row_mask` into a lazy persistent shared staging buffer
+    // (avoiding per-round alloc_shared and unnecessary copies of non-overflowing rows).
+    const float* read_private_vlogits_rows(uint32_t row_mask, uint32_t n_rows) const {
+        if (mtp.vlogits == nil || n_rows == 0u || row_mask == 0u) return nullptr;
+        const size_t row_bytes = size_t(info.vocab_size) * sizeof(float);
+        const size_t cap_bytes = size_t(q4m::Branches::kVerifyRows) * row_bytes;
+        if (mtp.vlogits_fallback == nil || [(id<MTLBuffer>)mtp.vlogits_fallback length] < cap_bytes) {
+            mtp.vlogits_fallback = ctx.alloc_shared(cap_bytes);
+        }
         @autoreleasepool {
             id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-            [blit copyFromBuffer:(id<MTLBuffer>)mtp.vlogits sourceOffset:0 toBuffer:(id<MTLBuffer>)tmp_out destinationOffset:0 size:bytes];
+            const uint32_t lim = std::min<uint32_t>(n_rows, q4m::Branches::kVerifyRows);
+            for (uint32_t r = 0u; r < lim; ++r) {
+                if (((row_mask >> r) & 1u) == 0u) continue;
+                const size_t off = size_t(r) * row_bytes;
+                [blit copyFromBuffer:(id<MTLBuffer>)mtp.vlogits sourceOffset:off
+                            toBuffer:(id<MTLBuffer>)mtp.vlogits_fallback destinationOffset:off size:row_bytes];
+            }
             [blit endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            if (cb.error || cb.status != MTLCommandBufferStatusCompleted) { tmp_out = nil; return nullptr; }
+            if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return nullptr;
         }
-        return static_cast<const float*>([(id<MTLBuffer>)tmp_out contents]);
+        return static_cast<const float*>([(id<MTLBuffer>)mtp.vlogits_fallback contents]);
     }
     void encode_df_capture(id<MTLComputeCommandEncoder> enc, id src_f16, uint32_t src_row_off, uint32_t dst_row_off,
                            uint32_t n_rows, uint32_t slot_idx) const;

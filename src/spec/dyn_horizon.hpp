@@ -14,8 +14,11 @@ struct DynHorizon {
     static constexpr int kBins = 16;
 
     bool  enabled = true;
+    int   bin_power = 1;       // 1 = linear (g64 default), 2 = c^2, 3 = c^3
     float cal_acc[kBins] = {};
     float cal_tot[kBins] = {};
+    float prior_weight = 4.0f;
+    float obs_decay = 0.96f;
     float rho_draft = 0.095f;  // dimensionless T_draft / T_verify(8)
     float scale_lut[9] = {0.0f, 0.420f, 0.517f, 0.602f, 0.681f, 0.757f, 0.830f, 0.901f, 1.000f};
 
@@ -28,6 +31,9 @@ struct DynHorizon {
         enabled = (e == nullptr || std::strcmp(e, "0") != 0);
         const float visit_ratio = float(std::max(n_visits, n_layers)) / float(std::max(n_layers, 1));
         rho_draft = 0.095f / visit_ratio;
+        bin_power = 1;
+        prior_weight = 4.0f;
+        obs_decay = 0.96f;
         reset_cal();
     }
 
@@ -37,16 +43,40 @@ struct DynHorizon {
         for (int i = 0; i <= 8; ++i) scale_lut[i] = kDense[i];
     }
 
+    void set_profile(const float lut[9], float draft_ratio, int n_visits = 1, int n_layers = 1) noexcept {
+        const float visit_ratio = float(std::max(n_visits, n_layers)) / float(std::max(n_layers, 1));
+        rho_draft = draft_ratio / visit_ratio;
+        for (int i = 0; i <= 8; ++i) scale_lut[i] = lut[i];
+    }
+
+    void set_qwen4_g32_profile(int n_visits = 1, int n_layers = 1) noexcept {
+        // Calibrated for Qwen4 Q4_g32 + BF16 HyperConnections + Q8_g32 lm_head:
+        // higher fixed per-step dense/HC/head bytes flatten T_verify(M)/T_verify(8) vs uniform Q4_g64,
+        // and convex c^3 binning resolves the steep 0.90..1.00 DFlash2 acceptance cliff without
+        // overestimating mid-confidence [0.40..0.90] survival.
+        static constexpr float kQwen4G32[9] = {
+            0.0f, 0.559f, 0.682f, 0.753f, 0.820f, 0.866f, 0.912f, 0.951f, 1.000f
+        };
+        set_profile(kQwen4G32, 0.085f, n_visits, n_layers);
+        bin_power = 3;
+        prior_weight = 2.0f;
+        obs_decay = 0.94f;
+        reset_cal();
+    }
+
     void reset_cal() noexcept {
         for (int b = 0; b < kBins; ++b) {
-            const float p0 = 0.18f + 0.74f * ((b + 0.5f) / float(kBins));
-            cal_acc[b] = 4.0f * p0;
-            cal_tot[b] = 4.0f;
+            const float u = (b + 0.5f) / float(kBins);
+            const float p0 = (bin_power > 1) ? (0.14f + 0.78f * u) : (0.18f + 0.74f * u);
+            cal_acc[b] = prior_weight * p0;
+            cal_tot[b] = prior_weight;
         }
     }
 
-    static int bin_of(float conf) noexcept {
-        const int b = static_cast<int>(std::clamp(conf, 0.0f, 0.9999f) * kBins);
+    static int bin_of(float conf, int power = 1) noexcept {
+        const float c = std::clamp(conf, 0.0f, 0.9999f);
+        const float u = (power == 3) ? (c * c * c) : ((power == 2) ? (c * c) : c);
+        const int b = static_cast<int>(u * kBins);
         return std::clamp(b, 0, kBins - 1);
     }
 
@@ -58,7 +88,7 @@ struct DynHorizon {
         float best_rate = -1.0f;
         const int lim = std::min(max_k, 7);
         for (int k = 1; k <= lim; ++k) {
-            const int b = bin_of(confs[k - 1]);
+            const int b = bin_of(confs[k - 1], bin_power);
             const float p = std::clamp(cal_acc[b] / std::max(cal_tot[b], 1e-4f), 0.02f, 0.99f);
             S *= p;
             exp_tok += S;
@@ -75,10 +105,10 @@ struct DynHorizon {
         if (confs == nullptr) return;
         const int n_obs = std::min(k_ver, n_acc + 1);
         for (int j = 0; j < n_obs; ++j) {
-            const int b = bin_of(confs[j]);
+            const int b = bin_of(confs[j], bin_power);
             const float y = (j < n_acc) ? 1.0f : 0.0f;
-            cal_acc[b] = cal_acc[b] * 0.96f + y;
-            cal_tot[b] = cal_tot[b] * 0.96f + 1.0f;
+            cal_acc[b] = cal_acc[b] * obs_decay + y;
+            cal_tot[b] = cal_tot[b] * obs_decay + 1.0f;
         }
     }
 };

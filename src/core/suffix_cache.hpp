@@ -397,7 +397,7 @@ public:
                     cursor_bonus = 60;
                 } else {
                     const int dist = static_cast<int>(std::abs(p - exp_p));
-                    cursor_bonus = std::max(12, 36 - dist / 3);
+                    cursor_bonus = std::max(18, 36 - dist / 4);
                 }
             }
             // Small recency bonus for session matches, worth less than one token of match length.
