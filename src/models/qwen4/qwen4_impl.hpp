@@ -16,6 +16,7 @@
 #include "logit_compact.hpp"
 #include "metal_arena.hpp"
 #include "metal_bind.hpp"
+#include "mtl4_bridge.hpp"
 #include "mometal_fc.h"
 #include "prefix_cache.hpp"
 #include "spec_engine.hpp"
@@ -158,6 +159,7 @@ struct Qwen4Model::Impl {
             mtp_pool.release_pages(s.mtp_page_slots);
         }
         ram_snapshots.clear();
+        mtl4.shutdown();
         kv_pool.release_pages(active_kv_pages);
         mtp_pool.release_pages(mtp_kv_pages);
         if (ctx.supports_residency_set()) {
@@ -169,6 +171,7 @@ struct Qwen4Model::Impl {
         }
     }
     MetalContext& ctx;
+    Mtl4Runner mtl4;
     std::vector<id> res_allocs;           // non-slab buffers registered in ctx.residency_set()
     std::vector<id> resident_slab_bufs;   // paged KV/bkeys slab buffers registered in ctx.residency_set()
     ModelInfo info;

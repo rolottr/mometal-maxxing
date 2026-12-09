@@ -64,6 +64,7 @@ add_library(mometal_runtime STATIC
     src/core/safetensors.mm
     src/core/tile_cache.mm
     src/core/metal_ctx.mm
+    src/core/mtl4_bridge.mm
     src/core/vision.mm
     src/ane/ane_runtime.mm
     src/ane/ane_mlp.mm

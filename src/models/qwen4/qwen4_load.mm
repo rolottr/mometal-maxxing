@@ -1041,6 +1041,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     info.mapped_weight_bytes = I.store.total_mapped_bytes();
     I.gdn_state_bytes = size_t(n_gdn) * (size_t(bd.conv_kernel - 1) * bd.C() + size_t(bd.Hv) * bd.Dv * bd.Dk) * 4u;
     I.update_kv_cache_bytes();
+    I.mtl4.init(I.ctx, /*max_split_cbs=*/16u, /*params_ring_bytes=*/2u << 20);
     info.load_time_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 

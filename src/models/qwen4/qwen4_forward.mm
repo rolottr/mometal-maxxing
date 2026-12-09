@@ -44,6 +44,10 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     bool ple_ready = !psplit || ples.empty() || verify;
 
     const bool serial_dec = (small && !profiling);
+    const bool use_mtl4 = dsplit && mtl4.ready();
+    static const bool mtl4_fb_env = (std::getenv("MOMETAL_MTL4_FEEDBACK") != nullptr &&
+                                     std::string(std::getenv("MOMETAL_MTL4_FEEDBACK")) == "1");
+    const bool mtl4_want_gpu = mtl4_fb_env && (gpu_ms != nullptr);
     const MTLDispatchType enc_type = serial_dec ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent;
     auto new_cb = [&]() {
         return (id<MTLCommandBuffer>)(fast_verify ? ctx.new_unretained_command_buffer() : ctx.new_command_buffer());
@@ -55,7 +59,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     id<MTLComputeCommandEncoder> enc = nil;
     std::vector<id<MTLCommandBuffer>> committed;
     auto end_enc = [&]() {
-        [enc endEncoding];
+        if (!use_mtl4 && enc != nil) [enc endEncoding];
         enc = nil;
     };
     bool first_commit = true;
@@ -65,6 +69,12 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         if (before_commit) before_commit();
     };
     auto flush = [&]() {   // commit what is encoded and continue in a new command buffer
+        if (use_mtl4) {
+            pre_commit();
+            mtl4.end_encoder_and_commit(/*record_gpu_time=*/mtl4_want_gpu);
+            enc = mtl4.begin_compute_encoder();
+            return;
+        }
         end_enc();
         pre_commit();
         [cb commit];
@@ -88,12 +98,21 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         enc = [cb computeCommandEncoderWithDispatchType:enc_type];
     };
     OnUnwind unwind([&]() {
+        if (use_mtl4) {
+            mtl4.abort_frame();
+            return;
+        }
         if (enc != nil) end_enc();
         for (id<MTLCommandBuffer> c : committed) [c waitUntilCompleted];
     });
     const int throw_at = test_throw_layer();
-    cb = new_cb();
-    enc = [cb computeCommandEncoderWithDispatchType:enc_type];
+    if (use_mtl4) {
+        mtl4.begin_frame();
+        enc = mtl4.begin_compute_encoder();
+    } else {
+        cb = new_cb();
+        enc = [cb computeCommandEncoderWithDispatchType:enc_type];
+    }
     // Copies activation `kind` of layer li (M rows, as 32-bit words) into the dump buffer, then a barrier.
     auto dump_act = [&](size_t li, int kind, id src) {
         const int s = dumping ? dump.slot[li] : -1;
@@ -320,7 +339,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     if (mtp.on) {
         if (profiling) {
             cut(kProfHead);
-        } else if (serial_dec) {
+        } else if (serial_dec && !use_mtl4) {
             // Overlap independent MTP stages (copy+embed, rms_e+rms_h, fc_e+fc_h) in a concurrent encoder.
             end_enc();
             enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -331,7 +350,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     } else if (df.on && !verify && df_cap_n > 0u) {
         if (profiling) {
             cut(kProfHead);
-        } else if (serial_dec) {
+        } else if (serial_dec && !use_mtl4) {
             end_enc();
             enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         } else {
@@ -340,25 +359,33 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         encode_df_context_commit(enc, 0u, df_cap_n, df_cap_pos);
         df.kv_len = static_cast<int>(df_cap_pos + df_cap_n);
     }
-    end_enc();
-    pre_commit();
-    enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
-    [cb commit];
-    committed.push_back(cb);
-    if (dsplit || verify) {
-        mi::CompletionSync::wait(cb, /*low_latency_spin=*/true);
+    if (use_mtl4) {
+        pre_commit();
+        enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+        mtl4.end_encoder_and_commit(/*record_gpu_time=*/mtl4_want_gpu);
+        const double m4_ms = mtl4.wait_complete(/*low_latency_spin=*/true, /*want_gpu_ms=*/mtl4_want_gpu);
+        if (gpu_ms != nullptr) *gpu_ms += m4_ms;
     } else {
-        mi::CompletionSync::wait(cb, /*low_latency_spin=*/false);
-    }
-    for (id<MTLCommandBuffer> c : committed) MetalContext::check_command_buffer(c, "qwen4 forward");
-    if (gpu_ms != nullptr) {
-        if (fast_verify) {   // decode / verify: the span from the first start to the last end
-            *gpu_ms += q4m::cb_span_ms(committed.front(), cb);
-        } else {        // prefill: the sum of the command buffers' GPU times
-            for (id<MTLCommandBuffer> c : committed) *gpu_ms += q4m::cb_gpu_ms(c);
+        end_enc();
+        pre_commit();
+        enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+        [cb commit];
+        committed.push_back(cb);
+        if (dsplit || verify) {
+            mi::CompletionSync::wait(cb, /*low_latency_spin=*/true);
+        } else {
+            mi::CompletionSync::wait(cb, /*low_latency_spin=*/false);
         }
+        for (id<MTLCommandBuffer> c : committed) MetalContext::check_command_buffer(c, "qwen4 forward");
+        if (gpu_ms != nullptr) {
+            if (fast_verify) {   // decode / verify: the span from the first start to the last end
+                *gpu_ms += q4m::cb_span_ms(committed.front(), cb);
+            } else {        // prefill: the sum of the command buffers' GPU times
+                for (id<MTLCommandBuffer> c : committed) *gpu_ms += q4m::cb_gpu_ms(c);
+            }
+        }
+        if (profiling) prof_ms[(mtp.on || (df.on && !verify && df_cap_n > 0u)) ? kProfMtp : kProfHead] += q4m::cb_gpu_ms(cb);
     }
-    if (profiling) prof_ms[(mtp.on || (df.on && !verify && df_cap_n > 0u)) ? kProfMtp : kProfHead] += q4m::cb_gpu_ms(cb);
     mtp_after(last, verify);
     if (dumping) dump_files(tokens, M);
 }

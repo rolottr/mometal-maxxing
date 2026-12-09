@@ -730,14 +730,26 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         for (int j = 1; j < B; ++j)
             std::memcpy(h_dst + static_cast<size_t>(j) * H_sz, D.mask_embed.data(), H_sz * sizeof(float));
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_unretained_command_buffer();
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            I.encode_df_draft_step(enc, old_pos, anchor_token, sampler);
-            [enc endEncoding];
-            [cb commit];
-            mi::CompletionSync::wait(cb, /*low_latency_spin=*/true);
-            MetalContext::check_command_buffer(cb, "qwen4 DFlash draft");
-            ms += q4m::cb_gpu_ms(cb);
+            if (I.mtl4.ready()) {
+                static const bool mtl4_fb = (std::getenv("MOMETAL_MTL4_FEEDBACK") != nullptr &&
+                                             std::string(std::getenv("MOMETAL_MTL4_FEEDBACK")) == "1");
+                const bool want_gpu = mtl4_fb && (stats != nullptr || trace);
+                I.mtl4.begin_frame();
+                OnUnwind m4_unwind([&]() { I.mtl4.abort_frame(); });
+                id<MTLComputeCommandEncoder> enc = I.mtl4.begin_compute_encoder();
+                I.encode_df_draft_step(enc, old_pos, anchor_token, sampler);
+                I.mtl4.end_encoder_and_commit(/*record_gpu_time=*/want_gpu);
+                ms += I.mtl4.wait_complete(/*low_latency_spin=*/true, /*want_gpu_ms=*/want_gpu);
+            } else {
+                id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)I.ctx.new_unretained_command_buffer();
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                I.encode_df_draft_step(enc, old_pos, anchor_token, sampler);
+                [enc endEncoding];
+                [cb commit];
+                mi::CompletionSync::wait(cb, /*low_latency_spin=*/true);
+                MetalContext::check_command_buffer(cb, "qwen4 DFlash draft");
+                ms += q4m::cb_gpu_ms(cb);
+            }
         }
 
         vt.resize(static_cast<size_t>(df_max_k + 1));
