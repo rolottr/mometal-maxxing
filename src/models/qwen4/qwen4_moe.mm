@@ -42,7 +42,7 @@ void check_q4(const Q4W& q, const std::string& name, uint32_t experts, uint32_t 
     expect(q.experts == experts && q.out == out && q.in == in,
            name + ": shape [" + std::to_string(q.experts) + ", " + std::to_string(q.out) + ", " + std::to_string(q.in) + "], expected [" +
                std::to_string(experts) + ", " + std::to_string(out) + ", " + std::to_string(in) + "]");
-    const size_t groups = static_cast<size_t>(experts ? experts : 1) * out * (in / 64);
+    const size_t groups = static_cast<size_t>(experts ? experts : 1) * out * (in / q.group_size);
     expect(q.s.nbytes == groups * 2 && q.b.nbytes == groups * 2, name + ": scales/biases size");
 }
 
@@ -83,13 +83,13 @@ struct Core {
     Dims d;
     MoeShape shape;
     id<MTLComputePipelineState> pso[MOE_COUNT] = {};
-    id<MTLComputePipelineState> f_router1 = nil, f_topk = nil, f_gu = nil, f_dn = nil;   // M=1..8 decode path
-    id<MTLComputePipelineState> f_gu1 = nil, f_dn1 = nil;                  // M=1 tuned decode pipelines
+    id<MTLComputePipelineState> f_router1[2] = {}, f_topk = nil, f_gu[2] = {}, f_dn[2] = {};   // M=1..8 decode path [aligned16]
+    id<MTLComputePipelineState> f_gu1[2] = {}, f_dn1[2] = {};                                  // M=1 tuned decode pipelines [aligned16]
     // M = 2..8 multi-row router + shared-expert gate/up, specialized for MR in {2, 3, 4, 8}.
     static constexpr uint32_t kRouterMBuckets = 4;
     static constexpr uint32_t kRouterMMr[kRouterMBuckets] = {2, 3, 4, 8};
-    id<MTLComputePipelineState> f_router_m[kRouterMBuckets] = {};
-    id<MTLComputePipelineState> f_router_nb = nil;   // M = 3..8 register-direct MMA router + shared gate/up
+    id<MTLComputePipelineState> f_router_m[2][kRouterMBuckets] = {};
+    id<MTLComputePipelineState> f_router_nb[2] = {};   // M = 3..8 register-direct MMA router + shared gate/up [aligned16]
     // Its gate/up and down kernels: output rows per simdgroup and simdgroups per threadgroup.
     uint32_t gu_r = 1, gu_nsg = 8, dn_r = 4, dn_nsg = 2;
     uint32_t gu1_r = 1, gu1_nsg = 4, dn1_r = 2, dn1_nsg = 2;
@@ -137,6 +137,7 @@ struct Core {
                     {mi::fc::FC_DIM_INTER, shape.I},
                 };
                 if (with_hc) u32c.emplace_back(mi::fc::FC_HC_BRANCHES, d.HC);
+                if (d.q4_group_size != 64u) u32c.emplace_back(mi::fc::FC_GROUP_SIZE, d.q4_group_size);
                 std::vector<std::pair<uint32_t, bool>> boolc;
                 if (with_a16) boolc.emplace_back(mi::fc::FC_ALIGNED16, a16_v);
                 return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
@@ -202,23 +203,26 @@ struct Core {
             const uint32_t dec_np  = dn_r / rpp;
             expect((dec_np1 == 1u || dec_np1 == 2u || dec_np1 == 4u) &&
                    (dec_np == 1u || dec_np == 2u || dec_np == 4u), "moe decode: unsupported NP");
-            auto mk_dec = [&](const std::string& fn, uint32_t imm, NSUInteger need_t, bool with_hc = false) {
-                id<MTLComputePipelineState> p = mk_tfc(fn, false, false, imm, with_hc);
+            auto mk_dec = [&](const std::string& fn, bool a16_v, bool with_a16, uint32_t imm, NSUInteger need_t, bool with_hc = false) {
+                id<MTLComputePipelineState> p = mk_tfc(fn, a16_v, with_a16, imm, with_hc);
                 expect(p.maxTotalThreadsPerThreadgroup >= need_t, "pipeline " + fn);
                 return p;
             };
-            f_router1 = mk_dec("tfc_q4d_moe_router1", 0x3F39u, 128);
-            f_topk    = mk_dec("tfc_q4d_moe_topk_epl" + std::to_string(epl_cap) + "_k" + std::to_string(k_cap), 0x0u, 32);
-            f_gu      = mk_dec("tfc_q4d_moe_gu_r1_nsg8", 0x3Fu, 32 * gu_nsg);
-            f_dn      = mk_dec("tfc_q4d_moe_dn_np" + std::to_string(dec_np) + "_nsg2", 0x3Fu, 32 * dn_nsg, true);
-            f_gu1     = mk_dec("tfc_q4d_moe_gu_r1_nsg4", 0x3Fu, 32 * gu1_nsg);
-            f_dn1     = mk_dec("tfc_q4d_moe_dn_np" + std::to_string(dec_np1) + "_nsg2", 0x3Fu, 32 * dn1_nsg, true);
-            for (uint32_t bi = 0; bi < kRouterMBuckets; ++bi)
-                f_router_m[bi] = mk_dec("tfc_q4d_moe_router_m" + std::to_string(kRouterMMr[bi]), 0x3F39u, 128);
+            f_topk = mk_dec("tfc_q4d_moe_topk_epl" + std::to_string(epl_cap) + "_k" + std::to_string(k_cap), false, false, 0x0u, 32);
             const bool has_router_nb = (shape.D % 512u == 0u && shape.E % 8u == 0u && shape.SI % 8u == 0u);
-            if (has_router_nb) {
-                id<MTLComputePipelineState> p = mk_tfc("tfc_q4d_moe_router_nb", false, false, 0x3F39u, false);
-                if (p.maxTotalThreadsPerThreadgroup >= 256u) f_router_nb = p;
+            for (int al = 0; al < 2; ++al) {
+                const bool a16_v = (al == 1);
+                f_router1[al] = mk_dec("tfc_q4d_moe_router1", a16_v, true, 0x3F39u, 128);
+                f_gu[al]      = mk_dec("tfc_q4d_moe_gu_r1_nsg8", a16_v, true, 0x3Fu, 32 * gu_nsg);
+                f_dn[al]      = mk_dec("tfc_q4d_moe_dn_np" + std::to_string(dec_np) + "_nsg2", a16_v, true, 0x3Fu, 32 * dn_nsg, true);
+                f_gu1[al]     = mk_dec("tfc_q4d_moe_gu_r1_nsg4", a16_v, true, 0x3Fu, 32 * gu1_nsg);
+                f_dn1[al]     = mk_dec("tfc_q4d_moe_dn_np" + std::to_string(dec_np1) + "_nsg2", a16_v, true, 0x3Fu, 32 * dn1_nsg, true);
+                for (uint32_t bi = 0; bi < kRouterMBuckets; ++bi)
+                    f_router_m[al][bi] = mk_dec("tfc_q4d_moe_router_m" + std::to_string(kRouterMMr[bi]), a16_v, true, 0x3F39u, 128);
+                if (has_router_nb) {
+                    id<MTLComputePipelineState> p = mk_tfc("tfc_q4d_moe_router_nb", a16_v, true, 0x3F39u, false);
+                    if (p.maxTotalThreadsPerThreadgroup >= 256u) f_router_nb[al] = p;
+                }
             }
         }
         const size_t R = d.max_rows, K = d.K, slots_n = R * (K + 1);
@@ -264,6 +268,11 @@ struct Core {
             if (t->offset % 16 != 0) return false;
         return true;
     }
+    static bool q4_a16(std::initializer_list<const Q4W*> qs) {
+        for (const Q4W* q : qs)
+            if ((q->w.offset & 15u) != 0u || (q->s.offset & 1u) != 0u || (q->b.offset & 1u) != 0u) return false;
+        return true;
+    }
 
     void check_weights(const MoeWeights& w) const {
         expect(w.router.valid() && is_bf16(w.router) && w.router.shape.size() == 2 && w.router.shape[0] == d.E && w.router.shape[1] == d.D,
@@ -294,8 +303,8 @@ struct Core {
         auto b = [&](id<MTLBuffer> buf, NSUInteger i) { [enc setBuffer:buf offset:0 atIndex:i]; };
         auto pick = [&](int a16_role, bool aligned) { [enc setComputePipelineState:pso[aligned ? a16_role : a16_role + 1]]; };
         const MTLSize t128 = MTLSizeMake(128, 1, 1);
-        const bool gu_al = a16({&w.gate.w, &w.up.w, &w.sh_gate.w, &w.sh_up.w});
-        const bool dn_al = a16({&w.down.w, &w.sh_down.w});
+        const bool gu_al = q4_a16({&w.gate, &w.up, &w.sh_gate, &w.sh_up});
+        const bool dn_al = q4_a16({&w.down, &w.sh_down});
         // The 64-row path runs the shared expert (every token, slots S.., items listed here) on its own: from
         // kSharedEarlyRows rows its gate/up alongside the router and its down alongside the sort, below that with the
         // routed experts' gate/up and down.
@@ -337,7 +346,7 @@ struct Core {
         }
         barrier();
         // Top-K, softmax weights, shared gate.
-        pick(MOE_TOPK_A16, a16({&w.sh_router.w}));
+        pick(MOE_TOPK_A16, q4_a16({&w.sh_router}));
         b(logits, 0); [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:1]; q4(w.sh_router, 2); b(idx, 5); b(wt, 6); b(sg, 7);
         [enc setBytes:&rt length:4 atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake((M + MOE_TOPK_ROWS - 1) / MOE_TOPK_ROWS, 1, 1) threadsPerThreadgroup:t128];
@@ -425,8 +434,8 @@ struct Core {
         auto b = [&](id<MTLBuffer> buf, NSUInteger i) { [enc setBuffer:buf offset:0 atIndex:i]; };
         auto pick = [&](int a16_role, bool aligned) { [enc setComputePipelineState:pso[aligned ? a16_role : a16_role + 1]]; };
         const MTLSize t128 = MTLSizeMake(128, 1, 1);
-        const bool gu_al = a16({&w.gate.w, &w.up.w, &w.sh_gate.w, &w.sh_up.w});
-        const bool dn_al = a16({&w.down.w, &w.sh_down.w});
+        const bool gu_al = q4_a16({&w.gate, &w.up, &w.sh_gate, &w.sh_up});
+        const bool dn_al = q4_a16({&w.down, &w.sh_down});
 
         // Router logits.
         pick(MOE_ROUTERT_A16, a16({&w.router}));
@@ -436,7 +445,7 @@ struct Core {
         barrier();
 
         // Top-K, softmax weights, shared gate.
-        pick(MOE_TOPK_A16, a16({&w.sh_router.w}));
+        pick(MOE_TOPK_A16, q4_a16({&w.sh_router}));
         b(logits, 0); [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:1]; q4(w.sh_router, 2); b(idx, 5); b(wt, 6); b(sg, 7);
         [enc setBytes:&rt length:4 atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake((M + MOE_TOPK_ROWS - 1) / MOE_TOPK_ROWS, 1, 1) threadsPerThreadgroup:t128];
@@ -496,8 +505,11 @@ struct Core {
         check_weights(w);
         const uint32_t rt = M, K = d.K;
         auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+        const int r_al  = (a16({&w.router}) && q4_a16({&w.sh_router, &w.sh_gate, &w.sh_up})) ? 1 : 0;
+        const int gu_al = q4_a16({&w.gate, &w.up}) ? 1 : 0;
+        const int dn_al = q4_a16({&w.down, &w.sh_down}) ? 1 : 0;
         if (M == 1u) {
-            [enc setComputePipelineState:f_router1];
+            [enc setComputePipelineState:f_router1[r_al]];
             bind_buffers(enc, {w.router, x, logits, w.sh_router.w, w.sh_router.s, w.sh_router.b, sg});
             bind_buffers(enc, {w.sh_gate.w, w.sh_gate.s, w.sh_gate.b, w.sh_up.w, w.sh_up.s, w.sh_up.b, mid}, 8);
             [enc dispatchThreadgroups:MTLSizeMake(d.E / 4u + 1u + d.SI / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -506,20 +518,20 @@ struct Core {
             bind_buffers(enc, {logits, idx, wt});
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             barrier();
-            [enc setComputePipelineState:f_gu1];
+            [enc setComputePipelineState:f_gu1[gu_al]];
             bind_buffers(enc, {w.gate.w, w.gate.s, w.gate.b, w.up.w, w.up.s, w.up.b, x, idx, mid});
             [enc setBytes:&rt length:4 atIndex:9];
             [enc dispatchThreadgroups:MTLSizeMake(d.I / (gu1_nsg * gu1_r), K, 1) threadsPerThreadgroup:MTLSizeMake(32 * gu1_nsg, 1, 1)];
             barrier();
-            [enc setComputePipelineState:f_dn1];
+            [enc setComputePipelineState:f_dn1[dn_al]];
             bind_buffers(enc, {w.down.w, w.down.s, w.down.b, w.sh_down.w, w.sh_down.s, w.sh_down.b, mid, idx, wt, sg, y});
             [enc setBytes:&rt length:4 atIndex:11];
             bind_buffers(enc, {h, inject}, 12);
             [enc dispatchThreadgroups:MTLSizeMake(d.D / (dn1_nsg * dn1_r), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * dn1_nsg, 1, 1)];
             return true;
         }
-        if (M >= 3u && f_router_nb != nil) {
-            [enc setComputePipelineState:f_router_nb];
+        if (M >= 3u && f_router_nb[r_al] != nil) {
+            [enc setComputePipelineState:f_router_nb[r_al]];
             bind_buffers(enc, {w.router, x, logits, w.sh_router.w, w.sh_router.s, w.sh_router.b, sg});
             [enc setBytes:&rt length:4 atIndex:7];
             bind_buffers(enc, {w.sh_gate.w, w.sh_gate.s, w.sh_gate.b, w.sh_up.w, w.sh_up.s, w.sh_up.b, mid}, 8);
@@ -527,7 +539,7 @@ struct Core {
         } else {
             const uint32_t bi = (M <= 2u) ? 0u : (M <= 3u ? 1u : (M <= 4u ? 2u : 3u));
             const uint32_t router_tgs = (M == 2u) ? (d.E / 4u) : (d.E / MOE_R1_ROWS);
-            [enc setComputePipelineState:f_router_m[bi]];
+            [enc setComputePipelineState:f_router_m[r_al][bi]];
             bind_buffers(enc, {w.router, x, logits, w.sh_router.w, w.sh_router.s, w.sh_router.b, sg});
             [enc setBytes:&rt length:4 atIndex:7];
             bind_buffers(enc, {w.sh_gate.w, w.sh_gate.s, w.sh_gate.b, w.sh_up.w, w.sh_up.s, w.sh_up.b, mid}, 8);
@@ -538,12 +550,12 @@ struct Core {
         bind_buffers(enc, {logits, idx, wt});
         [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         barrier();
-        [enc setComputePipelineState:f_gu];
+        [enc setComputePipelineState:f_gu[gu_al]];
         bind_buffers(enc, {w.gate.w, w.gate.s, w.gate.b, w.up.w, w.up.s, w.up.b, x, idx, mid});
         [enc setBytes:&rt length:4 atIndex:9];
         [enc dispatchThreadgroups:MTLSizeMake(d.I / (gu_nsg * gu_r), M * K, 1) threadsPerThreadgroup:MTLSizeMake(32 * gu_nsg, 1, 1)];
         barrier();
-        [enc setComputePipelineState:f_dn];
+        [enc setComputePipelineState:f_dn[dn_al]];
         bind_buffers(enc, {w.down.w, w.down.s, w.down.b, w.sh_down.w, w.sh_down.s, w.sh_down.b, mid, idx, wt, sg, y});
         [enc setBytes:&rt length:4 atIndex:11];
         bind_buffers(enc, {h, inject}, 12);

@@ -26,6 +26,7 @@ constant uint FC_DF_GS      [[function_constant(FC_CONV_WIDTH)]];  // conv_group
 constant uint FC_DF_SK      [[function_constant(FC_SPLIT_K)]];     // split-K factor
 constant uint FC_DF_WIN     [[function_constant(FC_RING_WINDOW)]]; // sliding_window ring capacity
 constant uint FC_DF_NTGT    [[function_constant(FC_DF_TARGETS)]];  // target capture count
+constant uint FC_DF_QGS     [[function_constant(FC_GROUP_SIZE)]];  // quantized LM head group size (32 or 64)
 
 // ============================================================================
 // ABI Parameter Structs (match src/models/dflash.mm, qwen4.mm, qwen38.mm)
@@ -188,7 +189,7 @@ inline void df_warp_bitonic_merge32_desc(thread float& v, thread uint& id, uint 
     df_bitonic_cas(v, id, lane, 2u, true); df_bitonic_cas(v, id, lane, 1u, true);
 }
 
-// Reusable 8-row Q4_AFFINE_G64 MMA K-loop (TN tiles of 8 weight rows vs up to 8 X rows).
+// Reusable 8-row Q4_AFFINE (g32/g64) MMA K-loop (TN tiles of 8 weight rows vs up to 8 X rows).
 template <uint TN>
 inline void df_q4_kloop(
     const device uchar* W, const device uchar* S, const device uchar* B,
@@ -196,32 +197,38 @@ inline void df_q4_kloop(
     bool m0ok, bool m1ok, bool aligned,
     uint KIN, uint sg, uint b, uint sb, uint se,
     thread const uint (&orig_n)[TN],
-    thread float (&ct)[TN][2]
+    thread float (&ct)[TN][2],
+    bool is_g32 = false
 ) {
     const uint KW = KIN >> 3;
     const uint KG = KIN >> 6;
+    const uint KG_S = is_g32 ? (KIN >> 5) : KG;
     for (uint g = sg; g < KG; g += 8u) {
+        const uint gs_idx = is_g32 ? ((g << 1u) + (b >> 1u)) : g;
         uint2 wqs[TN];
         float scs[TN], bis[TN];
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < TN; ++t) {
             const uint n = orig_n[t];
             wqs[t] = tfc_ld_u32x2(W, (ulong)n * KW + 8u * g + 2u * b, aligned);
-            scs[t] = bf16_to_f32(df_ld_u16_opt(S, (ulong)n * KG + g, aligned));
-            bis[t] = bf16_to_f32(df_ld_u16_opt(B, (ulong)n * KG + g, aligned));
+            scs[t] = bf16_to_f32(df_ld_u16_opt(S, (ulong)n * KG_S + gs_idx, aligned));
+            bis[t] = bf16_to_f32(df_ld_u16_opt(B, (ulong)n * KG_S + gs_idx, aligned));
         }
         const uint kx = 64u * g + 16u * sb + 4u * se;
         const half4 a0 = m0ok ? *(const device half4*)(xr0 + kx)      : half4(0.0h);
         const half4 a1 = m0ok ? *(const device half4*)(xr0 + kx + 8u) : half4(0.0h);
         const half4 c0 = m1ok ? *(const device half4*)(xr1 + kx)      : half4(0.0h);
         const half4 c1 = m1ok ? *(const device half4*)(xr1 + kx + 8u) : half4(0.0h);
-        float s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
-                 + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
-        float s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
-                 + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
-        s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
-        s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
-        s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
+        float s0 = 0.0f, s1 = 0.0f;
+        if (!is_g32) {
+            s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
+               + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
+            s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
+               + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
+            s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
+            s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
+            s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
+        }
 
         simdgroup_half8x8 Bm[8];
         Bm[0].thread_elements()[0] = a0.x; Bm[0].thread_elements()[1] = c0.x;
@@ -237,7 +244,7 @@ inline void df_q4_kloop(
         for (uint t = 0u; t < TN; ++t) {
             const uint2 wq = wqs[t];
             const float sc = scs[t];
-            const float bi = bis[t] - 1024.0f * sc;
+            const float bi = is_g32 ? bis[t] : (bis[t] - 1024.0f * sc);
             simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             #pragma clang loop unroll(full)
             for (uint i = 0u; i < 2u; ++i) {
@@ -245,15 +252,94 @@ inline void df_q4_kloop(
                 #pragma clang loop unroll(full)
                 for (uint tt = 0u; tt < 4u; ++tt) {
                     simdgroup_half8x8 A;
-                    const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    const half2 raw = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    const half2 hv = is_g32 ? half2(fma(float2(raw - half2(1024.0h)), float2(sc), float2(bi))) : raw;
                     A.thread_elements()[0] = hv.x;
                     A.thread_elements()[1] = hv.y;
                     simdgroup_multiply_accumulate(C, A, Bm[4u * i + tt], C);
                 }
             }
-            ct[t][0] = fma(sc, C.thread_elements()[0], fma(bi, s0, ct[t][0]));
-            ct[t][1] = fma(sc, C.thread_elements()[1], fma(bi, s1, ct[t][1]));
+            if (is_g32) {
+                ct[t][0] += C.thread_elements()[0];
+                ct[t][1] += C.thread_elements()[1];
+            } else {
+                ct[t][0] = fma(sc, C.thread_elements()[0], fma(bi, s0, ct[t][0]));
+                ct[t][1] = fma(sc, C.thread_elements()[1], fma(bi, s1, ct[t][1]));
+            }
         }
+    }
+}
+
+// Reusable 8-row Q8_AFFINE (g32/g64) MMA K-loop (TN tiles of 8 weight rows vs up to 8 X rows).
+template <uint TN>
+inline void df_q8_kloop(
+    const device uchar* W, const device uchar* S, const device uchar* B,
+    const device half* xr0, const device half* xr1,
+    bool m0ok, bool m1ok, bool aligned,
+    uint KIN, uint sg, uint b, uint sb, uint se,
+    thread const uint (&orig_n)[TN],
+    thread float (&ct)[TN][2],
+    bool is_g32
+) {
+    const uint KW = KIN >> 2;
+    const uint KG = KIN >> 6;
+    const uint KG_S = is_g32 ? (KIN >> 5) : KG;
+    simdgroup_float8x8 C[TN];
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < TN; ++t) C[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint g = sg; g < KG; g += 8u) {
+        const uint gs_idx = is_g32 ? ((g << 1u) + (b >> 1u)) : g;
+        uint2 wlo[TN], whi[TN];
+        float scs[TN], bis[TN];
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < TN; ++t) {
+            const uint n = orig_n[t];
+            const ulong woff = (ulong)n * KW + 16u * g + 4u * b;
+            wlo[t] = tfc_ld_u32x2(W, woff, aligned);
+            whi[t] = tfc_ld_u32x2(W, woff + 2u, aligned);
+            scs[t] = bf16_to_f32(df_ld_u16_opt(S, (ulong)n * KG_S + gs_idx, aligned));
+            bis[t] = bf16_to_f32(df_ld_u16_opt(B, (ulong)n * KG_S + gs_idx, aligned));
+        }
+        const uint kx = 64u * g + 16u * sb + 4u * se;
+        const half4 a0 = m0ok ? *(const device half4*)(xr0 + kx)      : half4(0.0h);
+        const half4 a1 = m0ok ? *(const device half4*)(xr0 + kx + 8u) : half4(0.0h);
+        const half4 c0 = m1ok ? *(const device half4*)(xr1 + kx)      : half4(0.0h);
+        const half4 c1 = m1ok ? *(const device half4*)(xr1 + kx + 8u) : half4(0.0h);
+
+        simdgroup_half8x8 Bm[8];
+        Bm[0].thread_elements()[0] = a0.x; Bm[0].thread_elements()[1] = c0.x;
+        Bm[1].thread_elements()[0] = a0.y; Bm[1].thread_elements()[1] = c0.y;
+        Bm[2].thread_elements()[0] = a0.z; Bm[2].thread_elements()[1] = c0.z;
+        Bm[3].thread_elements()[0] = a0.w; Bm[3].thread_elements()[1] = c0.w;
+        Bm[4].thread_elements()[0] = a1.x; Bm[4].thread_elements()[1] = c1.x;
+        Bm[5].thread_elements()[0] = a1.y; Bm[5].thread_elements()[1] = c1.y;
+        Bm[6].thread_elements()[0] = a1.z; Bm[6].thread_elements()[1] = c1.z;
+        Bm[7].thread_elements()[0] = a1.w; Bm[7].thread_elements()[1] = c1.w;
+
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < TN; ++t) {
+            const float2 sc2 = float2(scs[t]), bi2 = float2(bis[t]);
+            #pragma clang loop unroll(full)
+            for (uint tt = 0u; tt < 4u; ++tt) {
+                const uint sh = 8u * tt;
+                simdgroup_half8x8 A0;
+                const half2 hv0 = half2(fma(float2(float((wlo[t].x >> sh) & 0xFFu), float((wlo[t].y >> sh) & 0xFFu)), sc2, bi2));
+                A0.thread_elements()[0] = hv0.x;
+                A0.thread_elements()[1] = hv0.y;
+                simdgroup_multiply_accumulate(C[t], A0, Bm[tt], C[t]);
+
+                simdgroup_half8x8 A1;
+                const half2 hv1 = half2(fma(float2(float((whi[t].x >> sh) & 0xFFu), float((whi[t].y >> sh) & 0xFFu)), sc2, bi2));
+                A1.thread_elements()[0] = hv1.x;
+                A1.thread_elements()[1] = hv1.y;
+                simdgroup_multiply_accumulate(C[t], A1, Bm[4u + tt], C[t]);
+            }
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < TN; ++t) {
+        ct[t][0] = C[t].thread_elements()[0];
+        ct[t][1] = C[t].thread_elements()[1];
     }
 }
 
@@ -975,6 +1061,7 @@ kernel void dflash_lmhead_q4_f16x(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
+    const bool is_g32 = is_function_constant_defined(FC_DF_QGS) && (FC_DF_QGS == 32u);
     const uint KIN = is_function_constant_defined(FC_DF_KIN)     ? FC_DF_KIN     : p.K_in;
     const bool al  = is_function_constant_defined(FC_DF_ALIGNED) ? FC_DF_ALIGNED : ((p._pad & 1u) != 0u);
     const uint n0 = tgid * 32u;
@@ -997,7 +1084,7 @@ kernel void dflash_lmhead_q4_f16x(
     #pragma clang loop unroll(full)
     for (uint t = 0u; t < 4u; ++t) { ct[t][0] = 0.0f; ct[t][1] = 0.0f; }
 
-    df_q4_kloop<4u>(W, S, B, xr0, xr1, m0ok, m1ok, al, KIN, sg, b, sb, se, orig_n, ct);
+    df_q4_kloop<4u>(W, S, B, xr0, xr1, m0ok, m1ok, al, KIN, sg, b, sb, se, orig_n, ct, is_g32);
 
     threadgroup float red[8][4][8][9];
     #pragma clang loop unroll(full)
@@ -1028,6 +1115,7 @@ kernel void dflash_lmhead_q4_topk16_p1(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
+    const bool is_g32 = is_function_constant_defined(FC_DF_QGS) && (FC_DF_QGS == 32u);
     const uint KIN  = is_function_constant_defined(FC_DF_KIN)     ? FC_DF_KIN     : p.K_in;
     const uint TOPK = is_function_constant_defined(FC_DF_TOPK)    ? FC_DF_TOPK    : p.top_k;
     const bool al   = is_function_constant_defined(FC_DF_ALIGNED) ? FC_DF_ALIGNED : ((p._pad & 1u) != 0u);
@@ -1068,7 +1156,150 @@ kernel void dflash_lmhead_q4_topk16_p1(
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < 4u; ++t) { ct[t][0] = 0.0f; ct[t][1] = 0.0f; }
 
-        df_q4_kloop<4u>(W, S, B, xr0, xr1, m0ok, m1ok, al, KIN, sg, b, sb, se, orig_n, ct);
+        df_q4_kloop<4u>(W, S, B, xr0, xr1, m0ok, m1ok, al, KIN, sg, b, sb, se, orig_n, ct, is_g32);
+
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < 4u; ++t) { red[sg][t][fm][fn] = ct[t][0]; red[sg][t][fm][fn + 1u] = ct[t][1]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < p.M) {
+            const uint t_col = lane >> 3, r_col = lane & 7u, gn_loc = n0 + lane;
+            float new_v = -FLT_MAX;
+            uint new_id = 0xFFFFFFFFu;
+            if (gn_loc < p.N) {
+                const uint real_id = (p.use_row_map != 0u) ? row_map[gn_loc] : gn_loc;
+                if (real_id < p.vocab_size) {
+                    float acc = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (uint k = 0u; k < 8u; ++k) acc += red[k][t_col][r_col][sg];
+                    if (is_finite_f32(acc)) { new_v = acc; new_id = real_id; }
+                }
+            }
+            const bool new_ok = (new_id != 0xFFFFFFFFu);
+            const bool any_valid = simd_any(new_ok);
+            const bool top_full = (tg_ti[sg][TOPK - 1u] != 0xFFFFFFFFu);
+            const float thresh = tg_tv[sg][TOPK - 1u];
+            const float chunk_max = any_valid ? simd_max(new_ok ? new_v : -FLT_MAX) : -FLT_MAX;
+            if (any_valid && (!top_full || chunk_max >= thresh)) {
+                float cur_v = tg_tv[sg][lane];
+                uint cur_id = tg_ti[sg][lane];
+                df_warp_bitonic_sort32(new_v, new_id, lane, false);
+                if (df_cand_better(new_v, new_id, cur_v, cur_id)) { cur_v = new_v; cur_id = new_id; }
+                df_warp_bitonic_merge32_desc(cur_v, cur_id, lane);
+                tg_tv[sg][lane] = cur_v;
+                tg_ti[sg][lane] = cur_id;
+            }
+        }
+        if (tile + 1u < t1) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sg < p.M && lane < TOPK) {
+        const uint oid = tg_ti[sg][lane];
+        const float ov = (oid != 0xFFFFFFFFu) ? tg_tv[sg][lane] : -INFINITY;
+        part_cands[((ulong)sg * p.num_tgs + tgid) * TOPK + lane] = DFlashLogitCand{ov, oid};
+    }
+}
+
+kernel void dflash_lmhead_q8_f16x(
+    const device uchar* W [[buffer(0)]],
+    const device uchar* S [[buffer(1)]],
+    const device uchar* B [[buffer(2)]],
+    const device half* X [[buffer(3)]],
+    const device uint* row_map [[buffer(4)]],
+    device float* Y [[buffer(5)]],
+    constant DFlashLmHeadQ4Params& p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    const bool is_g32 = is_function_constant_defined(FC_DF_QGS) && (FC_DF_QGS == 32u);
+    const uint KIN = is_function_constant_defined(FC_DF_KIN)     ? FC_DF_KIN     : p.K_in;
+    const bool al  = is_function_constant_defined(FC_DF_ALIGNED) ? FC_DF_ALIGNED : ((p._pad & 1u) != 0u);
+    const uint n0 = tgid * 32u;
+    if (n0 >= p.N || p.M == 0u || p.M > 8u) return;
+
+    const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint b = fn >> 1, sb = fm >> 1, se = fm & 1u;
+    const bool m0ok = fn < p.M, m1ok = (fn + 1u) < p.M;
+    const device half* xr0 = X + (ulong)(m0ok ? fn : 0u) * KIN;
+    const device half* xr1 = X + (ulong)(m1ok ? (fn + 1u) : 0u) * KIN;
+
+    uint orig_n[4];
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < 4u; ++t) {
+        const uint gn_loc = n0 + 8u * t + fm;
+        const uint rn = (gn_loc < p.N) ? ((p.use_row_map != 0u) ? row_map[gn_loc] : gn_loc) : 0u;
+        orig_n[t] = (gn_loc < p.N && rn < p.vocab_size) ? rn : 0u;
+    }
+    float ct[4][2];
+    df_q8_kloop<4u>(W, S, B, xr0, xr1, m0ok, m1ok, al, KIN, sg, b, sb, se, orig_n, ct, is_g32);
+
+    threadgroup float red[8][4][8][9];
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < 4u; ++t) { red[sg][t][fm][fn] = ct[t][0]; red[sg][t][fm][fn + 1u] = ct[t][1]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < p.M) {
+        const uint gn = n0 + lane;
+        if (gn < p.N) {
+            const uint t_col = lane >> 3, r_col = lane & 7u;
+            float acc = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 8u; ++k) acc += red[k][t_col][r_col][sg];
+            if (p.use_row_map != 0u && row_map[gn] >= p.vocab_size) acc = -INFINITY;
+            Y[(ulong)sg * p.N + gn] = acc;
+        }
+    }
+}
+
+kernel void dflash_lmhead_q8_topk16_p1(
+    const device uchar* W [[buffer(0)]],
+    const device uchar* S [[buffer(1)]],
+    const device uchar* B [[buffer(2)]],
+    const device half* X [[buffer(3)]],
+    const device uint* row_map [[buffer(4)]],
+    device DFlashLogitCand* part_cands [[buffer(5)]],
+    constant DFlashLmHeadTopKParams& p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    const bool is_g32 = is_function_constant_defined(FC_DF_QGS) && (FC_DF_QGS == 32u);
+    const uint KIN  = is_function_constant_defined(FC_DF_KIN)     ? FC_DF_KIN     : p.K_in;
+    const uint TOPK = is_function_constant_defined(FC_DF_TOPK)    ? FC_DF_TOPK    : p.top_k;
+    const bool al   = is_function_constant_defined(FC_DF_ALIGNED) ? FC_DF_ALIGNED : ((p._pad & 1u) != 0u);
+    if (tgid >= p.num_tgs || p.M == 0u || p.M > 8u || TOPK == 0u || TOPK > 32u) return;
+
+    const uint total_tiles = (p.N + 31u) >> 5;
+    const uint G_act = min(p.num_tgs, total_tiles);
+    if (tgid >= G_act) {
+        if (sg < p.M && lane < TOPK)
+            part_cands[((ulong)sg * p.num_tgs + tgid) * TOPK + lane] = DFlashLogitCand{-INFINITY, 0xFFFFFFFFu};
+        return;
+    }
+    const uint q_t = total_tiles / G_act, r_t = total_tiles - q_t * G_act;
+    const uint t0 = tgid * q_t + min(tgid, r_t), t1 = t0 + q_t + ((tgid < r_t) ? 1u : 0u);
+
+    const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint b = fn >> 1, sb = fm >> 1, se = fm & 1u;
+    const bool m0ok = fn < p.M, m1ok = (fn + 1u) < p.M;
+    const device half* xr0 = X + (ulong)(m0ok ? fn : 0u) * KIN;
+    const device half* xr1 = X + (ulong)(m1ok ? (fn + 1u) : 0u) * KIN;
+
+    threadgroup float red[8][4][8][9];
+    threadgroup float tg_tv[8][32];
+    threadgroup uint tg_ti[8][32];
+    tg_tv[sg][lane] = -FLT_MAX;
+    tg_ti[sg][lane] = 0xFFFFFFFFu;
+
+    for (uint tile = t0; tile < t1; ++tile) {
+        const uint n0 = tile * 32u;
+        uint orig_n[4];
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < 4u; ++t) {
+            const uint gn_loc = n0 + 8u * t + fm;
+            const uint rn = (gn_loc < p.N) ? ((p.use_row_map != 0u) ? row_map[gn_loc] : gn_loc) : 0u;
+            orig_n[t] = (gn_loc < p.N && rn < p.vocab_size) ? rn : 0u;
+        }
+        float ct[4][2];
+        df_q8_kloop<4u>(W, S, B, xr0, xr1, m0ok, m1ok, al, KIN, sg, b, sb, se, orig_n, ct, is_g32);
 
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < 4u; ++t) { red[sg][t][fm][fn] = ct[t][0]; red[sg][t][fm][fn + 1u] = ct[t][1]; }

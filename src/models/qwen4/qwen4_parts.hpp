@@ -25,15 +25,20 @@
 
 namespace q4m {
 
-// w uint32 [out, in / 8], scales and biases bf16 [out, in / 64]; stacked experts add a leading dimension E to all three.
+// w uint32 [out, in / (32/bits)] (or bf16 [out, in] for unquantized HC), scales and biases bf16 [out, in / group_size];
+// stacked experts add a leading dimension E to all three.
 struct Q4W {
     mi::TensorView w, s, b;
     uint32_t out = 0, in = 0;
     uint32_t experts = 0;   // 0 for a plain matrix
     mi::TensorView tile;    // optional lane-interleaved Tile288 view from TileQ4Cache
+    uint32_t group_size = 64;
+    uint32_t bits = 4;
+
+    bool is_bf16() const noexcept { return w.dtype == mi::DType::BF16; }
 };
 
-inline Q4W load_q4w(const mi::SafetensorsStore& st, const std::string& prefix) {
+inline Q4W load_q4w(const mi::SafetensorsStore& st, const std::string& prefix, uint32_t expected_in = 0) {
     Q4W q;
     q.w = st.get(prefix + ".weight");
     q.s = st.get(prefix + ".scales");
@@ -41,16 +46,32 @@ inline Q4W load_q4w(const mi::SafetensorsStore& st, const std::string& prefix) {
     const auto& sh = q.w.shape;
     if (sh.size() == 2) {
         q.out = static_cast<uint32_t>(sh[0]);
-        q.in = static_cast<uint32_t>(sh[1] * 8);
     } else if (sh.size() == 3) {
         q.experts = static_cast<uint32_t>(sh[0]);
         q.out = static_cast<uint32_t>(sh[1]);
-        q.in = static_cast<uint32_t>(sh[2] * 8);
     } else {
-        throw std::runtime_error(prefix + ".weight: expected a 2-D or 3-D packed 4-bit weight");
+        throw std::runtime_error(prefix + ".weight: expected a 2-D or 3-D packed quantized weight");
     }
-    if (q.in % 64 != 0 || q.s.shape.back() * 64 != static_cast<int64_t>(q.in)) {
-        throw std::runtime_error(prefix + ": scales do not match group size 64");
+    const uint32_t w_words = static_cast<uint32_t>(sh.back());
+    if (expected_in > 0u) {
+        if (static_cast<uint64_t>(w_words) * 8ull == static_cast<uint64_t>(expected_in)) {
+            q.bits = 4u;
+        } else if (static_cast<uint64_t>(w_words) * 4ull == static_cast<uint64_t>(expected_in)) {
+            q.bits = 8u;
+        } else {
+            throw std::runtime_error(prefix + ".weight: packed width does not match expected_in " + std::to_string(expected_in));
+        }
+    } else {
+        q.bits = 4u;
+    }
+    q.in = w_words * (32u / q.bits);
+    const int64_t s_groups = q.s.shape.back();
+    if (s_groups <= 0 || (q.in % static_cast<uint32_t>(s_groups)) != 0u) {
+        throw std::runtime_error(prefix + ": scales shape does not divide input dimension");
+    }
+    q.group_size = q.in / static_cast<uint32_t>(s_groups);
+    if (q.group_size != 64u && q.group_size != 32u) {
+        throw std::runtime_error(prefix + ": unsupported affine group size " + std::to_string(q.group_size));
     }
     return q;
 }
@@ -66,6 +87,8 @@ struct Dims {
     uint32_t SI = 512;          // shared_expert_intermediate_size
     float eps = 1e-6f;          // rms_norm_eps
     uint32_t max_rows = 512;    // the largest M any encode call receives (prefill chunk size)
+    uint32_t q4_group_size = 64;// affine quantization group size (64 or 32)
+    bool hc_bf16 = false;       // true when HyperConnection mixers are unquantized BF16
 };
 
 // ---- Hyper-connections (layers.py GatedResidual, _inject, and the model's final hyper_connection_mixer).

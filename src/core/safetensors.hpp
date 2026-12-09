@@ -137,7 +137,7 @@ private:
     size_t total_mapped_bytes_ = 0;
 };
 
-// CPU-only, read-only mmap reader for Q4_g64 embedding tables (e.g. embed_tokens).
+// CPU-only, read-only mmap reader for affine quantized (Q4 / Q8, g32 / g64) embedding tables (e.g. embed_tokens).
 // It creates no MTLBuffer and requests no read-ahead, so rows that are never read are not faulted in or wired.
 class CpuMmapQ4Weight {
 public:
@@ -148,12 +148,15 @@ public:
     CpuMmapQ4Weight& operator=(const CpuMmapQ4Weight&) = delete;
 
     // Opens <prefix>.weight / .scales / .biases from model_dir, located through index.json or a scan of *.safetensors.
-    bool open(const std::string& model_dir, const std::string& prefix);
+    // expected_in_dim (when non-zero) disambiguates 4-bit vs 8-bit packed U32 weights; otherwise config.json is consulted.
+    bool open(const std::string& model_dir, const std::string& prefix, uint32_t expected_in_dim = 0);
     void close();
 
     bool valid() const { return w_ptr_ != nullptr; }
     uint32_t out_dim() const { return out_dim_; }
     uint32_t in_dim() const { return in_dim_; }
+    uint32_t bits() const { return bits_; }
+    uint32_t group_size() const { return group_size_; }
 
     // Dequantizes the M requested rows into out_f32[M * in_dim]. An out-of-range token id reads row 0.
     void gather_f32(const int* token_ids, int M, float* out_f32) const;
@@ -173,6 +176,8 @@ private:
     uint32_t out_dim_ = 0;
     uint32_t in_dim_ = 0;
     uint32_t groups_per_row_ = 0;
+    uint32_t bits_ = 4;
+    uint32_t group_size_ = 64;
 };
 
 DType parse_dtype(const std::string& s);

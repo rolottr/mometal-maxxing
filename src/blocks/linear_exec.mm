@@ -78,11 +78,14 @@ void LinearExec::init(id dev_id,
         }
     }
 
+    const uint32_t gs_cfg = (cfg.group_size != 0u) ? cfg.group_size : 64u;
+    bool all_g64 = (gs_cfg == 64u);
     bool need_m4_lin_base = false;
     bool need_m4_lin_a16  = false;
     for (const auto& ls : lin_shapes) {
         if (ls.a16) need_m4_lin_a16 = true;
         else        need_m4_lin_base = true;
+        if (ls.group_size != 64u) all_g64 = false;
     }
     const bool need_m4_sw = !sw_shapes.empty();
 
@@ -118,10 +121,10 @@ void LinearExec::init(id dev_id,
             s.n = N;
             s.k = K;
             for (int r = 0; r < mi::SW_COUNT; ++r) {
-                const mi::TfcLinearArgs a = mi::swiglu_tfc_args(r, N, K);
+                const mi::TfcLinearArgs a = mi::swiglu_tfc_args(r, N, K, gs_cfg);
                 s.pso[r] = make_fc(lib, a.fn, a.u32, a.b, sw_hints);
             }
-            if (cfg.enable_tile_q4 && (N % 32u) == 0u && (K % 64u) == 0u) {
+            if (cfg.enable_tile_q4 && gs_cfg == 64u && (N % 32u) == 0u && (K % 64u) == 0u) {
                 const std::vector<std::pair<uint32_t, uint32_t>> nk = {
                     {mi::fc::FC_DIM_N, N}, {mi::fc::FC_DIM_K, K}
                 };
@@ -136,18 +139,20 @@ void LinearExec::init(id dev_id,
 
         lins_.reserve(lin_shapes.size());
         for (const auto& ls : lin_shapes) {
+            const uint32_t ls_gs = (ls.group_size != 64u) ? ls.group_size : gs_cfg;
             LinSet s;
             s.n = ls.N;
             s.k = ls.K;
             s.a16 = ls.a16;
+            s.group_size = ls_gs;
             for (int r = 0; r < mi::LIN_COUNT; ++r) {
                 if ((ls.roles >> r) & 1u) {
-                    const mi::TfcLinearArgs a = mi::linear_tfc_args(r, ls.N, ls.K, ls.a16);
+                    const mi::TfcLinearArgs a = mi::linear_tfc_args(r, ls.N, ls.K, ls.a16, ls_gs);
                     const bool is_red = (r == mi::LIN_RED || r == mi::LIN_RED1 || r == mi::LIN_RED8);
                     s.pso[r] = make_fc(lib, a.fn, a.u32, a.b, is_red ? red_hints : lin_hints);
                 }
             }
-            if (cfg.enable_tile_q4 && ls.a16 && (ls.N % 64u) == 0u && (ls.K % 64u) == 0u) {
+            if (cfg.enable_tile_q4 && ls_gs == 64u && ls.a16 && (ls.N % 64u) == 0u && (ls.K % 64u) == 0u) {
                 const std::vector<std::pair<uint32_t, uint32_t>> nk = {
                     {mi::fc::FC_DIM_N, ls.N}, {mi::fc::FC_DIM_K, ls.K}
                 };
@@ -174,7 +179,9 @@ void LinearExec::init(id dev_id,
                 }
             }
             if (q4d_lib != nil) {
-                s.g1 = make_fc(q4d_lib, "tfc_q4d_gemv", {{mi::fc::FC_DIM_K, ls.K}}, {},
+                std::vector<std::pair<uint32_t, uint32_t>> g1_u32 = {{mi::fc::FC_DIM_K, ls.K}};
+                if (ls_gs != 64u) g1_u32.push_back({mi::fc::FC_GROUP_SIZE, ls_gs});
+                s.g1 = make_fc(q4d_lib, "tfc_q4d_gemv", g1_u32, {},
                                PipelineHints::immutable_buffers(0x7u, true));
             }
             lins_.push_back(s);
@@ -185,11 +192,13 @@ void LinearExec::init(id dev_id,
             if (common_lib == nil) {
                 throw std::runtime_error("LinearExec: embedded common_m30.metallib unavailable for smalln fallback");
             }
-            pso_smalln_ = MetalContext::pipeline_fc_cached(dev, cfg.cache_tag, common_lib, "qmm_q4_g64_smalln_f16x", {}, {});
+            std::vector<std::pair<uint32_t, uint32_t>> sm_u32;
+            if (gs_cfg != 64u) sm_u32.push_back({mi::fc::FC_GROUP_SIZE, gs_cfg});
+            pso_smalln_ = MetalContext::pipeline_fc_cached(dev, cfg.cache_tag, common_lib, "qmm_q4_g64_smalln_f16x", sm_u32, {});
             ++n_psos_;
         }
 
-        if (cfg.enable_metal4_nax && opt_ctx != nullptr && probe_metal4_nax(*opt_ctx)) {
+        if (cfg.enable_metal4_nax && all_g64 && opt_ctx != nullptr && probe_metal4_nax(*opt_ctx)) {
             MetalContext& ctx = *opt_ctx;
             auto pso_m4_a16 = [&](const std::string& fn, bool is_swiglu = false) -> id {
                 PipelineHints h = is_swiglu ? PipelineHints::immutable_buffers(0x3Fu, true)
@@ -229,9 +238,9 @@ void LinearExec::init(id dev_id,
     }
 }
 
-const LinearExec::LinSet* LinearExec::find_lin(uint32_t n, uint32_t k, bool a16) const noexcept {
+const LinearExec::LinSet* LinearExec::find_lin(uint32_t n, uint32_t k, bool a16, uint32_t group_size) const noexcept {
     for (const auto& s : lins_) {
-        if (s.n == n && s.k == k && s.a16 == a16) return &s;
+        if (s.n == n && s.k == k && s.a16 == a16 && s.group_size == group_size) return &s;
     }
     return nullptr;
 }
@@ -252,7 +261,7 @@ const LinearExec::SwSet* LinearExec::find_sw(uint32_t n, uint32_t k) const noexc
 
 id LinearExec::pso_linear(const Q4MatRef& w, int role) const {
     const bool a16 = w.aligned16();
-    const LinSet* s = find_lin(w.out_dim, w.in_dim, a16);
+    const LinSet* s = find_lin(w.out_dim, w.in_dim, a16, w.group_size);
     if (s == nullptr || role < 0 || role >= mi::LIN_COUNT || s->pso[role] == nil) {
         const std::string msg = "LinearExec: missing linear PSO " + mi::linear_label(role, w.out_dim, w.in_dim, a16);
         std::fprintf(stderr, "[tfc] fatal: %s\n", msg.c_str());
@@ -263,7 +272,7 @@ id LinearExec::pso_linear(const Q4MatRef& w, int role) const {
 
 id LinearExec::pso_linear_g1(const Q4MatRef& w) const {
     const bool a16 = w.aligned16();
-    const LinSet* s = find_lin(w.out_dim, w.in_dim, a16);
+    const LinSet* s = find_lin(w.out_dim, w.in_dim, a16, w.group_size);
     if (s == nullptr || s->g1 == nil) {
         throw std::runtime_error("LinearExec: missing tfc_q4d_gemv PSO for N=" + std::to_string(w.out_dim) +
                                  " K=" + std::to_string(w.in_dim));
@@ -417,7 +426,7 @@ void LinearExec::encode_linear(id enc_id, const Q4MatRef& w,
     }
 
     if (M == 1u && !add_res && enable_q4d_gemv1_) {
-        const LinSet* s = find_lin(N, K, w.aligned16());
+        const LinSet* s = find_lin(N, K, w.aligned16(), w.group_size);
         if (s != nullptr && s->g1 != nil) {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)s->g1];
             bind_buffers(enc, {w.w, w.s, w.b, {x_buf, x_off}, {y_buf, y_off}});
@@ -428,7 +437,7 @@ void LinearExec::encode_linear(id enc_id, const Q4MatRef& w,
     }
 
     if (M <= 8u) {
-        const LinSet* s = find_lin(N, K, w.aligned16());
+        const LinSet* s = find_lin(N, K, w.aligned16(), w.group_size);
         int role;
         MTLSize grid, tg;
         if (M == 1u) {

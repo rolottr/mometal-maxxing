@@ -148,7 +148,11 @@ public:
                     }
                     const mi::Json& t = it->second.hdr[key];
                     const int64_t a = t["data_offsets"][0].as_int(-1), b = t["data_offsets"][1].as_int(-1);
-                    const size_t rb = (k == 0) ? row_dim / 2 : (row_dim / 64) * 2;   // Q4 words; BF16 scales / biases per group
+                    const int64_t cols_on_disk = (t["shape"].is_array() && t["shape"].as_array().size() >= 2u)
+                                                     ? t["shape"][1].as_int(0)
+                                                     : 0;
+                    const size_t rb = (k == 0) ? (cols_on_disk > 0 ? static_cast<size_t>(cols_on_disk) * 4u : row_dim / 2u)
+                                               : (cols_on_disk > 0 ? static_cast<size_t>(cols_on_disk) * 2u : (row_dim / 64u) * 2u);
                     if (a < 0 || b < a || static_cast<uint64_t>(b) > it->second.data_bytes) { close(); return false; }
                     parts[k] = Part{it->second.data + a, rb, static_cast<size_t>(b - a)};
                 }
@@ -593,28 +597,34 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
         if (ops_lib == nil || hp_lib == nil)
             throw std::runtime_error("Ple: embedded tfc_ops/tfc_hc_ple metallibs unavailable");
 
+        std::vector<std::pair<uint32_t, uint32_t>> key_g_u32 = {{mi::fc::FC_DIM_N, I.C}, {mi::fc::FC_DIM_K, I.E}, {mi::fc::FC_EPILOGUE, 0u}};
+        std::vector<std::pair<uint32_t, uint32_t>> val_g_u32 = {{mi::fc::FC_DIM_N, d.D}, {mi::fc::FC_DIM_K, I.E}, {mi::fc::FC_EPILOGUE, 0u}};
+        std::vector<std::pair<uint32_t, uint32_t>> key_mm_u32 = {{mi::fc::FC_DIM_N, I.C}, {mi::fc::FC_DIM_K, I.E}};
+        std::vector<std::pair<uint32_t, uint32_t>> val_mm_u32 = {{mi::fc::FC_DIM_N, d.D}, {mi::fc::FC_DIM_K, I.E}};
+        if (I.key.group_size != 64u) {
+            key_g_u32.push_back({mi::fc::FC_GROUP_SIZE, I.key.group_size});
+            key_mm_u32.push_back({mi::fc::FC_GROUP_SIZE, I.key.group_size});
+        }
+        if (I.val.group_size != 64u) {
+            val_g_u32.push_back({mi::fc::FC_GROUP_SIZE, I.val.group_size});
+            val_mm_u32.push_back({mi::fc::FC_GROUP_SIZE, I.val.group_size});
+        }
         for (uint32_t mr = 1u; mr <= 4u; ++mr) {
             const std::string gname = "tfc_gemv_q4_m" + std::to_string(mr);
             I.pso[PL_KEY1 + int(mr - 1u)] = ple_tfc_pipeline(
-                dev, ops_lib, gname,
-                {{mi::fc::FC_DIM_N, I.C}, {mi::fc::FC_DIM_K, I.E}, {mi::fc::FC_EPILOGUE, 0u}},
+                dev, ops_lib, gname, key_g_u32,
                 {{mi::fc::FC_ALIGNED16, key_a16}, {mi::fc::FC_ADD_RESIDUAL, false}, {mi::fc::FC_SKIP_LOGITS, false}});
             I.pso[PL_VAL1 + int(mr - 1u)] = ple_tfc_pipeline(
-                dev, ops_lib, gname,
-                {{mi::fc::FC_DIM_N, d.D}, {mi::fc::FC_DIM_K, I.E}, {mi::fc::FC_EPILOGUE, 0u}},
+                dev, ops_lib, gname, val_g_u32,
                 {{mi::fc::FC_ALIGNED16, val_a16}, {mi::fc::FC_ADD_RESIDUAL, false}, {mi::fc::FC_SKIP_LOGITS, false}});
         }
-        I.pso[PL_KEY8] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_gemm_m8_tn4",
-                                          {{mi::fc::FC_DIM_N, I.C}, {mi::fc::FC_DIM_K, I.E}},
+        I.pso[PL_KEY8] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_gemm_m8_tn4", key_mm_u32,
                                           {{mi::fc::FC_ALIGNED16, key_a8}});
-        I.pso[PL_KEYT] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_tiled_q4_store",
-                                          {{mi::fc::FC_DIM_N, I.C}, {mi::fc::FC_DIM_K, I.E}},
+        I.pso[PL_KEYT] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_tiled_q4_store", key_mm_u32,
                                           {{mi::fc::FC_ALIGNED16, key_a8}});
-        I.pso[PL_VAL8] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_gemm_m8_tn2",
-                                          {{mi::fc::FC_DIM_N, d.D}, {mi::fc::FC_DIM_K, I.E}},
+        I.pso[PL_VAL8] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_gemm_m8_tn2", val_mm_u32,
                                           {{mi::fc::FC_ALIGNED16, val_a8}});
-        I.pso[PL_VALT] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_tiled_q4_store",
-                                          {{mi::fc::FC_DIM_N, d.D}, {mi::fc::FC_DIM_K, I.E}},
+        I.pso[PL_VALT] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_tiled_q4_store", val_mm_u32,
                                           {{mi::fc::FC_ALIGNED16, val_a8}});
         const uint32_t nv = d.D / (4u * PLE_GATE_TG);
         const uint32_t nv_cap = (nv <= 1u) ? 1u : ((nv <= 2u) ? 2u : ((nv <= 4u) ? 4u : 8u));

@@ -23,6 +23,7 @@ constant uint FC_TFC_DIM_VOCAB     [[function_constant(FC_DIM_VOCAB)]];
 constant uint FC_TFC_HC_BRANCHES   [[function_constant(FC_HC_BRANCHES)]];
 constant uint FC_TFC_CONV_WIDTH    [[function_constant(FC_CONV_WIDTH)]];
 constant bool FC_TFC_SKIP_LOGITS   [[function_constant(FC_SKIP_LOGITS)]];
+constant uint FC_TFC_GROUP_SIZE    [[function_constant(FC_GROUP_SIZE)]];
 
 // ============================================================================
 // 1. ANE 32x32 Bank-Conflict-Free Transpose (replaces kgen_ane.cpp)
@@ -125,17 +126,19 @@ kernel void tfc_embed_q4_rows(
     device float*       Y   [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
+    const bool is_g32 = is_function_constant_defined(FC_TFC_GROUP_SIZE) && (FC_TFC_GROUP_SIZE == 32u);
     const uint D  = FC_TFC_DIM_D;
     const uint V  = FC_TFC_DIM_VOCAB;
     const uint KW = D >> 3u;
-    const uint KG = D >> 6u;
+    const uint KG = is_g32 ? (D >> 5u) : (D >> 6u);
     const uint w = gid.x, r = gid.y;
     if (w >= KW) return;
     uint t = ids[r];
     if (t >= V) t = 0u;
     const uint q = tfc_ld_u32(W, ulong(t) * KW + w);
-    const float sc = tfc_bf16f(tfc_ld_u16(S, ulong(t) * KG + (w >> 3u)));
-    const float bi = tfc_bf16f(tfc_ld_u16(B, ulong(t) * KG + (w >> 3u)));
+    const uint g = is_g32 ? (w >> 2u) : (w >> 3u);
+    const float sc = tfc_bf16f(tfc_ld_u16(S, ulong(t) * KG + g));
+    const float bi = tfc_bf16f(tfc_ld_u16(B, ulong(t) * KG + g));
     device float* y = Y + ulong(r) * D + (w << 3u);
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < 8u; ++j) y[j] = fma(sc, float((q >> (4u * j)) & 0xFu), bi);
@@ -310,10 +313,11 @@ kernel void tfc_gemv_q4_mr_impl(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
+    const bool is_g32 = is_function_constant_defined(FC_TFC_GROUP_SIZE) && (FC_TFC_GROUP_SIZE == 32u);
     const uint N  = (FC_TFC_DIM_N > 0u) ? FC_TFC_DIM_N : p.N;
     const uint K  = (FC_TFC_DIM_K > 0u) ? FC_TFC_DIM_K : p.K;
     const uint KW = K >> 3u;
-    const uint KG = K >> 6u;
+    const uint KG = is_g32 ? (K >> 5u) : (K >> 6u);
     const uint M  = p.M;
     const uint o0 = (tgid.x * 4u + sg) * 2u;
     if (o0 >= N) return;
@@ -324,7 +328,7 @@ kernel void tfc_gemv_q4_mr_impl(
 
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
         const uint k0 = wi << 3u;
-        const uint g  = wi >> 3u;
+        const uint g  = is_g32 ? (wi >> 2u) : (wi >> 3u);
         uint4 uq[2];
         float sc[2], bi[2];
         #pragma clang loop unroll(full)

@@ -93,7 +93,7 @@ inline void barrier(id<MTLComputeCommandEncoder> enc) {
 }
 
 inline mi::blocks::Q4MatRef as_q4_ref(const Q4W& w) noexcept {
-    return mi::blocks::Q4MatRef{w.w, w.s, w.b, w.out, w.in, w.tile};
+    return mi::blocks::Q4MatRef{w.w, w.s, w.b, w.out, w.in, w.tile, w.group_size};
 }
 
 inline bool aligned16(const Q4W& w) {
@@ -226,8 +226,8 @@ struct Qwen4Model::Impl {
     id buf_kv_pt = nil, buf_mtp_pt = nil;
     bool mtp_has_qsa = false;
 
-    // 6-slot RAM COW snapshot ring.
-    static constexpr size_t MAX_RAM_SNAPSHOTS = 6u;
+    // 24-slot RAM COW snapshot ring (bounded dynamically by MemoryGovernor snapshot_dirty_cap_bytes).
+    static constexpr size_t MAX_RAM_SNAPSHOTS = 24u;
     struct RamSnapshot {
         std::vector<int> tokens;
         int position = 0;

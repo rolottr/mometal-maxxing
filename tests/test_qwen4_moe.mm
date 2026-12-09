@@ -594,25 +594,25 @@ int main(int argc, char** argv) {
                             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
                             id x0 = xs[i % xs.size()];
                             if (M == 1u) {
-                                [enc setComputePipelineState:c.core.f_router1];
+                                [enc setComputePipelineState:c.core.f_router1[0]];
                                 tv(enc, w.router, 0); b(enc, x0, 1); b(enc, c.core.logits, 2); q4(enc, w.sh_router, 3); b(enc, c.core.sg, 6);
                                 q4(enc, w.sh_gate, 8); q4(enc, w.sh_up, 11); b(enc, c.core.mid, 14);
                                 [enc dispatchThreadgroups:MTLSizeMake(dims.E / 4u + 1u + dims.SI / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                             } else {
-                                [enc setComputePipelineState:c.core.f_router_m[0]];
+                                [enc setComputePipelineState:c.core.f_router_m[0][0]];
                                 tv(enc, w.router, 0); b(enc, x0, 1); b(enc, c.core.logits, 2); q4(enc, w.sh_router, 3); b(enc, c.core.sg, 6);
                                 [enc setBytes:&rt length:4 atIndex:7]; q4(enc, w.sh_gate, 8); q4(enc, w.sh_up, 11); b(enc, c.core.mid, 14);
                                 [enc dispatchThreadgroups:MTLSizeMake(dims.E / 4u + 1u + dims.SI / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                             }
                             if (stg >= 2) {
-                                [enc setComputePipelineState:c.core.f_gu];
+                                [enc setComputePipelineState:c.core.f_gu[0]];
                                 q4(enc, w.gate, 0); q4(enc, w.up, 3);
                                 b(enc, x0, 6); b(enc, c.core.logits, 7); b(enc, c.core.idx, 8); b(enc, c.core.wt, 9); b(enc, c.core.mid, 10);
                                 [enc setBytes:&rt length:4 atIndex:11];
                                 [enc dispatchThreadgroups:MTLSizeMake(dims.I / (c.core.gu_nsg * c.core.gu_r), M * K_, 1) threadsPerThreadgroup:MTLSizeMake(32 * c.core.gu_nsg, 1, 1)];
                             }
                             if (stg >= 3) {
-                                [enc setComputePipelineState:c.core.f_dn];
+                                [enc setComputePipelineState:c.core.f_dn[0]];
                                 q4(enc, w.down, 0); q4(enc, w.sh_down, 3);
                                 b(enc, c.core.mid, 6); b(enc, c.core.idx, 7); b(enc, c.core.wt, 8); b(enc, c.core.sg, 9); b(enc, y, 10);
                                 [enc setBytes:&rt length:4 atIndex:11]; b(enc, h_b, 12); b(enc, inj_b, 13);

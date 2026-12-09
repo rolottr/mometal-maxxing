@@ -83,14 +83,14 @@ void test_fc_registry_unique() {
         FC_HAS_PENALTIES, FC_SKIP_LOGITS, FC_HAS_LOGIT_MASK, FC_ANE_GROUP_ROWS,
         FC_ANE_IS_LUT4, FC_BITSCREEN_B,
         FC_SPLIT_K, FC_RING_WINDOW, FC_DF_TARGETS,
-        FC_SEG_N0, FC_SEG_N1, FC_SEG_N2, FC_SEG_N3, FC_IDX_HEADS, FC_IDX_COMPRESS, FC_MAX_ID
+        FC_SEG_N0, FC_SEG_N1, FC_SEG_N2, FC_SEG_N3, FC_IDX_HEADS, FC_IDX_COMPRESS, FC_GROUP_SIZE, FC_MAX_ID
     };
     std::set<uint32_t> seen;
     bool ok = true;
     for (uint32_t id : ids) {
         if (id > FC_MAX_ID || !seen.insert(id).second) ok = false;
     }
-    check(ok && seen.size() == 54u, "fc_registry_global_54_unique");
+    check(ok && seen.size() == 55u, "fc_registry_global_55_unique");
     // Ensure compatibility with unified_attn.metal's fixed legacy slots (20, 21, 22)
     check(FC_ATTN_HEAD_DIM == 20u && FC_ATTN_GQA == 21u && FC_KV_BITS == 22u,
           "fc_registry_unified_attn_compat");

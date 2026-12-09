@@ -77,7 +77,7 @@ void validate_qsa_dims(const QsaDims& d) {
 // Rows lo..lo+n of a Q4 weight as a weight of its own.
 Q4W q4_rows(const Q4W& w, uint32_t lo, uint32_t n) {
     Q4W r = w;
-    const size_t wrow = size_t(w.in) / 2u, srow = size_t(w.in) / 64u * 2u;
+    const size_t wrow = size_t(w.in) * w.bits / 8u, srow = size_t(w.in) / w.group_size * 2u;
     for (auto [t, rb] : {std::pair<mi::TensorView*, size_t>{&r.w, wrow}, {&r.s, srow}, {&r.b, srow}}) {
         t->offset += size_t(lo) * rb;
         if (t->host_ptr != nullptr) t->host_ptr += size_t(lo) * rb;
@@ -85,7 +85,7 @@ Q4W q4_rows(const Q4W& w, uint32_t lo, uint32_t n) {
         t->shape[0] = n;
     }
     r.out = n;
-    if (w.tile.valid() && (lo & 31u) == 0u && (n & 31u) == 0u) {
+    if (w.tile.valid() && w.group_size == 64u && w.bits == 4u && (lo & 31u) == 0u && (n & 31u) == 0u) {
         const size_t slab_bytes = static_cast<size_t>(w.in / 64u) * 4u * 288u;
         r.tile.offset += static_cast<size_t>(lo / 32u) * slab_bytes;
         if (r.tile.host_ptr != nullptr) r.tile.host_ptr += static_cast<size_t>(lo / 32u) * slab_bytes;

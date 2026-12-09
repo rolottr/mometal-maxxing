@@ -29,6 +29,7 @@ constant uint kQ4dGdnHk       [[function_constant(FC_GDN_HK)]];
 constant uint kQ4dGdnHv       [[function_constant(FC_GDN_HV)]];
 constant bool kQ4dGateSigmoid [[function_constant(FC_GATE_SIGMOID)]];
 constant bool kQ4dAligned16   [[function_constant(FC_ALIGNED16)]];
+constant uint kQ4dGroupSize   [[function_constant(FC_GROUP_SIZE)]];
 
 struct TfcQ4dQmmParams { uint M; uint N; uint K; uint add_residual; };
 
@@ -57,10 +58,14 @@ struct TfcQ4dKvPagedTransferParams { uint start_tok; uint num_tokens; uint dir; 
 // ============================================================================
 
 inline uint4 q4d_ld_u32x4(const device uchar* base, ulong word_idx) {
-    return tfc_ld_u32x4(base, word_idx, false);
+    const bool a16 = is_function_constant_defined(kQ4dAligned16) ? kQ4dAligned16 : false;
+    return tfc_ld_u32x4(base, word_idx, a16);
 }
 
 inline ushort q4d_ld_u16(const device uchar* base, ulong idx) {
+    if (is_function_constant_defined(kQ4dAligned16) && kQ4dAligned16) {
+        return *(const device ushort*)(base + (idx << 1));
+    }
     return tfc_ld_u16(base, idx);
 }
 
@@ -112,11 +117,12 @@ kernel void tfc_q4d_gemv(
     const device half* X [[buffer(3)]], device float* Y [[buffer(4)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
 {
-    const uint K = kQ4dK, KW = K >> 3u, KG = K >> 6u;
+    const bool is_g32 = is_function_constant_defined(kQ4dGroupSize) && (kQ4dGroupSize == 32u);
+    const uint K = kQ4dK, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u);
     const uint o = tgid.x * 4u + sg;
     float acc0 = 0.0f;
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
-        const uint k0 = wi << 3u, g = wi >> 3u;
+        const uint k0 = wi << 3u, g = is_g32 ? (wi >> 2u) : (wi >> 3u);
         half4 xv[8];
         float xs = 0.0f;
         const device half4* xp = (const device half4*)(X + k0);
@@ -139,11 +145,12 @@ kernel void tfc_q4d_gemv_inj(
     device float* H [[buffer(5)]], const device float* INJ [[buffer(6)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
 {
-    const uint N = kQ4dN, K = kQ4dK, KW = K >> 3u, KG = K >> 6u, HC = kQ4dHc;
+    const bool is_g32 = is_function_constant_defined(kQ4dGroupSize) && (kQ4dGroupSize == 32u);
+    const uint N = kQ4dN, K = kQ4dK, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u), HC = kQ4dHc;
     const uint o = tgid.x * 4u + sg;
     float acc0 = 0.0f;
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
-        const uint k0 = wi << 3u, g = wi >> 3u;
+        const uint k0 = wi << 3u, g = is_g32 ? (wi >> 2u) : (wi >> 3u);
         half4 xv[8];
         float xs = 0.0f;
         const device half4* xp = (const device half4*)(X + k0);
@@ -169,12 +176,13 @@ kernel void tfc_q4d_gemv_rows_inj_m2(
     const device float* INJ [[buffer(6)]], constant TfcQ4dQmmParams& p [[buffer(7)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
 {
-    const uint N = kQ4dN, K = kQ4dK, KW = K >> 3u, KG = K >> 6u, HC = kQ4dHc;
+    const bool is_g32 = is_function_constant_defined(kQ4dGroupSize) && (kQ4dGroupSize == 32u);
+    const uint N = kQ4dN, K = kQ4dK, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u), HC = kQ4dHc;
     const uint M = p.M;
     const uint o = tgid.x * 4u + sg;
     float acc0 = 0.0f, acc1 = 0.0f;
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
-        const uint k0 = wi << 3u, g = wi >> 3u;
+        const uint k0 = wi << 3u, g = is_g32 ? (wi >> 2u) : (wi >> 3u);
         half4 xv0[8], xv1[8];
         float xs0 = 0.0f, xs1 = 0.0f;
         const device half4* xp0 = (const device half4*)(X + k0);
@@ -215,13 +223,14 @@ kernel void tfc_q4d_gemv_rows_inj_impl(
     const device float* INJ [[buffer(6)]], constant TfcQ4dQmmParams& p [[buffer(7)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
 {
-    const uint N = kQ4dN, K = kQ4dK, KW = K >> 3u, KG = K >> 6u, HC = kQ4dHc;
+    const bool is_g32 = is_function_constant_defined(kQ4dGroupSize) && (kQ4dGroupSize == 32u);
+    const uint N = kQ4dN, K = kQ4dK, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u), HC = kQ4dHc;
     const uint M = p.M;
     const uint o = tgid.x * 4u + sg;
     float acc[MR];
     Q4D_UNROLL for (uint m = 0u; m < MR; ++m) acc[m] = 0.0f;
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
-        const uint k0 = wi << 3u, g = wi >> 3u;
+        const uint k0 = wi << 3u, g = is_g32 ? (wi >> 2u) : (wi >> 3u);
         const uint4 uq = q4d_ld_u32x4(W0, (ulong)o * KW + wi);
         const float sc = tfc_bf16f(q4d_ld_u16(S0, (ulong)o * KG + g));
         const float bi = tfc_bf16f(q4d_ld_u16(B0, (ulong)o * KG + g));
@@ -262,7 +271,8 @@ kernel void tfc_q4d_mma_out_inj_m8_impl(
     const device float* INJ [[buffer(6)]], constant TfcQ4dQmmParams& p [[buffer(7)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
 {
-    const uint N = kQ4dN, K = kQ4dK, KW = K >> 3u, G = K >> 6u, HC = kQ4dHc;
+    const bool is_g32 = is_function_constant_defined(kQ4dGroupSize) && (kQ4dGroupSize == 32u);
+    const uint N = kQ4dN, K = kQ4dK, KW = K >> 3u, G = K >> 6u, KG_S = is_g32 ? (K >> 5u) : G, HC = kQ4dHc;
     constexpr uint KS = 8u;
     threadgroup float red[KS][TN][64];
     const uint n0 = tgid.x * (8u * TN);
@@ -275,26 +285,30 @@ kernel void tfc_q4d_mma_out_inj_m8_impl(
     const device half* xr1 = X + (ulong)(mok1 ? (fn + 1u) : 0u) * K;
     const bool seg_a16 = is_function_constant_defined(kQ4dAligned16) ? kQ4dAligned16 : false;
     for (uint g = sg; g < G; g += KS) {
+        const uint gs_idx = is_g32 ? ((g << 1u) + (b >> 1u)) : g;
         uint2 wq[TN];
         float sc[TN], bi[TN];
         Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {
             const uint n = n0 + 8u * t + fm;
             wq[t] = tfc_ld_u32x2(W0, (ulong)n * KW + 8u * g + 2u * b, seg_a16);
-            sc[t] = tfc_bf16f(q4d_ld_u16(S0, (ulong)n * G + g));
-            bi[t] = tfc_bf16f(q4d_ld_u16(B0, (ulong)n * G + g));
+            sc[t] = tfc_bf16f(q4d_ld_u16(S0, (ulong)n * KG_S + gs_idx));
+            bi[t] = tfc_bf16f(q4d_ld_u16(B0, (ulong)n * KG_S + gs_idx));
         }
         const uint kx = 64u * g + 16u * sb + 4u * se;
         const half4 a0 = mok0 ? *(const device half4*)(xr0 + kx)      : half4(0.0h);
         const half4 a1 = mok0 ? *(const device half4*)(xr0 + kx + 8u) : half4(0.0h);
         const half4 c0 = mok1 ? *(const device half4*)(xr1 + kx)      : half4(0.0h);
         const half4 c1 = mok1 ? *(const device half4*)(xr1 + kx + 8u) : half4(0.0h);
-        float s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
-                 + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
-        float s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
-                 + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
-        s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
-        s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
-        s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
+        float s0 = 0.0f, s1 = 0.0f;
+        if (!is_g32) {
+            s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
+               + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
+            s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
+               + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
+            s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
+            s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
+            s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
+        }
         simdgroup_half8x8 Bm[8];
         Bm[0].thread_elements()[0] = a0.x; Bm[0].thread_elements()[1] = c0.x;
         Bm[1].thread_elements()[0] = a0.y; Bm[1].thread_elements()[1] = c0.y;
@@ -306,19 +320,26 @@ kernel void tfc_q4d_mma_out_inj_m8_impl(
         Bm[7].thread_elements()[0] = a1.w; Bm[7].thread_elements()[1] = c1.w;
         Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {
             const uint2 q = wq[t];
-            const float sv = sc[t], bv = bi[t] - 1024.0f * sv;
+            const float sv = sc[t], bv = is_g32 ? bi[t] : (bi[t] - 1024.0f * sv);
+            const half2 sv_h = half2(half(sv)), bv_h = half2(half(bv));
             simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             Q4D_UNROLL for (uint i = 0u; i < 2u; ++i) {
                 const uint wv = (i == 0u) ? q.x : q.y;
                 Q4D_UNROLL for (uint tt = 0u; tt < 4u; ++tt) {
                     simdgroup_half8x8 A;
-                    const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    const half2 raw = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    const half2 hv = is_g32 ? fma(raw - half2(1024.0h), sv_h, bv_h) : raw;
                     A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
                     simdgroup_multiply_accumulate(C, A, Bm[4u * i + tt], C);
                 }
             }
-            acc[t][0] = fma(sv, C.thread_elements()[0], fma(bv, s0, acc[t][0]));
-            acc[t][1] = fma(sv, C.thread_elements()[1], fma(bv, s1, acc[t][1]));
+            if (is_g32) {
+                acc[t][0] += C.thread_elements()[0];
+                acc[t][1] += C.thread_elements()[1];
+            } else {
+                acc[t][0] = fma(sv, C.thread_elements()[0], fma(bv, s0, acc[t][0]));
+                acc[t][1] = fma(sv, C.thread_elements()[1], fma(bv, s1, acc[t][1]));
+            }
         }
     }
     Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {
@@ -429,7 +450,8 @@ kernel void tfc_q4d_gemv4(
     device float* Y0 [[buffer(13)]], device float* Y1 [[buffer(14)]], device float* Y2 [[buffer(15)]], device float* Y3 [[buffer(16)]],
     uint tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
 {
-    const uint N0 = kQ4dSeg0, N1 = kQ4dSeg1, N2 = kQ4dSeg2, K = kQ4dK, KW = K >> 3u, KG = K >> 6u;
+    const bool is_g32 = is_function_constant_defined(kQ4dGroupSize) && (kQ4dGroupSize == 32u);
+    const uint N0 = kQ4dSeg0, N1 = kQ4dSeg1, N2 = kQ4dSeg2, K = kQ4dK, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u);
     const uint row = tgid * 4u + sg;
     const device uchar *W, *S, *B;
     device float* Y;
@@ -440,7 +462,7 @@ kernel void tfc_q4d_gemv4(
     else { W = W3; S = S3; B = B3; Y = Y3; o0 = row - (N0 + N1 + N2); }
     float acc = 0.0f;
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
-        const uint k0 = wi << 3u, g = wi >> 3u;
+        const uint k0 = wi << 3u, g = is_g32 ? (wi >> 2u) : (wi >> 3u);
         half4 xv[8];
         float xs = 0.0f;
         const device half4* xp = (const device half4*)(X + k0);
@@ -467,7 +489,8 @@ kernel void tfc_q4d_gemv4_m2(
     constant uint& M [[buffer(17)]],
     uint tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
 {
-    const uint N0 = kQ4dSeg0, N1 = kQ4dSeg1, N2 = kQ4dSeg2, N3 = kQ4dSeg3, K = kQ4dK, KW = K >> 3u, KG = K >> 6u;
+    const bool is_g32 = is_function_constant_defined(kQ4dGroupSize) && (kQ4dGroupSize == 32u);
+    const uint N0 = kQ4dSeg0, N1 = kQ4dSeg1, N2 = kQ4dSeg2, N3 = kQ4dSeg3, K = kQ4dK, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u);
     const uint row = tgid * 4u + sg;
     const device uchar *W, *S, *B;
     device float* Y;
@@ -478,7 +501,7 @@ kernel void tfc_q4d_gemv4_m2(
     else { W = W3; S = S3; B = B3; Y = Y3; Nseg = N3; o0 = row - (N0 + N1 + N2); }
     float acc0 = 0.0f, acc1 = 0.0f;
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
-        const uint k0 = wi << 3u, g = wi >> 3u;
+        const uint k0 = wi << 3u, g = is_g32 ? (wi >> 2u) : (wi >> 3u);
         half4 xv0[8], xv1[8];
         float xs0 = 0.0f, xs1 = 0.0f;
         const device half4* xp0 = (const device half4*)(X + k0);
@@ -513,8 +536,9 @@ kernel void tfc_q4d_seg4_m8_impl(
     constant TfcQ4dQmmParams& p [[buffer(17)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
 {
+    const bool is_g32 = is_function_constant_defined(kQ4dGroupSize) && (kQ4dGroupSize == 32u);
     constexpr uint KS = 8u, BN = 8u * TN;
-    const uint K = kQ4dK, KW = K >> 3u, G = K >> 6u;
+    const uint K = kQ4dK, KW = K >> 3u, G = K >> 6u, KG_S = is_g32 ? (K >> 5u) : G;
     const uint N0 = kQ4dSeg0, N1 = kQ4dSeg1, N2 = kQ4dSeg2, N3 = kQ4dSeg3;
     const uint t1 = N0 / BN, t2 = (N0 + N1) / BN, t3 = (N0 + N1 + N2) / BN;
     uint tx = tgid.x;
@@ -540,26 +564,30 @@ kernel void tfc_q4d_seg4_m8_impl(
 
     const bool seg_a16 = is_function_constant_defined(kQ4dAligned16) ? kQ4dAligned16 : false;
     for (uint g = sg; g < G; g += KS) {
+        const uint gs_idx = is_g32 ? ((g << 1u) + (b >> 1u)) : g;
         uint2 wq[TN];
         float sc[TN], bi[TN];
         Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {
             const uint n = n0 + 8u * t + fm;
             wq[t] = tfc_ld_u32x2(W0, (ulong)n * KW + 8u * g + 2u * b, seg_a16);
-            sc[t] = tfc_bf16f(q4d_ld_u16(S0, (ulong)n * G + g));
-            bi[t] = tfc_bf16f(q4d_ld_u16(B0, (ulong)n * G + g));
+            sc[t] = tfc_bf16f(q4d_ld_u16(S0, (ulong)n * KG_S + gs_idx));
+            bi[t] = tfc_bf16f(q4d_ld_u16(B0, (ulong)n * KG_S + gs_idx));
         }
         const uint kx = 64u * g + 16u * sb + 4u * se;
         const half4 a0 = mok0 ? *(const device half4*)(xr0 + kx)      : half4(0.0h);
         const half4 a1 = mok0 ? *(const device half4*)(xr0 + kx + 8u) : half4(0.0h);
         const half4 c0 = mok1 ? *(const device half4*)(xr1 + kx)      : half4(0.0h);
         const half4 c1 = mok1 ? *(const device half4*)(xr1 + kx + 8u) : half4(0.0h);
-        float s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
-                 + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
-        float s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
-                 + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
-        s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
-        s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
-        s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
+        float s0 = 0.0f, s1 = 0.0f;
+        if (!is_g32) {
+            s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
+               + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
+            s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
+               + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
+            s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
+            s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
+            s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
+        }
         simdgroup_half8x8 Bm[8];
         Bm[0].thread_elements()[0] = a0.x; Bm[0].thread_elements()[1] = c0.x;
         Bm[1].thread_elements()[0] = a0.y; Bm[1].thread_elements()[1] = c0.y;
@@ -571,19 +599,26 @@ kernel void tfc_q4d_seg4_m8_impl(
         Bm[7].thread_elements()[0] = a1.w; Bm[7].thread_elements()[1] = c1.w;
         Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {
             const uint2 q = wq[t];
-            const float sv = sc[t], bv = bi[t] - 1024.0f * sv;
+            const float sv = sc[t], bv = is_g32 ? bi[t] : (bi[t] - 1024.0f * sv);
+            const half2 sv_h = half2(half(sv)), bv_h = half2(half(bv));
             simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             Q4D_UNROLL for (uint i = 0u; i < 2u; ++i) {
                 const uint wv = (i == 0u) ? q.x : q.y;
                 Q4D_UNROLL for (uint tt = 0u; tt < 4u; ++tt) {
                     simdgroup_half8x8 A;
-                    const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    const half2 raw = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    const half2 hv = is_g32 ? fma(raw - half2(1024.0h), sv_h, bv_h) : raw;
                     A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
                     simdgroup_multiply_accumulate(C, A, Bm[4u * i + tt], C);
                 }
             }
-            acc[t][0] = fma(sv, C.thread_elements()[0], fma(bv, s0, acc[t][0]));
-            acc[t][1] = fma(sv, C.thread_elements()[1], fma(bv, s1, acc[t][1]));
+            if (is_g32) {
+                acc[t][0] += C.thread_elements()[0];
+                acc[t][1] += C.thread_elements()[1];
+            } else {
+                acc[t][0] = fma(sv, C.thread_elements()[0], fma(bv, s0, acc[t][0]));
+                acc[t][1] = fma(sv, C.thread_elements()[1], fma(bv, s1, acc[t][1]));
+            }
         }
     }
     Q4D_UNROLL for (uint t = 0u; t < TN; ++t) {

@@ -39,6 +39,7 @@ struct BranchDims {
     bool paged_kv = false;                                 // paged RadixKvPool slabs (Q4KvSlabTable) + phys_pt
     bool bkeys_f16 = false;                                // store QSA queries and block keys in FP16
     bool qsa = true;                                       // the attention layers have the QSA indexer
+    uint32_t q4_group_size = 64;                           // affine quantization group size (64 or 32)
     QsaDims qsa_dims;                                      // its shapes (D, heads, rotary and max_rows are copied from here)
     uint32_t C() const { return 2 * Hk * Dk + Hv * Dv; }   // channels of in_proj_qkv and the conv
 };

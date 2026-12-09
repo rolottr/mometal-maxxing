@@ -47,8 +47,19 @@ void BitScreenHead::init(MetalContext& ctx,
     if (hidden_size_ == 0u || (hidden_size_ % 64u) != 0u || hidden_size_ > 8192u || bs_vocab_ < 4096u) {
         throw std::invalid_argument("BitScreenHead::init: unsupported hidden_size or bs_vocab");
     }
+    if ((opts.weight_bits != 4u && opts.weight_bits != 8u) ||
+        (opts.group_size != 32u && opts.group_size != 64u)) {
+        throw std::invalid_argument("BitScreenHead::init: unsupported weight_bits or group_size");
+    }
 
     const uint32_t KW = hidden_size_ / 32u;
+    const bool is_q8 = (opts.weight_bits == 8u);
+    std::vector<std::pair<uint32_t, uint32_t>> rescore_u32 = {{fc::FC_DIM_K, hidden_size_}};
+    std::vector<std::pair<uint32_t, uint32_t>> build_u32   = {{fc::FC_DIM_D, hidden_size_}};
+    if (opts.group_size != 64u) {
+        rescore_u32.emplace_back(fc::FC_GROUP_SIZE, opts.group_size);
+        build_u32.emplace_back(fc::FC_GROUP_SIZE, opts.group_size);
+    }
     id<MTLDevice> dev = (id<MTLDevice>)ctx.device();
     @autoreleasepool {
         id<MTLLibrary> lib = (id<MTLLibrary>)MetalContext::load_embedded_library(dev, "tfc_head_m30.metallib");
@@ -68,7 +79,8 @@ void BitScreenHead::init(MetalContext& ctx,
         }
         pso_select_ = MetalContext::pipeline_cached(dev, "tfc_head", lib, "tfc_bs_select", mult32);
         pso_rescore_ = MetalContext::pipeline_fc_cached(
-            dev, "tfc_head", lib, "tfc_bs_rescore", {{fc::FC_DIM_K, hidden_size_}}, {}, mult32);
+            dev, "tfc_head", lib, is_q8 ? "tfc_bs_rescore_q8" : "tfc_bs_rescore",
+            rescore_u32, {}, mult32);
         if (opts.need_argmax) {
             pso_argmax_ = MetalContext::pipeline_cached(dev, "tfc_head", lib, "tfc_argmax2", mult32);
         }
@@ -98,7 +110,8 @@ void BitScreenHead::init(MetalContext& ctx,
         buf_parts_ = ctx.alloc_private(static_cast<size_t>(max_batch_p_) * 64ull * 8ull);
 
         id<MTLComputePipelineState> p_build = (id<MTLComputePipelineState>)MetalContext::pipeline_fc_cached(
-            dev, "tfc_head", lib, "tfc_bs_build", {{fc::FC_DIM_D, hidden_size_}}, {}, mult32);
+            dev, "tfc_head", lib, is_q8 ? "tfc_bs_build_q8" : "tfc_bs_build",
+            build_u32, {}, mult32);
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:p_build];
@@ -184,7 +197,7 @@ id BitScreenHead::encode_rescore(id enc_id, id x_f16,
     [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
     enc_barrier(enc);
 
-    // 4. Exact Q4_g64 rescore of selected candidates.
+    // 4. Exact Q4/Q8 rescore of selected candidates.
     const QmmParams qp{B, MAX_CANDS, hidden_size_, 0u};
     id y_dst = (out_y != nil) ? out_y : buf_y_;
     id p_dst = (out_parts != nil) ? out_parts : buf_parts_;

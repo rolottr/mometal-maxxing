@@ -1258,6 +1258,8 @@ bool GenerationRequest::run_locked() {
                     // Snapshot cut points inside the prefill:
                     // (a) the leading system+tools prefix (pin_priority=2, also saved to disk when long enough)
                     // (b) explicit cache_control breakpoints (pin_priority=2)
+                    // (c) periodic 2048-token mid-prompt RAM checkpoints (pin_priority=0, save_disk=false)
+                    const int img_tok = st.model.image_token_id();
                     struct PrefillCut {
                         int pos = 0;
                         bool save_disk = false;
@@ -1293,7 +1295,7 @@ bool GenerationRequest::run_locked() {
                         }
                     }
                     if (merged_cuts.size() > 4) {
-                        // Keep the first cut and the last 3, which bounds the RAM snapshot slots one request takes.
+                        // Keep the first cut and the last 3, which bounds the pinned RAM snapshot slots one request takes.
                         std::vector<PrefillCut> trimmed;
                         trimmed.push_back(merged_cuts.front());
                         for (size_t k = merged_cuts.size() - 3; k < merged_cuts.size(); ++k) {
@@ -1301,8 +1303,36 @@ bool GenerationRequest::run_locked() {
                         }
                         merged_cuts = std::move(trimmed);
                     }
-
-                    const int img_tok = st.model.image_token_id();
+                    // Insert periodic S=2048 mid-prompt RAM GDN/KV snapshots (pin_priority=0, save_disk=false)
+                    // on long prompts so partial-prefix edits only re-prefill <= 2048 tokens while StateBank LRU
+                    // keeps pin_priority=2 system and pin_priority=1 turn snapshots ahead of mid-prompt checkpoints.
+                    constexpr int kPeriodicSnapStep = 2048;
+                    constexpr int kMaxPeriodicCuts = 12;
+                    if (prompt_ids.size() >= 4096u &&
+                        start_idx + kPeriodicSnapStep < static_cast<int>(prompt_ids.size())) {
+                        const int limit_pos = static_cast<int>(prompt_ids.size()) - 256;
+                        const int first_pos = ((start_idx / kPeriodicSnapStep) + 1) * kPeriodicSnapStep;
+                        if (first_pos < limit_pos) {
+                            const int span = limit_pos - first_pos;
+                            int stride = kPeriodicSnapStep;
+                            while ((span / stride) + 1 > kMaxPeriodicCuts) stride += kPeriodicSnapStep;
+                            for (int pos = first_pos; pos < limit_pos; pos += stride) {
+                                if (pos <= start_idx || is_mid_image_cut(prompt_ids, img_tok, pos)) continue;
+                                bool near_existing = false;
+                                for (const auto& ec : merged_cuts) {
+                                    if (std::abs(ec.pos - pos) < 64) {
+                                        near_existing = true;
+                                        break;
+                                    }
+                                }
+                                if (!near_existing) {
+                                    merged_cuts.push_back(PrefillCut{pos, false, 0, false});
+                                }
+                            }
+                            std::sort(merged_cuts.begin(), merged_cuts.end(),
+                                      [](const PrefillCut& a, const PrefillCut& b) { return a.pos < b.pos; });
+                        }
+                    }
 
                     auto salvage_prefill_prefix = [&](int done_pos) {
                         done_pos = std::clamp(done_pos, 0, static_cast<int>(prompt_ids.size()));

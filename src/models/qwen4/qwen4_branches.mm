@@ -47,22 +47,27 @@ struct Branches::Impl {
     uint32_t head_n = 0, head_k = 0;
     // Decode: fused GDN core (M <= kDecodeRows), output projections with HC inject, and fused multi-segment input GEMVs.
     id gdn_core_m1 = nil, gdn_core = nil, gdn_core_512_p1 = nil, gdn_core_512_p2 = nil;
-    id gdn_in = nil, attn_in3 = nil, attn_in_dense = nil, attn_in_sparse = nil, attn_dec = nil, attn_dec_m2 = nil, attn_prep = nil;
+    id gdn_in[2] = {}, attn_in3[2] = {}, attn_in_dense[2] = {}, attn_in_sparse[2] = {};
+    id attn_dec = nil, attn_dec_m2 = nil, attn_prep = nil;
     uint32_t gdn_core_tg = 32u * kQ4dGdnSg;
-    id gdn_in_m2 = nil, attn_in3_m2 = nil, attn_in_dense_m2 = nil, attn_in_sparse_m2 = nil;   // M = 2 fused input GEMV
-    id gdn_in_m8 = nil, attn_in3_m8 = nil, attn_in_dense_m8 = nil, attn_in_sparse_m8 = nil;   // M = 3..8 fused register-MMA input
+    id gdn_in_m2[2] = {}, attn_in3_m2[2] = {}, attn_in_dense_m2[2] = {}, attn_in_sparse_m2[2] = {};   // M = 2 fused input GEMV
+    id gdn_in_m8[2] = {}, attn_in3_m8[2] = {}, attn_in_dense_m8[2] = {}, attn_in_sparse_m8[2] = {};   // M = 3..8 fused register-MMA input
     id gdn_in_t288_m8 = nil, attn_in3_t288_m8 = nil, attn_in_dense_t288_m8 = nil, attn_in_sparse_t288_m8 = nil; // Tile288 M=3..8
     uint32_t gdn_in_m8_bn = 32u, attn_in3_m8_bn = 32u, attn_in_qsa_m8_bn = 32u;
     id kv_copy_page = nil, kv_paged_transfer = nil;   // paged KV COW copy and MICACHE3 transfer
     uint32_t g1_r = kG1R, g1_nsg = kG1NSG;
     struct OutInjSet {
         uint32_t k = 0;
-        __strong id pso1 = nil;
-        __strong id pso_m[3] = {};   // MR in {2, 3, 8} (128-thread fallback)
-        __strong id pso_m8 = nil;    // M = 3..8 register-MMA with fused HC inject
-        __strong id pso_t288_m8 = nil; // M = 3..8 slab-major Tile288 register-MMA with fused HC inject (TN=1, KS=4)
+        __strong id pso1[2] = {};
+        __strong id pso_m[2][3] = {};   // [aligned16][MR in {2, 3, 8}] (128-thread fallback)
+        __strong id pso_m8[2] = {};     // [aligned16] M = 3..8 register-MMA with fused HC inject
+        __strong id pso_t288_m8 = nil;  // M = 3..8 slab-major Tile288 register-MMA with fused HC inject (TN=1, KS=4)
         uint32_t m8_bn = 16u;
     };
+    static bool q4_a16(const Q4W& w) {
+        return (w.w.offset & 15u) == 0u && ((w.in >> 3u) & 3u) == 0u &&
+               (w.s.offset & 1u) == 0u && (w.b.offset & 1u) == 0u;
+    }
     static constexpr uint32_t kOutInjMr[3] = {2, 3, 8};
     static constexpr uint32_t kHeadRowsMr[5] = {2, 3, 4, 8, 16};
     static uint32_t head_bucket(uint32_t M) { return (M <= 2u) ? 0u : (M <= 3u ? 1u : (M <= 4u ? 2u : (M <= 8u ? 3u : 4u))); }
@@ -78,12 +83,12 @@ struct Branches::Impl {
     // LM head on M <= kVerifyRows rows (head_mma_max for M = 2..8, gemv_rows otherwise, then argmax2 per row).
     void head_rows_impl(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, size_t x_off, id logits, size_t logits_off,
                         id argmax_out, size_t argmax_off, uint32_t M, uint32_t parts_row0, bool write_logits) const {
-        if (head_rows_m[0] == nil || head.out != head_n || head.in != head_k)
+        if ((head_max == nil && head_mma8 == nil && head_rows_m[0] == nil) || head.out != head_n || head.in != head_k)
             throw std::runtime_error("qwen4: the LM head kernels were not generated for this weight");
         if (parts_row0 + M > kVerifyRows) throw std::runtime_error("qwen4: LM head rows past the argmax scratch");
-        const bool use_t288 = (M >= 2u && M <= 8u && head.tile.valid() && head_t288_max != nil);
+        const bool use_t288 = (M >= 2u && M <= 8u && head.tile.valid() && head.bits == 4u && head.group_size == 64u && head_t288_max != nil);
         const bool use_mma8 = use_t288 || (M >= 2u && M <= 8u && head_mma8 != nil);
-        const uint32_t n_tg = use_mma8 ? (head.out / 32u) : ceil_div(head.out, 8u);
+        const uint32_t n_tg = use_mma8 ? ceil_div(head.out, 32u) : ceil_div(head.out, 8u);
         const size_t parts_off = size_t(parts_row0) * ceil_div(head.out, 8u) * 8u;   // ArgmaxOut is 8 bytes
         const QmmParams qp{M, head.out, head.in, write_logits ? 0u : 1u};
         if (use_t288) {
@@ -153,12 +158,12 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         if (!mi::linear_supported(w->out, w->in, &why)) continue;   // the a/b projections (out = Hv) have their own kernels
         const bool al = raw_aligned16(*w);
         bool have = false;
-        for (const auto& s : shapes) have = have || (s.N == w->out && s.K == w->in && s.a16 == al);
-        if (!have) shapes.push_back(mi::LinearShape{w->out, w->in, al, roles});
-        if (w->tile.valid() && !al) {
+        for (const auto& s : shapes) have = have || (s.N == w->out && s.K == w->in && s.a16 == al && s.group_size == w->group_size);
+        if (!have) shapes.push_back(mi::LinearShape{w->out, w->in, al, roles, w->group_size});
+        if (w->tile.valid() && w->group_size == 64u && !al) {
             bool have_t = false;
-            for (const auto& s : shapes) have_t = have_t || (s.N == w->out && s.K == w->in && s.a16 == true);
-            if (!have_t) shapes.push_back(mi::LinearShape{w->out, w->in, true, roles});
+            for (const auto& s : shapes) have_t = have_t || (s.N == w->out && s.K == w->in && s.a16 == true && s.group_size == 64u);
+            if (!have_t) shapes.push_back(mi::LinearShape{w->out, w->in, true, roles, 64u});
         }
     }
     if (head != nullptr) {
@@ -210,13 +215,14 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
 
     mi::blocks::LinearExecConfig lin_cfg;
     lin_cfg.cache_tag = "tfc_qwen4";
-    lin_cfg.enable_metal4_nax = (opt_ctx != nullptr);
+    lin_cfg.enable_metal4_nax = (opt_ctx != nullptr) && (d.q4_group_size == 64u);
     lin_cfg.enable_q4d_gemv1 = true;
-    lin_cfg.enable_tile_q4 = any_tiled;
+    lin_cfg.enable_tile_q4 = any_tiled && (d.q4_group_size == 64u);
     lin_cfg.q4d_g1_r = I.g1_r;
     lin_cfg.q4d_g1_nsg = I.g1_nsg;
     lin_cfg.imm_mask = 0x7u;
     lin_cfg.tg_mult32 = true;
+    lin_cfg.group_size = d.q4_group_size;
     I.lin_exec.init(dev, shapes, {}, lin_cfg, opt_ctx);
 
     mi::blocks::GdnExecConfig gdn_cfg;
@@ -250,10 +256,10 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         if (tfc_lin_lib == nil) throw std::runtime_error("qwen4: embedded tfc_linear_m30.metallib unavailable");
         id<MTLLibrary> tfc_head_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_head_m30.metallib");
         if (tfc_head_lib == nil) throw std::runtime_error("qwen4: embedded tfc_head_m30.metallib unavailable");
-        I.ab8 = make_tfc_pipeline(dev, tfc_head_lib, "tfc_ab_proj8",
-                                  {{mi::fc::FC_DIM_N, d.Hv}, {mi::fc::FC_DIM_K, d.D}}, {}, 0x3Fu, true);
-        I.ab16 = make_tfc_pipeline(dev, tfc_head_lib, "tfc_ab_proj16",
-                                   {{mi::fc::FC_DIM_N, d.Hv}, {mi::fc::FC_DIM_K, d.D}}, {}, 0x3Fu, true);
+        std::vector<std::pair<uint32_t, uint32_t>> ab_u32 = {{mi::fc::FC_DIM_N, d.Hv}, {mi::fc::FC_DIM_K, d.D}};
+        if (d.q4_group_size != 64u) ab_u32.emplace_back(mi::fc::FC_GROUP_SIZE, d.q4_group_size);
+        I.ab8 = make_tfc_pipeline(dev, tfc_head_lib, "tfc_ab_proj8", ab_u32, {}, 0x3Fu, true);
+        I.ab16 = make_tfc_pipeline(dev, tfc_head_lib, "tfc_ab_proj16", ab_u32, {}, 0x3Fu, true);
         I.argmax2 = make_pipeline(dev, tfc_head_lib, "tfc_argmax2", 0x0u);
         I.copy = make_pipeline(dev, tfc_lin_lib, "tfc_copy_f32", 0x0u, /*tg_mult32=*/false);
         id<MTLLibrary> tfc_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_ops_m30.metallib");
@@ -261,31 +267,47 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         I.tr_h2h = make_pipeline(dev, tfc_lib, "tfc_ane_transpose_f16_f16", 0x0u);
         I.tr_h2f = make_pipeline(dev, tfc_lib, "tfc_ane_transpose_f16_f32", 0x0u);
         if (head != nullptr) {
-            I.head_max = make_tfc_pipeline(
-                dev, tfc_lin_lib, "tfc_lin_gemv1_argmax",
-                {{mi::fc::FC_DIM_N, head->out}, {mi::fc::FC_DIM_K, head->in}}, {}, 0x7u, true);
             const bool head_a16 = raw_aligned16(*head);
-            if (head->out % 32u == 0u && head->in % 64u == 0u) {
-                I.head_mma8 = make_tfc_pipeline(
-                    dev, tfc_head_lib, "tfc_head_mma_max",
-                    {{mi::fc::FC_DIM_N, head->out}, {mi::fc::FC_DIM_K, head->in}},
+            std::vector<std::pair<uint32_t, uint32_t>> head_u32 = {
+                {mi::fc::FC_DIM_N, head->out}, {mi::fc::FC_DIM_K, head->in}
+            };
+            if (head->group_size != 64u) head_u32.emplace_back(mi::fc::FC_GROUP_SIZE, head->group_size);
+            if (head->bits == 8u) {
+                I.head_max = make_tfc_pipeline(
+                    dev, tfc_head_lib, "tfc_head_q8_gemv1_argmax", head_u32,
                     {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
-                if (head->tile.valid()) {
-                    I.head_t288_max = make_tfc_pipeline(
-                        dev, tfc_head_lib, "tfc_head_t288_max",
-                        {{mi::fc::FC_DIM_N, head->out}, {mi::fc::FC_DIM_K, head->in}},
-                        {}, 0x1u, true);
-                    if ([(id<MTLComputePipelineState>)I.head_t288_max maxTotalThreadsPerThreadgroup] < 256u)
-                        I.head_t288_max = nil;
+                if (head->in % 64u == 0u) {
+                    I.head_mma8 = make_tfc_pipeline(
+                        dev, tfc_head_lib, "tfc_head_q8_mma_max", head_u32,
+                        {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
                 }
-            }
-            for (uint32_t bi = 0; bi < 5u; ++bi) {
-                const uint32_t mr = Impl::kHeadRowsMr[bi];
-                I.head_rows_m[bi] = make_tfc_pipeline(
-                    dev, tfc_lib, "tfc_gemv_q4_m" + std::to_string(mr),
-                    {{mi::fc::FC_DIM_N, head->out}, {mi::fc::FC_DIM_K, head->in}, {mi::fc::FC_EPILOGUE, 1u}},
-                    {{mi::fc::FC_ALIGNED16, head_a16}, {mi::fc::FC_ADD_RESIDUAL, false}, {mi::fc::FC_SKIP_LOGITS, false}},
-                    0x7u, true);
+            } else {
+                I.head_max = make_tfc_pipeline(
+                    dev, tfc_lin_lib, "tfc_lin_gemv1_argmax", head_u32, {}, 0x7u, true);
+                if (head->out % 32u == 0u && head->in % 64u == 0u) {
+                    I.head_mma8 = make_tfc_pipeline(
+                        dev, tfc_head_lib, "tfc_head_mma_max", head_u32,
+                        {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
+                    if (head->tile.valid() && head->group_size == 64u) {
+                        I.head_t288_max = make_tfc_pipeline(
+                            dev, tfc_head_lib, "tfc_head_t288_max",
+                            {{mi::fc::FC_DIM_N, head->out}, {mi::fc::FC_DIM_K, head->in}},
+                            {}, 0x1u, true);
+                        if ([(id<MTLComputePipelineState>)I.head_t288_max maxTotalThreadsPerThreadgroup] < 256u)
+                            I.head_t288_max = nil;
+                    }
+                }
+                std::vector<std::pair<uint32_t, uint32_t>> head_rows_u32 = {
+                    {mi::fc::FC_DIM_N, head->out}, {mi::fc::FC_DIM_K, head->in}, {mi::fc::FC_EPILOGUE, 1u}
+                };
+                if (head->group_size != 64u) head_rows_u32.emplace_back(mi::fc::FC_GROUP_SIZE, head->group_size);
+                for (uint32_t bi = 0; bi < 5u; ++bi) {
+                    const uint32_t mr = Impl::kHeadRowsMr[bi];
+                    I.head_rows_m[bi] = make_tfc_pipeline(
+                        dev, tfc_lib, "tfc_gemv_q4_m" + std::to_string(mr), head_rows_u32,
+                        {{mi::fc::FC_ALIGNED16, head_a16}, {mi::fc::FC_ADD_RESIDUAL, false}, {mi::fc::FC_SKIP_LOGITS, false}},
+                        0x7u, true);
+                }
             }
         }
 
@@ -337,75 +359,87 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         auto check_tg256 = [](__strong id& p) {
             if (p != nil && [(id<MTLComputePipelineState>)p maxTotalThreadsPerThreadgroup] < 256u) p = nil;
         };
-        auto mk_seg = [&](const char* fn, uint32_t n0, uint32_t n1, uint32_t n2, uint32_t n3, uint32_t imm) {
-            return make_tfc_pipeline(dev, q4d_lib, fn,
-                                     {{mi::fc::FC_DIM_K, d.D},
-                                      {mi::fc::FC_SEG_N0, n0}, {mi::fc::FC_SEG_N1, n1},
-                                      {mi::fc::FC_SEG_N2, n2}, {mi::fc::FC_SEG_N3, n3}},
-                                     {}, imm, true);
+        auto mk_seg = [&](const char* fn, uint32_t n0, uint32_t n1, uint32_t n2, uint32_t n3, uint32_t imm,
+                          bool with_a16 = false, bool a16 = false) {
+            std::vector<std::pair<uint32_t, uint32_t>> seg_u32 = {
+                {mi::fc::FC_DIM_K, d.D},
+                {mi::fc::FC_SEG_N0, n0}, {mi::fc::FC_SEG_N1, n1},
+                {mi::fc::FC_SEG_N2, n2}, {mi::fc::FC_SEG_N3, n3}
+            };
+            if (d.q4_group_size != 64u) seg_u32.emplace_back(mi::fc::FC_GROUP_SIZE, d.q4_group_size);
+            std::vector<std::pair<uint32_t, bool>> seg_b;
+            if (with_a16) seg_b.emplace_back(mi::fc::FC_ALIGNED16, a16);
+            return make_tfc_pipeline(dev, q4d_lib, fn, seg_u32, seg_b, imm, true);
         };
         auto seg_m8_fn = [](uint32_t tn) { return "tfc_q4d_seg4_m8_tn" + std::to_string(tn); };
-        if (has_gdn_in) {
-            I.gdn_in    = mk_seg("tfc_q4d_gemv4",    d.C(), d.Hv * d.Dv, d.Hv, d.Hv, 0x0FFFu);
-            I.gdn_in_m2 = mk_seg("tfc_q4d_gemv4_m2", d.C(), d.Hv * d.Dv, d.Hv, d.Hv, 0x0FFFu);
-        }
-        if (gdn_m8_tn > 0u) {
-            I.gdn_in_m8 = mk_seg(seg_m8_fn(gdn_m8_tn).c_str(), d.C(), d.Hv * d.Dv, d.Hv, d.Hv, 0x0FFFu);
-            check_tg256(I.gdn_in_m8);
-            if (gdn_m8_tn == 4u) {
-                I.gdn_in_t288_m8 = mk_seg("tfc_q4d_seg4_t288_m8_tn4", d.C(), d.Hv * d.Dv, d.Hv, d.Hv, 0x000Fu);
-                check_tg256(I.gdn_in_t288_m8);
+        for (int al = 0; al < 2; ++al) {
+            const bool a16 = (al == 1);
+            if (has_gdn_in) {
+                I.gdn_in[al]    = mk_seg("tfc_q4d_gemv4",    d.C(), d.Hv * d.Dv, d.Hv, d.Hv, 0x0FFFu, true, a16);
+                I.gdn_in_m2[al] = mk_seg("tfc_q4d_gemv4_m2", d.C(), d.Hv * d.Dv, d.Hv, d.Hv, 0x0FFFu, true, a16);
+            }
+            if (gdn_m8_tn > 0u) {
+                I.gdn_in_m8[al] = mk_seg(seg_m8_fn(gdn_m8_tn).c_str(), d.C(), d.Hv * d.Dv, d.Hv, d.Hv, 0x0FFFu, true, a16);
+                check_tg256(I.gdn_in_m8[al]);
+            }
+            if (has_attn_in3) {
+                I.attn_in3[al]    = mk_seg("tfc_q4d_gemv4",    qn, kvn, kvn, 0u, 0x0FFFu, true, a16);
+                I.attn_in3_m2[al] = mk_seg("tfc_q4d_gemv4_m2", qn, kvn, kvn, 0u, 0x0FFFu, true, a16);
+            }
+            if (attn3_m8_tn > 0u) {
+                I.attn_in3_m8[al] = mk_seg(seg_m8_fn(attn3_m8_tn).c_str(), qn, kvn, kvn, 0u, 0x0FFFu, true, a16);
+                check_tg256(I.attn_in3_m8[al]);
+            }
+            if (has_attn_in_qsa) {
+                I.attn_in_dense[al]     = mk_seg("tfc_q4d_gemv4",    qn, kvn, kvn, d.qsa_dims.ID, 0x0FFFu, true, a16);
+                I.attn_in_sparse[al]    = mk_seg("tfc_q4d_gemv4",    qn, kvn, kvn, (d.qsa_dims.IH + 1u) * d.qsa_dims.ID, 0x0FFFu, true, a16);
+                I.attn_in_dense_m2[al]  = mk_seg("tfc_q4d_gemv4_m2", qn, kvn, kvn, d.qsa_dims.ID, 0x0FFFu, true, a16);
+                I.attn_in_sparse_m2[al] = mk_seg("tfc_q4d_gemv4_m2", qn, kvn, kvn, (d.qsa_dims.IH + 1u) * d.qsa_dims.ID, 0x0FFFu, true, a16);
+            }
+            if (attn_qsa_m8_tn > 0u) {
+                const std::string fn = seg_m8_fn(attn_qsa_m8_tn);
+                I.attn_in_dense_m8[al]  = mk_seg(fn.c_str(), qn, kvn, kvn, d.qsa_dims.ID, 0x0FFFu, true, a16);
+                I.attn_in_sparse_m8[al] = mk_seg(fn.c_str(), qn, kvn, kvn, (d.qsa_dims.IH + 1u) * d.qsa_dims.ID, 0x0FFFu, true, a16);
+                check_tg256(I.attn_in_dense_m8[al]);
+                check_tg256(I.attn_in_sparse_m8[al]);
             }
         }
-        if (has_attn_in3) {
-            I.attn_in3    = mk_seg("tfc_q4d_gemv4",    qn, kvn, kvn, 0u, 0x0FFFu);
-            I.attn_in3_m2 = mk_seg("tfc_q4d_gemv4_m2", qn, kvn, kvn, 0u, 0x0FFFu);
+        if (gdn_m8_tn == 4u && d.q4_group_size == 64u) {
+            I.gdn_in_t288_m8 = mk_seg("tfc_q4d_seg4_t288_m8_tn4", d.C(), d.Hv * d.Dv, d.Hv, d.Hv, 0x000Fu);
+            check_tg256(I.gdn_in_t288_m8);
         }
-        if (attn3_m8_tn > 0u) {
-            I.attn_in3_m8 = mk_seg(seg_m8_fn(attn3_m8_tn).c_str(), qn, kvn, kvn, 0u, 0x0FFFu);
-            check_tg256(I.attn_in3_m8);
-            if (attn3_m8_tn == 4u) {
-                I.attn_in3_t288_m8 = mk_seg("tfc_q4d_seg4_t288_m8_tn4", qn, kvn, kvn, 0u, 0x000Fu);
-                check_tg256(I.attn_in3_t288_m8);
-            }
+        if (attn3_m8_tn == 4u && d.q4_group_size == 64u) {
+            I.attn_in3_t288_m8 = mk_seg("tfc_q4d_seg4_t288_m8_tn4", qn, kvn, kvn, 0u, 0x000Fu);
+            check_tg256(I.attn_in3_t288_m8);
         }
-        if (has_attn_in_qsa) {
-            I.attn_in_dense     = mk_seg("tfc_q4d_gemv4",    qn, kvn, kvn, d.qsa_dims.ID, 0x0FFFu);
-            I.attn_in_sparse    = mk_seg("tfc_q4d_gemv4",    qn, kvn, kvn, (d.qsa_dims.IH + 1u) * d.qsa_dims.ID, 0x0FFFu);
-            I.attn_in_dense_m2  = mk_seg("tfc_q4d_gemv4_m2", qn, kvn, kvn, d.qsa_dims.ID, 0x0FFFu);
-            I.attn_in_sparse_m2 = mk_seg("tfc_q4d_gemv4_m2", qn, kvn, kvn, (d.qsa_dims.IH + 1u) * d.qsa_dims.ID, 0x0FFFu);
-        }
-        if (attn_qsa_m8_tn > 0u) {
-            const std::string fn = seg_m8_fn(attn_qsa_m8_tn);
-            I.attn_in_dense_m8  = mk_seg(fn.c_str(), qn, kvn, kvn, d.qsa_dims.ID, 0x0FFFu);
-            I.attn_in_sparse_m8 = mk_seg(fn.c_str(), qn, kvn, kvn, (d.qsa_dims.IH + 1u) * d.qsa_dims.ID, 0x0FFFu);
-            check_tg256(I.attn_in_dense_m8);
-            check_tg256(I.attn_in_sparse_m8);
-            if (attn_qsa_m8_tn == 4u) {
-                I.attn_in_dense_t288_m8  = mk_seg("tfc_q4d_seg4_t288_m8_tn4", qn, kvn, kvn, d.qsa_dims.ID, 0x000Fu);
-                I.attn_in_sparse_t288_m8 = mk_seg("tfc_q4d_seg4_t288_m8_tn4", qn, kvn, kvn, (d.qsa_dims.IH + 1u) * d.qsa_dims.ID, 0x000Fu);
-                check_tg256(I.attn_in_dense_t288_m8);
-                check_tg256(I.attn_in_sparse_t288_m8);
-            }
+        if (attn_qsa_m8_tn == 4u && d.q4_group_size == 64u) {
+            I.attn_in_dense_t288_m8  = mk_seg("tfc_q4d_seg4_t288_m8_tn4", qn, kvn, kvn, d.qsa_dims.ID, 0x000Fu);
+            I.attn_in_sparse_t288_m8 = mk_seg("tfc_q4d_seg4_t288_m8_tn4", qn, kvn, kvn, (d.qsa_dims.IH + 1u) * d.qsa_dims.ID, 0x000Fu);
+            check_tg256(I.attn_in_dense_t288_m8);
+            check_tg256(I.attn_in_sparse_t288_m8);
         }
         for (uint32_t k : inj_k) {
             Impl::OutInjSet set;
             set.k = k;
-            const std::vector<std::pair<uint32_t, uint32_t>> inj_u32 = {
+            std::vector<std::pair<uint32_t, uint32_t>> inj_u32 = {
                 {mi::fc::FC_DIM_N, I.out_inj_n}, {mi::fc::FC_DIM_K, k}, {mi::fc::FC_HC_BRANCHES, d.hc}
             };
-            set.pso1 = make_tfc_pipeline(dev, q4d_lib, "tfc_q4d_gemv_inj", inj_u32, {}, 0x7u, true);
-            for (uint32_t bi = 0; bi < 3u; ++bi) {
-                set.pso_m[bi] = make_tfc_pipeline(dev, q4d_lib,
-                                                  "tfc_q4d_gemv_rows_inj_m" + std::to_string(Impl::kOutInjMr[bi]),
-                                                  inj_u32, {}, 0x7u, true);
+            if (d.q4_group_size != 64u) inj_u32.emplace_back(mi::fc::FC_GROUP_SIZE, d.q4_group_size);
+            for (int al = 0; al < 2; ++al) {
+                const std::vector<std::pair<uint32_t, bool>> b_al = {{mi::fc::FC_ALIGNED16, al == 1}};
+                set.pso1[al] = make_tfc_pipeline(dev, q4d_lib, "tfc_q4d_gemv_inj", inj_u32, b_al, 0x7u, true);
+                for (uint32_t bi = 0; bi < 3u; ++bi) {
+                    set.pso_m[al][bi] = make_tfc_pipeline(dev, q4d_lib,
+                                                          "tfc_q4d_gemv_rows_inj_m" + std::to_string(Impl::kOutInjMr[bi]),
+                                                          inj_u32, b_al, 0x7u, true);
+                }
+                if (I.out_inj_n % 16u == 0u && k % 64u == 0u) {
+                    set.pso_m8[al] = make_tfc_pipeline(dev, q4d_lib, "tfc_q4d_mma_out_inj_m8_tn2", inj_u32, b_al, 0x7u, true);
+                    check_tg256(set.pso_m8[al]);
+                    set.m8_bn = 16u;
+                }
             }
-            if (I.out_inj_n % 16u == 0u && k % 64u == 0u) {
-                set.pso_m8 = make_tfc_pipeline(dev, q4d_lib, "tfc_q4d_mma_out_inj_m8_tn2", inj_u32, {}, 0x7u, true);
-                check_tg256(set.pso_m8);
-                set.m8_bn = 16u;
-            }
-            if (I.out_inj_n % 32u == 0u && k % 64u == 0u) {
+            if (d.q4_group_size == 64u && I.out_inj_n % 32u == 0u && k % 64u == 0u) {
                 set.pso_t288_m8 = make_tfc_pipeline(dev, q4d_lib, "tfc_q4d_out_inj_t288_m8_tn1", inj_u32, {}, 0x1u, true);
                 if ([(id<MTLComputePipelineState>)set.pso_t288_m8 maxTotalThreadsPerThreadgroup] < 128u)
                     set.pso_t288_m8 = nil;
@@ -602,16 +636,17 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
         return;
     }
 
-    if (M <= kDecodeRows && ((M <= 2u && I.gdn_in != nil) || (M >= 3u && I.gdn_in_m8 != nil))) {
+    if (M <= kDecodeRows && ((M <= 2u && I.gdn_in[0] != nil) || (M >= 3u && I.gdn_in_m8[0] != nil))) {
         // Fused 1..8 row GDN input projection (qkv + z + a + b in one dispatch), then fused core, then out_proj + inject.
         const uint32_t total_n = d.C() + d.Hv * d.Dv + 2u * d.Hv;
+        const int al = (Impl::q4_a16(w.qkv) && Impl::q4_a16(w.z) && Impl::q4_a16(w.a) && Impl::q4_a16(w.b)) ? 1 : 0;
         if (M == 1u) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in[al]];
             bind_buffers(enc, {w.qkv.w, w.qkv.s, w.qkv.b, w.z.w, w.z.s, w.z.b, w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b,
                                x, I.qkv, I.z, I.a, I.b});
             [enc dispatchThreadgroups:MTLSizeMake(total_n / (I.g1_r * I.g1_nsg), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * I.g1_nsg, 1, 1)];
         } else if (M == 2u) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in_m2];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in_m2[al]];
             bind_buffers(enc, {w.qkv.w, w.qkv.s, w.qkv.b, w.z.w, w.z.s, w.z.b, w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b,
                                x, I.qkv, I.z, I.a, I.b});
             [enc setBytes:&M length:sizeof(uint32_t) atIndex:17];
@@ -624,7 +659,7 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
             [enc dispatchThreadgroups:MTLSizeMake(total_n / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             const QmmParams qp{M, total_n, d.D, 0u};
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in_m8];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in_m8[al]];
             bind_buffers(enc, {w.qkv.w, w.qkv.s, w.qkv.b, w.z.w, w.z.s, w.z.b, w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b,
                                x, I.qkv, I.z, I.a, I.b});
             [enc setBytes:&qp length:sizeof(qp) atIndex:17];
@@ -676,15 +711,16 @@ void Branches::encode_gdn_verify(id<MTLComputeCommandEncoder> enc, const GdnWeig
         flush_keep = 0u;
     }
     id qkv_dst = v.qkv[next_bank];
-    if (M <= kDecodeRows && ((M <= 2u && I.gdn_in != nil) || (M >= 3u && I.gdn_in_m8 != nil))) {
+    if (M <= kDecodeRows && ((M <= 2u && I.gdn_in[0] != nil) || (M >= 3u && I.gdn_in_m8[0] != nil))) {
         const uint32_t total_n = d.C() + d.Hv * d.Dv + 2u * d.Hv;
+        const int al = (Impl::q4_a16(w.qkv) && Impl::q4_a16(w.z) && Impl::q4_a16(w.a) && Impl::q4_a16(w.b)) ? 1 : 0;
         if (M == 1u) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in[al]];
             bind_buffers(enc, {w.qkv.w, w.qkv.s, w.qkv.b, w.z.w, w.z.s, w.z.b, w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b,
                                x, qkv_dst, I.z, I.a, I.b});
             [enc dispatchThreadgroups:MTLSizeMake(total_n / (I.g1_r * I.g1_nsg), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * I.g1_nsg, 1, 1)];
         } else if (M == 2u) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in_m2];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in_m2[al]];
             bind_buffers(enc, {w.qkv.w, w.qkv.s, w.qkv.b, w.z.w, w.z.s, w.z.b, w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b,
                                x, qkv_dst, I.z, I.a, I.b});
             [enc setBytes:&M length:sizeof(uint32_t) atIndex:17];
@@ -697,7 +733,7 @@ void Branches::encode_gdn_verify(id<MTLComputeCommandEncoder> enc, const GdnWeig
             [enc dispatchThreadgroups:MTLSizeMake(total_n / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             const QmmParams qp{M, total_n, d.D, 0u};
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in_m8];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in_m8[al]];
             bind_buffers(enc, {w.qkv.w, w.qkv.s, w.qkv.b, w.z.w, w.z.s, w.z.b, w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b,
                                x, qkv_dst, I.z, I.a, I.b});
             [enc setBytes:&qp length:sizeof(qp) atIndex:17];
@@ -825,8 +861,9 @@ void Branches::encode_out(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, 
         if (s.k == w.in) found = &s;
     if (found == nullptr || w.out != I.out_inj_n || M == 0 || M > kDecodeRows)
         throw std::runtime_error("qwen4: no fused output projection for this shape or row count");
+    const int al = Impl::q4_a16(w) ? 1 : 0;
     if (M == 1u) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)found->pso1];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)found->pso1[al]];
         bind_buffers(enc, {w.w, w.s, w.b, x, y, h, inject});
         [enc dispatchThreadgroups:MTLSizeMake(w.out / (I.g1_r * I.g1_nsg), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * I.g1_nsg, 1, 1)];
         return;
@@ -839,9 +876,9 @@ void Branches::encode_out(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, 
         [enc dispatchThreadgroups:MTLSizeMake(w.out / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
-    if (M >= 3u && found->pso_m8 != nil) {
+    if (M >= 3u && found->pso_m8[al] != nil) {
         const QmmParams qp{M, w.out, w.in, 0u};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)found->pso_m8];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)found->pso_m8[al]];
         bind_buffers(enc, {w.w, w.s, w.b, x, y, h, inject});
         [enc setBytes:&qp length:sizeof(qp) atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(w.out / found->m8_bn, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -849,7 +886,7 @@ void Branches::encode_out(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, 
     }
     const uint32_t bi = (M == 2u) ? 0u : (M == 3u ? 1u : 2u);
     const QmmParams qp{M, w.out, w.in, 0u};
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)found->pso_m[bi]];
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)found->pso_m[al][bi]];
     bind_buffers(enc, {w.w, w.s, w.b, x, y, h, inject});
     [enc setBytes:&qp length:sizeof(qp) atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(w.out / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -868,19 +905,20 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
     const bool qsa = I.has_qsa && w.idx.proj.out != 0, sparse = qsa && I.qsa.sparse(pos, M);
     id kv0 = d.paged_kv ? c.buf_slab_table : c.k;
     id kv1 = d.paged_kv ? phys_pt : c.v;
-    const bool can_fused_attn_m2 = (M <= 2u) && ((qsa && I.attn_in_dense != nil && I.attn_in_sparse != nil) || (!qsa && I.attn_in3 != nil));
-    const bool can_fused_attn_m8 = (M >= 3u && M <= kDecodeRows) && ((qsa && I.attn_in_dense_m8 != nil && I.attn_in_sparse_m8 != nil) || (!qsa && I.attn_in3_m8 != nil));
+    const bool can_fused_attn_m2 = (M <= 2u) && ((qsa && I.attn_in_dense[0] != nil && I.attn_in_sparse[0] != nil) || (!qsa && I.attn_in3[0] != nil));
+    const bool can_fused_attn_m8 = (M >= 3u && M <= kDecodeRows) && ((qsa && I.attn_in_dense_m8[0] != nil && I.attn_in_sparse_m8[0] != nil) || (!qsa && I.attn_in3_m8[0] != nil));
     if (can_fused_attn_m2 || can_fused_attn_m8) {
         const Q4W& iw = qsa ? (sparse ? w.idx.proj : w.idx.proj_k) : w.v;
         const uint32_t total_n = w.q.out + w.k.out + w.v.out + (qsa ? iw.out : 0u);
+        const int al = (Impl::q4_a16(w.q) && Impl::q4_a16(w.k) && Impl::q4_a16(w.v) && (!qsa || Impl::q4_a16(iw))) ? 1 : 0;
         if (M == 1u) {
-            id pso = qsa ? (sparse ? I.attn_in_sparse : I.attn_in_dense) : I.attn_in3;
+            id pso = qsa ? (sparse ? I.attn_in_sparse[al] : I.attn_in_dense[al]) : I.attn_in3[al];
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
             bind_buffers(enc, {w.q.w, w.q.s, w.q.b, w.k.w, w.k.s, w.k.b, w.v.w, w.v.s, w.v.b, iw.w, iw.s, iw.b,
                                x, qp, kp, vp, qsa ? I.qsa.proj() : I.dummy});
             [enc dispatchThreadgroups:MTLSizeMake(total_n / (I.g1_r * I.g1_nsg), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * I.g1_nsg, 1, 1)];
         } else if (M == 2u) {
-            id pso = qsa ? (sparse ? I.attn_in_sparse_m2 : I.attn_in_dense_m2) : I.attn_in3_m2;
+            id pso = qsa ? (sparse ? I.attn_in_sparse_m2[al] : I.attn_in_dense_m2[al]) : I.attn_in3_m2[al];
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
             bind_buffers(enc, {w.q.w, w.q.s, w.q.b, w.k.w, w.k.s, w.k.b, w.v.w, w.v.s, w.v.b, iw.w, iw.s, iw.b,
                                x, qp, kp, vp, qsa ? I.qsa.proj() : I.dummy});
@@ -895,7 +933,7 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
                 [enc setBytes:&qpm length:sizeof(qpm) atIndex:9];
                 [enc dispatchThreadgroups:MTLSizeMake(total_n / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)(sparse ? I.attn_in_sparse_m8 : I.attn_in_dense_m8)];
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)(sparse ? I.attn_in_sparse_m8[al] : I.attn_in_dense_m8[al])];
                 bind_buffers(enc, {w.q.w, w.q.s, w.q.b, w.k.w, w.k.s, w.k.b, w.v.w, w.v.s, w.v.b, iw.w, iw.s, iw.b,
                                    x, qp, kp, vp, I.qsa.proj()});
                 [enc setBytes:&qpm length:sizeof(qpm) atIndex:17];
@@ -909,7 +947,7 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
                 [enc setBytes:&qpm length:sizeof(qpm) atIndex:9];
                 [enc dispatchThreadgroups:MTLSizeMake(total_n / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)I.attn_in3_m8];
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)I.attn_in3_m8[al]];
                 bind_buffers(enc, {w.q.w, w.q.s, w.q.b, w.k.w, w.k.s, w.k.b, w.v.w, w.v.s, w.v.b,
                                    w.v.w, w.v.s, w.v.b, x, qp, kp, vp, I.dummy});
                 [enc setBytes:&qpm length:sizeof(qpm) atIndex:17];

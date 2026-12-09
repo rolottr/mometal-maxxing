@@ -49,6 +49,10 @@ enum HcRole : int {
     HC_DOWN_T, HC_UP_T,
     HC_NORM_M8, HC_NORM_CI8, HC_DOWN_C8, HC_DOWN_F8, HC_UP_M8,
     HC_DOWN_T288_C8, HC_DOWN_T288_F8, HC_UP_T288_M8,
+    HC_DOWN_BF16_C1, HC_DOWN_BF16_F1, HC_UP_BF16_M1,
+    HC_DOWNV_BF16_C1, HC_DOWNV_BF16_F1, HC_UPV_BF16_M1,
+    HC_DOWN_BF16_C8, HC_DOWN_BF16_F8, HC_UP_BF16_M8,
+    HC_INJ_BF16, HC_DOWN_BF16_T, HC_UP_BF16_T,
     HC_COUNT
 };
 
@@ -126,6 +130,18 @@ HcGrid hc_grid(int role, const HcShape& s, const HcTune& t, uint32_t M) {
         case HC_DOWN_T288_F8: g.threads = 512; g.x = (s.R + 7u) / 8u; break;
         case HC_UP_M8:
         case HC_UP_T288_M8: g.threads = 32u * std::min<uint32_t>(s.R / 64u, 8u); g.x = s.D / 8u; break;
+        case HC_UP_BF16_M8: g.threads = 128u; g.x = s.D / 32u; break;
+        case HC_DOWN_BF16_C1: g.threads = 256u; g.x = (s.R + s.HC + 3u) / 4u; break;
+        case HC_DOWN_BF16_F1: g.threads = 256u; g.x = (s.R + 3u) / 4u; break;
+        case HC_DOWNV_BF16_C1: g.threads = s.HC * (s.HC <= 4u ? 2u : 1u) * 32u; g.x = (s.R + s.HC + 1u) / 2u; break;
+        case HC_DOWNV_BF16_F1: g.threads = s.HC * (s.HC <= 4u ? 2u : 1u) * 32u; g.x = (s.R + 1u) / 2u; break;
+        case HC_UP_BF16_M1:
+        case HC_UPV_BF16_M1: g.threads = 256u; g.x = s.D / 8u; break;
+        case HC_DOWN_BF16_C8: g.threads = 512u; g.x = (s.R + s.HC + 7u) / 8u; break;
+        case HC_DOWN_BF16_F8: g.threads = 512u; g.x = (s.R + 7u) / 8u; break;
+        case HC_INJ_BF16: g.threads = 256u; g.x = M; g.y = s.HC; break;
+        case HC_DOWN_BF16_T: g.threads = 128u; g.x = s.R / 64u; g.y = (M + 63u) / 64u; g.z = hc_split_k_t(s, M); break;
+        case HC_UP_BF16_T: g.threads = 128u; g.x = s.D / (64u / s.HC); g.y = (M + 63u) / 64u; break;
         default: break;
     }
     return g;
@@ -148,10 +164,24 @@ int64_t numel(const mi::TensorView& t) { return t.numel(); }
 HcWeights load_hc(const mi::SafetensorsStore& st, const std::string& prefix) {
     HcWeights w;
     w.norm = st.get(prefix + ".hc_norm.weight");
-    w.down = load_q4w(st, prefix + ".input_mix_weight_down");
-    w.up = load_q4w(st, prefix + ".input_mix_weight_up");
+    auto load_hc_mat = [&](const std::string& pfx) -> Q4W {
+        if (st.has(pfx + ".scales")) return load_q4w(st, pfx);
+        Q4W q;
+        q.w = st.get(pfx + ".weight");
+        if (q.w.dtype != mi::DType::BF16 || q.w.shape.size() != 2)
+            throw std::runtime_error(pfx + ".weight: expected 2-D bf16 weight (or quantized with .scales)");
+        q.out = static_cast<uint32_t>(q.w.shape[0]);
+        q.in = static_cast<uint32_t>(q.w.shape[1]);
+        q.bits = 16u;
+        q.group_size = 0u;
+        return q;
+    };
+    w.down = load_hc_mat(prefix + ".input_mix_weight_down");
+    w.up = load_hc_mat(prefix + ".input_mix_weight_up");
     if (w.norm.dtype != mi::DType::BF16) throw std::runtime_error(prefix + ".hc_norm.weight: expected bf16");
     if (w.down.experts != 0 || w.up.experts != 0) throw std::runtime_error(prefix + ": expected 2-D mix weights");
+    if (w.down.is_bf16() != w.up.is_bf16())
+        throw std::runtime_error(prefix + ": mixed BF16/quantized down and up HyperConnection weights are not supported");
     if (numel(w.norm) != static_cast<int64_t>(w.down.in) || w.up.out != w.down.in || w.up.in > w.down.out)
         throw std::runtime_error(prefix + ": hc_norm / input_mix_weight_down / input_mix_weight_up shapes disagree");
     return w;
@@ -180,7 +210,7 @@ struct HyperConn::Impl {
         if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
     static bool aligned(const Q4W& q) {
-        return (q.w.offset % 16u) == 0u;
+        return (q.w.offset % 16u) == 0u && (!q.is_bf16() || ((q.in * 2u) % 16u) == 0u);
     }
     void check(const HcWeights& w, bool combine, uint32_t M) const {
         const uint32_t K = d.HC * d.D;
@@ -198,6 +228,62 @@ struct HyperConn::Impl {
         const uint32_t K = d.HC * d.D;
         const bool al_d = aligned(w.down), al_u = aligned(w.up);
         id<MTLBuffer> inj = combine ? inject : inj_dummy;
+        if (w.down.is_bf16()) {
+            if (M == 1u && y_inj == nil) {
+                pass.bind_buffers({w.down.w, h, w.norm, a, rinv, inj});
+                pass.set_bytes(d.eps, 6);
+                dispatch_pass(pass, combine ? HC_DOWNV_BF16_C1 : HC_DOWNV_BF16_F1, al_d, M);
+                pass.barrier();
+                pass.bind_buffers({w.up.w, a, h, w.norm, rinv, x});
+                dispatch_pass(pass, HC_UPV_BF16_M1, al_u, M);
+                return;
+            }
+            pass.bind_buffers({h, w.norm, n});
+            pass.set_bytes(d.eps, 3);
+            if (y_inj != nil) pass.bind_buffers({y_inj, inj}, 4);
+            dispatch_pass(pass, y_inj != nil ? HC_NORM_CI8 : HC_NORM_M8, false, M);
+            pass.barrier();
+            if (M == 1u) {
+                pass.bind_buffers({w.down.w, n, a, inj});
+                dispatch_pass(pass, combine ? HC_DOWN_BF16_C1 : HC_DOWN_BF16_F1, al_d, M);
+                pass.barrier();
+                pass.bind_buffers({w.up.w, a, n, x});
+                dispatch_pass(pass, HC_UP_BF16_M1, al_u, M);
+                return;
+            }
+            if (M <= 8u) {
+                pass.bind_buffers({w.down.w, n, a, inj});
+                pass.set_bytes(M, 4);
+                dispatch_pass(pass, combine ? HC_DOWN_BF16_C8 : HC_DOWN_BF16_F8, al_d, M);
+                pass.barrier();
+                pass.bind_buffers({w.up.w, a, n, x});
+                pass.set_bytes(M, 4);
+                dispatch_pass(pass, HC_UP_BF16_M8, al_u, M);
+                return;
+            }
+            const uint32_t sk = hc_split_k_t(shape, M);
+            if (combine) {
+                pass.bind_buffers({w.down.w, n, inj});
+                pass.set_bytes(M, 3);
+                dispatch_pass(pass, HC_INJ_BF16, al_d, M);
+            }
+            pass.bind_buffers({w.down.w, n, a});
+            pass.set_bytes(M, 3);
+            pass.bind_buffers({part}, 4);
+            dispatch_pass(pass, HC_DOWN_BF16_T, al_d, M);
+            pass.barrier();
+            if (sk > 1u) {
+                const uint32_t msk[2] = {M, sk};
+                pass.bind_buffers({part, a});
+                pass.set_bytes_raw(msk, sizeof(msk), 2);
+                dispatch_pass(pass, HC_REDUCE, false, M);
+                pass.barrier();
+            }
+            pass.bind_buffers({w.up.w, a, n, x});
+            pass.set_bytes(M, 4);
+            dispatch_pass(pass, HC_UP_BF16_T, al_u, M);
+            return;
+        }
         if (M <= small_max) {
             for (uint32_t m0 = 0; m0 < M; m0 += HC_MAX_MR) {
                 const uint32_t mr = std::min<uint32_t>(HC_MAX_MR, M - m0);
@@ -295,7 +381,9 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
         const uint32_t ni8_cap = (ni8 <= 2u) ? 2u : ((ni8 <= 4u) ? 4u : 8u);
         const uint32_t up_ks = std::min<uint32_t>(d.R / 64u, 8u);
         const std::vector<std::pair<uint32_t, uint32_t>> u32_dhc = {{mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC}};
-        const std::vector<std::pair<uint32_t, uint32_t>> u32_all = {{mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC}, {mi::fc::FC_DIM_N, d.R}};
+        std::vector<std::pair<uint32_t, uint32_t>> u32_all = {{mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC}, {mi::fc::FC_DIM_N, d.R}};
+        const std::vector<std::pair<uint32_t, uint32_t>> u32_bf16 = u32_all;
+        if (d.q4_group_size != 64u) u32_all.emplace_back(mi::fc::FC_GROUP_SIZE, d.q4_group_size);
         const std::vector<std::pair<uint32_t, uint32_t>> u32_red = {{mi::fc::FC_HC_BRANCHES, d.HC}, {mi::fc::FC_DIM_N, d.R}};
 
         // Alignment-independent kernels
@@ -308,7 +396,7 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
         id<MTLComputePipelineState> p_norm_m8  = hc_tfc_pipeline(dev, lib, "tfc_hc_norm_m8_ni" + std::to_string(ni8_cap), u32_dhc, {}, 0x2u);
         id<MTLComputePipelineState> p_norm_ci8 = hc_tfc_pipeline(dev, lib, "tfc_hc_norm_ci8_ni" + std::to_string(ni8_cap), u32_dhc, {}, 0x2u);
         id<MTLComputePipelineState> p_down_t288_c8 = nil, p_down_t288_f8 = nil, p_up_t288_m8 = nil;
-        if (d.HC <= 4u && d.R == 256u && (d.D % 256u) == 0u) {
+        if (d.q4_group_size == 64u && !d.hc_bf16 && d.HC <= 4u && d.R == 256u && (d.D % 256u) == 0u) {
             p_down_t288_c8 = hc_tfc_pipeline(dev, lib, "tfc_hc_down_t288_m8", u32_all, {{mi::fc::FC_ADD_RESIDUAL, true}}, 0x5u);
             p_down_t288_f8 = hc_tfc_pipeline(dev, lib, "tfc_hc_down_t288_m8", u32_all, {{mi::fc::FC_ADD_RESIDUAL, false}}, 0x5u);
             p_up_t288_m8   = hc_tfc_pipeline(dev, lib, "tfc_hc_up_t288_m8_ks4" + hc_sfx, u32_all, {}, 0x9u);
@@ -318,10 +406,11 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
                 p_down_t288_c8 = nil; p_down_t288_f8 = nil; p_up_t288_m8 = nil;
             }
         }
-
         for (int al = 0; al < 2; ++al) {
             const bool a16 = (al == 1);
             const std::vector<std::pair<uint32_t, bool>> b_al = {{mi::fc::FC_ALIGNED16, a16}};
+            const std::vector<std::pair<uint32_t, bool>> b_al_c = {{mi::fc::FC_ALIGNED16, a16}, {mi::fc::FC_ADD_RESIDUAL, true}};
+            const std::vector<std::pair<uint32_t, bool>> b_al_f = {{mi::fc::FC_ALIGNED16, a16}, {mi::fc::FC_ADD_RESIDUAL, false}};
             I.pso[al][HC_TILE]     = p_tile;
             I.pso[al][HC_INJECT]   = p_inject;
             I.pso[al][HC_REDUCE]   = p_reduce;
@@ -330,6 +419,18 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
             I.pso[al][HC_NORM_CI]  = p_norm_ci;
             I.pso[al][HC_NORM_M8]  = p_norm_m8;
             I.pso[al][HC_NORM_CI8] = p_norm_ci8;
+            I.pso[al][HC_DOWN_BF16_C1]  = hc_tfc_pipeline(dev, lib, "tfc_hc_down_bf16_m1",  u32_bf16, b_al_c, 0x1u);
+            I.pso[al][HC_DOWN_BF16_F1]  = hc_tfc_pipeline(dev, lib, "tfc_hc_down_bf16_m1",  u32_bf16, b_al_f, 0x1u);
+            I.pso[al][HC_DOWNV_BF16_C1] = hc_tfc_pipeline(dev, lib, "tfc_hc_downv_bf16_m1", u32_bf16, b_al_c, 0x5u);
+            I.pso[al][HC_DOWNV_BF16_F1] = hc_tfc_pipeline(dev, lib, "tfc_hc_downv_bf16_m1", u32_bf16, b_al_f, 0x5u);
+            I.pso[al][HC_UP_BF16_M1]    = hc_tfc_pipeline(dev, lib, "tfc_hc_up_bf16_m1",    u32_bf16, b_al,   0x1u);
+            I.pso[al][HC_UPV_BF16_M1]   = hc_tfc_pipeline(dev, lib, "tfc_hc_upv_bf16_m1",   u32_bf16, b_al,   0x9u);
+            I.pso[al][HC_DOWN_BF16_C8]  = hc_tfc_pipeline(dev, lib, "tfc_hc_down_bf16_m8",  u32_bf16, b_al_c, 0x1u);
+            I.pso[al][HC_DOWN_BF16_F8]  = hc_tfc_pipeline(dev, lib, "tfc_hc_down_bf16_m8",  u32_bf16, b_al_f, 0x1u);
+            I.pso[al][HC_UP_BF16_M8]    = hc_tfc_pipeline(dev, lib, "tfc_hc_up_bf16_m8_nosmem" + hc_sfx, u32_bf16, b_al, 0x1u);
+            I.pso[al][HC_INJ_BF16]      = hc_tfc_pipeline(dev, lib, "tfc_hc_inj_bf16",      u32_bf16, b_al,   0x1u);
+            I.pso[al][HC_DOWN_BF16_T]   = hc_tfc_pipeline(dev, lib, "tfc_hc_down_bf16_t",   u32_bf16, b_al,   0x1u);
+            I.pso[al][HC_UP_BF16_T]     = hc_tfc_pipeline(dev, lib, "tfc_hc_up_bf16_t",     u32_bf16, b_al,   0x1u);
             for (uint32_t mr = 1u; mr <= 4u; ++mr) {
                 I.pso[al][HC_DOWNV_C1 + int(mr - 1u)] = hc_tfc_pipeline(dev, lib, "tfc_hc_downv_c" + std::to_string(mr), u32_all, b_al, 0x7u);
                 I.pso[al][HC_DOWNV_F1 + int(mr - 1u)] = hc_tfc_pipeline(dev, lib, "tfc_hc_downv_f" + std::to_string(mr), u32_all, b_al, 0x7u);

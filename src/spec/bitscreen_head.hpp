@@ -77,6 +77,8 @@ public:
         uint32_t bs_vocab    = 0u;    // multiple of 2048
         uint32_t bs_small    = 0u;    // optional smaller table (multiple of 2048, 0 = disabled)
         uint32_t max_batch_p = 1u;    // 1..8
+        uint32_t weight_bits = 4u;    // 4 or 8
+        uint32_t group_size  = 64u;   // 32 or 64
         bool     need_argmax = false; // compile tfc_argmax2 for encode_argmax()
         bool     need_topk   = false; // compile tfc_df_bs_topk for encode_topk()
         bool     shared_rescore_out = false; // allocate y & cnt shared (for host draft_conf() readback)
@@ -105,7 +107,7 @@ public:
     id extra_buffer() const noexcept { return buf_extra_; }
     std::vector<id> buffers() const;
 
-    // Runs quant_x -> score -> select -> rescore(Q4) writing candidate logits to `out_y` (or internal buf_y_ if nil)
+    // Runs quant_x -> score -> select -> rescore(Q4/Q8) writing candidate logits to `out_y` (or internal buf_y_ if nil)
     // and 64-part maxima to `out_parts` (or internal buf_parts_ if nil). Returns `buf_cands_`.
     id encode_rescore(id enc_id, id x_f16,
                       id lm_w, size_t lm_w_off,

@@ -9,7 +9,8 @@ using namespace metal;
 constant bool FC_COMMON_OUT_F16 [[function_constant(3)]]; // false=FP32 output, true=FP16 output
 constant bool FC_COMMON_DUAL    [[function_constant(4)]]; // false=single output, true=dual FP32+FP16 output
 constant bool FC_COMMON_INDEXED [[function_constant(5)]]; // false=dense rows, true=row_map indexed rows
-constant bool FC_HAS_PENALTIES  [[function_constant(38)]]; // mometal_fc.h slot 38: SeenBitset penalty-aware compaction
+constant bool FC_HAS_PENALTIES     [[function_constant(38)]]; // mometal_fc.h slot 38: SeenBitset penalty-aware compaction
+constant uint FC_COMMON_GROUP_SIZE [[function_constant(53)]]; // mometal_fc.h slot 53: affine group size (32 or 64)
 
 // Exact 52-bit SplitMix64 draw in [0, 2^52 - 1] for relaxed-math-immune fixed-point CDF sampling.
 inline ulong splitmix64_u52(ulong seed) {
@@ -382,7 +383,8 @@ kernel void qmm_q4_g64_smalln_f16x(
     uint m0 = tgid.y * 32u;
     uint n0 = tgid.x * 16u;
     if (m0 >= p.M || n0 >= p.N) return;
-    uint KW = (p.K + 7u) >> 3, KG = (p.K + 63u) >> 6;
+    const bool is_g32 = is_function_constant_defined(FC_COMMON_GROUP_SIZE) && (FC_COMMON_GROUP_SIZE == 32u);
+    uint KW = (p.K + 7u) >> 3, KG = is_g32 ? ((p.K + 31u) >> 5) : ((p.K + 63u) >> 6);
 
     threadgroup half sA[32][68];
     threadgroup half sB[16][68];
@@ -432,7 +434,7 @@ kernel void qmm_q4_g64_smalln_f16x(
         }
         uint k_b = k0 + bh * 16u;
         if (gn_ok && k_b < p.K) {
-            uint g = k0 >> 6;
+            uint g = is_g32 ? (k_b >> 5) : (k0 >> 6);
             half2 sc_h = half2(half(bf16_to_f32(q4_load_u16(S, s_row + g))));
             half2 bi_h = half2(half(bf16_to_f32(q4_load_u16(B, s_row + g))));
             uint wi = (k0 >> 3) + bh * 2u;

@@ -12,6 +12,7 @@ constant uint FC_LIN_N   [[function_constant(FC_DIM_N)]];
 constant uint FC_LIN_K   [[function_constant(FC_DIM_K)]];
 constant uint FC_LIN_SK  [[function_constant(FC_SPLIT_K)]];
 constant bool FC_LIN_A16 [[function_constant(FC_ALIGNED16)]];
+constant uint FC_LIN_GS  [[function_constant(FC_GROUP_SIZE)]];
 
 struct TfcLinArgmaxOut   { uint idx; float val; };
 struct TfcLinQmmParams   { uint M; uint N; uint K; uint add_residual; };
@@ -33,9 +34,9 @@ inline void tfc_lin_unpack8_h4(uint u, thread half4& qlo, thread half4& qhi) {
 // ============================================================================
 inline void tfc_lin_gemv1_accum(
     const device uchar* W0, const device uchar* S0, const device uchar* B0,
-    const device half* X, uint KW, uint KG, uint o0, uint wi, thread float (&acc0)[2]
+    const device half* X, uint KW, uint KG, bool is_g32, uint o0, uint wi, thread float (&acc0)[2]
 ) {
-    const uint k0 = wi << 3u, g = wi >> 3u;
+    const uint k0 = wi << 3u, g = is_g32 ? (wi >> 2u) : (wi >> 3u);
     half4 xv[8];
     float xs = 0.0f;
     const device half4* xp = (const device half4*)(X + k0);
@@ -64,11 +65,12 @@ kernel void tfc_lin_gemv1_nosk_impl(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint K = FC_LIN_K, KW = K >> 3u, KG = K >> 6u;
+    const bool is_g32 = is_function_constant_defined(FC_LIN_GS) && (FC_LIN_GS == 32u);
+    const uint K = FC_LIN_K, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u);
     const uint o0 = (tgid.x * 4u + sg) * 2u;
     float acc0[2] = {0.0f, 0.0f};
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
-        tfc_lin_gemv1_accum(W0, S0, B0, X, KW, KG, o0, wi, acc0);
+        tfc_lin_gemv1_accum(W0, S0, B0, X, KW, KG, is_g32, o0, wi, acc0);
     }
     for (uint rr = 0u; rr < 2u; ++rr) {
         const float v = simd_sum(acc0[rr]);
@@ -88,11 +90,12 @@ kernel void tfc_lin_gemv1_part(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, KG = K >> 6u, SK = FC_LIN_SK;
+    const bool is_g32 = is_function_constant_defined(FC_LIN_GS) && (FC_LIN_GS == 32u);
+    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u), SK = FC_LIN_SK;
     const uint o0 = (tgid.x * 4u + sg) * 2u;
     float acc0[2] = {0.0f, 0.0f};
     for (uint wi = tgid.z * 128u + lane * 4u; wi < KW; wi += SK * 128u) {
-        tfc_lin_gemv1_accum(W0, S0, B0, X, KW, KG, o0, wi, acc0);
+        tfc_lin_gemv1_accum(W0, S0, B0, X, KW, KG, is_g32, o0, wi, acc0);
     }
     for (uint rr = 0u; rr < 2u; ++rr) {
         const float v = simd_sum(acc0[rr]);
@@ -109,11 +112,12 @@ kernel void tfc_lin_gemv1_argmax(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint K = FC_LIN_K, KW = K >> 3u, KG = K >> 6u;
+    const bool is_g32 = is_function_constant_defined(FC_LIN_GS) && (FC_LIN_GS == 32u);
+    const uint K = FC_LIN_K, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u);
     const uint o0 = (tgid.x * 4u + sg) * 2u;
     float acc0[2] = {0.0f, 0.0f};
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
-        tfc_lin_gemv1_accum(W0, S0, B0, X, KW, KG, o0, wi, acc0);
+        tfc_lin_gemv1_accum(W0, S0, B0, X, KW, KG, is_g32, o0, wi, acc0);
     }
     float sg_best_v = -INFINITY;
     uint  sg_best_i = 0u;
@@ -153,12 +157,13 @@ kernel void tfc_sw_gemv1(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint K = FC_LIN_K, KW = K >> 3u, KG = K >> 6u;
+    const bool is_g32 = is_function_constant_defined(FC_LIN_GS) && (FC_LIN_GS == 32u);
+    const uint K = FC_LIN_K, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u);
     const uint o0 = (tgid.x * 4u + sg) * 2u;
     float acc0[2] = {0.0f, 0.0f};
     float acc1[2] = {0.0f, 0.0f};
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
-        const uint k0 = wi << 3u, g = wi >> 3u;
+        const uint k0 = wi << 3u, g = is_g32 ? (wi >> 2u) : (wi >> 3u);
         half4 xv[8];
         float xs = 0.0f;
         const device half4* xp = (const device half4*)(X + k0);
@@ -198,10 +203,10 @@ kernel void tfc_sw_gemv1(
 template <uint MR>
 inline void tfc_lin_gemv_mr_step(
     const device uchar* W0, const device uchar* S0, const device uchar* B0,
-    const device half* X, uint K, uint KW, uint KG, uint o0, uint wi,
+    const device half* X, uint K, uint KW, uint KG, bool is_g32, uint o0, uint wi,
     thread float (&acc0)[4][MR]
 ) {
-    const uint k0 = wi << 3u, g = wi >> 3u;
+    const uint k0 = wi << 3u, g = is_g32 ? (wi >> 2u) : (wi >> 3u);
     uint4 uq0[4]; float sc0[4], bi0[4];
     #pragma clang loop unroll(full)
     for (uint rr = 0u; rr < 4u; ++rr) {
@@ -257,7 +262,8 @@ kernel void tfc_lin_gemv_mr_nosk_impl(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, KG = K >> 6u;
+    const bool is_g32 = is_function_constant_defined(FC_LIN_GS) && (FC_LIN_GS == 32u);
+    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u);
     const uint o0 = (tgid.x * 4u + sg) * 4u;
     float acc0[4][MR];
     #pragma clang loop unroll(full)
@@ -265,7 +271,7 @@ kernel void tfc_lin_gemv_mr_nosk_impl(
         #pragma clang loop unroll(full)
         for (uint m = 0u; m < MR; ++m) acc0[rr][m] = 0.0f;
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
-        tfc_lin_gemv_mr_step<MR>(W0, S0, B0, X, K, KW, KG, o0, wi, acc0);
+        tfc_lin_gemv_mr_step<MR>(W0, S0, B0, X, K, KW, KG, is_g32, o0, wi, acc0);
     }
     #pragma clang loop unroll(full)
     for (uint rr = 0u; rr < 4u; ++rr) {
@@ -296,7 +302,8 @@ kernel void tfc_lin_gemv_mr_part_impl(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, KG = K >> 6u, SK = FC_LIN_SK;
+    const bool is_g32 = is_function_constant_defined(FC_LIN_GS) && (FC_LIN_GS == 32u);
+    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u), SK = FC_LIN_SK;
     const uint o0 = (tgid.x * 4u + sg) * 4u;
     float acc0[4][MR];
     #pragma clang loop unroll(full)
@@ -309,7 +316,7 @@ kernel void tfc_lin_gemv_mr_part_impl(
     for (uint ci = c_lo; ci < c_hi; ++ci) {
         const uint wi = ci * 128u + lane * 4u;
         if (wi >= KW) break;
-        tfc_lin_gemv_mr_step<MR>(W0, S0, B0, X, K, KW, KG, o0, wi, acc0);
+        tfc_lin_gemv_mr_step<MR>(W0, S0, B0, X, K, KW, KG, is_g32, o0, wi, acc0);
     }
     #pragma clang loop unroll(full)
     for (uint rr = 0u; rr < 4u; ++rr) {
@@ -336,13 +343,14 @@ kernel void tfc_sw_gemv_mr_impl(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, KG = K >> 6u;
+    const bool is_g32 = is_function_constant_defined(FC_LIN_GS) && (FC_LIN_GS == 32u);
+    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u);
     const uint o = tgid.x * 4u + sg;
     float acc0[MR], acc1[MR];
     #pragma clang loop unroll(full)
     for (uint m = 0u; m < MR; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
-        const uint k0 = wi << 3u, g = wi >> 3u;
+        const uint k0 = wi << 3u, g = is_g32 ? (wi >> 2u) : (wi >> 3u);
         const uint4 uq0 = tfc_ld_u32x4(W0, ulong(o) * KW + wi, false);
         const float sc0 = tfc_bf16f(tfc_ld_u16(S0, ulong(o) * KG + g));
         const float bi0 = tfc_bf16f(tfc_ld_u16(B0, ulong(o) * KG + g));
@@ -403,7 +411,8 @@ kernel void tfc_sw_gemv4(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, KG = K >> 6u;
+    const bool is_g32 = is_function_constant_defined(FC_LIN_GS) && (FC_LIN_GS == 32u);
+    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u);
     const uint o0 = (tgid.x * 4u + sg) * 2u;
     float acc0[2][4], acc1[2][4];
     #pragma clang loop unroll(full)
@@ -411,7 +420,7 @@ kernel void tfc_sw_gemv4(
         #pragma clang loop unroll(full)
         for (uint m = 0u; m < 4u; ++m) { acc0[rr][m] = 0.0f; acc1[rr][m] = 0.0f; }
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
-        const uint k0 = wi << 3u, g = wi >> 3u;
+        const uint k0 = wi << 3u, g = is_g32 ? (wi >> 2u) : (wi >> 3u);
         uint4 uq0[2], uq1[2];
         float sc0[2], bi0[2], sc1[2], bi1[2];
         #pragma clang loop unroll(full)
@@ -490,7 +499,8 @@ kernel void tfc_lin_nb_impl(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, G = K >> 6u;
+    const bool is_g32 = is_function_constant_defined(FC_LIN_GS) && (FC_LIN_GS == 32u);
+    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, G = K >> 6u, KG_S = is_g32 ? (K >> 5u) : G;
     constexpr uint KS = 8u, BM = 8u * NB;
     threadgroup float red[KS][TN][NB * 64u];
     const uint n0 = tgid.x * (8u * TN), m0 = tgid.y * BM;
@@ -516,13 +526,14 @@ kernel void tfc_lin_nb_impl(
         }
 
     for (uint g = sg; g < G; g += KS) {
+        const uint gs_idx = is_g32 ? ((g << 1u) + (b >> 1u)) : g;
         uint2 wq0[TN]; float sc0[TN], bi0[TN];
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < TN; ++t) {
             const uint n = n0 + 8u * t + fm;
             wq0[t] = tfc_ld_u32x2(W0, ulong(n) * KW + 8u * g + 2u * b, FC_LIN_A16);
-            sc0[t] = tfc_bf16f(tfc_ld_u16(S0, ulong(n) * G + g));
-            bi0[t] = tfc_bf16f(tfc_ld_u16(B0, ulong(n) * G + g));
+            sc0[t] = tfc_bf16f(tfc_ld_u16(S0, ulong(n) * KG_S + gs_idx));
+            bi0[t] = tfc_bf16f(tfc_ld_u16(B0, ulong(n) * KG_S + gs_idx));
         }
         const uint kx = 64u * g + 16u * sb + 4u * se;
         simdgroup_half8x8 Bm[NB][8];
@@ -533,14 +544,18 @@ kernel void tfc_lin_nb_impl(
             const half4 a1 = mok[c][0] ? *(const device half4*)(xr[c][0] + kx + 8u) : half4(0.0h);
             const half4 c0 = mok[c][1] ? *(const device half4*)(xr[c][1] + kx)      : half4(0.0h);
             const half4 c1 = mok[c][1] ? *(const device half4*)(xr[c][1] + kx + 8u) : half4(0.0h);
-            float s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
-                     + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
-            float s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
-                     + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
-            s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
-            s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
-            s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
-            xs[c][0] = s0; xs[c][1] = s1;
+            if (!is_g32) {
+                float s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
+                         + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
+                float s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
+                         + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
+                s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
+                s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
+                s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
+                xs[c][0] = s0; xs[c][1] = s1;
+            } else {
+                xs[c][0] = 0.0f; xs[c][1] = 0.0f;
+            }
             Bm[c][0].thread_elements()[0] = a0.x; Bm[c][0].thread_elements()[1] = c0.x;
             Bm[c][1].thread_elements()[0] = a0.y; Bm[c][1].thread_elements()[1] = c0.y;
             Bm[c][2].thread_elements()[0] = a0.z; Bm[c][2].thread_elements()[1] = c0.z;
@@ -553,7 +568,7 @@ kernel void tfc_lin_nb_impl(
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < TN; ++t) {
             const uint2 wq = wq0[t];
-            const float sc = sc0[t], bi = bi0[t] - 1024.0f * sc;
+            const float sc = sc0[t], bi = is_g32 ? bi0[t] : (bi0[t] - 1024.0f * sc);
             simdgroup_float8x8 C[NB];
             #pragma clang loop unroll(full)
             for (uint c = 0u; c < NB; ++c) C[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -563,7 +578,8 @@ kernel void tfc_lin_nb_impl(
                 #pragma clang loop unroll(full)
                 for (uint tt = 0u; tt < 4u; ++tt) {
                     simdgroup_half8x8 A;
-                    const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    const half2 raw = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    const half2 hv = is_g32 ? half2(fma(float2(raw - half2(1024.0h)), float2(sc), float2(bi))) : raw;
                     A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
                     #pragma clang loop unroll(full)
                     for (uint c = 0u; c < NB; ++c) simdgroup_multiply_accumulate(C[c], A, Bm[c][4u * i + tt], C[c]);
@@ -571,8 +587,13 @@ kernel void tfc_lin_nb_impl(
             }
             #pragma clang loop unroll(full)
             for (uint c = 0u; c < NB; ++c) {
-                acc0[t][c][0] = fma(sc, C[c].thread_elements()[0], fma(bi, xs[c][0], acc0[t][c][0]));
-                acc0[t][c][1] = fma(sc, C[c].thread_elements()[1], fma(bi, xs[c][1], acc0[t][c][1]));
+                if (is_g32) {
+                    acc0[t][c][0] += C[c].thread_elements()[0];
+                    acc0[t][c][1] += C[c].thread_elements()[1];
+                } else {
+                    acc0[t][c][0] = fma(sc, C[c].thread_elements()[0], fma(bi, xs[c][0], acc0[t][c][0]));
+                    acc0[t][c][1] = fma(sc, C[c].thread_elements()[1], fma(bi, xs[c][1], acc0[t][c][1]));
+                }
             }
         }
     }
@@ -623,7 +644,8 @@ kernel void tfc_lin_nb1_part(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, G = K >> 6u, SK = FC_LIN_SK;
+    const bool is_g32 = is_function_constant_defined(FC_LIN_GS) && (FC_LIN_GS == 32u);
+    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, G = K >> 6u, KG_S = is_g32 ? (K >> 5u) : G, SK = FC_LIN_SK;
     constexpr uint TN = 4u, KS = 8u;
     threadgroup float red[KS][TN][64u];
     const uint n0 = tgid.x * 32u, m0 = tgid.y * 8u;
@@ -641,26 +663,30 @@ kernel void tfc_lin_nb1_part(
     const device half* xr1 = X + ulong(mok1 ? gm1 : 0u) * K;
 
     for (uint g = tgid.z * KS + sg; g < G; g += SK * KS) {
+        const uint gs_idx = is_g32 ? ((g << 1u) + (b >> 1u)) : g;
         uint2 wq0[TN]; float sc0[TN], bi0[TN];
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < TN; ++t) {
             const uint n = n0 + 8u * t + fm;
             wq0[t] = tfc_ld_u32x2(W0, ulong(n) * KW + 8u * g + 2u * b, FC_LIN_A16);
-            sc0[t] = tfc_bf16f(tfc_ld_u16(S0, ulong(n) * G + g));
-            bi0[t] = tfc_bf16f(tfc_ld_u16(B0, ulong(n) * G + g));
+            sc0[t] = tfc_bf16f(tfc_ld_u16(S0, ulong(n) * KG_S + gs_idx));
+            bi0[t] = tfc_bf16f(tfc_ld_u16(B0, ulong(n) * KG_S + gs_idx));
         }
         const uint kx = 64u * g + 16u * sb + 4u * se;
         const half4 a0 = mok0 ? *(const device half4*)(xr0 + kx)      : half4(0.0h);
         const half4 a1 = mok0 ? *(const device half4*)(xr0 + kx + 8u) : half4(0.0h);
         const half4 c0 = mok1 ? *(const device half4*)(xr1 + kx)      : half4(0.0h);
         const half4 c1 = mok1 ? *(const device half4*)(xr1 + kx + 8u) : half4(0.0h);
-        float s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
-                 + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
-        float s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
-                 + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
-        s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
-        s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
-        s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
+        float s0 = 0.0f, s1 = 0.0f;
+        if (!is_g32) {
+            s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
+               + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
+            s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
+               + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
+            s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
+            s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
+            s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
+        }
 
         simdgroup_half8x8 Bm[8];
         Bm[0].thread_elements()[0] = a0.x; Bm[0].thread_elements()[1] = c0.x;
@@ -675,7 +701,7 @@ kernel void tfc_lin_nb1_part(
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < TN; ++t) {
             const uint2 wq = wq0[t];
-            const float sc = sc0[t], bi = bi0[t] - 1024.0f * sc;
+            const float sc = sc0[t], bi = is_g32 ? bi0[t] : (bi0[t] - 1024.0f * sc);
             simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             #pragma clang loop unroll(full)
             for (uint i = 0u; i < 2u; ++i) {
@@ -683,13 +709,19 @@ kernel void tfc_lin_nb1_part(
                 #pragma clang loop unroll(full)
                 for (uint tt = 0u; tt < 4u; ++tt) {
                     simdgroup_half8x8 A;
-                    const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    const half2 raw = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                    const half2 hv = is_g32 ? half2(fma(float2(raw - half2(1024.0h)), float2(sc), float2(bi))) : raw;
                     A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
                     simdgroup_multiply_accumulate(C, A, Bm[4u * i + tt], C);
                 }
             }
-            acc0[t][0] = fma(sc, C.thread_elements()[0], fma(bi, s0, acc0[t][0]));
-            acc0[t][1] = fma(sc, C.thread_elements()[1], fma(bi, s1, acc0[t][1]));
+            if (is_g32) {
+                acc0[t][0] += C.thread_elements()[0];
+                acc0[t][1] += C.thread_elements()[1];
+            } else {
+                acc0[t][0] = fma(sc, C.thread_elements()[0], fma(bi, s0, acc0[t][0]));
+                acc0[t][1] = fma(sc, C.thread_elements()[1], fma(bi, s1, acc0[t][1]));
+            }
         }
     }
 
@@ -722,7 +754,8 @@ kernel void tfc_sw_nb_impl(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, G = K >> 6u;
+    const bool is_g32 = is_function_constant_defined(FC_LIN_GS) && (FC_LIN_GS == 32u);
+    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, G = K >> 6u, KG_S = is_g32 ? (K >> 5u) : G;
     constexpr uint KS = 8u, BM = 8u * NB;
     threadgroup float red[2][KS][TN][NB * 64u];
     const uint n0 = tgid.x * (8u * TN), m0 = tgid.y * BM;
@@ -751,17 +784,18 @@ kernel void tfc_sw_nb_impl(
         }
 
     for (uint g = sg; g < G; g += KS) {
+        const uint gs_idx = is_g32 ? ((g << 1u) + (b >> 1u)) : g;
         uint2 wq0[TN], wq1[TN];
         float sc0[TN], bi0[TN], sc1[TN], bi1[TN];
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < TN; ++t) {
             const uint n = n0 + 8u * t + fm;
             wq0[t] = tfc_ld_u32x2(W0, ulong(n) * KW + 8u * g + 2u * b, FC_LIN_A16);
-            sc0[t] = tfc_bf16f(tfc_ld_u16(S0, ulong(n) * G + g));
-            bi0[t] = tfc_bf16f(tfc_ld_u16(B0, ulong(n) * G + g));
+            sc0[t] = tfc_bf16f(tfc_ld_u16(S0, ulong(n) * KG_S + gs_idx));
+            bi0[t] = tfc_bf16f(tfc_ld_u16(B0, ulong(n) * KG_S + gs_idx));
             wq1[t] = tfc_ld_u32x2(W1, ulong(n) * KW + 8u * g + 2u * b, FC_LIN_A16);
-            sc1[t] = tfc_bf16f(tfc_ld_u16(S1, ulong(n) * G + g));
-            bi1[t] = tfc_bf16f(tfc_ld_u16(B1, ulong(n) * G + g));
+            sc1[t] = tfc_bf16f(tfc_ld_u16(S1, ulong(n) * KG_S + gs_idx));
+            bi1[t] = tfc_bf16f(tfc_ld_u16(B1, ulong(n) * KG_S + gs_idx));
         }
         const uint kx = 64u * g + 16u * sb + 4u * se;
         simdgroup_half8x8 Bm[NB][8];
@@ -772,14 +806,18 @@ kernel void tfc_sw_nb_impl(
             const half4 a1 = mok[c][0] ? *(const device half4*)(xr[c][0] + kx + 8u) : half4(0.0h);
             const half4 c0 = mok[c][1] ? *(const device half4*)(xr[c][1] + kx)      : half4(0.0h);
             const half4 c1 = mok[c][1] ? *(const device half4*)(xr[c][1] + kx + 8u) : half4(0.0h);
-            float s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
-                     + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
-            float s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
-                     + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
-            s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
-            s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
-            s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
-            xs[c][0] = s0; xs[c][1] = s1;
+            if (!is_g32) {
+                float s0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w))
+                         + (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
+                float s1 = (float(c0.x) + float(c0.y)) + (float(c0.z) + float(c0.w))
+                         + (float(c1.x) + float(c1.y)) + (float(c1.z) + float(c1.w));
+                s0 += simd_shuffle_xor(s0, 2);  s1 += simd_shuffle_xor(s1, 2);
+                s0 += simd_shuffle_xor(s0, 4);  s1 += simd_shuffle_xor(s1, 4);
+                s0 += simd_shuffle_xor(s0, 16); s1 += simd_shuffle_xor(s1, 16);
+                xs[c][0] = s0; xs[c][1] = s1;
+            } else {
+                xs[c][0] = 0.0f; xs[c][1] = 0.0f;
+            }
             Bm[c][0].thread_elements()[0] = a0.x; Bm[c][0].thread_elements()[1] = c0.x;
             Bm[c][1].thread_elements()[0] = a0.y; Bm[c][1].thread_elements()[1] = c0.y;
             Bm[c][2].thread_elements()[0] = a0.z; Bm[c][2].thread_elements()[1] = c0.z;
@@ -793,7 +831,7 @@ kernel void tfc_sw_nb_impl(
         for (uint t = 0u; t < TN; ++t) {
             {
                 const uint2 wq = wq0[t];
-                const float sc = sc0[t], bi = bi0[t] - 1024.0f * sc;
+                const float sc = sc0[t], bi = is_g32 ? bi0[t] : (bi0[t] - 1024.0f * sc);
                 simdgroup_float8x8 C[NB];
                 #pragma clang loop unroll(full)
                 for (uint c = 0u; c < NB; ++c) C[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -803,7 +841,8 @@ kernel void tfc_sw_nb_impl(
                     #pragma clang loop unroll(full)
                     for (uint tt = 0u; tt < 4u; ++tt) {
                         simdgroup_half8x8 A;
-                        const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                        const half2 raw = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                        const half2 hv = is_g32 ? half2(fma(float2(raw - half2(1024.0h)), float2(sc), float2(bi))) : raw;
                         A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
                         #pragma clang loop unroll(full)
                         for (uint c = 0u; c < NB; ++c) simdgroup_multiply_accumulate(C[c], A, Bm[c][4u * i + tt], C[c]);
@@ -811,13 +850,18 @@ kernel void tfc_sw_nb_impl(
                 }
                 #pragma clang loop unroll(full)
                 for (uint c = 0u; c < NB; ++c) {
-                    acc0[t][c][0] = fma(sc, C[c].thread_elements()[0], fma(bi, xs[c][0], acc0[t][c][0]));
-                    acc0[t][c][1] = fma(sc, C[c].thread_elements()[1], fma(bi, xs[c][1], acc0[t][c][1]));
+                    if (is_g32) {
+                        acc0[t][c][0] += C[c].thread_elements()[0];
+                        acc0[t][c][1] += C[c].thread_elements()[1];
+                    } else {
+                        acc0[t][c][0] = fma(sc, C[c].thread_elements()[0], fma(bi, xs[c][0], acc0[t][c][0]));
+                        acc0[t][c][1] = fma(sc, C[c].thread_elements()[1], fma(bi, xs[c][1], acc0[t][c][1]));
+                    }
                 }
             }
             {
                 const uint2 wq = wq1[t];
-                const float sc = sc1[t], bi = bi1[t] - 1024.0f * sc;
+                const float sc = sc1[t], bi = is_g32 ? bi1[t] : (bi1[t] - 1024.0f * sc);
                 simdgroup_float8x8 C[NB];
                 #pragma clang loop unroll(full)
                 for (uint c = 0u; c < NB; ++c) C[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -827,7 +871,8 @@ kernel void tfc_sw_nb_impl(
                     #pragma clang loop unroll(full)
                     for (uint tt = 0u; tt < 4u; ++tt) {
                         simdgroup_half8x8 A;
-                        const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                        const half2 raw = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                        const half2 hv = is_g32 ? half2(fma(float2(raw - half2(1024.0h)), float2(sc), float2(bi))) : raw;
                         A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
                         #pragma clang loop unroll(full)
                         for (uint c = 0u; c < NB; ++c) simdgroup_multiply_accumulate(C[c], A, Bm[c][4u * i + tt], C[c]);
@@ -835,8 +880,13 @@ kernel void tfc_sw_nb_impl(
                 }
                 #pragma clang loop unroll(full)
                 for (uint c = 0u; c < NB; ++c) {
-                    acc1[t][c][0] = fma(sc, C[c].thread_elements()[0], fma(bi, xs[c][0], acc1[t][c][0]));
-                    acc1[t][c][1] = fma(sc, C[c].thread_elements()[1], fma(bi, xs[c][1], acc1[t][c][1]));
+                    if (is_g32) {
+                        acc1[t][c][0] += C[c].thread_elements()[0];
+                        acc1[t][c][1] += C[c].thread_elements()[1];
+                    } else {
+                        acc1[t][c][0] = fma(sc, C[c].thread_elements()[0], fma(bi, xs[c][0], acc1[t][c][0]));
+                        acc1[t][c][1] = fma(sc, C[c].thread_elements()[1], fma(bi, xs[c][1], acc1[t][c][1]));
+                    }
                 }
             }
         }
@@ -912,7 +962,8 @@ kernel void tfc_lin_tiled_impl(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, KG = K >> 6u;
+    const bool is_g32 = is_function_constant_defined(FC_LIN_GS) && (FC_LIN_GS == 32u);
+    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u);
     constexpr uint GROUP_M = 8u;
     const uint linear_id = tgid.y * n_tg.x + tgid.x, tiles_per_strip = n_tg.x * GROUP_M;
     const uint strip_id = linear_id / tiles_per_strip, first_m = strip_id * GROUP_M, cur_gm = min(GROUP_M, n_tg.y - first_m);
@@ -960,6 +1011,11 @@ kernel void tfc_lin_tiled_impl(
             px0 = xp[0]; px1 = xp[1]; px2 = xp[2]; px3 = xp[3];
         }
         const uint2 puq = tfc_ld_u32x2(W, w_row + (k0 >> 3u) + 4u + bh * 2u, FC_LIN_A16);
+        ushort ps_raw = 0u, pb_raw = 0u;
+        if (is_g32) {
+            ps_raw = tfc_ld_u16(S, s_row + ((k0 + 32u) >> 5u));
+            pb_raw = tfc_ld_u16(B, s_row + ((k0 + 32u) >> 5u));
+        }
         {
             simdgroup_half8x8 a[4], b[4];
             #pragma clang loop unroll(full)
@@ -989,6 +1045,10 @@ kernel void tfc_lin_tiled_impl(
             threadgroup half4* sa_dst = (threadgroup half4*)(&sA[1][ar][ac]);
             threadgroup half4* sb_dst = (threadgroup half4*)(&sB[1][br][bc]);
             sa_dst[0] = px0; sa_dst[1] = px1; sa_dst[2] = px2; sa_dst[3] = px3;
+            if (is_g32) {
+                sc_h = half2(half(tfc_bf16f(ps_raw)));
+                bi_h = half2(half(tfc_bf16f(pb_raw)));
+            }
             tfc_tiled_dequant_store(puq, sc_h, bi_h, sb_dst);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1003,8 +1063,9 @@ kernel void tfc_lin_tiled_impl(
                 const device half4* xp = (const device half4*)(x_base + k_nxt + ac);
                 nx0 = xp[0]; nx1 = xp[1]; nx2 = xp[2]; nx3 = xp[3];
             }
-            ns_raw = tfc_ld_u16(S, s_row + (k_nxt >> 6u));
-            nb_raw = tfc_ld_u16(B, s_row + (k_nxt >> 6u));
+            const uint g_nxt = is_g32 ? (k_nxt >> 5u) : (k_nxt >> 6u);
+            ns_raw = tfc_ld_u16(S, s_row + g_nxt);
+            nb_raw = tfc_ld_u16(B, s_row + g_nxt);
             nuq = tfc_ld_u32x2(W, w_row + (k_nxt >> 3u) + bh * 2u, FC_LIN_A16);
         }
         {
@@ -1078,7 +1139,8 @@ kernel void tfc_sw_tiled(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, KG = K >> 6u;
+    const bool is_g32 = is_function_constant_defined(FC_LIN_GS) && (FC_LIN_GS == 32u);
+    const uint N = FC_LIN_N, K = FC_LIN_K, KW = K >> 3u, KG = is_g32 ? (K >> 5u) : (K >> 6u);
     constexpr uint GROUP_M = 8u;
     const uint linear_id = tgid.y * n_tg.x + tgid.x, tiles_per_strip = n_tg.x * GROUP_M;
     const uint strip_id = linear_id / tiles_per_strip, first_m = strip_id * GROUP_M, cur_gm = min(GROUP_M, n_tg.y - first_m);
@@ -1135,6 +1197,11 @@ kernel void tfc_sw_tiled(
             px0 = xp[0]; px1 = xp[1]; px2 = xp[2]; px3 = xp[3];
         }
         const uint2 puq = tfc_ld_u32x2(Wp, w_row + (k0 >> 3u) + 4u + bh * 2u, FC_LIN_A16);
+        ushort ps_raw = 0u, pb_raw = 0u;
+        if (is_g32) {
+            ps_raw = tfc_ld_u16(Sp, s_row + ((k0 + 32u) >> 5u));
+            pb_raw = tfc_ld_u16(Bp, s_row + ((k0 + 32u) >> 5u));
+        }
         #pragma clang loop unroll(full)
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_half8x8 a[4], bg[2], bu[2];
@@ -1156,6 +1223,10 @@ kernel void tfc_sw_tiled(
             threadgroup half4* sa_dst = (threadgroup half4*)(&sA[1][ar][ac]);
             threadgroup half4* sb_dst = (threadgroup half4*)(is_u ? &sBu[1][br][bc] : &sBg[1][br][bc]);
             sa_dst[0] = px0; sa_dst[1] = px1; sa_dst[2] = px2; sa_dst[3] = px3;
+            if (is_g32) {
+                sc_h = half2(half(tfc_bf16f(ps_raw)));
+                bi_h = half2(half(tfc_bf16f(pb_raw)));
+            }
             tfc_tiled_dequant_store(puq, sc_h, bi_h, sb_dst);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1170,8 +1241,9 @@ kernel void tfc_sw_tiled(
                 const device half4* xp = (const device half4*)(x_base + k_nxt + ac);
                 nx0 = xp[0]; nx1 = xp[1]; nx2 = xp[2]; nx3 = xp[3];
             }
-            ns_raw = tfc_ld_u16(Sp, s_row + (k_nxt >> 6u));
-            nb_raw = tfc_ld_u16(Bp, s_row + (k_nxt >> 6u));
+            const uint g_nxt = is_g32 ? (k_nxt >> 5u) : (k_nxt >> 6u);
+            ns_raw = tfc_ld_u16(Sp, s_row + g_nxt);
+            nb_raw = tfc_ld_u16(Bp, s_row + g_nxt);
             nuq = tfc_ld_u32x2(Wp, w_row + (k_nxt >> 3u) + bh * 2u, FC_LIN_A16);
         }
         #pragma clang loop unroll(full)

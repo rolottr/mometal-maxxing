@@ -1060,9 +1060,11 @@ void CpuMmapQ4Weight::close() {
     out_dim_ = 0;
     in_dim_ = 0;
     groups_per_row_ = 0;
+    bits_ = 4;
+    group_size_ = 64;
 }
 
-bool CpuMmapQ4Weight::open(const std::string& model_dir, const std::string& prefix) {
+bool CpuMmapQ4Weight::open(const std::string& model_dir, const std::string& prefix, uint32_t expected_in_dim) {
     close();
     const std::string kw = prefix + ".weight";
     const std::string ks = prefix + ".scales";
@@ -1229,14 +1231,55 @@ bool CpuMmapQ4Weight::open(const std::string& model_dir, const std::string& pref
         return false;
     }
 
+    uint32_t inferred_bits = 4u;
+    if (expected_in_dim > 0u) {
+        if (static_cast<uint64_t>(wsh[1]) * 8ull == static_cast<uint64_t>(expected_in_dim)) {
+            inferred_bits = 4u;
+        } else if (static_cast<uint64_t>(wsh[1]) * 4ull == static_cast<uint64_t>(expected_in_dim)) {
+            inferred_bits = 8u;
+        } else {
+            close();
+            return false;
+        }
+    } else {
+        // Consult config.json when expected_in_dim is not supplied (supports mixed-precision Q8/Q4 embed tables).
+        std::string cfg_path = model_dir + "/config.json";
+        std::error_code ec_cfg;
+        if (fs::is_regular_file(cfg_path, ec_cfg) && !ec_cfg) {
+            try {
+                Json cfg = parse_json(read_file_to_string(cfg_path));
+                const Json* qcfg = cfg.contains("quantization") ? &cfg["quantization"]
+                                 : (cfg.contains("quantization_config") ? &cfg["quantization_config"] : nullptr);
+                if (qcfg && qcfg->is_object()) {
+                    const std::string stripped = (prefix.rfind("language_model.", 0) == 0)
+                        ? prefix.substr(std::strlen("language_model.")) : prefix;
+                    const Json* sub = nullptr;
+                    if (qcfg->contains(prefix) && (*qcfg)[prefix].is_object()) sub = &(*qcfg)[prefix];
+                    else if (qcfg->contains(stripped) && (*qcfg)[stripped].is_object()) sub = &(*qcfg)[stripped];
+                    const Json* src = sub ? sub : qcfg;
+                    if (src->contains("bits") && (*src)["bits"].is_number()) {
+                        const int b = (*src)["bits"].as_int();
+                        if (b == 4 || b == 8) inferred_bits = static_cast<uint32_t>(b);
+                    }
+                }
+            } catch (...) {
+                // Fall back to default 4-bit.
+            }
+        }
+    }
+
+    const uint32_t elems_per_word = 32u / inferred_bits;
     w_ptr_ = wp;
     out_dim_ = static_cast<uint32_t>(wsh[0]);
-    in_dim_ = static_cast<uint32_t>(wsh[1]) * 8u;
+    in_dim_ = static_cast<uint32_t>(wsh[1]) * elems_per_word;
     groups_per_row_ = static_cast<uint32_t>(ssh[1]);
-    if (groups_per_row_ == 0 || (in_dim_ % groups_per_row_) != 0 || ((in_dim_ / groups_per_row_) & 7u) != 0u) {
+    bits_ = inferred_bits;
+    if (groups_per_row_ == 0 || (in_dim_ % groups_per_row_) != 0 ||
+        ((in_dim_ / groups_per_row_) % elems_per_word) != 0u) {
         close();
         return false;
     }
+    group_size_ = in_dim_ / groups_per_row_;
     const uint64_t exp_w_bytes = static_cast<uint64_t>(out_dim_) * static_cast<uint64_t>(wsh[1]) * 4ull;
     const uint64_t n_groups    = static_cast<uint64_t>(out_dim_) * static_cast<uint64_t>(groups_per_row_);
     if (w_nbytes < exp_w_bytes ||
@@ -1250,8 +1293,49 @@ bool CpuMmapQ4Weight::open(const std::string& model_dir, const std::string& pref
 
 void CpuMmapQ4Weight::gather_f32(const int* token_ids, int M, float* out_f32) const {
     if (!w_ptr_ || !token_ids || !out_f32 || M <= 0) return;
-    const uint32_t words_per_row = in_dim_ >> 3;
     const uint32_t gsize = in_dim_ / groups_per_row_;
+
+    if (bits_ == 8u) {
+        const size_t row_bytes = static_cast<size_t>(in_dim_);
+        for (int m = 0; m < M; ++m) {
+            uint32_t row = (token_ids[m] >= 0 && static_cast<uint32_t>(token_ids[m]) < out_dim_)
+                ? static_cast<uint32_t>(token_ids[m]) : 0u;
+            const uint8_t* wr = w_ptr_ + static_cast<size_t>(row) * row_bytes;
+            float* dst = out_f32 + static_cast<size_t>(m) * in_dim_;
+
+            for (uint32_t g = 0; g < groups_per_row_; ++g) {
+                size_t si = static_cast<size_t>(row) * groups_per_row_ + g;
+                float sc = read_scalar_raw(s_ptr_, s_dtype_, si);
+                float bi = read_scalar_raw(b_ptr_, b_dtype_, si);
+                const uint8_t* wg = wr + static_cast<size_t>(g) * gsize;
+                float* dg = dst + static_cast<size_t>(g) * gsize;
+                uint32_t i = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                const float32x4_t vsc = vdupq_n_f32(sc);
+                const float32x4_t vbi = vdupq_n_f32(bi);
+                for (; i + 16u <= gsize; i += 16u) {
+                    uint8x16_t raw = vld1q_u8(wg + i);
+                    uint16x8_t u16_lo = vmovl_u8(vget_low_u8(raw));
+                    uint16x8_t u16_hi = vmovl_u8(vget_high_u8(raw));
+                    float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_lo)));
+                    float32x4_t f1 = vcvtq_f32_u32(vmovl_high_u16(u16_lo));
+                    float32x4_t f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_hi)));
+                    float32x4_t f3 = vcvtq_f32_u32(vmovl_high_u16(u16_hi));
+                    vst1q_f32(dg + i + 0u,  vfmaq_f32(vbi, f0, vsc));
+                    vst1q_f32(dg + i + 4u,  vfmaq_f32(vbi, f1, vsc));
+                    vst1q_f32(dg + i + 8u,  vfmaq_f32(vbi, f2, vsc));
+                    vst1q_f32(dg + i + 12u, vfmaq_f32(vbi, f3, vsc));
+                }
+#endif
+                for (; i < gsize; ++i) {
+                    dg[i] = static_cast<float>(wg[i]) * sc + bi;
+                }
+            }
+        }
+        return;
+    }
+
+    const uint32_t words_per_row = in_dim_ >> 3;
     const uint32_t words_per_g = gsize >> 3;
 
     for (int m = 0; m < M; ++m) {
