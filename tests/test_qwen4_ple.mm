@@ -41,6 +41,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <random>
@@ -588,9 +589,378 @@ static void test_timing(Gpu& g, const std::string& model, const RefData& r, cons
     }
 }
 
+// ------------------------------------------------------------------------------------------------ 4. synthetic resident vs mmap parity
+namespace {
+
+struct SynthTensor {
+    std::string name;
+    std::string dtype;
+    std::vector<size_t> shape;
+    std::vector<uint8_t> bytes;
+};
+
+void write_synth_safetensors(const std::filesystem::path& path, const std::vector<SynthTensor>& items) {
+    std::string hdr = "{";
+    size_t off = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& it = items[i];
+        if (i > 0) hdr += ",";
+        hdr += "\"" + it.name + "\":{\"dtype\":\"" + it.dtype + "\",\"shape\":[";
+        for (size_t j = 0; j < it.shape.size(); ++j) {
+            if (j > 0) hdr += ",";
+            hdr += std::to_string(it.shape[j]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + it.bytes.size()) + "]}";
+        off += it.bytes.size();
+    }
+    hdr += "}";
+    const uint64_t hlen = hdr.size();
+    std::ofstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot write " + path.string());
+    f.write(reinterpret_cast<const char*>(&hlen), 8);
+    f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    for (const auto& it : items) {
+        f.write(reinterpret_cast<const char*>(it.bytes.data()), static_cast<std::streamsize>(it.bytes.size()));
+    }
+}
+
+uint16_t synth_f32_to_bf16(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+SynthTensor make_q4_weight_tensor(const std::string& name, size_t rows, size_t cols, std::mt19937& rng) {
+    const size_t words = cols / 8u;
+    SynthTensor t{name, "U32", {rows, words}, std::vector<uint8_t>(rows * words * 4u)};
+    std::uniform_int_distribution<uint32_t> dist(0u, 0xFFFFFFFFu);
+    for (size_t i = 0; i < rows * words; ++i) {
+        const uint32_t w = dist(rng);
+        std::memcpy(t.bytes.data() + i * 4u, &w, 4u);
+    }
+    return t;
+}
+
+SynthTensor make_sb_tensor(const std::string& name, size_t rows, size_t groups, bool use_f16, float lo, float hi, std::mt19937& rng) {
+    SynthTensor t{name, use_f16 ? "F16" : "BF16", {rows, groups}, std::vector<uint8_t>(rows * groups * 2u)};
+    std::uniform_real_distribution<float> dist(lo, hi);
+    for (size_t i = 0; i < rows * groups; ++i) {
+        const float v = dist(rng);
+        if (use_f16) {
+            const __fp16 h = static_cast<__fp16>(v);
+            std::memcpy(t.bytes.data() + i * 2u, &h, 2u);
+        } else {
+            const uint16_t b = synth_f32_to_bf16(v);
+            std::memcpy(t.bytes.data() + i * 2u, &b, 2u);
+        }
+    }
+    return t;
+}
+
+SynthTensor make_f32_tensor(const std::string& name, std::vector<size_t> shape, float lo, float hi, std::mt19937& rng) {
+    size_t n = 1;
+    for (size_t s : shape) n *= s;
+    SynthTensor t{name, "F32", std::move(shape), std::vector<uint8_t>(n * 4u)};
+    std::uniform_real_distribution<float> dist(lo, hi);
+    for (size_t i = 0; i < n; ++i) {
+        const float v = dist(rng);
+        std::memcpy(t.bytes.data() + i * 4u, &v, 4u);
+    }
+    return t;
+}
+
+std::vector<float> run_ple_chunks_with_spec(q4m::Ple& ple, Gpu& g, const std::vector<int32_t>& toks,
+                                            const std::vector<float>& h_init, uint32_t C,
+                                            const std::vector<uint32_t>& chunks) {
+    ple.reset();
+    std::vector<float> out(h_init.size(), 0.0f);
+    uint32_t p = 0;
+    for (uint32_t c : chunks) {
+        float* hb = static_cast<float*>([g.h contents]);
+        std::memcpy(hb, h_init.data() + static_cast<size_t>(p) * C, static_cast<size_t>(c) * C * sizeof(float));
+        run_chunk(ple, g, toks.data() + p, c);
+        std::memcpy(out.data() + static_cast<size_t>(p) * C, hb, static_cast<size_t>(c) * C * sizeof(float));
+        p += c;
+    }
+    // Exercise mark() + prepare() + refill_last() + encode() + keep() + encode_keep() + follow-up decode step.
+    std::vector<int32_t> spec_toks = {toks[0], toks[1], toks[2], toks[3]};
+    ple.mark();
+    ple.prepare(spec_toks.data(), 4u);
+    spec_toks[3] = toks[4];
+    ple.refill_last(spec_toks.data(), 4u);
+    {
+        float* hb = static_cast<float*>([g.h contents]);
+        std::memcpy(hb, h_init.data(), static_cast<size_t>(4u) * C * sizeof(float));
+        id<MTLCommandBuffer> cb = [g.q commandBuffer];
+        @autoreleasepool {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            ple.encode(enc, g.h, 4u);
+            [enc endEncoding];
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) throw std::runtime_error("spec encode failed");
+        out.insert(out.end(), hb, hb + static_cast<size_t>(4u) * C);
+    }
+    ple.keep(2u);
+    {
+        float* hb = static_cast<float*>([g.h contents]);
+        std::memcpy(hb, h_init.data(), static_cast<size_t>(C) * sizeof(float));
+        ple.prepare(&toks[5], 1u);
+        id<MTLCommandBuffer> cb = [g.q commandBuffer];
+        @autoreleasepool {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            ple.encode_keep(enc);
+            ple.encode(enc, g.h, 1u);
+            [enc endEncoding];
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) throw std::runtime_error("keep encode failed");
+        out.insert(out.end(), hb, hb + C);
+    }
+    return out;
+}
+
+bool bits_equal(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+double vec_rms(const std::vector<float>& v) {
+    double s = 0.0;
+    for (float x : v) {
+        if (!std::isfinite(x)) return -1.0;
+        s += static_cast<double>(x) * x;
+    }
+    return std::sqrt(s / std::max<size_t>(v.size(), 1u));
+}
+
+struct EnvRestore {
+    const char* name;
+    bool had = false;
+    std::string old_val;
+    explicit EnvRestore(const char* n) : name(n) {
+        if (const char* v = std::getenv(n)) { had = true; old_val = v; }
+    }
+    ~EnvRestore() {
+        if (had) ::setenv(name, old_val.c_str(), 1);
+        else ::unsetenv(name);
+    }
+};
+
+}  // namespace
+
+static void test_synthetic_resident_parity() {
+    namespace fs = std::filesystem;
+    EnvRestore env_res("MOMETAL_PLE_RESIDENT");
+    EnvRestore env_sim("MOMETAL_SIMULATE_RAM_GB");
+    ::unsetenv("MOMETAL_PLE_RESIDENT");
+    ::setenv("MOMETAL_SIMULATE_RAM_GB", "64", 1);
+
+    Gpu g{};
+    g.dev = MTLCreateSystemDefaultDevice();
+    CHECK(g.dev != nil, "Metal device unavailable");
+    if (g.dev == nil) return;
+    g.q = [g.dev newCommandQueue];
+
+    q4m::Dims d{};
+    d.D = 1024u;
+    d.HC = 2u;
+    d.max_rows = 128u;
+    d.q4_group_size = 32u;
+    const uint32_t C = d.HC * d.D;
+    g.h = [g.dev newBufferWithLength:static_cast<size_t>(d.max_rows) * C * sizeof(float) options:MTLResourceStorageModeShared];
+
+    q4m::PleConfig pc{};
+    pc.layer = 1u;
+    pc.ple_index = 0u;
+    pc.ngram_size = 3u;
+    pc.heads_per_ngram = 4u;
+    pc.ngram_vocab_size_base = 100u;
+    pc.ple_embed_dim = 512u;
+    pc.conv_kernel = 4u;
+    pc.seed = 1234u;
+    pc.vocab_size = 1024u;
+    pc.eos_token_id = 1000;
+
+    q4m::PleHashConfig hc{};
+    hc.vocab_size = pc.vocab_size;
+    hc.ngram_vocab_size_base = pc.ngram_vocab_size_base;
+    hc.seed = pc.seed;
+    hc.ngram_size = pc.ngram_size;
+    hc.heads_per_ngram = pc.heads_per_ngram;
+    hc.ple_index = pc.ple_index;
+    hc.eos = pc.eos_token_id;
+    const q4m::PleHash H(hc);
+    const uint32_t row_dim = pc.ple_embed_dim / H.heads; // 64
+    uint64_t total_rows = 0;
+    for (uint64_t sz : H.sizes) total_rows += sz;
+
+    std::mt19937 rng(20261209u);
+    std::uniform_int_distribution<int32_t> tok_dist(0, static_cast<int32_t>(pc.vocab_size) - 1);
+    std::uniform_real_distribution<float> h_dist(-0.5f, 0.5f);
+    std::vector<int32_t> toks(128u);
+    for (size_t i = 0; i < toks.size(); ++i) toks[i] = (i % 19 == 7) ? pc.eos_token_id : tok_dist(rng);
+    std::vector<float> h_init(static_cast<size_t>(128u) * C);
+    for (float& v : h_init) v = h_dist(rng);
+    const std::vector<uint32_t> chunks = {1u, 4u, 33u, 64u, 26u};
+
+    const fs::path base = fs::temp_directory_path() / ("mometal_ple_res_test_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    struct DirCleanup { fs::path p; ~DirCleanup() { std::error_code e; fs::remove_all(p, e); } } cleanup{base};
+
+    const std::string pre = "model.layers.1.ple.";
+    auto make_layer_tensors = [&](uint32_t gs) -> std::vector<SynthTensor> {
+        std::vector<SynthTensor> v;
+        v.push_back(make_q4_weight_tensor(pre + "key_proj.weight", C, pc.ple_embed_dim, rng));
+        v.push_back(make_sb_tensor(pre + "key_proj.scales", C, pc.ple_embed_dim / gs, false, 0.01f, 0.05f, rng));
+        v.push_back(make_sb_tensor(pre + "key_proj.biases", C, pc.ple_embed_dim / gs, false, -0.05f, 0.05f, rng));
+        v.push_back(make_q4_weight_tensor(pre + "value_proj.weight", d.D, pc.ple_embed_dim, rng));
+        v.push_back(make_sb_tensor(pre + "value_proj.scales", d.D, pc.ple_embed_dim / gs, false, 0.01f, 0.05f, rng));
+        v.push_back(make_sb_tensor(pre + "value_proj.biases", d.D, pc.ple_embed_dim / gs, false, -0.05f, 0.05f, rng));
+        v.push_back(make_f32_tensor(pre + "norm_key.weight", {C}, 0.8f, 1.2f, rng));
+        v.push_back(make_f32_tensor(pre + "norm_query.weight", {C}, 0.8f, 1.2f, rng));
+        v.push_back(make_f32_tensor(pre + "norm_conv.weight", {C}, 0.8f, 1.2f, rng));
+        v.push_back(make_f32_tensor(pre + "conv1d.weight", {C, pc.conv_kernel, 1u}, -0.1f, 0.1f, rng));
+        return v;
+    };
+
+    // Case A: Sharded Q4_g32 (BF16 scales/biases), 5 non-uniform shards across 2 files + language_model. prefix.
+    {
+        const fs::path dir_a = base / "sharded_g32";
+        fs::create_directories(dir_a, ec);
+        const std::vector<SynthTensor> layer_t = make_layer_tensors(32u);
+        write_synth_safetensors(dir_a / "layer.safetensors", layer_t);
+
+        const std::vector<size_t> shard_rows = {200u, 200u, 200u, 200u, static_cast<size_t>(total_rows - 800u)};
+        std::vector<SynthTensor> f0_t, f1_t;
+        std::map<std::string, std::string> wm;
+        for (const auto& t : layer_t) wm[t.name] = "layer.safetensors";
+        const std::string spfx = "language_model." + pre + "ple_embedding.ngram_embedding.shards.";
+        for (size_t s = 0; s < shard_rows.size(); ++s) {
+            const std::string sbase = spfx + std::to_string(s);
+            const std::string fname = (s < 3u) ? "ple_0.safetensors" : "ple_1.safetensors";
+            auto& dst_vec = (s < 3u) ? f0_t : f1_t;
+            dst_vec.push_back(make_q4_weight_tensor(sbase + ".weight", shard_rows[s], row_dim, rng));
+            dst_vec.push_back(make_sb_tensor(sbase + ".scales", shard_rows[s], row_dim / 32u, false, 0.01f, 0.08f, rng));
+            dst_vec.push_back(make_sb_tensor(sbase + ".biases", shard_rows[s], row_dim / 32u, false, -0.05f, 0.05f, rng));
+            wm[sbase + ".weight"] = fname;
+            wm[sbase + ".scales"] = fname;
+            wm[sbase + ".biases"] = fname;
+        }
+        write_synth_safetensors(dir_a / "ple_0.safetensors", f0_t);
+        write_synth_safetensors(dir_a / "ple_1.safetensors", f1_t);
+        {
+            std::ofstream idxf(dir_a / "model.safetensors.index.json", std::ios::binary);
+            idxf << "{\"weight_map\":{";
+            bool first = true;
+            for (const auto& [k, v] : wm) {
+                if (!first) idxf << ",";
+                first = false;
+                idxf << "\"" << k << "\":\"" << v << "\"";
+            }
+            idxf << "}}";
+        }
+
+        mi::SafetensorsStore st;
+        st.load_dir_only(g.dev, dir_a.string(), {pre + "key_proj.", pre + "value_proj.", pre + "norm_key.",
+                                                 pre + "norm_query.", pre + "norm_conv.", pre + "conv1d."},
+                         /*prefetch_now=*/false, /*allow_unaligned_q4=*/true);
+
+        q4m::PleConfig pc_mmap = pc;
+        pc_mmap.resident = false;
+        q4m::Ple ple_mmap;
+        ple_mmap.init(g.dev, dir_a.string(), st, pc_mmap, d);
+        CHECK(!ple_mmap.is_resident() && ple_mmap.resident_bytes() == 0u,
+              "default mmap PLE reported resident=%d bytes=%zu", ple_mmap.is_resident(), ple_mmap.resident_bytes());
+
+        q4m::PleConfig pc_res = pc;
+        pc_res.resident = true;
+        q4m::Ple ple_res;
+        ple_res.init(g.dev, dir_a.string(), st, pc_res, d);
+        CHECK(ple_res.is_resident() && ple_res.resident_bytes() > 0u,
+              "resident sharded PLE did not activate (resident=%d bytes=%zu)", ple_res.is_resident(), ple_res.resident_bytes());
+
+        const std::vector<float> out_mmap = run_ple_chunks_with_spec(ple_mmap, g, toks, h_init, C, chunks);
+        const std::vector<float> out_res  = run_ple_chunks_with_spec(ple_res, g, toks, h_init, C, chunks);
+        const double rms = vec_rms(out_mmap);
+        CHECK(rms > 1e-4, "sharded synthetic output degenerate (rms=%.3e)", rms);
+        CHECK(bits_equal(out_mmap, out_res), "sharded resident pread output differs from mmap!");
+
+        // Env var MOMETAL_PLE_RESIDENT=1 enables resident mode when pc.resident == false.
+        ::setenv("MOMETAL_PLE_RESIDENT", "1", 1);
+        q4m::Ple ple_env;
+        ple_env.init(g.dev, dir_a.string(), st, pc_mmap, d);
+        ::unsetenv("MOMETAL_PLE_RESIDENT");
+        CHECK(ple_env.is_resident() && ple_env.resident_bytes() == ple_res.resident_bytes(),
+              "MOMETAL_PLE_RESIDENT=1 did not activate resident mode");
+        const std::vector<float> out_env = run_ple_chunks_with_spec(ple_env, g, toks, h_init, C, chunks);
+        CHECK(bits_equal(out_mmap, out_env), "MOMETAL_PLE_RESIDENT=1 output differs from mmap!");
+
+        // Zero-SIGBUS proof: delete backing shard files while ple_res is alive and verify bit-exact gathers.
+        fs::remove(dir_a / "ple_0.safetensors", ec);
+        fs::remove(dir_a / "ple_1.safetensors", ec);
+        fs::remove(dir_a / "model.safetensors.index.json", ec);
+        const std::vector<float> out_unlinked = run_ple_chunks_with_spec(ple_res, g, toks, h_init, C, chunks);
+        CHECK(bits_equal(out_mmap, out_unlinked), "resident PLE failed or differed after unlinking shard files!");
+        std::printf("[PASS] synthetic sharded Q4_g32 resident vs mmap bit-exact + unlink zero-SIGBUS (rms=%.3e, %zu bytes)\n",
+                    rms, ple_res.resident_bytes());
+    }
+
+    // Case B: Per-head Q4_g64 (F16 scales/biases, no index.json single file) + <48 GiB fallback gate.
+    {
+        const fs::path dir_b = base / "per_head_g64";
+        fs::create_directories(dir_b, ec);
+        d.q4_group_size = 64u;
+        std::vector<SynthTensor> all_t = make_layer_tensors(64u);
+        for (uint32_t h = 0; h < H.heads; ++h) {
+            const std::string hbase = pre + "ple_embedding.ngram_embedding." + std::to_string(h);
+            all_t.push_back(make_q4_weight_tensor(hbase + ".weight", static_cast<size_t>(H.sizes[h]), row_dim, rng));
+            all_t.push_back(make_sb_tensor(hbase + ".scales", static_cast<size_t>(H.sizes[h]), row_dim / 64u, true, 0.01f, 0.08f, rng));
+            all_t.push_back(make_sb_tensor(hbase + ".biases", static_cast<size_t>(H.sizes[h]), row_dim / 64u, true, -0.05f, 0.05f, rng));
+        }
+        write_synth_safetensors(dir_b / "model.safetensors", all_t);
+
+        mi::SafetensorsStore st;
+        st.load_dir_only(g.dev, dir_b.string(), {pre + "key_proj.", pre + "value_proj.", pre + "norm_key.",
+                                                 pre + "norm_query.", pre + "norm_conv.", pre + "conv1d."},
+                         /*prefetch_now=*/false, /*allow_unaligned_q4=*/true);
+
+        q4m::PleConfig pc_mmap = pc;
+        pc_mmap.resident = false;
+        q4m::Ple ple_mmap;
+        ple_mmap.init(g.dev, dir_b.string(), st, pc_mmap, d);
+        CHECK(!ple_mmap.is_resident(), "per-head default mmap unexpectedly resident");
+
+        q4m::PleConfig pc_res = pc;
+        pc_res.resident = true;
+        q4m::Ple ple_res;
+        ple_res.init(g.dev, dir_b.string(), st, pc_res, d);
+        CHECK(ple_res.is_resident() && ple_res.resident_bytes() > 0u,
+              "per-head resident PLE did not activate");
+
+        const std::vector<float> out_mmap = run_ple_chunks_with_spec(ple_mmap, g, toks, h_init, C, chunks);
+        const std::vector<float> out_res  = run_ple_chunks_with_spec(ple_res, g, toks, h_init, C, chunks);
+        CHECK(bits_equal(out_mmap, out_res), "per-head resident pread differs from CpuMmapQ4Weight!");
+
+        // Simulate 32 GiB Mac -> safety gate must refuse --ple-resident and fall back cleanly to mmap.
+        ::setenv("MOMETAL_SIMULATE_RAM_GB", "32", 1);
+        q4m::Ple ple_fallback;
+        ple_fallback.init(g.dev, dir_b.string(), st, pc_res, d);
+        ::setenv("MOMETAL_SIMULATE_RAM_GB", "64", 1);
+        CHECK(!ple_fallback.is_resident() && ple_fallback.resident_bytes() == 0u,
+              "<48 GiB safety gate did not fall back to mmap");
+        const std::vector<float> out_fb = run_ple_chunks_with_spec(ple_fallback, g, toks, h_init, C, chunks);
+        CHECK(bits_equal(out_mmap, out_fb), "fallback mmap output differs from default mmap!");
+        std::printf("[PASS] synthetic per-head Q4_g64 resident vs CpuMmapQ4Weight bit-exact + 32 GiB fallback\n");
+    }
+}
+
 int main(int argc, char** argv) {
     std::string model, ref, ref_bf16, hash_file;
-    bool net = true, timing = true, gpu = true;
+    bool net = true, timing = true, gpu = true, synthetic = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) throw std::invalid_argument(a + " needs a value"); return argv[++i]; };
@@ -601,13 +971,19 @@ int main(int argc, char** argv) {
         else if (a == "--no-net") net = false;
         else if (a == "--no-timing") timing = false;
         else if (a == "--no-gpu") gpu = false;
+        else if (a == "--synthetic") synthetic = true;
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
-    if (hash_file.empty() || (gpu && (model.empty() || ref.empty() || ref_bf16.empty()))) {
-        std::fprintf(stderr, "usage: %s --hash FILE --model DIR --ref REFDUMP_F32 --ref-bf16 REFDUMP_BF16 [--no-net] [--no-timing] [--no-gpu]\n", argv[0]);
+    if (!synthetic && (hash_file.empty() || (gpu && (model.empty() || ref.empty() || ref_bf16.empty())))) {
+        std::fprintf(stderr, "usage: %s --synthetic | --hash FILE --model DIR --ref REFDUMP_F32 --ref-bf16 REFDUMP_BF16 [--no-net] [--no-timing] [--no-gpu]\n", argv[0]);
         return 2;
     }
     try {
+        if (synthetic) {
+            test_synthetic_resident_parity();
+            std::printf("\ntest_qwen4_ple (--synthetic): %s (%d failures)\n", fails == 0 ? "ok" : "FAILED", fails);
+            return fails == 0 ? 0 : 1;
+        }
         q4m::PleConfig pc;   // layer 1, ple_index 0, the config.json / config.py values
         q4m::Dims d;
         q4m::PleHashConfig hc;

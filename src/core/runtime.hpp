@@ -50,6 +50,7 @@ struct ModelLoadConfig {
     bool        dflash_explicit  = false;
     bool        exact_nvfp4_act  = false;
     bool        enable_vision    = true;
+    bool        ple_resident     = false;
     float       edit_scale       = std::numeric_limits<float>::quiet_NaN();
     LoopAdapterOptions loop_opt;
     EditAdapterOptions edit_opt;

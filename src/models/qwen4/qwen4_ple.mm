@@ -16,6 +16,7 @@
 
 #include "embedded_metallib.hpp"
 #include "json.hpp"
+#include "memory_governor.hpp"
 #include "qwen4_ple_hash.hpp"
 #include "metal_bind.hpp"
 #include "metal_ctx.hpp"
@@ -35,13 +36,20 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace q4m {
@@ -191,8 +199,11 @@ private:
     size_t page_ = 16384;
 };
 
-// Shared-mmap CPU reader for sharded Q4_g64 PLE tables (mlx-vlm layout: ...ngram_embedding.shards.0..S-1).
-// Maps each underlying safetensors file once (no Metal buffers, no kernel read-ahead) and supports MADV_WILLNEED advice.
+// CPU reader for sharded or per-head Q4 PLE tables (both ...ngram_embedding.shards.0..S-1 and ...ngram_embedding.0..H-1).
+// Default mode uses read-only MAP_SHARED mmap (no Metal buffers, MADV_RANDOM + MADV_WILLNEED readahead).
+// Resident mode (--ple-resident / MOMETAL_PLE_RESIDENT=1) loads all shards at boot into a single 64-byte-aligned
+// owned anonymous allocation (MAP_PRIVATE | MAP_ANON, zero mlock, zero SIGBUS) via 12-thread parallel pread() with
+// F_NOCACHE, closing every file descriptor immediately after load.
 class ShardedMmapQ4Table {
 public:
     ShardedMmapQ4Table() = default;
@@ -219,93 +230,208 @@ public:
         return v;
     }
 
+    static bool pread_exact(int fd, uint8_t* dst, size_t len, off_t off) noexcept {
+        size_t done = 0;
+        while (done < len) {
+            const ssize_t n = ::pread(fd, dst + done, len - done, off + static_cast<off_t>(done));
+            if (n > 0) {
+                done += static_cast<size_t>(n);
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool open(const std::string& model_dir, const std::string& shard_prefix, const std::vector<uint64_t>& head_offsets,
-              const std::vector<uint64_t>& head_sizes, uint32_t row_dim) {
+              const std::vector<uint64_t>& head_sizes, uint32_t row_dim, bool resident = false,
+              bool exact_per_head = false) {
         close();
         try {
             page_ = static_cast<size_t>(getpagesize());
-            std::ifstream f(model_dir + "/model.safetensors.index.json", std::ios::binary);
-            if (!f) return false;
-            std::stringstream ss;
-            ss << f.rdbuf();
-            const mi::Json idx = mi::JsonParser(ss.str()).parse();
-            if (!idx.is_object() || !idx.contains("weight_map") || !idx["weight_map"].is_object()) return false;
-            const auto& wm = idx["weight_map"].as_object();
-            if (wm.find(shard_prefix + "0.weight") == wm.end()) return false;
+            constexpr uint64_t kMaxHeaderBytes = 128ull << 20;
+            constexpr size_t kAlign64 = 64u;
+            constexpr size_t kPreadChunkBytes = 8ull << 20;
+            constexpr size_t kPreadThreads = 12u;
 
-            struct MappedFile { const uint8_t* data = nullptr; size_t data_bytes = 0; mi::Json hdr; };
-            std::map<std::string, MappedFile> files;
-            auto load_file = [&](const std::string& rel) -> MappedFile* {
-                if (rel.empty() || rel.find('/') != std::string::npos || rel.find("..") != std::string::npos) return nullptr;
-                const std::string path = model_dir + "/" + rel;
-                auto it = files.find(path);
-                if (it != files.end()) return &it->second;
-                const int fd = ::open(path.c_str(), O_RDONLY);
-                if (fd < 0) return nullptr;
-                struct stat st{};
-                if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 16) { ::close(fd); return nullptr; }
-#ifdef F_RDAHEAD
-                (void)fcntl(fd, F_RDAHEAD, 0);
-#endif
-                const size_t fsz = static_cast<size_t>(st.st_size);
-                void* p = mmap(nullptr, fsz, PROT_READ, MAP_SHARED, fd, 0);
-                if (p == MAP_FAILED) p = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
-                ::close(fd);
-                if (p == MAP_FAILED) return nullptr;
-                struct UnmapGuard { void* ptr; size_t sz; ~UnmapGuard() { if (ptr) munmap(ptr, sz); } } ug{p, fsz};
-                madvise(p, fsz, MADV_RANDOM);
-                maps_.emplace_back(p, fsz);
-                ug.ptr = nullptr;
-                uint64_t hlen = 0;
-                std::memcpy(&hlen, p, 8);
-                if (hlen == 0 || hlen > static_cast<uint64_t>(fsz) - 8) return nullptr;
-                const uint8_t* data = static_cast<const uint8_t*>(p) + 8 + hlen;
-                const size_t data_bytes = fsz - 8u - static_cast<size_t>(hlen);
-                mi::Json hdr = mi::JsonParser(std::string_view(static_cast<const char*>(p) + 8, static_cast<size_t>(hlen))).parse();
-                if (!hdr.is_object()) return nullptr;
-                return &files.emplace(path, MappedFile{data, data_bytes, std::move(hdr)}).first->second;
+            struct ScopedFd {
+                int fd = -1;
+                ScopedFd() = default;
+                explicit ScopedFd(int f) : fd(f) {}
+                ScopedFd(ScopedFd&& o) noexcept : fd(o.fd) { o.fd = -1; }
+                ScopedFd& operator=(ScopedFd&& o) noexcept {
+                    if (this != &o) { reset(); fd = o.fd; o.fd = -1; }
+                    return *this;
+                }
+                ScopedFd(const ScopedFd&) = delete;
+                ScopedFd& operator=(const ScopedFd&) = delete;
+                ~ScopedFd() { reset(); }
+                void reset() { if (fd >= 0) { ::close(fd); fd = -1; } }
             };
 
-            auto parse_tensor = [&](const std::string& key, const uint8_t*& ptr, size_t& nbytes, mi::DType& dt,
+            struct DiskFile {
+                std::string path;
+                ScopedFd fd;
+                size_t file_size = 0;
+                size_t data_base = 0;
+                size_t data_bytes = 0;
+                mi::Json hdr;
+            };
+
+            std::vector<DiskFile> files;
+            std::map<std::string, size_t> path_to_idx;
+
+            auto open_header = [&](const std::string& path) -> ssize_t {
+                auto it = path_to_idx.find(path);
+                if (it != path_to_idx.end()) return static_cast<ssize_t>(it->second);
+                ScopedFd fd(::open(path.c_str(), O_RDONLY));
+                if (fd.fd < 0) return -1;
+                struct stat st{};
+                if (fstat(fd.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 16) return -1;
+                const size_t fsz = static_cast<size_t>(st.st_size);
+                uint64_t hlen = 0;
+                if (!pread_exact(fd.fd, reinterpret_cast<uint8_t*>(&hlen), 8u, 0)) return -1;
+                if (hlen == 0u || hlen > kMaxHeaderBytes || hlen > static_cast<uint64_t>(fsz) - 8u) return -1;
+                std::string hdr_str(static_cast<size_t>(hlen), '\0');
+                if (!pread_exact(fd.fd, reinterpret_cast<uint8_t*>(hdr_str.data()), static_cast<size_t>(hlen), 8)) return -1;
+                mi::Json hdr = mi::JsonParser(hdr_str).parse();
+                if (!hdr.is_object()) return -1;
+                const size_t data_base = 8u + static_cast<size_t>(hlen);
+                const size_t data_bytes = fsz - data_base;
+                const size_t idx = files.size();
+                files.push_back(DiskFile{path, std::move(fd), fsz, data_base, data_bytes, std::move(hdr)});
+                path_to_idx.emplace(path, idx);
+                return static_cast<ssize_t>(idx);
+            };
+
+            // Discover key -> safetensors path via index.json when present, else scan *.safetensors in model_dir.
+            std::map<std::string, std::string> key_to_path;
+            bool has_index = false;
+            mi::Json idx_json;
+            const mi::Json::Object* wm_ptr = nullptr;
+            {
+                std::ifstream f(model_dir + "/model.safetensors.index.json", std::ios::binary);
+                if (f) {
+                    std::stringstream ss;
+                    ss << f.rdbuf();
+                    idx_json = mi::JsonParser(ss.str()).parse();
+                    if (!idx_json.is_object() || !idx_json.contains("weight_map") || !idx_json["weight_map"].is_object()) {
+                        return false;
+                    }
+                    wm_ptr = &idx_json["weight_map"].as_object();
+                    has_index = true;
+                    if (wm_ptr->find(shard_prefix + "0.weight") == wm_ptr->end()) return false;
+                } else {
+                    namespace fs = std::filesystem;
+                    std::set<std::string> cands;
+                    std::error_code ec;
+                    for (const auto& entry : fs::directory_iterator(model_dir, ec)) {
+                        if (ec) break;
+                        std::error_code fec;
+                        if (!entry.is_regular_file(fec) || fec) continue;
+                        if (entry.path().extension() == ".safetensors") cands.insert(entry.path().string());
+                    }
+                    for (const std::string& p : cands) {
+                        const ssize_t fi = open_header(p);
+                        if (fi < 0) continue;
+                        const auto& obj = files[static_cast<size_t>(fi)].hdr.as_object();
+                        for (const auto& [k, _] : obj) {
+                            if (k.compare(0, shard_prefix.size(), shard_prefix) == 0) {
+                                key_to_path.emplace(k, p);
+                            }
+                        }
+                    }
+                    if (key_to_path.find(shard_prefix + "0.weight") == key_to_path.end()) return false;
+                }
+            }
+
+            auto has_key = [&](const std::string& key) -> bool {
+                if (has_index) return wm_ptr->find(key) != wm_ptr->end();
+                return key_to_path.find(key) != key_to_path.end();
+            };
+
+            auto resolve_key_file = [&](const std::string& key) -> ssize_t {
+                if (has_index) {
+                    auto it = wm_ptr->find(key);
+                    if (it == wm_ptr->end() || !it->second.is_string()) return -1;
+                    const std::string& rel = it->second.as_string();
+                    if (rel.empty() || rel.find('/') != std::string::npos || rel.find("..") != std::string::npos ||
+                        rel.find('\\') != std::string::npos) {
+                        return -1;
+                    }
+                    return open_header(model_dir + "/" + rel);
+                }
+                auto it = key_to_path.find(key);
+                if (it == key_to_path.end()) return -1;
+                return open_header(it->second);
+            };
+
+            struct TensorLoc {
+                size_t file_idx = 0;
+                uint64_t file_off = 0;
+                size_t nbytes = 0;
+            };
+            struct ShardMeta {
+                TensorLoc w, s, b;
+                uint64_t rows = 0;
+                mi::DType s_dtype = mi::DType::BF16;
+                mi::DType b_dtype = mi::DType::BF16;
+            };
+
+            auto parse_tensor = [&](const std::string& key, TensorLoc& loc, mi::DType& dt,
                                     std::vector<int64_t>& shape) -> bool {
-                auto it = wm.find(key);
-                if (it == wm.end() || !it->second.is_string()) return false;
-                auto* mf = load_file(it->second.as_string());
-                if (!mf || !mf->hdr.contains(key)) return false;
-                const mi::Json& t = mf->hdr[key];
+                const ssize_t fi = resolve_key_file(key);
+                if (fi < 0) return false;
+                const DiskFile& df = files[static_cast<size_t>(fi)];
+                if (!df.hdr.contains(key)) return false;
+                const mi::Json& t = df.hdr[key];
                 dt = mi::parse_dtype(t["dtype"].as_string());
                 const int64_t a = t["data_offsets"][0].as_int(-1), b = t["data_offsets"][1].as_int(-1);
-                if (a < 0 || b < a || static_cast<uint64_t>(b) > mf->data_bytes) return false;
+                if (a < 0 || b < a || static_cast<uint64_t>(b) > df.data_bytes) return false;
                 shape.clear();
                 for (const mi::Json& d : t["shape"].as_array()) shape.push_back(d.as_int(-1));
-                ptr = mf->data + static_cast<size_t>(a);
-                nbytes = static_cast<size_t>(b - a);
+                loc.file_idx = static_cast<size_t>(fi);
+                loc.file_off = static_cast<uint64_t>(df.data_base) + static_cast<uint64_t>(a);
+                loc.nbytes = static_cast<size_t>(b - a);
                 return true;
             };
 
             auto is_float_dt = [](mi::DType d) { return d == mi::DType::BF16 || d == mi::DType::F16 || d == mi::DType::F32; };
             auto dt_bytes = [](mi::DType d) -> size_t { return d == mi::DType::F32 ? 4u : 2u; };
+            auto add_aligned64 = [&](size_t& acc, size_t nbytes) -> bool {
+                const size_t rounded = (nbytes + (kAlign64 - 1u)) & ~(kAlign64 - 1u);
+                if (rounded < nbytes || acc > std::numeric_limits<size_t>::max() - rounded) return false;
+                acc += rounded;
+                return true;
+            };
+
+            std::vector<ShardMeta> metas;
             uint64_t total_rows = 0;
             bool uniform = true;
             uint64_t first_rows = 0;
+            uint64_t raw_ple_bytes = 0;
+            size_t aligned_slab_bytes = 0;
+
             for (size_t s = 0;; ++s) {
                 const std::string base = shard_prefix + std::to_string(s);
-                if (wm.find(base + ".weight") == wm.end()) break;
-                Shard sh{};
+                if (!has_key(base + ".weight")) break;
+                ShardMeta sm{};
                 std::vector<int64_t> wsh, ssh, bsh;
                 mi::DType wdt = mi::DType::UNKNOWN;
-                if (!parse_tensor(base + ".weight", sh.w_ptr, sh.w_bytes, wdt, wsh) || wdt != mi::DType::U32 || wsh.size() != 2 ||
-                    !parse_tensor(base + ".scales", sh.s_ptr, sh.s_bytes, sh.s_dtype, ssh) || ssh.size() != 2 ||
-                    !parse_tensor(base + ".biases", sh.b_ptr, sh.b_bytes, sh.b_dtype, bsh) || bsh != ssh ||
-                    !is_float_dt(sh.s_dtype) || !is_float_dt(sh.b_dtype) || wsh[0] <= 0 || ssh[0] != wsh[0] ||
+                if (!parse_tensor(base + ".weight", sm.w, wdt, wsh) || wdt != mi::DType::U32 || wsh.size() != 2 ||
+                    !parse_tensor(base + ".scales", sm.s, sm.s_dtype, ssh) || ssh.size() != 2 ||
+                    !parse_tensor(base + ".biases", sm.b, sm.b_dtype, bsh) || bsh != ssh ||
+                    !is_float_dt(sm.s_dtype) || !is_float_dt(sm.b_dtype) || wsh[0] <= 0 || ssh[0] != wsh[0] ||
                     static_cast<uint64_t>(wsh[1]) * 8ull != row_dim || ssh[1] <= 0) {
                     close();
                     return false;
                 }
                 const uint64_t w_need = static_cast<uint64_t>(wsh[0]) * static_cast<uint64_t>(wsh[1]) * 4ull;
-                const uint64_t s_need = static_cast<uint64_t>(ssh[0]) * static_cast<uint64_t>(ssh[1]) * dt_bytes(sh.s_dtype);
-                const uint64_t b_need = static_cast<uint64_t>(bsh[0]) * static_cast<uint64_t>(bsh[1]) * dt_bytes(sh.b_dtype);
-                if (sh.w_bytes != w_need || sh.s_bytes != s_need || sh.b_bytes != b_need) {
+                const uint64_t s_need = static_cast<uint64_t>(ssh[0]) * static_cast<uint64_t>(ssh[1]) * dt_bytes(sm.s_dtype);
+                const uint64_t b_need = static_cast<uint64_t>(bsh[0]) * static_cast<uint64_t>(bsh[1]) * dt_bytes(sm.b_dtype);
+                if (sm.w.nbytes != w_need || sm.s.nbytes != s_need || sm.b.nbytes != b_need) {
                     close();
                     return false;
                 }
@@ -318,18 +444,257 @@ public:
                     if (static_cast<uint32_t>(ssh[1]) != groups_per_row_) { close(); return false; }
                     if (static_cast<uint64_t>(wsh[0]) != first_rows) uniform = false;
                 }
-                sh.rows = static_cast<uint64_t>(wsh[0]);
+                if (!add_aligned64(aligned_slab_bytes, sm.w.nbytes) ||
+                    !add_aligned64(aligned_slab_bytes, sm.s.nbytes) ||
+                    !add_aligned64(aligned_slab_bytes, sm.b.nbytes)) {
+                    close();
+                    return false;
+                }
+                raw_ple_bytes += static_cast<uint64_t>(sm.w.nbytes) + sm.s.nbytes + sm.b.nbytes;
+                sm.rows = static_cast<uint64_t>(wsh[0]);
                 shard_offsets_.push_back(total_rows);
-                total_rows += sh.rows;
-                shards_.push_back(sh);
+                total_rows += sm.rows;
+                metas.push_back(sm);
             }
-            if (shards_.empty()) { close(); return false; }
+            if (metas.empty()) { close(); return false; }
             for (size_t h = 0; h < head_offsets.size(); ++h) {
                 if (head_offsets[h] + head_sizes[h] > total_rows) { close(); return false; }
             }
+            bool is_exact_per_head = (metas.size() == head_sizes.size());
+            if (is_exact_per_head) {
+                for (size_t h = 0; h < head_sizes.size(); ++h) {
+                    if (metas[h].rows != head_sizes[h] || shard_offsets_[h] != head_offsets[h]) {
+                        is_exact_per_head = false;
+                        break;
+                    }
+                }
+            }
+            if (exact_per_head && !is_exact_per_head) { close(); return false; }
+
+            // Round slab allocation up to host page size.
+            const size_t slab_bytes = std::max(page_, (aligned_slab_bytes + (page_ - 1u)) & ~(page_ - 1u));
+            if (slab_bytes < aligned_slab_bytes) { close(); return false; }
+
+            bool use_resident = resident;
+            if (use_resident) {
+                const uint64_t total_ram = mi::MemoryGovernor::effective_total_ram_bytes();
+                const mi::MemoryPressureLevel pressure = mi::MemoryGovernor::instance().pressure();
+                const bool simulated_ram = (std::getenv("MOMETAL_SIMULATE_RAM_GB") != nullptr);
+                const auto vm_snap = mi::vm::capture_snapshot();
+                const auto decision = mi::evaluate_ple_resident_budget(
+                    static_cast<uint64_t>(slab_bytes), total_ram, vm_snap.available_ram_bytes,
+                    pressure, /*check_available=*/!simulated_ram);
+                if (!decision.allow) {
+                    std::fprintf(stderr,
+                        "[qwen4] Warning: --ple-resident disabled (%s: PLE=%.1f MiB, RAM=%.1f GiB, avail=%.1f GiB); "
+                        "falling back to mmap\n",
+                        decision.reason,
+                        static_cast<double>(raw_ple_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(total_ram) / static_cast<double>(1ull << 30),
+                        static_cast<double>(vm_snap.available_ram_bytes) / static_cast<double>(1ull << 30));
+                    use_resident = false;
+                }
+            }
+
+            if (use_resident) {
+                const auto t0 = std::chrono::steady_clock::now();
+                void* slab = ::mmap(nullptr, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                if (slab == MAP_FAILED) {
+                    std::fprintf(stderr,
+                        "[qwen4] Warning: --ple-resident anonymous mmap (%.1f MiB) failed (errno=%d); falling back to mmap\n",
+                        static_cast<double>(slab_bytes) / (1024.0 * 1024.0), errno);
+                    use_resident = false;
+                } else {
+                    struct SlabGuard {
+                        void* ptr = nullptr;
+                        size_t sz = 0;
+                        ~SlabGuard() { if (ptr && ptr != MAP_FAILED && sz > 0) ::munmap(ptr, sz); }
+                    } slab_guard{slab, slab_bytes};
+
+                    uint8_t* const base = static_cast<uint8_t*>(slab);
+                    size_t cursor = 0;
+                    auto alloc_aligned = [&](size_t nbytes) -> uint8_t* {
+                        uint8_t* p = base + cursor;
+                        cursor += (nbytes + (kAlign64 - 1u)) & ~(kAlign64 - 1u);
+                        return p;
+                    };
+
+                    struct PreadTask {
+                        size_t file_idx;
+                        uint64_t file_off;
+                        uint8_t* dst;
+                        size_t len;
+                    };
+                    std::vector<PreadTask> tasks;
+                    tasks.reserve(metas.size() * 8u);
+                    auto enqueue_tensor = [&](const TensorLoc& loc, uint8_t* dst) {
+                        for (size_t off = 0; off < loc.nbytes; off += kPreadChunkBytes) {
+                            const size_t len = std::min(kPreadChunkBytes, loc.nbytes - off);
+                            tasks.push_back(PreadTask{loc.file_idx, loc.file_off + off, dst + off, len});
+                        }
+                    };
+
+                    std::vector<Shard> res_shards;
+                    res_shards.reserve(metas.size());
+                    for (const ShardMeta& sm : metas) {
+                        uint8_t* wp = alloc_aligned(sm.w.nbytes);
+                        uint8_t* sp = alloc_aligned(sm.s.nbytes);
+                        uint8_t* bp = alloc_aligned(sm.b.nbytes);
+                        enqueue_tensor(sm.w, wp);
+                        enqueue_tensor(sm.s, sp);
+                        enqueue_tensor(sm.b, bp);
+                        Shard sh{};
+                        sh.w_ptr = wp;
+                        sh.s_ptr = sp;
+                        sh.b_ptr = bp;
+                        sh.w_bytes = sm.w.nbytes;
+                        sh.s_bytes = sm.s.nbytes;
+                        sh.b_bytes = sm.b.nbytes;
+                        sh.rows = sm.rows;
+                        sh.s_dtype = sm.s_dtype;
+                        sh.b_dtype = sm.b_dtype;
+                        res_shards.push_back(sh);
+                    }
+
+                    // Sort tasks by (file_idx, file_off) so NVMe sweeps stay sequential across threads.
+                    std::sort(tasks.begin(), tasks.end(), [](const PreadTask& a, const PreadTask& b) {
+                        return (a.file_idx != b.file_idx) ? (a.file_idx < b.file_idx) : (a.file_off < b.file_off);
+                    });
+
+                    for (DiskFile& df : files) {
+                        mi::set_fd_nocache(df.fd.fd);
+                    }
+
+                    std::atomic<size_t> next_task{0};
+                    std::atomic<bool> io_failed{false};
+                    const size_t n_workers = std::max<size_t>(1u, std::min<size_t>(kPreadThreads, tasks.size()));
+                    size_t max_task_len = 0;
+                    for (const PreadTask& tk : tasks) max_task_len = std::max(max_task_len, tk.len);
+                    const size_t bounce_bytes = (max_task_len + 2u * page_ + (page_ - 1u)) & ~(page_ - 1u);
+                    const size_t page_sz = page_;
+                    auto worker_fn = [&]() {
+                        // Page-aligned per-worker staging buffer ensures F_NOCACHE issues true direct NVMe DMA
+                        // even on unaligned safetensors offsets (0% UBC pollution, preserving hot GPU weight pages).
+                        void* bounce = ::mmap(nullptr, bounce_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                        struct BounceGuard {
+                            void* ptr = nullptr;
+                            size_t sz = 0;
+                            ~BounceGuard() { if (ptr && ptr != MAP_FAILED && sz > 0u) ::munmap(ptr, sz); }
+                        } bg{bounce, bounce_bytes};
+                        uint8_t* const bounce_u8 = (bounce != MAP_FAILED) ? static_cast<uint8_t*>(bounce) : nullptr;
+                        while (!io_failed.load(std::memory_order_relaxed)) {
+                            const size_t idx = next_task.fetch_add(1u, std::memory_order_relaxed);
+                            if (idx >= tasks.size()) break;
+                            const PreadTask& tk = tasks[idx];
+                            const DiskFile& df = files[tk.file_idx];
+                            const uint64_t end_raw = tk.file_off + static_cast<uint64_t>(tk.len);
+                            const bool direct_ok = ((tk.file_off & static_cast<uint64_t>(page_sz - 1u)) == 0u) &&
+                                                   ((reinterpret_cast<uintptr_t>(tk.dst) & (page_sz - 1u)) == 0u) &&
+                                                   (((tk.len & (page_sz - 1u)) == 0u) || end_raw == df.file_size);
+                            if (direct_ok || bounce_u8 == nullptr) {
+                                if (!pread_exact(df.fd.fd, tk.dst, tk.len, static_cast<off_t>(tk.file_off))) {
+                                    io_failed.store(true, std::memory_order_relaxed);
+                                    break;
+                                }
+                            } else {
+                                const uint64_t lo = tk.file_off & ~static_cast<uint64_t>(page_sz - 1u);
+                                const size_t delta = static_cast<size_t>(tk.file_off - lo);
+                                const uint64_t hi_aligned = (end_raw + static_cast<uint64_t>(page_sz - 1u)) &
+                                                            ~static_cast<uint64_t>(page_sz - 1u);
+                                const uint64_t hi = std::min<uint64_t>(static_cast<uint64_t>(df.file_size), hi_aligned);
+                                const size_t read_len = static_cast<size_t>(hi - lo);
+                                if (!pread_exact(df.fd.fd, bounce_u8, read_len, static_cast<off_t>(lo))) {
+                                    io_failed.store(true, std::memory_order_relaxed);
+                                    break;
+                                }
+                                std::memcpy(tk.dst, bounce_u8 + delta, tk.len);
+                            }
+                        }
+                    };
+                    if (n_workers == 1u) {
+                        worker_fn();
+                    } else {
+                        std::vector<std::thread> workers;
+                        workers.reserve(n_workers);
+                        for (size_t w = 0; w < n_workers; ++w) workers.emplace_back(worker_fn);
+                        for (std::thread& th : workers) th.join();
+                    }
+
+                    // Close every temporary file descriptor immediately after parallel pread().
+                    for (DiskFile& df : files) df.fd.reset();
+
+                    if (io_failed.load(std::memory_order_relaxed)) {
+                        std::fprintf(stderr,
+                            "[qwen4] Warning: --ple-resident parallel pread failed; falling back to mmap\n");
+                        use_resident = false;
+                    } else {
+                        (void)::mprotect(slab, slab_bytes, PROT_READ);
+                        owned_buf_ = slab;
+                        owned_bytes_ = slab_bytes;
+                        resident_data_bytes_ = static_cast<size_t>(raw_ple_bytes);
+                        resident_ = true;
+                        slab_guard.ptr = nullptr;
+                        shards_ = std::move(res_shards);
+                        const auto t1 = std::chrono::steady_clock::now();
+                        const double load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                        const double mib = static_cast<double>(raw_ple_bytes) / (1024.0 * 1024.0);
+                        const double gbs = (load_ms > 0.0) ? ((static_cast<double>(raw_ple_bytes) / 1e9) / (load_ms / 1000.0)) : 0.0;
+                        std::fprintf(stderr,
+                            "[qwen4] PLE resident owned buffer: %.1f MiB loaded via %zu-thread pread in %.0f ms (%.2f GB/s)\n",
+                            mib, n_workers, load_ms, gbs);
+                    }
+                }
+            }
+
+            if (!use_resident) {
+                std::vector<uint8_t> used_file(files.size(), 0u);
+                for (const ShardMeta& sm : metas) {
+                    used_file[sm.w.file_idx] = 1u;
+                    used_file[sm.s.file_idx] = 1u;
+                    used_file[sm.b.file_idx] = 1u;
+                }
+                std::vector<const uint8_t*> file_bases(files.size(), nullptr);
+                for (size_t fi = 0; fi < files.size(); ++fi) {
+                    DiskFile& df = files[fi];
+                    if (!used_file[fi]) {
+                        df.fd.reset();
+                        continue;
+                    }
+                    if (df.fd.fd < 0) {
+                        df.fd = ScopedFd(::open(df.path.c_str(), O_RDONLY));
+                        if (df.fd.fd < 0) { close(); return false; }
+                    }
+#ifdef F_RDAHEAD
+                    (void)fcntl(df.fd.fd, F_RDAHEAD, 0);
+#endif
+                    void* p = ::mmap(nullptr, df.file_size, PROT_READ, MAP_SHARED, df.fd.fd, 0);
+                    if (p == MAP_FAILED) p = ::mmap(nullptr, df.file_size, PROT_READ, MAP_PRIVATE, df.fd.fd, 0);
+                    df.fd.reset();
+                    if (p == MAP_FAILED) { close(); return false; }
+                    ::madvise(p, df.file_size, MADV_RANDOM);
+                    maps_.emplace_back(p, df.file_size);
+                    file_bases[fi] = static_cast<const uint8_t*>(p);
+                }
+                shards_.reserve(metas.size());
+                for (const ShardMeta& sm : metas) {
+                    Shard sh{};
+                    sh.w_ptr = file_bases[sm.w.file_idx] + sm.w.file_off;
+                    sh.s_ptr = file_bases[sm.s.file_idx] + sm.s.file_off;
+                    sh.b_ptr = file_bases[sm.b.file_idx] + sm.b.file_off;
+                    sh.w_bytes = sm.w.nbytes;
+                    sh.s_bytes = sm.s.nbytes;
+                    sh.b_bytes = sm.b.nbytes;
+                    sh.rows = sm.rows;
+                    sh.s_dtype = sm.s_dtype;
+                    sh.b_dtype = sm.b_dtype;
+                    shards_.push_back(sh);
+                }
+            }
+
             head_offsets_ = head_offsets;
             head_sizes_ = head_sizes;
             uniform_rows_ = uniform ? first_rows : 0ull;
+            exact_per_head_ = is_exact_per_head;
             total_rows_ = total_rows;
             return true;
         } catch (...) {
@@ -339,6 +704,13 @@ public:
     }
 
     void close() {
+        if (owned_buf_ && owned_buf_ != MAP_FAILED && owned_bytes_ > 0u) {
+            ::munmap(owned_buf_, owned_bytes_);
+        }
+        owned_buf_ = nullptr;
+        owned_bytes_ = 0u;
+        resident_data_bytes_ = 0u;
+        resident_ = false;
         for (auto& [p, n] : maps_) munmap(p, n);
         maps_.clear();
         shards_.clear();
@@ -349,12 +721,20 @@ public:
         groups_per_row_ = 0;
         uniform_rows_ = 0;
         total_rows_ = 0;
+        exact_per_head_ = false;
     }
 
     bool ok() const { return !shards_.empty(); }
+    bool is_resident() const { return resident_; }
+    size_t resident_bytes() const { return resident_ ? owned_bytes_ : 0u; }
 
     void locate(uint32_t h, int r, size_t& si, uint64_t& lr) const {
         const uint64_t rr = (r >= 0 && static_cast<uint64_t>(r) < head_sizes_[h]) ? static_cast<uint64_t>(r) : 0ull;
+        if (exact_per_head_) {
+            si = static_cast<size_t>(h);
+            lr = rr;
+            return;
+        }
         const uint64_t g = head_offsets_[h] + rr;
         if (uniform_rows_ > 0) {
             si = static_cast<size_t>(g / uniform_rows_);
@@ -424,6 +804,7 @@ public:
     }
 
     void advise(uint32_t h, const int* rows, uint32_t n) const {
+        if (resident_) return;
         const size_t w_rb = in_dim_ / 2u;
         for (uint32_t i = 0; i < n; ++i) {
             size_t si = 0;
@@ -457,6 +838,11 @@ private:
     std::vector<Shard> shards_;
     std::vector<uint64_t> shard_offsets_, head_offsets_, head_sizes_;
     std::vector<std::pair<void*, size_t>> maps_;
+    void* owned_buf_ = nullptr;
+    size_t owned_bytes_ = 0;
+    size_t resident_data_bytes_ = 0;
+    bool resident_ = false;
+    bool exact_per_head_ = false;
     uint32_t in_dim_ = 0, groups_per_row_ = 0;
     uint64_t uniform_rows_ = 0, total_rows_ = 0;
     size_t page_ = 16384;
@@ -533,38 +919,67 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
 
     const std::string pre = "model.layers." + std::to_string(c.layer) + ".ple.";
     const bool allow_readahead = (std::getenv("MOMETAL_PLE_NO_READAHEAD") == nullptr);
-    bool opened_per_head = true;
-    for (uint32_t h = 0; h < I.heads; ++h) {
-        auto t = std::make_unique<mi::CpuMmapQ4Weight>();
-        const std::string name = pre + "ple_embedding.ngram_embedding." + std::to_string(h);
-        if (!t->open(model_dir, name)) {
-            if (h == 0) {
-                opened_per_head = false;
-                break;
-            }
-            throw std::runtime_error("Ple: cannot open n-gram table " + name + " in " + model_dir);
-        }
-        if (t->out_dim() != I.hash->sizes[h] || t->in_dim() != I.row_dim)
-            throw std::runtime_error("Ple: " + name + " is [" + std::to_string(t->out_dim()) + ", " + std::to_string(t->in_dim()) +
-                                     "], the hash expects [" + std::to_string(I.hash->sizes[h]) + ", " + std::to_string(I.row_dim) + "]");
-        if (I.hash->sizes[h] > 0x7FFFFFFFull) throw std::runtime_error("Ple: table rows exceed the gather's int row index");
-        I.table_ptrs.push_back(t.get());
-        I.tables.push_back(std::move(t));
-    }
-    if (opened_per_head) {
-        if (allow_readahead) {
-            I.readahead = std::make_unique<TableReadahead>();
-            if (!I.readahead->open(model_dir, pre + "ple_embedding.ngram_embedding.", I.heads, I.row_dim)) I.readahead.reset();
-        }
-    } else {
+    auto env_ple_resident = []() -> bool {
+        const char* e = std::getenv("MOMETAL_PLE_RESIDENT");
+        if (!e || !*e) return false;
+        return std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 ||
+               std::strcmp(e, "yes") == 0 || std::strcmp(e, "on") == 0;
+    };
+    const bool want_resident = c.resident || env_ple_resident();
+
+    bool opened_resident_or_sharded = false;
+    if (want_resident) {
         for (uint32_t h = 0; h < I.heads; ++h)
             if (I.hash->sizes[h] > 0x7FFFFFFFull) throw std::runtime_error("Ple: table rows exceed the gather's int row index");
         auto sh = std::make_unique<ShardedMmapQ4Table>();
-        if (!sh->open(model_dir, pre + "ple_embedding.ngram_embedding.shards.", I.hash->offsets, I.hash->sizes, I.row_dim) &&
-            !sh->open(model_dir, "language_model." + pre + "ple_embedding.ngram_embedding.shards.", I.hash->offsets, I.hash->sizes, I.row_dim))
-            throw std::runtime_error("Ple: cannot open n-gram table " + pre + "ple_embedding.ngram_embedding.{0..|shards.0..} in " + model_dir);
-        I.sharded = std::move(sh);
-        I.sharded_readahead = allow_readahead;
+        if (sh->open(model_dir, pre + "ple_embedding.ngram_embedding.", I.hash->offsets, I.hash->sizes, I.row_dim,
+                     /*resident=*/true, /*exact_per_head=*/true) ||
+            sh->open(model_dir, "language_model." + pre + "ple_embedding.ngram_embedding.", I.hash->offsets, I.hash->sizes, I.row_dim,
+                     /*resident=*/true, /*exact_per_head=*/true) ||
+            sh->open(model_dir, pre + "ple_embedding.ngram_embedding.shards.", I.hash->offsets, I.hash->sizes, I.row_dim,
+                     /*resident=*/true, /*exact_per_head=*/false) ||
+            sh->open(model_dir, "language_model." + pre + "ple_embedding.ngram_embedding.shards.", I.hash->offsets, I.hash->sizes, I.row_dim,
+                     /*resident=*/true, /*exact_per_head=*/false)) {
+            I.sharded_readahead = allow_readahead && !sh->is_resident();
+            I.sharded = std::move(sh);
+            opened_resident_or_sharded = true;
+        }
+    }
+
+    if (!opened_resident_or_sharded) {
+        bool opened_per_head = true;
+        for (uint32_t h = 0; h < I.heads; ++h) {
+            auto t = std::make_unique<mi::CpuMmapQ4Weight>();
+            const std::string name = pre + "ple_embedding.ngram_embedding." + std::to_string(h);
+            if (!t->open(model_dir, name)) {
+                if (h == 0) {
+                    opened_per_head = false;
+                    break;
+                }
+                throw std::runtime_error("Ple: cannot open n-gram table " + name + " in " + model_dir);
+            }
+            if (t->out_dim() != I.hash->sizes[h] || t->in_dim() != I.row_dim)
+                throw std::runtime_error("Ple: " + name + " is [" + std::to_string(t->out_dim()) + ", " + std::to_string(t->in_dim()) +
+                                         "], the hash expects [" + std::to_string(I.hash->sizes[h]) + ", " + std::to_string(I.row_dim) + "]");
+            if (I.hash->sizes[h] > 0x7FFFFFFFull) throw std::runtime_error("Ple: table rows exceed the gather's int row index");
+            I.table_ptrs.push_back(t.get());
+            I.tables.push_back(std::move(t));
+        }
+        if (opened_per_head) {
+            if (allow_readahead) {
+                I.readahead = std::make_unique<TableReadahead>();
+                if (!I.readahead->open(model_dir, pre + "ple_embedding.ngram_embedding.", I.heads, I.row_dim)) I.readahead.reset();
+            }
+        } else {
+            for (uint32_t h = 0; h < I.heads; ++h)
+                if (I.hash->sizes[h] > 0x7FFFFFFFull) throw std::runtime_error("Ple: table rows exceed the gather's int row index");
+            auto sh = std::make_unique<ShardedMmapQ4Table>();
+            if (!sh->open(model_dir, pre + "ple_embedding.ngram_embedding.shards.", I.hash->offsets, I.hash->sizes, I.row_dim) &&
+                !sh->open(model_dir, "language_model." + pre + "ple_embedding.ngram_embedding.shards.", I.hash->offsets, I.hash->sizes, I.row_dim))
+                throw std::runtime_error("Ple: cannot open n-gram table " + pre + "ple_embedding.ngram_embedding.{0..|shards.0..} in " + model_dir);
+            I.sharded = std::move(sh);
+            I.sharded_readahead = allow_readahead;
+        }
     }
     mach_timebase_info_data_t tb{};
     mach_timebase_info(&tb);
@@ -658,6 +1073,16 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
     reset();
 }
 
+bool Ple::is_resident() const {
+    const Impl& I = *impl_;
+    return I.sharded != nullptr && I.sharded->is_resident();
+}
+
+size_t Ple::resident_bytes() const {
+    const Impl& I = *impl_;
+    return (I.sharded != nullptr) ? I.sharded->resident_bytes() : 0u;
+}
+
 void Ple::reset() {
     Impl& I = *impl_;
     I.hist.assign(I.c.ngram_size - 1, static_cast<int64_t>(I.c.eos_token_id));
@@ -711,7 +1136,16 @@ void Ple::prepare(const int* tokens, uint32_t M) {
         const uint32_t m0 = ch * kGatherRows, cnt = std::min(kGatherRows, M - m0);
         const int* r = rows + static_cast<size_t>(h) * M + m0;
         float tmp[kMaxRowDim];
-        bool advised = !has_ra || advise_here;
+        if (!has_ra) {
+            for (uint32_t i = 0; i < cnt; ++i) {
+                if (sh != nullptr) sh->gather_row_f32(h, r[i], tmp);
+                else tabs[h]->gather_f32(r + i, 1, tmp);
+                __fp16* o = dst + static_cast<size_t>(m0 + i) * E + static_cast<size_t>(h) * rd;
+                for (uint32_t j = 0; j < rd; ++j) o[j] = static_cast<__fp16>(tmp[j]);
+            }
+            return;
+        }
+        bool advised = advise_here;
         if (advise_all && !advised) {
             if (sh != nullptr) sh->advise(h, r, cnt);
             else ra->advise(h, r, cnt);

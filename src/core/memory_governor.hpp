@@ -48,6 +48,40 @@ struct RamTierBudgets {
     size_t   prefetch_cap_bytes = 0;               // <= 0.65 * live available RAM
 };
 
+struct PleResidentDecision {
+    bool allow = false;
+    const char* reason = "ok";
+};
+
+// Safety gate for resident owned-buffer PLE (--ple-resident): requires >= 48 GiB total RAM,
+// NORMAL macOS memory pressure, PLE footprint <= 30% of total RAM, and live available RAM headroom.
+inline PleResidentDecision evaluate_ple_resident_budget(
+    uint64_t ple_bytes,
+    uint64_t total_ram_bytes,
+    uint64_t available_ram_bytes,
+    MemoryPressureLevel pressure,
+    bool check_available = true) noexcept {
+    constexpr uint64_t kMinTotalRamBytes  = 48ull << 30u;
+    constexpr uint64_t kAvailReserveBytes = 2ull << 30u;
+    constexpr uint64_t kAvailMinPleBytes  = 256ull << 20u;
+    if (total_ram_bytes < kMinTotalRamBytes) {
+        return {false, "total_ram_below_48gb"};
+    }
+    if (pressure >= MemoryPressureLevel::WARN) {
+        return {false, pressure == MemoryPressureLevel::CRITICAL ? "pressure_critical" : "pressure_warn"};
+    }
+    const uint64_t max_ple_bytes = (total_ram_bytes / 10ull) * 3ull + ((total_ram_bytes % 10ull) * 3ull) / 10ull;
+    if (ple_bytes > max_ple_bytes) {
+        return {false, "exceeds_30pct_ram"};
+    }
+    if (check_available && available_ram_bytes > 0u && ple_bytes >= kAvailMinPleBytes) {
+        if (ple_bytes > available_ram_bytes || (available_ram_bytes - ple_bytes) < kAvailReserveBytes) {
+            return {false, "insufficient_available_ram"};
+        }
+    }
+    return {true, "ok"};
+}
+
 class MemoryGovernor {
 public:
     using ShedCallback = std::function<size_t(MemoryPressureLevel)>;

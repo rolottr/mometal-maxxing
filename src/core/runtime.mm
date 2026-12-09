@@ -152,7 +152,7 @@ std::unique_ptr<Model> RuntimeContext::load_model(const ModelLoadConfig& cfg) {
         return std::make_unique<Qwen4Model>(
             ctx, dir, cfg.max_seq_explicit ? cfg.max_seq_len : Qwen4Model::kDefaultMaxContext,
             acfg, cfg.mtp_path, cfg.mtp_depth, cfg.enable_pld, q4_kv_bits,
-            cfg.dflash_dir, q4_loop, q4_edit);
+            cfg.dflash_dir, q4_loop, q4_edit, cfg.ple_resident);
     }
 
     if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {

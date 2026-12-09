@@ -58,6 +58,7 @@ ModelLoadConfig Cli::make_load_config() const {
     cfg.ane_conv4d = ane_conv4d;
     cfg.dflash_explicit = dflash_explicit;
     cfg.exact_nvfp4_act = exact_nvfp4_act;
+    cfg.ple_resident = ple_resident;
     cfg.edit_scale = edit_opt.scale;
     cfg.loop_opt = loop_opt;
     cfg.edit_opt = edit_opt;

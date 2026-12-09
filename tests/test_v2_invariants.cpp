@@ -7,6 +7,7 @@
 
 #include "ane_policy.hpp"
 #include "attn_params.hpp"
+#include "cli_args.hpp"
 #include "dyn_horizon.hpp"
 #include "memory_governor.hpp"
 #include "mometal_abi.h"
@@ -1446,6 +1447,84 @@ void test_wave3_dyn_horizon_and_context_copy_v2() {
     }
 }
 
+void test_wave4_ple_resident_budget_and_cli() {
+    using mi::MemoryPressureLevel;
+    constexpr uint64_t GiB = 1ull << 30u;
+    constexpr uint64_t ple_12g = 12800286720ull; // ~11.92 GiB (donedynamics Qwen4 PLE)
+
+    // 1. RAM minimum (< 48 GiB refused)
+    {
+        const auto d32 = mi::evaluate_ple_resident_budget(ple_12g, 32ull * GiB, 28ull * GiB, MemoryPressureLevel::NORMAL);
+        const auto d36 = mi::evaluate_ple_resident_budget(ple_12g, 36ull * GiB, 30ull * GiB, MemoryPressureLevel::NORMAL);
+        const auto d47 = mi::evaluate_ple_resident_budget(ple_12g, 47ull * GiB, 40ull * GiB, MemoryPressureLevel::NORMAL);
+        check(!d32.allow && !d36.allow && !d47.allow &&
+              std::strcmp(d32.reason, "total_ram_below_48gb") == 0,
+              "ple_resident_refused_below_48gib");
+    }
+
+    // 2. Pressure gate (WARN / CRITICAL refused even on 64 GiB)
+    {
+        const auto dw = mi::evaluate_ple_resident_budget(ple_12g, 64ull * GiB, 40ull * GiB, MemoryPressureLevel::WARN);
+        const auto dc = mi::evaluate_ple_resident_budget(ple_12g, 64ull * GiB, 40ull * GiB, MemoryPressureLevel::CRITICAL);
+        check(!dw.allow && std::strcmp(dw.reason, "pressure_warn") == 0 &&
+              !dc.allow && std::strcmp(dc.reason, "pressure_critical") == 0,
+              "ple_resident_refused_under_memory_pressure");
+    }
+
+    // 3. 30% of total RAM cap
+    {
+        const auto d_48_ok = mi::evaluate_ple_resident_budget(ple_12g, 48ull * GiB, 30ull * GiB, MemoryPressureLevel::NORMAL);
+        const auto d_48_big = mi::evaluate_ple_resident_budget(15ull * GiB, 48ull * GiB, 30ull * GiB, MemoryPressureLevel::NORMAL);
+        const auto d_64_ok = mi::evaluate_ple_resident_budget(ple_12g, 64ull * GiB, 35ull * GiB, MemoryPressureLevel::NORMAL);
+        const auto d_64_big = mi::evaluate_ple_resident_budget(20ull * GiB, 64ull * GiB, 40ull * GiB, MemoryPressureLevel::NORMAL);
+        check(d_48_ok.allow && d_64_ok.allow &&
+              !d_48_big.allow && std::strcmp(d_48_big.reason, "exceeds_30pct_ram") == 0 &&
+              !d_64_big.allow && std::strcmp(d_64_big.reason, "exceeds_30pct_ram") == 0,
+              "ple_resident_30pct_ram_cap_enforced");
+    }
+
+    // 4. Available RAM headroom & overflow safety
+    {
+        const auto d_low_avail = mi::evaluate_ple_resident_budget(ple_12g, 64ull * GiB, 13ull * GiB, MemoryPressureLevel::NORMAL);
+        const auto d_ovf = mi::evaluate_ple_resident_budget(std::numeric_limits<uint64_t>::max(), 64ull * GiB, 40ull * GiB, MemoryPressureLevel::NORMAL);
+        check(!d_low_avail.allow && std::strcmp(d_low_avail.reason, "insufficient_available_ram") == 0 &&
+              !d_ovf.allow,
+              "ple_resident_available_ram_and_overflow_guarded");
+    }
+
+    // 5. ModelLoadConfig & CliOptions --ple-resident flag parsing (default OFF)
+    {
+        mi::ModelLoadConfig mcfg{};
+        check(!mcfg.ple_resident, "model_load_config_ple_resident_default_off");
+
+        const auto tmp_dir = std::filesystem::temp_directory_path() /
+                             ("mometal_v2_ple_cli_" + std::to_string(::getpid()));
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        { std::ofstream f(tmp_dir / "config.json"); f << "{}"; }
+        const std::string dir_str = tmp_dir.string();
+
+        mi::CliOptions opt_def;
+        opt_def.cmd = "bench";
+        std::vector<std::string> a1 = {"mometal", "bench", "--model", dir_str};
+        std::vector<char*> argv1;
+        for (auto& s : a1) argv1.push_back(s.data());
+        const bool ok1 = opt_def.parse_args(static_cast<int>(argv1.size()), argv1.data());
+
+        mi::CliOptions opt_res;
+        opt_res.cmd = "bench";
+        std::vector<std::string> a2 = {"mometal", "bench", "--model", dir_str, "--ple-resident"};
+        std::vector<char*> argv2;
+        for (auto& s : a2) argv2.push_back(s.data());
+        const bool ok2 = opt_res.parse_args(static_cast<int>(argv2.size()), argv2.data());
+
+        std::filesystem::remove_all(tmp_dir, ec);
+        check(ok1 && !opt_def.ple_resident && ok2 && opt_res.ple_resident,
+              "cli_options_ple_resident_default_off_and_flag_on");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1464,6 +1543,7 @@ int main() {
     test_wave8b_pure_cpp_http_keepalive_and_tool_choice();
     test_lfm3_chat_template_and_fsm();
     test_wave3_dyn_horizon_and_context_copy_v2();
+    test_wave4_ple_resident_budget_and_cli();
     std::printf("test_v2_invariants: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

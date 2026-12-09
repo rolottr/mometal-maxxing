@@ -225,7 +225,7 @@ void normalize_qwen4_vlm_weights(id<MTLDevice> dev, SafetensorsStore& store, int
 
 Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len, const Qwen4AneConfig& ane_cfg,
                        const std::string& mtp_dir, int mtp_depth, bool enable_pld, int kv_bits, const std::string& dflash_dir,
-                       const q4m::LoopOptions& loop_opt, const q4m::EditOptions& edit_opt)
+                       const q4m::LoopOptions& loop_opt, const q4m::EditOptions& edit_opt, bool ple_resident)
     : impl_(std::make_unique<Impl>(ctx)) {
     Impl& I = *impl_;
     if (kv_bits != 16 && kv_bits != 8 && kv_bits != 4)
@@ -626,6 +626,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             pc.seed = static_cast<uint64_t>(cfg_int(tc, "seed", static_cast<int64_t>(pc.seed)));
             pc.vocab_size = static_cast<uint32_t>(vocab);
             pc.eos_token_id = text_eos;
+            pc.resident = ple_resident;
             auto ple = std::make_unique<q4m::Ple>();
             ple->init(dev, model_dir, I.store, pc, dm);
             I.layers[static_cast<size_t>(l)].ple = static_cast<int>(I.ples.size());

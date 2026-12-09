@@ -445,6 +445,7 @@ if(BUILD_TESTING)
                  COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_ref_test.sh" ${_test} $<TARGET_FILE:${_test}> "${CMAKE_CURRENT_SOURCE_DIR}")
         set_tests_properties(${_test} PROPERTIES SKIP_REGULAR_EXPRESSION ": skipped ")
     endforeach()
+    add_test(NAME test_qwen4_ple_synthetic COMMAND test_qwen4_ple --synthetic)
     # The whole model in the default setup (ANE prefill and MTP) against the GPU-only model: follow-up turns after MTP
     # rounds, ANE pair splits, the MTP head's effect on prefill, and failed calls (see tests/test_qwen4_model.mm).
     foreach(_mode IN ITEMS turns pairs mtphead abort cache)

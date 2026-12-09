@@ -220,16 +220,20 @@ struct PleConfig {
     uint64_t seed = 1234;               // the reference default; config.json has no seed
     uint32_t vocab_size = 248320;
     int32_t eos_token_id = 248044;
+    bool resident = false;              // load n-gram tables into owned anonymous RAM via parallel pread()
 };
 
 class Ple {
 public:
     Ple();
     ~Ple();
-    // Opens the 16 n-gram tables (model.layers.<layer>.ple.ple_embedding.ngram_embedding.<h>) as CPU mmap readers, so
-    // they are never wired into GPU memory, and the rest of the layer's weights from st.
+    // Opens the n-gram tables (per-head or sharded) as CPU mmap readers (or owned anonymous RAM when
+    // c.resident / MOMETAL_PLE_RESIDENT=1 is enabled and passes RAM safety gates), and the rest of the
+    // layer's weights from st.
     void init(id<MTLDevice> dev, const std::string& model_dir, const mi::SafetensorsStore& st, const PleConfig& c,
               const Dims& d);
+    bool is_resident() const;
+    size_t resident_bytes() const;
     void reset();   // a new sequence: the token history reads as EOS and the conv state is zero
     // CPU: hashes the n-grams of the next M tokens, reads and dequantizes their table rows into a shared buffer, and
     // advances the token history. Call before encode for the same M tokens.

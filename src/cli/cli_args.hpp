@@ -82,6 +82,7 @@ inline void print_usage() {
         "  --api-key KEY          Require 'Authorization: Bearer KEY' or 'x-api-key: KEY' on every request (default: $MOMETAL_API_KEY, else none)\n"
         "  --no-keep-warm         Disable periodic idle GPU/ANE keep-warm pings in serve mode\n"
         "  --no-nvfp4-act         Inkling: skip NVFP4 activation rounding (faster, slight diff)\n"
+        "  --ple-resident         Qwen4: load PLE n-gram tables into owned anonymous RAM via parallel pread (requires >=48 GB RAM; default: off / mmap)\n"
     );
 }
 
@@ -185,6 +186,7 @@ struct CliOptions {
     bool raw_prompt = false;
     bool exact_nvfp4_act = true;
     bool enable_pld = true;
+    bool ple_resident = false;
     SamplerConfig sc{0.0f, 20, 0.95f, 0.0f, 1.0f, 42};
     // Byte cap of the disk prefix cache, from --max-disk-cache-gb.
     uint64_t cache_max_bytes = 0;
@@ -291,6 +293,7 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
             else if (a == "--suffix-dir") suffix_dirs.push_back(next());
             else if (a == "--raw") raw_prompt = true;
             else if (a == "--no-nvfp4-act") exact_nvfp4_act = false;
+            else if (a == "--ple-resident") ple_resident = true;
             else if (model_dir.empty() && !a.empty() && a[0] != '-') {
                 model_dir = a;
             }
