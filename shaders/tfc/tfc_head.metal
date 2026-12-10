@@ -1775,3 +1775,317 @@ template [[host_name("tfc_head_q8_mma_max")]]      kernel void tfc_head_q8_mma_m
 template [[host_name("tfc_head_q8_mma_max_a2")]]   kernel void tfc_head_q8_mma_max_impl<true>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device TfcHeadArgmaxOut*, constant TfcHeadQmmParams&, uint3, uint3, uint, uint);
 template [[host_name("tfc_head_q8_mma16_max")]]    kernel void tfc_head_q8_mma16_max_impl<false>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device TfcHeadArgmaxOut*, constant TfcHeadQmmParams&, uint3, uint3, uint, uint);
 template [[host_name("tfc_head_q8_mma16_max_a2")]] kernel void tfc_head_q8_mma16_max_impl<true>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device TfcHeadArgmaxOut*, constant TfcHeadQmmParams&, uint3, uint3, uint, uint);
+
+// ============================================================================
+// 6. Q6_g32 224B-Superblock LM Head GEMV + Argmax (M=1) & MMA (M=2..16)
+// ============================================================================
+// Superblock layout per 256 weights = 224 bytes (16B-aligned):
+//   bytes   0..127: 8x uint4 lo4 (16B per g32 group g=0..7)
+//   bytes 128..191: 8x uint2 hi2 (8B per g32 group, pre-paired for half2)
+//   bytes 192..223: 8x half2 (scale, bias)
+inline void head_q6_u8h(uint lo, uint hi, thread half4& h0, thread half4& h1) {
+    const half2 c1024 = half2(1024.0h);
+    const half2 p0 = as_type<half2>(( lo         & 0x000F000Fu) | ((hi << 4u) & 0x00300030u) | 0x64006400u) - c1024;
+    const half2 p1 = as_type<half2>(((lo >> 4u)  & 0x000F000Fu) | ((hi << 2u) & 0x00300030u) | 0x64006400u) - c1024;
+    const half2 p2 = as_type<half2>(((lo >> 8u)  & 0x000F000Fu) | ( hi        & 0x00300030u) | 0x64006400u) - c1024;
+    const half2 p3 = as_type<half2>(((lo >> 12u) & 0x000F000Fu) | ((hi >> 2u) & 0x00300030u) | 0x64006400u) - c1024;
+    h0 = half4(p0.x, p1.x, p2.x, p3.x);
+    h1 = half4(p0.y, p1.y, p2.y, p3.y);
+}
+
+kernel void tfc_head_q6_gemv1_argmax(
+    const device uchar* Q6 [[buffer(0)]],
+    const device half*  X  [[buffer(1)]],
+    device float*       Y  [[buffer(2)]],
+    device TfcHeadArgmaxOut* parts [[buffer(3)]],
+    constant TfcHeadQmmParams& p   [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint N = FC_HEAD_DIM_N, K = FC_HEAD_DIM_K;
+    const ulong row_stride = ulong(K >> 8u) * 224ul;
+    const uint o0 = (tgid.x * 4u + sg) * 2u;
+    float acc0[2] = {0.0f, 0.0f};
+    for (uint k0 = lane * 32u; k0 < K; k0 += 1024u) {
+        const ulong sb_off = ulong(k0 >> 8u) * 224ul;
+        const uint g32 = (k0 >> 5u) & 7u;
+        float4 xf[8];
+        float xs = 0.0f;
+        const device half4* xp = (const device half4*)(X + k0);
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) {
+            const float4 fv = float4(xp[j]);
+            xf[j] = fv;
+            xs += (fv.x + fv.y) + (fv.z + fv.w);
+        }
+        #pragma clang loop unroll(full)
+        for (uint rr = 0u; rr < 2u; ++rr) {
+            const uint o = o0 + rr;
+            if (o < N) {
+                const device uchar* bp = Q6 + ulong(o) * row_stride + sb_off;
+                const uint4 lo4 = *(const device uint4*)(bp + g32 * 16u);
+                const uint2 hi2 = *(const device uint2*)(bp + 128u + g32 * 8u);
+                const half2 sb  = *(const device half2*)(bp + 192u + g32 * 4u);
+                half4 h0, h1, h2, h3, h4, h5, h6, h7;
+                head_q6_u8h(lo4.x, hi2.x,        h0, h1);
+                head_q6_u8h(lo4.y, hi2.x >> 8u,  h2, h3);
+                head_q6_u8h(lo4.z, hi2.y,        h4, h5);
+                head_q6_u8h(lo4.w, hi2.y >> 8u,  h6, h7);
+                const float d0 = (dot(float4(h0), xf[0]) + dot(float4(h1), xf[1]))
+                               + (dot(float4(h2), xf[2]) + dot(float4(h3), xf[3]));
+                const float d1 = (dot(float4(h4), xf[4]) + dot(float4(h5), xf[5]))
+                               + (dot(float4(h6), xf[6]) + dot(float4(h7), xf[7]));
+                acc0[rr] = fma(float(sb.x), d0 + d1, fma(float(sb.y), xs, acc0[rr]));
+            }
+        }
+    }
+    float sg_best_v = -INFINITY;
+    uint  sg_best_i = 0u;
+    for (uint rr = 0u; rr < 2u; ++rr) {
+        const float v = simd_sum(acc0[rr]);
+        if (lane == 0u) {
+            const uint o = o0 + rr;
+            if (o < N) {
+                if (p.add_residual == 0u) Y[o] = v;
+                if (tfc_is_finite(v) && (v > sg_best_v || (v == sg_best_v && o < sg_best_i))) {
+                    sg_best_v = v;
+                    sg_best_i = o;
+                }
+            }
+        }
+    }
+    threadgroup float sv[4];
+    threadgroup uint  si[4];
+    if (lane == 0u) { sv[sg] = sg_best_v; si[sg] = sg_best_i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane == 0u) {
+        float bv = -INFINITY;
+        uint  bi = 0u;
+        for (uint s = 0u; s < 4u; ++s) {
+            const float v = sv[s];
+            const uint  i = si[s];
+            if (tfc_is_finite(v) && (v > bv || (v == bv && i < bi))) { bv = v; bi = i; }
+        }
+        parts[tgid.x].val = bv;
+        parts[tgid.x].idx = bi;
+    }
+}
+
+kernel void tfc_head_q6_mma_max(
+    const device uchar* Q6 [[buffer(0)]],
+    const device half*  X  [[buffer(1)]],
+    device float*       Y  [[buffer(2)]],
+    device TfcHeadArgmaxOut* parts [[buffer(3)]],
+    constant TfcHeadQmmParams& p   [[buffer(4)]],
+    uint3 n_tg [[threadgroups_per_grid]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint N = FC_HEAD_DIM_N, K = FC_HEAD_DIM_K;
+    const uint G = K >> 6u;
+    const ulong row_stride = ulong(K >> 8u) * 224ul;
+    threadgroup float red[8][4][65];
+    const uint n0 = tgid.x * 32u;
+    const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint b = fn >> 1u, sb = fm >> 1u, se = fm & 1u;
+    const bool m0ok = fn < p.M, m1ok = (fn + 1u) < p.M;
+    const device half* xr0 = X + ulong(m0ok ? fn : 0u) * K;
+    const device half* xr1 = X + ulong(m1ok ? (fn + 1u) : 0u) * K;
+
+    simdgroup_float8x8 C[4];
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < 4u; ++t) C[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint g = sg; g < G; g += 8u) {
+        const ulong sb_off = ulong(g >> 2u) * 224ul;
+        const uint g32 = ((g & 3u) << 1u) + (b >> 1u);
+        const uint half_i = b & 1u;
+        uint2 lo0[4];
+        uint  hi0[4];
+        half2 sbs[4];
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < 4u; ++t) {
+            const uint n = min(n0 + 8u * t + fm, N - 1u);
+            const device uchar* bp = Q6 + ulong(n) * row_stride + sb_off;
+            lo0[t] = *(const device uint2*)(bp + g32 * 16u + half_i * 8u);
+            hi0[t] = *(const device uint*)(bp + 128u + g32 * 8u + half_i * 4u);
+            sbs[t] = *(const device half2*)(bp + 192u + g32 * 4u);
+        }
+        const uint kx = 64u * g + 16u * sb + 4u * se;
+        const half4 a0 = m0ok ? *(const device half4*)(xr0 + kx)      : half4(0.0h);
+        const half4 a1 = m0ok ? *(const device half4*)(xr0 + kx + 8u) : half4(0.0h);
+        const half4 c0 = m1ok ? *(const device half4*)(xr1 + kx)      : half4(0.0h);
+        const half4 c1 = m1ok ? *(const device half4*)(xr1 + kx + 8u) : half4(0.0h);
+
+        simdgroup_half8x8 Bm[8];
+        Bm[0].thread_elements()[0] = a0.x; Bm[0].thread_elements()[1] = c0.x;
+        Bm[1].thread_elements()[0] = a0.y; Bm[1].thread_elements()[1] = c0.y;
+        Bm[2].thread_elements()[0] = a0.z; Bm[2].thread_elements()[1] = c0.z;
+        Bm[3].thread_elements()[0] = a0.w; Bm[3].thread_elements()[1] = c0.w;
+        Bm[4].thread_elements()[0] = a1.x; Bm[4].thread_elements()[1] = c1.x;
+        Bm[5].thread_elements()[0] = a1.y; Bm[5].thread_elements()[1] = c1.y;
+        Bm[6].thread_elements()[0] = a1.z; Bm[6].thread_elements()[1] = c1.z;
+        Bm[7].thread_elements()[0] = a1.w; Bm[7].thread_elements()[1] = c1.w;
+
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < 4u; ++t) {
+            half4 h0, h1, h2, h3;
+            head_q6_u8h(lo0[t].x, hi0[t],       h0, h1);
+            head_q6_u8h(lo0[t].y, hi0[t] >> 8u, h2, h3);
+            const half sc = sbs[t].x, bi = sbs[t].y;
+            h0 = fma(h0, sc, bi); h1 = fma(h1, sc, bi);
+            h2 = fma(h2, sc, bi); h3 = fma(h3, sc, bi);
+            simdgroup_half8x8 A;
+            A.thread_elements()[0] = h0.x; A.thread_elements()[1] = h1.x; simdgroup_multiply_accumulate(C[t], A, Bm[0], C[t]);
+            A.thread_elements()[0] = h0.y; A.thread_elements()[1] = h1.y; simdgroup_multiply_accumulate(C[t], A, Bm[1], C[t]);
+            A.thread_elements()[0] = h0.z; A.thread_elements()[1] = h1.z; simdgroup_multiply_accumulate(C[t], A, Bm[2], C[t]);
+            A.thread_elements()[0] = h0.w; A.thread_elements()[1] = h1.w; simdgroup_multiply_accumulate(C[t], A, Bm[3], C[t]);
+            A.thread_elements()[0] = h2.x; A.thread_elements()[1] = h3.x; simdgroup_multiply_accumulate(C[t], A, Bm[4], C[t]);
+            A.thread_elements()[0] = h2.y; A.thread_elements()[1] = h3.y; simdgroup_multiply_accumulate(C[t], A, Bm[5], C[t]);
+            A.thread_elements()[0] = h2.z; A.thread_elements()[1] = h3.z; simdgroup_multiply_accumulate(C[t], A, Bm[6], C[t]);
+            A.thread_elements()[0] = h2.w; A.thread_elements()[1] = h3.w; simdgroup_multiply_accumulate(C[t], A, Bm[7], C[t]);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < 4u; ++t) {
+        red[sg][t][fm * 8u + fn]      = C[t].thread_elements()[0];
+        red[sg][t][fm * 8u + fn + 1u] = C[t].thread_elements()[1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint m = sg;
+    if (m < p.M) {
+        const uint t = lane >> 3u, r = lane & 7u, gn = n0 + lane;
+        float best_v = -INFINITY;
+        uint best_i = 0u;
+        if (gn < N) {
+            float acc = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 8u; ++k) acc += red[k][t][r * 8u + m];
+            if (p.add_residual == 0u) Y[ulong(m) * N + gn] = acc;
+            if (tfc_is_finite(acc)) { best_v = acc; best_i = gn; }
+        }
+        for (ushort off = 16; off > 0; off >>= 1) {
+            const float ov = simd_shuffle_down(best_v, off);
+            const uint  oi = simd_shuffle_down(best_i, off);
+            if (tfc_is_finite(ov) && (ov > best_v || (ov == best_v && oi < best_i))) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0u) {
+            const uint slot = m * n_tg.x + tgid.x;
+            parts[slot].idx = best_i;
+            parts[slot].val = best_v;
+        }
+    }
+}
+
+kernel void tfc_head_q6_mma16_max(
+    const device uchar* Q6 [[buffer(0)]],
+    const device half*  X  [[buffer(1)]],
+    device float*       Y  [[buffer(2)]],
+    device TfcHeadArgmaxOut* parts [[buffer(3)]],
+    constant TfcHeadQmmParams& p   [[buffer(4)]],
+    uint3 n_tg [[threadgroups_per_grid]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint N = FC_HEAD_DIM_N, K = FC_HEAD_DIM_K;
+    const uint G = K >> 6u;
+    const ulong row_stride = ulong(K >> 8u) * 224ul;
+    threadgroup float red[8][4][65];
+    const uint n0 = tgid.x * 32u;
+    const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint b = fn >> 1u, sb = fm >> 1u, se = fm & 1u;
+    const bool m0a = fn < p.M, m1a = (fn + 1u) < p.M;
+    const bool m0b = (8u + fn) < p.M, m1b = (8u + fn + 1u) < p.M;
+    const ulong ro0a = ulong(m0a ? fn : 0u) * K;
+    const ulong ro1a = ulong(m1a ? (fn + 1u) : 0u) * K;
+    const ulong ro0b = ulong(m0b ? (8u + fn) : 0u) * K;
+    const ulong ro1b = ulong(m1b ? (8u + fn + 1u) : 0u) * K;
+
+    simdgroup_float8x8 C0[4], C1[4];
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < 4u; ++t) {
+        C0[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        C1[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    for (uint g = sg; g < G; g += 8u) {
+        const ulong sb_off = ulong(g >> 2u) * 224ul;
+        const uint g32 = ((g & 3u) << 1u) + (b >> 1u);
+        const uint half_i = b & 1u;
+        uint2 lo0[4];
+        uint  hi0[4];
+        half2 sbs[4];
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < 4u; ++t) {
+            const uint n = min(n0 + 8u * t + fm, N - 1u);
+            const device uchar* bp = Q6 + ulong(n) * row_stride + sb_off;
+            lo0[t] = *(const device uint2*)(bp + g32 * 16u + half_i * 8u);
+            hi0[t] = *(const device uint*)(bp + 128u + g32 * 8u + half_i * 4u);
+            sbs[t] = *(const device half2*)(bp + 192u + g32 * 4u);
+        }
+        const uint kx = 64u * g + 16u * sb + 4u * se;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 2u; ++i) {
+            const uint kxi = kx + 8u * i;
+            const half4 a = m0a ? *(const device half4*)(X + ro0a + kxi) : half4(0.0h);
+            const half4 c = m1a ? *(const device half4*)(X + ro1a + kxi) : half4(0.0h);
+            const half4 bv = m0b ? *(const device half4*)(X + ro0b + kxi) : half4(0.0h);
+            const half4 d = m1b ? *(const device half4*)(X + ro1b + kxi) : half4(0.0h);
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < 4u; ++t) {
+                half4 h0, h1;
+                head_q6_u8h((i == 0u) ? lo0[t].x : lo0[t].y, (i == 0u) ? hi0[t] : (hi0[t] >> 8u), h0, h1);
+                const half sc = sbs[t].x, bi = sbs[t].y;
+                h0 = fma(h0, sc, bi); h1 = fma(h1, sc, bi);
+                #pragma clang loop unroll(full)
+                for (uint tt = 0u; tt < 4u; ++tt) {
+                    simdgroup_half8x8 A, B0, B1;
+                    A.thread_elements()[0] = h0[tt]; A.thread_elements()[1] = h1[tt];
+                    B0.thread_elements()[0] = a[tt]; B0.thread_elements()[1] = c[tt];
+                    B1.thread_elements()[0] = bv[tt]; B1.thread_elements()[1] = d[tt];
+                    simdgroup_multiply_accumulate(C0[t], A, B0, C0[t]);
+                    simdgroup_multiply_accumulate(C1[t], A, B1, C1[t]);
+                }
+            }
+        }
+    }
+
+    for (uint h = 0u; h < 2u; ++h) {
+        if (h == 1u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < 4u; ++t) {
+            red[sg][t][fm * 8u + fn]      = (h == 0u) ? C0[t].thread_elements()[0] : C1[t].thread_elements()[0];
+            red[sg][t][fm * 8u + fn + 1u] = (h == 0u) ? C0[t].thread_elements()[1] : C1[t].thread_elements()[1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint m = h * 8u + sg;
+        if (m < p.M) {
+            const uint t = lane >> 3u, r = lane & 7u, gn = n0 + lane;
+            float best_v = -INFINITY;
+            uint best_i = 0u;
+            if (gn < N) {
+                float acc = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint k = 0u; k < 8u; ++k) acc += red[k][t][r * 8u + sg];
+                if (p.add_residual == 0u) Y[ulong(m) * N + gn] = acc;
+                if (tfc_is_finite(acc)) { best_v = acc; best_i = gn; }
+            }
+            for (ushort off = 16; off > 0; off >>= 1) {
+                const float ov = simd_shuffle_down(best_v, off);
+                const uint  oi = simd_shuffle_down(best_i, off);
+                if (tfc_is_finite(ov) && (ov > best_v || (ov == best_v && oi < best_i))) { best_v = ov; best_i = oi; }
+            }
+            if (lane == 0u) {
+                const uint slot = m * n_tg.x + tgid.x;
+                parts[slot].idx = best_i;
+                parts[slot].val = best_v;
+            }
+        }
+    }
+}

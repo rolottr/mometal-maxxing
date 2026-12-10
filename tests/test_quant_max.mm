@@ -10,10 +10,12 @@
 #import <Metal/Metal.h>
 
 #include "moe_quant_cache.hpp"
+#include "qwen4.hpp"
 #include "qwen4_parts.hpp"
 #include "tile_cache.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -88,22 +90,37 @@ std::vector<float> unpack_hc_superblocks(const uint8_t* bytes, uint32_t N, uint3
     for (uint32_t r = 0; r < N; ++r) {
         for (uint32_t b = 0; b < nb; ++b) {
             const uint8_t* sb = bytes + (size_t(r) * nb + b) * sb_bytes;
-            const uint16_t* meta = reinterpret_cast<const uint16_t*>(sb + (bits == 8u ? 256u : (bits == 6u ? 192u : 128u)));
+            if (bits == 6u) {
+                // Single-uint4 per g16 interleaved layout (16B per group: lo0, lo1, hi2_paired, half2(sc, bi))
+                const uint32_t* u32 = reinterpret_cast<const uint32_t*>(sb);
+                for (uint32_t g = 0; g < 16u; ++g) {
+                    const uint32_t lo0 = u32[g * 4u + 0u];
+                    const uint32_t lo1 = u32[g * 4u + 1u];
+                    const uint32_t hi2 = u32[g * 4u + 2u];
+                    const uint32_t sbw = u32[g * 4u + 3u];
+                    const float sc = f16_to_f32(static_cast<uint16_t>(sbw & 0xFFFFu));
+                    const float bi = f16_to_f32(static_cast<uint16_t>(sbw >> 16u));
+                    for (uint32_t i = 0; i < 4u; ++i) {
+                        const uint32_t q0  = ((lo0 >> (4u * i))       & 0xFu) | (((hi2 >> (2u * i))       & 0x3u) << 4u);
+                        const uint32_t q4  = ((lo0 >> (16u + 4u * i)) & 0xFu) | (((hi2 >> (16u + 2u * i)) & 0x3u) << 4u);
+                        const uint32_t q8  = ((lo1 >> (4u * i))       & 0xFu) | (((hi2 >> (8u + 2u * i))  & 0x3u) << 4u);
+                        const uint32_t q12 = ((lo1 >> (16u + 4u * i)) & 0xFu) | (((hi2 >> (24u + 2u * i)) & 0x3u) << 4u);
+                        out[size_t(r) * K + b * 256u + g * 16u + i]       = float(q0)  * sc + bi;
+                        out[size_t(r) * K + b * 256u + g * 16u + 4u + i]  = float(q4)  * sc + bi;
+                        out[size_t(r) * K + b * 256u + g * 16u + 8u + i]  = float(q8)  * sc + bi;
+                        out[size_t(r) * K + b * 256u + g * 16u + 12u + i] = float(q12) * sc + bi;
+                    }
+                }
+                continue;
+            }
+            const uint16_t* meta = reinterpret_cast<const uint16_t*>(sb + (bits == 8u ? 256u : 128u));
             for (uint32_t g = 0; g < 16u; ++g) {
                 const float sc = f16_to_f32(meta[2u * g + 0u]);
                 const float bi = f16_to_f32(meta[2u * g + 1u]);
                 for (uint32_t i = 0; i < 16u; ++i) {
                     const uint32_t idx = g * 16u + i;
-                    uint32_t q = 0u;
-                    if (bits == 8u) {
-                        q = sb[idx];
-                    } else if (bits == 6u) {
-                        const uint8_t lo = (sb[idx >> 1u] >> ((idx & 1u) * 4u)) & 0xFu;
-                        const uint8_t hi = (sb[128u + (idx >> 2u)] >> ((idx & 3u) * 2u)) & 0x3u;
-                        q = uint32_t(lo | (hi << 4u));
-                    } else {
-                        q = (sb[idx >> 1u] >> ((idx & 1u) * 4u)) & 0xFu;
-                    }
+                    const uint32_t q = (bits == 8u) ? sb[idx]
+                                                    : ((sb[idx >> 1u] >> ((idx & 1u) * 4u)) & 0xFu);
                     out[size_t(r) * K + b * 256u + idx] = float(q) * sc + bi;
                 }
             }
@@ -441,13 +458,15 @@ void test_moe_quant_gpu(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     id<MTLBuffer> b_h = [dev newBufferWithLength:h_init.size() * 4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_inj = [dev newBufferWithBytes:inj_in.data() length:inj_in.size() * 4 options:MTLResourceStorageModeShared];
 
-    struct Case { const char* name; uint32_t moe_bits; size_t pad_off; };
+    struct Case { const char* name; uint32_t moe_bits; size_t pad_r; size_t pad_sh; };
     const Case cases[] = {
-        {"q4_g64_aligned16", 4u, 0u},
-        {"q3_g64_aligned16", 3u, 0u},
-        {"q3_g64_align2",    3u, 2u},
-        {"q25_mix_aligned16", 25u, 0u},
-        {"q25_mix_align2",    25u, 2u},
+        {"q4_g64_aligned16",   4u, 0u, 0u},
+        {"q3_g64_aligned16",   3u, 0u, 0u},
+        {"q3_g64_tier3_mix",   3u, 0u, 2u},
+        {"q3_g64_align2",      3u, 2u, 2u},
+        {"q25_mix_aligned16", 25u, 0u, 0u},
+        {"q25_mix_tier3_mix", 25u, 0u, 2u},
+        {"q25_mix_align2",    25u, 2u, 2u},
     };
 
     for (const Case& tc : cases) {
@@ -487,15 +506,15 @@ void test_moe_quant_gpu(id<MTLDevice> dev, id<MTLCommandQueue> q) {
         pack_routed(rd_f, D, I, true,  dw, ds, db, dm_meta, ddeq);
 
         q4m::MoeWeights mw{};
-        mw.router = make_buf(router_bf16.data(), router_bf16.size() * 2, tc.pad_off);
+        mw.router = make_buf(router_bf16.data(), router_bf16.size() * 2, tc.pad_sh);
         mw.router.dtype = mi::DType::BF16; mw.router.shape = {E, D};
 
         auto fill_q4w = [&](q4m::Q4W& q4, const std::vector<uint8_t>& wv, const std::vector<uint16_t>& sv,
                             const std::vector<uint16_t>& bv, const std::vector<uint32_t>* mv,
-                            uint32_t out_d, uint32_t in_d, uint32_t group_sz, uint32_t bits) {
-            q4.w = make_buf(wv.data(), wv.size(), tc.pad_off);
-            q4.s = make_buf(sv.data(), sv.size() * 2, tc.pad_off); q4.s.dtype = mi::DType::BF16;
-            q4.b = make_buf(bv.data(), bv.size() * 2, tc.pad_off); q4.b.dtype = mi::DType::BF16;
+                            uint32_t out_d, uint32_t in_d, uint32_t group_sz, uint32_t bits, size_t pad_off) {
+            q4.w = make_buf(wv.data(), wv.size(), pad_off);
+            q4.s = make_buf(sv.data(), sv.size() * 2, pad_off); q4.s.dtype = mi::DType::BF16;
+            q4.b = make_buf(bv.data(), bv.size() * 2, pad_off); q4.b.dtype = mi::DType::BF16;
             if (mv != nullptr && bits == 25u) {
                 q4.expert_meta = make_buf(mv->data(), mv->size() * 4, 0u);
                 q4.expert_meta.dtype = mi::DType::U32;
@@ -503,14 +522,14 @@ void test_moe_quant_gpu(id<MTLDevice> dev, id<MTLCommandQueue> q) {
             q4.out = out_d; q4.in = in_d; q4.group_size = group_sz; q4.bits = bits;
             q4.experts = (mv != nullptr) ? E : 0u;
         };
-        fill_q4w(mw.gate, gw, gs, gb, &gm, I, D, 64u, tc.moe_bits);
-        fill_q4w(mw.up,   uw, us, ub, &um, I, D, 64u, tc.moe_bits);
-        fill_q4w(mw.down, dw, ds, db, &dm_meta, D, I, 64u, tc.moe_bits);
+        fill_q4w(mw.gate, gw, gs, gb, &gm, I, D, 64u, tc.moe_bits, tc.pad_r);
+        fill_q4w(mw.up,   uw, us, ub, &um, I, D, 64u, tc.moe_bits, tc.pad_r);
+        fill_q4w(mw.down, dw, ds, db, &dm_meta, D, I, 64u, tc.moe_bits, tc.pad_r);
         // Shared expert MUST remain Q4_g32!
-        fill_q4w(mw.sh_gate,   shg_w, shg_s, shg_b, nullptr, SI, D, 32u, 4u);
-        fill_q4w(mw.sh_up,     shu_w, shu_s, shu_b, nullptr, SI, D, 32u, 4u);
-        fill_q4w(mw.sh_down,   shd_w, shd_s, shd_b, nullptr, D, SI, 32u, 4u);
-        fill_q4w(mw.sh_router, shr_w, shr_s, shr_b, nullptr, 1u, D, 32u, 4u);
+        fill_q4w(mw.sh_gate,   shg_w, shg_s, shg_b, nullptr, SI, D, 32u, 4u, tc.pad_sh);
+        fill_q4w(mw.sh_up,     shu_w, shu_s, shu_b, nullptr, SI, D, 32u, 4u, tc.pad_sh);
+        fill_q4w(mw.sh_down,   shd_w, shd_s, shd_b, nullptr, D, SI, 32u, 4u, tc.pad_sh);
+        fill_q4w(mw.sh_router, shr_w, shr_s, shr_b, nullptr, 1u, D, 32u, 4u, tc.pad_sh);
 
         q4m::Dims dims{};
         dims.D = D; dims.E = E; dims.K = K; dims.I = I; dims.SI = SI; dims.HC = HC; dims.max_rows = 128u;
@@ -627,30 +646,320 @@ void test_moe_quant_gpu(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     }
 }
 
-// ---- Test 4: Disk cache header & corruption rejection ----
+// ---- Test 4: Q6_HEAD & Q4_HEAD_G32 LM Head SNR + GPU Parity (M = 1, 4, 8, 12, 16) ----
+std::vector<float> unpack_q6_head_sb(const uint8_t* bytes, uint32_t N, uint32_t K) {
+    const uint32_t nb = K / 256u;
+    std::vector<float> out(size_t(N) * K, 0.0f);
+    for (uint32_t r = 0; r < N; ++r) {
+        for (uint32_t s = 0; s < nb; ++s) {
+            const uint8_t* blk = bytes + (size_t(r) * nb + s) * 224ull;
+            const uint32_t* lo4 = reinterpret_cast<const uint32_t*>(blk);
+            const uint32_t* hi2 = reinterpret_cast<const uint32_t*>(blk + 128ull);
+            const uint16_t* sb  = reinterpret_cast<const uint16_t*>(blk + 192ull);
+            for (uint32_t g = 0; g < 8u; ++g) {
+                const float sc = f16_to_f32(sb[g * 2u + 0u]);
+                const float bi = f16_to_f32(sb[g * 2u + 1u]);
+                for (uint32_t h = 0; h < 2u; ++h) {
+                    const uint32_t lo0 = lo4[g * 4u + h * 2u + 0u];
+                    const uint32_t lo1 = lo4[g * 4u + h * 2u + 1u];
+                    const uint32_t hi  = hi2[g * 2u + h];
+                    for (uint32_t i = 0; i < 4u; ++i) {
+                        const uint32_t q0  = ((lo0 >> (4u * i))       & 0xFu) | (((hi >> (2u * i))       & 0x3u) << 4u);
+                        const uint32_t q4  = ((lo0 >> (16u + 4u * i)) & 0xFu) | (((hi >> (16u + 2u * i)) & 0x3u) << 4u);
+                        const uint32_t q8  = ((lo1 >> (4u * i))       & 0xFu) | (((hi >> (8u + 2u * i))  & 0x3u) << 4u);
+                        const uint32_t q12 = ((lo1 >> (16u + 4u * i)) & 0xFu) | (((hi >> (24u + 2u * i)) & 0x3u) << 4u);
+                        const size_t base = size_t(r) * K + s * 256u + g * 32u + h * 16u;
+                        out[base + i]       = float(q0)  * sc + bi;
+                        out[base + 4u + i]  = float(q4)  * sc + bi;
+                        out[base + 8u + i]  = float(q8)  * sc + bi;
+                        out[base + 12u + i] = float(q12) * sc + bi;
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+void test_head_quant_gpu(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    constexpr uint32_t V = 1024, D = 1024, max_m = 16;
+    std::mt19937 rng(7777u);
+    std::normal_distribution<float> wdist(0.0f, 0.03f);
+    std::normal_distribution<float> xdist(0.0f, 0.7f);
+
+    std::vector<uint16_t> w_bf16(size_t(V) * D);
+    std::vector<float> w_f32(size_t(V) * D);
+    for (size_t i = 0; i < w_bf16.size(); ++i) { w_bf16[i] = f32_to_bf16(wdist(rng)); w_f32[i] = bf16_to_f32(w_bf16[i]); }
+    std::vector<__fp16> x_h16(size_t(max_m) * D);
+    std::vector<float> x_f32(size_t(max_m) * D);
+    for (size_t i = 0; i < x_h16.size(); ++i) { x_h16[i] = static_cast<__fp16>(xdist(rng)); x_f32[i] = float(x_h16[i]); }
+
+    id<MTLBuffer> b_x = [dev newBufferWithBytes:x_h16.data() length:x_h16.size() * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_y = [dev newBufferWithLength:size_t(max_m) * V * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_am = [dev newBufferWithLength:size_t(max_m) * 4 options:MTLResourceStorageModeShared];
+
+    auto run_head_case = [&](const char* tag, q4m::Q4W& hw, const std::vector<float>& w_deq) {
+        q4m::BranchDims bd{};
+        bd.D = D; bd.q4_group_size = 32u; bd.max_rows = 64u; bd.kv_capacity = 64u;
+        q4m::Branches br;
+        br.init(dev, bd, {}, &hw, 40, 468.0, nullptr);
+
+        std::vector<float> y_ref(size_t(max_m) * V);
+        std::vector<uint32_t> am_ref(max_m, 0u);
+        for (uint32_t m = 0; m < max_m; ++m) {
+            float bv = -1e30f; uint32_t bi = 0u;
+            for (uint32_t v = 0; v < V; ++v) {
+                double acc = 0.0;
+                const float* wr = w_deq.data() + size_t(v) * D;
+                const float* xr = x_f32.data() + size_t(m) * D;
+                for (uint32_t k = 0; k < D; ++k) acc += double(wr[k]) * double(xr[k]);
+                y_ref[size_t(m) * V + v] = float(acc);
+                if (float(acc) > bv) { bv = float(acc); bi = v; }
+            }
+            am_ref[m] = bi;
+        }
+
+        double worst_rel = 0.0;
+        bool am_exact = true;
+        for (uint32_t M : {1u, 4u, 8u, 12u, 16u}) {
+            std::memset([b_y contents], 0, size_t(M) * V * 4);
+            std::memset([b_am contents], 0, size_t(M) * 4);
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                if (M == 1u) br.encode_head_argmax(enc, hw, b_x, 0, b_y, b_am, 0, 0, false);
+                else         br.encode_head_argmax_rows(enc, hw, b_x, b_y, b_am, M, true);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+            std::vector<float> y_got(size_t(M) * V), y_sub(y_ref.begin(), y_ref.begin() + size_t(M) * V);
+            std::memcpy(y_got.data(), [b_y contents], y_got.size() * 4);
+            worst_rel = std::max(worst_rel, compute_rel_l2(y_got, y_sub));
+            const uint32_t* amp = static_cast<const uint32_t*>([b_am contents]);
+            for (uint32_t m = 0; m < M; ++m) if (amp[m] != am_ref[m]) am_exact = false;
+        }
+        check(worst_rel <= 2e-3 && am_exact, (std::string("head_gpu_parity_m1_to_16_") + tag).c_str(), worst_rel);
+    };
+
+    // 1. Q6_HEAD (224B/256w superblock)
+    {
+        const size_t nb = mi::TileQ4Cache::tile_nbytes(V, D, mi::TileKind::Q6_HEAD);
+        std::vector<uint8_t> q6(nb);
+        mi::TileQ4Cache::repack_q6_head_g32(reinterpret_cast<const uint8_t*>(w_bf16.data()), nullptr, nullptr,
+                                            V, D, 16u, 0u, q6.data());
+        auto deq = unpack_q6_head_sb(q6.data(), V, D);
+        const double snr = compute_snr_db(deq, w_f32);
+        check(snr >= 34.0, "q6_head_repack_snr", snr);
+        id<MTLBuffer> b_q6 = [dev newBufferWithBytes:q6.data() length:q6.size() options:MTLResourceStorageModeShared];
+        q4m::Q4W hw{};
+        hw.out = V; hw.in = D; hw.bits = 6u; hw.group_size = 32u; hw.tile_bits = 6u;
+        hw.tile.buffer = b_q6; hw.tile.offset = 0u; hw.tile.nbytes = q6.size(); hw.tile.dtype = mi::DType::U8;
+        run_head_case("q6_g32", hw, deq);
+    }
+
+    // 2. Q4_HEAD_G32 (OLS g32)
+    {
+        size_t wo, wn, so, sn, bo, bn, tot;
+        mi::TileQ4Cache::q4_head_g32_layout(V, D, wo, wn, so, sn, bo, bn, tot);
+        std::vector<uint8_t> q4(tot);
+        mi::TileQ4Cache::repack_q4_head_g32(reinterpret_cast<const uint8_t*>(w_bf16.data()), nullptr, nullptr,
+                                            V, D, 16u, 0u, q4.data());
+        auto deq = dequant_q_mat(q4.data() + wo, reinterpret_cast<const uint16_t*>(q4.data() + so),
+                                 reinterpret_cast<const uint16_t*>(q4.data() + bo), V, D, 32u, 4u);
+        const double snr = compute_snr_db(deq, w_f32);
+        check(snr >= 22.0, "q4_head_g32_repack_snr", snr);
+        id<MTLBuffer> b_q4 = [dev newBufferWithBytes:q4.data() length:q4.size() options:MTLResourceStorageModeShared];
+        q4m::Q4W hw{};
+        hw.out = V; hw.in = D; hw.bits = 4u; hw.group_size = 32u;
+        hw.w.buffer = b_q4; hw.w.offset = wo; hw.w.nbytes = wn; hw.w.dtype = mi::DType::U32;
+        hw.s.buffer = b_q4; hw.s.offset = so; hw.s.nbytes = sn; hw.s.dtype = mi::DType::BF16;
+        hw.b.buffer = b_q4; hw.b.offset = bo; hw.b.nbytes = bn; hw.b.dtype = mi::DType::BF16;
+        run_head_case("q4_g32", hw, deq);
+    }
+}
+
+// ---- Test 5: Fast (<1.5s) GPU Unpack Bandwidth Micro-Benchmarks (opt-in via --bench) ----
+void run_microbench(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    std::printf("\n=== GPU Unpack Bandwidth Micro-Benchmarks (Qwen4 production shapes) ===\n");
+    auto time_gpu_ms = [&](int iters, auto&& record) -> double {
+        // Warmup 2x
+        for (int i = 0; i < 2; ++i) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                record(enc);
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            }
+        }
+        double total_ms = 0.0;
+        for (int i = 0; i < iters; ++i) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                record(enc);
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                total_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            }
+        }
+        return total_ms / double(iters);
+    };
+
+    // 1. HC Mix (D=2048, HC=4, R=256): Q8_HC vs Q6_HC (single-uint4) vs Q4_HC at M=1 and M=16 (x81 layers equiv)
+    {
+        constexpr uint32_t D = 2048, HC = 4, R = 256, KH = HC * D;
+        std::vector<uint8_t> zeros_h(size_t(16) * KH * 4, 0);
+        id<MTLBuffer> b_norm = [dev newBufferWithLength:KH * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_h    = [dev newBufferWithLength:size_t(16) * KH * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_x    = [dev newBufferWithLength:size_t(16) * D * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_inj  = [dev newBufferWithLength:size_t(16) * HC * 4 options:MTLResourceStorageModeShared];
+        std::memset([b_norm contents], 0, KH * 2);
+        std::memset([b_h contents], 0, size_t(16) * KH * 4);
+        for (uint32_t bits : {8u, 6u, 4u}) {
+            const mi::TileKind tk = (bits == 8u) ? mi::TileKind::Q8_HC : ((bits == 6u) ? mi::TileKind::Q6_HC : mi::TileKind::Q4_HC);
+            const size_t db = mi::TileQ4Cache::tile_nbytes(R + HC, KH, tk);
+            const size_t ub = mi::TileQ4Cache::tile_nbytes(KH, R, tk);
+            id<MTLBuffer> bd_b = [dev newBufferWithLength:db options:MTLResourceStorageModePrivate];
+            id<MTLBuffer> bu_b = [dev newBufferWithLength:ub options:MTLResourceStorageModePrivate];
+            q4m::Dims d{}; d.D = D; d.HC = HC; d.R = R; d.max_rows = 32; d.q4_group_size = 32; d.hc_bf16 = true; d.hc_bits = bits;
+            q4m::HyperConn hc; hc.init(dev, d);
+            q4m::HcWeights w{};
+            w.norm.buffer = b_norm; w.norm.nbytes = KH * 2; w.norm.dtype = mi::DType::BF16; w.norm.shape = {KH};
+            w.down.out = R + HC; w.down.in = KH; w.down.w.dtype = mi::DType::BF16; w.down.tile_bits = bits;
+            w.down.tile.buffer = bd_b; w.down.tile.nbytes = db; w.down.tile.dtype = mi::DType::U8;
+            w.up.out = KH; w.up.in = R; w.up.w.dtype = mi::DType::BF16; w.up.tile_bits = bits;
+            w.up.tile.buffer = bu_b; w.up.tile.nbytes = ub; w.up.tile.dtype = mi::DType::U8;
+            const double m1  = time_gpu_ms(12, [&](id<MTLComputeCommandEncoder> enc) { for (int k = 0; k < 8; ++k) hc.encode_mix(enc, w, b_h, b_x, b_inj, 1u); }) / 8.0;
+            const double m16 = time_gpu_ms(12, [&](id<MTLComputeCommandEncoder> enc) { for (int k = 0; k < 4; ++k) hc.encode_mix(enc, w, b_h, b_x, b_inj, 16u); }) / 4.0;
+            std::printf("  HC Q%u_HC (%.2f MiB/call): M=1 %.3f ms (81x=%.2f ms) | M=16 %.3f ms (81x=%.2f ms)\n",
+                        bits, double(db + ub) / (1024.0 * 1024.0), m1, m1 * 81.0, m16, m16 * 81.0);
+        }
+    }
+
+    // 2. MoE Decode (D=2048, E=64, K=8, I=512, Tier 3 routed-A16 + shared-A2): Q4_g64 vs Q3_g64 vs Q2.5 at M=1 & M=16
+    {
+        constexpr uint32_t D = 2048, E = 64, K = 8, I = 512, SI = 512, HC = 4;
+        id<MTLBuffer> b_rt = [dev newBufferWithLength:size_t(E) * D * 2 + 16 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_x  = [dev newBufferWithLength:size_t(16) * D * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_y  = [dev newBufferWithLength:size_t(16) * D * 4 options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> b_h  = [dev newBufferWithLength:size_t(16) * HC * D * 4 options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> b_in = [dev newBufferWithLength:size_t(16) * HC * 4 options:MTLResourceStorageModeShared];
+        std::memset([b_rt contents], 0, size_t(E) * D * 2 + 16);
+        // Make distinct router rows so K=8 experts spread across M=16
+        uint16_t* rp = static_cast<uint16_t*>([b_rt contents]) + 1; // offset 2B (ALIGN2)
+        for (uint32_t e = 0; e < E; ++e) rp[size_t(e) * D + (e % D)] = f32_to_bf16(1.0f);
+        __fp16* xp = static_cast<__fp16*>([b_x contents]);
+        for (uint32_t i = 0; i < 16u * D; ++i) xp[i] = static_cast<__fp16>(0.1f * float((i % 17) - 8));
+
+        auto mk_priv = [&](size_t nb, size_t off) -> mi::TensorView {
+            id<MTLBuffer> b = [dev newBufferWithLength:nb + off + 16 options:MTLResourceStorageModePrivate];
+            mi::TensorView tv{}; tv.buffer = b; tv.offset = off; tv.nbytes = nb; tv.dtype = mi::DType::U8;
+            return tv;
+        };
+        for (uint32_t mb : {4u, 3u, 25u}) {
+            q4m::Dims dims{}; dims.D = D; dims.E = E; dims.K = K; dims.I = I; dims.SI = SI; dims.HC = HC; dims.max_rows = 32;
+            dims.q4_group_size = 32; dims.moe_group_size = 64; dims.moe_bits = mb;
+            q4m::Moe moe; moe.init(dev, dims);
+            q4m::MoeWeights mw{};
+            mw.router.buffer = b_rt; mw.router.offset = 2u; mw.router.nbytes = size_t(E) * D * 2;
+            mw.router.dtype = mi::DType::BF16; mw.router.shape = {E, D};
+            auto fill_r = [&](q4m::Q4W& dst, uint32_t od, uint32_t idm, bool is_down) {
+                const uint32_t eb_max = (mb == 25u) ? 3u : mb;
+                const size_t wnb = size_t(E) * od * (idm / 32u) * (eb_max * 4u);
+                const size_t snb = size_t(E) * od * (idm / 64u) * 2u;
+                dst.w = mk_priv(wnb, 0u); dst.s = mk_priv(snb, 0u); dst.b = mk_priv(snb, 0u);
+                dst.s.dtype = mi::DType::BF16; dst.b.dtype = mi::DType::BF16;
+                dst.experts = E; dst.out = od; dst.in = idm; dst.group_size = 64u; dst.bits = mb;
+                if (mb == 25u) {
+                    std::vector<uint32_t> meta(E);
+                    size_t off = 0u;
+                    for (uint32_t e = 0; e < E; ++e) {
+                        const uint32_t eb = (is_down ? ((e & 1u) == 0u) : ((e & 3u) == 0u)) ? 3u : 2u;
+                        meta[e] = static_cast<uint32_t>(((off >> 4u) << 4u) | eb);
+                        off += size_t(od) * (idm / 32u) * (eb * 4u);
+                        off = (off + 15u) & ~15u;
+                    }
+                    id<MTLBuffer> mbuf = [dev newBufferWithBytes:meta.data() length:meta.size() * 4 options:MTLResourceStorageModeShared];
+                    dst.expert_meta.buffer = mbuf; dst.expert_meta.nbytes = meta.size() * 4; dst.expert_meta.dtype = mi::DType::U32;
+                }
+            };
+            auto fill_sh = [&](q4m::Q4W& dst, uint32_t od, uint32_t idm) {
+                dst.w = mk_priv(size_t(od) * (idm / 2u), 2u);
+                dst.s = mk_priv(size_t(od) * (idm / 32u) * 2u, 2u);
+                dst.b = mk_priv(size_t(od) * (idm / 32u) * 2u, 2u);
+                dst.s.dtype = mi::DType::BF16; dst.b.dtype = mi::DType::BF16;
+                dst.out = od; dst.in = idm; dst.group_size = 32u; dst.bits = 4u;
+            };
+            fill_r(mw.gate, I, D, false); fill_r(mw.up, I, D, false); fill_r(mw.down, D, I, true);
+            fill_sh(mw.sh_gate, SI, D); fill_sh(mw.sh_up, SI, D); fill_sh(mw.sh_down, D, SI); fill_sh(mw.sh_router, 1, D);
+            const double m1  = time_gpu_ms(10, [&](id<MTLComputeCommandEncoder> enc) { moe.encode_inject(enc, mw, b_x, b_y, b_h, b_in, 1u); });
+            const double m16 = time_gpu_ms(10, [&](id<MTLComputeCommandEncoder> enc) { moe.encode_inject(enc, mw, b_x, b_y, b_h, b_in, 16u); });
+            const char* lbl = (mb == 4u) ? "Q4_g64" : ((mb == 3u) ? "Q3_g64" : "Q2.5  ");
+            std::printf("  MoE %s (Tier3, D=2048,I=512): M=1 %.3f ms (40x=%.2f ms) | M=16 %.3f ms (40x=%.2f ms)\n",
+                        lbl, m1, m1 * 40.0, m16, m16 * 40.0);
+        }
+    }
+
+    // 3. LM Head (V=65536, D=2048 -> scale x3.79 for 248320): Q8_g32 vs Q6_g32 vs Q4_g32 at M=1 & M=16
+    {
+        constexpr uint32_t V = 65536, D = 2048;
+        id<MTLBuffer> b_x  = [dev newBufferWithLength:size_t(16) * D * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_y  = [dev newBufferWithLength:size_t(16) * V * 4 options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> b_am = [dev newBufferWithLength:size_t(16) * 4 options:MTLResourceStorageModeShared];
+        for (uint32_t hb : {8u, 6u, 4u}) {
+            q4m::Q4W hw{}; hw.out = V; hw.in = D; hw.bits = hb; hw.group_size = 32u;
+            size_t tot_b = 0;
+            if (hb == 6u) {
+                tot_b = mi::TileQ4Cache::tile_nbytes(V, D, mi::TileKind::Q6_HEAD);
+                hw.tile.buffer = [dev newBufferWithLength:tot_b options:MTLResourceStorageModePrivate];
+                hw.tile.nbytes = tot_b; hw.tile.dtype = mi::DType::U8; hw.tile_bits = 6u;
+            } else {
+                const size_t wnb = size_t(V) * D * hb / 8u;
+                const size_t snb = size_t(V) * (D / 32u) * 2u;
+                tot_b = wnb + 2u * snb;
+                hw.w.buffer = [dev newBufferWithLength:wnb options:MTLResourceStorageModePrivate]; hw.w.nbytes = wnb; hw.w.dtype = mi::DType::U32;
+                hw.s.buffer = [dev newBufferWithLength:snb options:MTLResourceStorageModePrivate]; hw.s.nbytes = snb; hw.s.dtype = mi::DType::BF16;
+                hw.b.buffer = [dev newBufferWithLength:snb options:MTLResourceStorageModePrivate]; hw.b.nbytes = snb; hw.b.dtype = mi::DType::BF16;
+            }
+            q4m::BranchDims bd{}; bd.D = D; bd.q4_group_size = 32u; bd.max_rows = 64u; bd.kv_capacity = 64u;
+            q4m::Branches br; br.init(dev, bd, {}, &hw, 40, 468.0, nullptr);
+            const double m1  = time_gpu_ms(6, [&](id<MTLComputeCommandEncoder> enc) { br.encode_head_argmax(enc, hw, b_x, 0, b_y, b_am, 0, 0, true); });
+            const double m16 = time_gpu_ms(6, [&](id<MTLComputeCommandEncoder> enc) { br.encode_head_argmax_rows(enc, hw, b_x, b_y, b_am, 16u, false); });
+            const double full_scale = 248320.0 / double(V);
+            std::printf("  LM Head Q%u_g32 (%.1f MiB full): M=1 %.3f ms (248k=%.2f ms) | M=16 %.3f ms (248k=%.2f ms)\n",
+                        hb, double(tot_b) * full_scale / (1024.0 * 1024.0), m1, m1 * full_scale, m16, m16 * full_scale);
+        }
+    }
+}
+
+// ---- Test 6: Disk cache header & corruption rejection ----
 void test_cache_integrity() {
     namespace fs = std::filesystem;
     const fs::path tmp = fs::temp_directory_path() / "mometal_test_quant_max_cache";
     fs::remove_all(tmp);
     fs::create_directories(tmp);
 
-    // Check tile_nbytes formula invariants for Q8_HC, Q6_HC and Q4_HC
+    // Check tile_nbytes formula invariants for Q8_HC, Q6_HC, Q4_HC, Q6_HEAD, Q4_HEAD_G32
     check(mi::TileQ4Cache::tile_nbytes(260u, 8192u, mi::TileKind::Q8_HC) == size_t(260u) * 32u * 320u, "tile_bytes_q8_hc");
     check(mi::TileQ4Cache::tile_nbytes(260u, 8192u, mi::TileKind::Q6_HC) == size_t(260u) * 32u * 256u, "tile_bytes_q6_hc");
     check(mi::TileQ4Cache::tile_nbytes(260u, 8192u, mi::TileKind::Q4_HC) == size_t(260u) * 32u * 192u, "tile_bytes_q4_hc");
+    check(mi::TileQ4Cache::tile_nbytes(248320u, 2048u, mi::TileKind::Q6_HEAD) == size_t(248320u) * 8u * 224u, "tile_bytes_q6_head");
+    check(mi::TileQ4Cache::tile_nbytes(248320u, 2048u, mi::TileKind::Q4_HEAD_G32) == size_t(248320u) * 1280u, "tile_bytes_q4_head_g32");
 
     // Verify MoeQuantCache rejects empty/corrupt path gracefully via default construction + mode parsing
     mi::MoeQuantCache empty_cache;
     check(!empty_cache.ready() && empty_cache.mapped_bytes() == 0u, "moe_quant_cache_empty_state");
 
-    // Verify TileQ4Cache path isolation: V4 Q6_HC/Q4_HC uses distinct filename from V3 Q8_HC
-    // (Implicitly verified by non-empty temp dir cleanup)
     fs::remove_all(tmp);
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool do_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+    }
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (dev == nil) {
@@ -662,7 +971,9 @@ int main() {
         test_bitpack_and_ols();
         test_hc_quant_gpu(dev, q);
         test_moe_quant_gpu(dev, q);
+        test_head_quant_gpu(dev, q);
         test_cache_integrity();
+        if (do_bench) run_microbench(dev, q);
         std::printf("=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
         return (g_fail == 0) ? 0 : 1;
     }

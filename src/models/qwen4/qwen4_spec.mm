@@ -363,14 +363,15 @@ void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, in
         [enc dispatchThreadgroups:MTLSizeMake(q4m::ceil_div(hpp.R, 4u), q4m::ceil_div(P, 8u), 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
+    const q4m::Q4W& dh = df.lm_head.w.valid() ? df.lm_head : lm_head;
     const bool small_v = df.use_small();
     const bool run_bs = df.bs && df.bs_head.ready() && (df.bs_mode == 2 || !small_v);
     if (run_bs) {
         const bool small_bs = (df.bs_mode == 2) && df.use_bs_small();
         df.bs_head.encode_topk(enc, df.buf_x,
-                               lm_head.w.buffer, lm_head.w.offset,
-                               lm_head.s.buffer, lm_head.s.offset,
-                               lm_head.b.buffer, lm_head.b.offset,
+                               dh.w.buffer, dh.w.offset,
+                               dh.s.buffer, dh.s.offset,
+                               dh.b.buffer, dh.b.offset,
                                P, small_bs, small_bs ? df.bs_extra_small : df.bs_extra,
                                df.sel_top_k, df.buf_topk_out);
     } else {
@@ -385,7 +386,7 @@ void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, in
         lha.max_part_chunks = std::max<uint32_t>(256u, q4m::ceil_div(static_cast<uint32_t>(info.vocab_size), 2048u));
         lha.top_k           = df.sel_top_k;
         df.engine->encode_lmhead_topk_fast(enc, df.pso.lmh_q4, df.pso.topk_p1_idx,
-                                           df.pso.topk_p2, lm_head.w, lm_head.s, lm_head.b, lha);
+                                           df.pso.topk_p2, dh.w, dh.s, dh.b, lha);
     }
     if (df.engine->has_gpu_codebooks() && df.pso.cand_select != nil) {
         DFlashGpuSelectArgs sa{};

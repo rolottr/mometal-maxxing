@@ -66,6 +66,30 @@ inline uint moe_ld4(const device uchar* p, bool a16) {
     return as_type<uint>(uchar4(*(const device packed_uchar4*)p));
 }
 
+inline uint3 moe_ld12_aligned4(const device uchar* p, bool even_blk) {
+    // 4B-aligned 12B load: 2 loads (uint2 + uint) instead of 3 scalar uint loads!
+    if (even_blk) {
+        const uint2 lo = *(const device uint2*)p;
+        const uint  hi = *(const device uint*)(p + 8u);
+        return uint3(lo.x, lo.y, hi);
+    } else {
+        const uint  lo = *(const device uint*)p;
+        const uint2 hi = *(const device uint2*)(p + 4u);
+        return uint3(lo, hi.x, hi.y);
+    }
+}
+
+template <bool ALIGN2>
+inline uint4 moe_ld16_sh_t(const device uchar* p) {
+    if (!ALIGN2 && is_function_constant_defined(FC_MOE_ALIGNED16) && FC_MOE_ALIGNED16) return *(const device uint4*)p;
+    if (ALIGN2) {
+        const uint2 lo = as_type<uint2>(ushort4(*(const device packed_ushort4*)(p + 0u)));
+        const uint2 hi = as_type<uint2>(ushort4(*(const device packed_ushort4*)(p + 8u)));
+        return uint4(lo.x, lo.y, hi.x, hi.y);
+    }
+    return moe_ld16(p, false);
+}
+
 template <bool ALIGN2>
 inline uint4 moe_ld16_t(const device uchar* p) {
     if (is_function_constant_defined(FC_MOE_ALIGNED16) && FC_MOE_ALIGNED16) return *(const device uint4*)p;
@@ -162,69 +186,94 @@ inline float moe_dot32_f4(uint4 uq, const thread float4* xf) {
 }
 
 // ============================================================================
-// Reusable Q3 (planar 2+1-bit half2-paired) & Q2 (2-bit) MoE Dequant Helpers
+// Reusable Zero-Swizzle Contiguous Q3 (3-bit half2-paired) & Q2 (2-bit) Helpers
 // ============================================================================
-// Q3 32-weight block = uint3 (12 B):
-//   w0: low 2 bits of weights 0..15 (0..7 in bits 0..15, 8..15 in bits 16..31)
-//   w1: low 2 bits of weights 16..31 (16..23 in bits 0..15, 24..31 in bits 16..31)
-//   w2: bit 2 of weights 0..31 paired for half2:
-//       0..7 -> bits 0..7, 16..23 -> bits 8..15, 8..15 -> bits 16..23, 24..31 -> bits 24..31.
-// Q2 32-weight block = uint2 (8 B): identical to (w0, w1) of Q3 with bit 2 = 0.
-inline float moe_dot16_q3(uint lo2, uint hi1, const thread half4* xv) {
-    const half2 h0 = as_type<half2>(( lo2         & 0x00030003u) | ((hi1 << 2u) & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    const half2 h1 = as_type<half2>(((lo2 >> 2u)  & 0x00030003u) | ((hi1 << 1u) & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    const half2 h2 = as_type<half2>(((lo2 >> 4u)  & 0x00030003u) | ( hi1        & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    const half2 h3 = as_type<half2>(((lo2 >> 6u)  & 0x00030003u) | ((hi1 >> 1u) & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    const half2 h4 = as_type<half2>(((lo2 >> 8u)  & 0x00030003u) | ((hi1 >> 2u) & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    const half2 h5 = as_type<half2>(((lo2 >> 10u) & 0x00030003u) | ((hi1 >> 3u) & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    const half2 h6 = as_type<half2>(((lo2 >> 12u) & 0x00030003u) | ((hi1 >> 4u) & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    const half2 h7 = as_type<half2>(((lo2 >> 14u) & 0x00030003u) | ((hi1 >> 5u) & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    float4 a0 = float4(h0.x, h1.x, h2.x, h3.x) * float4(xv[0]);
-    float4 a1 = float4(h4.x, h5.x, h6.x, h7.x) * float4(xv[1]);
-    a0 = fma(float4(h0.y, h1.y, h2.y, h3.y), float4(xv[2]), a0);
-    a1 = fma(float4(h4.y, h5.y, h6.y, h7.y), float4(xv[3]), a1);
-    const float4 s = a0 + a1;
-    return (s.x + s.y) + (s.z + s.w);
-}
-
+// Q3 32-weight block = uint3 (12 B, zero bitplane merge for 30/32 weights, zero swizzle):
+//   w0: pairs (q0,q1)..(q8,q9)   at shifts (0,16),(3,19),(6,22),(9,25),(12,28) + b15=q30[0], b31=q31[0]
+//   w1: pairs (q10,q11)..(q18,q19) at same shifts                              + b15=q30[1], b31=q31[1]
+//   w2: pairs (q20,q21)..(q28,q29) at same shifts                              + b15=q30[2], b31=q31[2]
+// Q2 32-weight block = uint2 (8 B, zero swizzle):
+//   w0: pairs (q0,q1)..(q14,q15)  at shifts (0,16),(2,18),..,(14,30)
+//   w1: pairs (q16,q17)..(q30,q31) at same shifts
 inline float moe_dot32_q3(uint3 uq, const thread half4* xv) {
-    return moe_dot16_q3(uq.x, uq.z, xv) + moe_dot16_q3(uq.y, uq.z >> 8u, xv + 4);
-}
-
-inline float moe_dot16_q3_f4(uint lo2, uint hi1, const thread float4* xf) {
-    const half2 h0 = as_type<half2>(( lo2         & 0x00030003u) | ((hi1 << 2u) & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    const half2 h1 = as_type<half2>(((lo2 >> 2u)  & 0x00030003u) | ((hi1 << 1u) & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    const half2 h2 = as_type<half2>(((lo2 >> 4u)  & 0x00030003u) | ( hi1        & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    const half2 h3 = as_type<half2>(((lo2 >> 6u)  & 0x00030003u) | ((hi1 >> 1u) & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    const half2 h4 = as_type<half2>(((lo2 >> 8u)  & 0x00030003u) | ((hi1 >> 2u) & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    const half2 h5 = as_type<half2>(((lo2 >> 10u) & 0x00030003u) | ((hi1 >> 3u) & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    const half2 h6 = as_type<half2>(((lo2 >> 12u) & 0x00030003u) | ((hi1 >> 4u) & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    const half2 h7 = as_type<half2>(((lo2 >> 14u) & 0x00030003u) | ((hi1 >> 5u) & 0x00040004u) | 0x64006400u) - half2(1024.0h);
-    float4 a0 = float4(h0.x, h1.x, h2.x, h3.x) * xf[0];
-    float4 a1 = float4(h4.x, h5.x, h6.x, h7.x) * xf[1];
-    a0 = fma(float4(h0.y, h1.y, h2.y, h3.y), xf[2], a0);
-    a1 = fma(float4(h4.y, h5.y, h6.y, h7.y), xf[3], a1);
+    const uint w0 = uq.x, w1 = uq.y, w2 = uq.z;
+    const half2 c1024 = half2(1024.0h);
+    // Stream word-by-word to minimize live VGPR pressure (2 half2s live instead of 16):
+    half2 p0 = as_type<half2>(( w0         & 0x00070007u) | 0x64006400u) - c1024;
+    half2 p1 = as_type<half2>(((w0 >> 3u)  & 0x00070007u) | 0x64006400u) - c1024;
+    float4 a0 = float4(half4(p0, p1)) * float4(xv[0]);
+    p0 = as_type<half2>(((w0 >> 6u)  & 0x00070007u) | 0x64006400u) - c1024;
+    p1 = as_type<half2>(((w0 >> 9u)  & 0x00070007u) | 0x64006400u) - c1024;
+    float4 a1 = float4(half4(p0, p1)) * float4(xv[1]);
+    p0 = as_type<half2>(((w0 >> 12u) & 0x00070007u) | 0x64006400u) - c1024;
+    p1 = as_type<half2>(( w1         & 0x00070007u) | 0x64006400u) - c1024;
+    a0 = fma(float4(half4(p0, p1)), float4(xv[2]), a0);
+    p0 = as_type<half2>(((w1 >> 3u)  & 0x00070007u) | 0x64006400u) - c1024;
+    p1 = as_type<half2>(((w1 >> 6u)  & 0x00070007u) | 0x64006400u) - c1024;
+    a1 = fma(float4(half4(p0, p1)), float4(xv[3]), a1);
+    p0 = as_type<half2>(((w1 >> 9u)  & 0x00070007u) | 0x64006400u) - c1024;
+    p1 = as_type<half2>(((w1 >> 12u) & 0x00070007u) | 0x64006400u) - c1024;
+    a0 = fma(float4(half4(p0, p1)), float4(xv[4]), a0);
+    p0 = as_type<half2>(( w2         & 0x00070007u) | 0x64006400u) - c1024;
+    p1 = as_type<half2>(((w2 >> 3u)  & 0x00070007u) | 0x64006400u) - c1024;
+    a1 = fma(float4(half4(p0, p1)), float4(xv[5]), a1);
+    p0 = as_type<half2>(((w2 >> 6u)  & 0x00070007u) | 0x64006400u) - c1024;
+    p1 = as_type<half2>(((w2 >> 9u)  & 0x00070007u) | 0x64006400u) - c1024;
+    a0 = fma(float4(half4(p0, p1)), float4(xv[6]), a0);
+    p0 = as_type<half2>(((w2 >> 12u) & 0x00070007u) | 0x64006400u) - c1024;
+    const uint hi30 = ((w0 >> 15u) & 0x00010001u) | ((w1 >> 14u) & 0x00020002u) | ((w2 >> 13u) & 0x00040004u);
+    p1 = as_type<half2>(hi30 | 0x64006400u) - c1024;
+    a1 = fma(float4(half4(p0, p1)), float4(xv[7]), a1);
     const float4 s = a0 + a1;
     return (s.x + s.y) + (s.z + s.w);
 }
 
 inline float moe_dot32_q3_f4(uint3 uq, const thread float4* xf) {
-    return moe_dot16_q3_f4(uq.x, uq.z, xf) + moe_dot16_q3_f4(uq.y, uq.z >> 8u, xf + 4);
+    const uint w0 = uq.x, w1 = uq.y, w2 = uq.z;
+    const half2 c1024 = half2(1024.0h);
+    const half2 p0  = as_type<half2>(( w0         & 0x00070007u) | 0x64006400u) - c1024;
+    const half2 p1  = as_type<half2>(((w0 >> 3u)  & 0x00070007u) | 0x64006400u) - c1024;
+    const half2 p2  = as_type<half2>(((w0 >> 6u)  & 0x00070007u) | 0x64006400u) - c1024;
+    const half2 p3  = as_type<half2>(((w0 >> 9u)  & 0x00070007u) | 0x64006400u) - c1024;
+    const half2 p4  = as_type<half2>(((w0 >> 12u) & 0x00070007u) | 0x64006400u) - c1024;
+    const half2 p5  = as_type<half2>(( w1         & 0x00070007u) | 0x64006400u) - c1024;
+    const half2 p6  = as_type<half2>(((w1 >> 3u)  & 0x00070007u) | 0x64006400u) - c1024;
+    const half2 p7  = as_type<half2>(((w1 >> 6u)  & 0x00070007u) | 0x64006400u) - c1024;
+    const half2 p8  = as_type<half2>(((w1 >> 9u)  & 0x00070007u) | 0x64006400u) - c1024;
+    const half2 p9  = as_type<half2>(((w1 >> 12u) & 0x00070007u) | 0x64006400u) - c1024;
+    const half2 p10 = as_type<half2>(( w2         & 0x00070007u) | 0x64006400u) - c1024;
+    const half2 p11 = as_type<half2>(((w2 >> 3u)  & 0x00070007u) | 0x64006400u) - c1024;
+    const half2 p12 = as_type<half2>(((w2 >> 6u)  & 0x00070007u) | 0x64006400u) - c1024;
+    const half2 p13 = as_type<half2>(((w2 >> 9u)  & 0x00070007u) | 0x64006400u) - c1024;
+    const half2 p14 = as_type<half2>(((w2 >> 12u) & 0x00070007u) | 0x64006400u) - c1024;
+    const uint hi30 = ((w0 >> 15u) & 0x00010001u) | ((w1 >> 14u) & 0x00020002u) | ((w2 >> 13u) & 0x00040004u);
+    const half2 p15 = as_type<half2>(hi30 | 0x64006400u) - c1024;
+    float4 a0 = float4(half4(p0,  p1))  * xf[0];
+    float4 a1 = float4(half4(p2,  p3))  * xf[1];
+    a0 = fma(float4(half4(p4,  p5)),  xf[2], a0);
+    a1 = fma(float4(half4(p6,  p7)),  xf[3], a1);
+    a0 = fma(float4(half4(p8,  p9)),  xf[4], a0);
+    a1 = fma(float4(half4(p10, p11)), xf[5], a1);
+    a0 = fma(float4(half4(p12, p13)), xf[6], a0);
+    a1 = fma(float4(half4(p14, p15)), xf[7], a1);
+    const float4 s = a0 + a1;
+    return (s.x + s.y) + (s.z + s.w);
 }
 
 inline float moe_dot16_q2(uint lo2, const thread half4* xv) {
-    const half2 h0 = as_type<half2>(( lo2         & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    const half2 h1 = as_type<half2>(((lo2 >> 2u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    const half2 h2 = as_type<half2>(((lo2 >> 4u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    const half2 h3 = as_type<half2>(((lo2 >> 6u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    const half2 h4 = as_type<half2>(((lo2 >> 8u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    const half2 h5 = as_type<half2>(((lo2 >> 10u) & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    const half2 h6 = as_type<half2>(((lo2 >> 12u) & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    const half2 h7 = as_type<half2>(((lo2 >> 14u) & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    float4 a0 = float4(h0.x, h1.x, h2.x, h3.x) * float4(xv[0]);
-    float4 a1 = float4(h4.x, h5.x, h6.x, h7.x) * float4(xv[1]);
-    a0 = fma(float4(h0.y, h1.y, h2.y, h3.y), float4(xv[2]), a0);
-    a1 = fma(float4(h4.y, h5.y, h6.y, h7.y), float4(xv[3]), a1);
+    const half2 c1024 = half2(1024.0h);
+    const half2 p0 = as_type<half2>(( lo2         & 0x00030003u) | 0x64006400u) - c1024;
+    const half2 p1 = as_type<half2>(((lo2 >> 2u)  & 0x00030003u) | 0x64006400u) - c1024;
+    const half2 p2 = as_type<half2>(((lo2 >> 4u)  & 0x00030003u) | 0x64006400u) - c1024;
+    const half2 p3 = as_type<half2>(((lo2 >> 6u)  & 0x00030003u) | 0x64006400u) - c1024;
+    const half2 p4 = as_type<half2>(((lo2 >> 8u)  & 0x00030003u) | 0x64006400u) - c1024;
+    const half2 p5 = as_type<half2>(((lo2 >> 10u) & 0x00030003u) | 0x64006400u) - c1024;
+    const half2 p6 = as_type<half2>(((lo2 >> 12u) & 0x00030003u) | 0x64006400u) - c1024;
+    const half2 p7 = as_type<half2>(((lo2 >> 14u) & 0x00030003u) | 0x64006400u) - c1024;
+    float4 a0 = float4(half4(p0, p1)) * float4(xv[0]);
+    float4 a1 = float4(half4(p2, p3)) * float4(xv[1]);
+    a0 = fma(float4(half4(p4, p5)), float4(xv[2]), a0);
+    a1 = fma(float4(half4(p6, p7)), float4(xv[3]), a1);
     const float4 s = a0 + a1;
     return (s.x + s.y) + (s.z + s.w);
 }
@@ -234,18 +283,19 @@ inline float moe_dot32_q2(uint2 uq, const thread half4* xv) {
 }
 
 inline float moe_dot16_q2_f4(uint lo2, const thread float4* xf) {
-    const half2 h0 = as_type<half2>(( lo2         & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    const half2 h1 = as_type<half2>(((lo2 >> 2u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    const half2 h2 = as_type<half2>(((lo2 >> 4u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    const half2 h3 = as_type<half2>(((lo2 >> 6u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    const half2 h4 = as_type<half2>(((lo2 >> 8u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    const half2 h5 = as_type<half2>(((lo2 >> 10u) & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    const half2 h6 = as_type<half2>(((lo2 >> 12u) & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    const half2 h7 = as_type<half2>(((lo2 >> 14u) & 0x00030003u) | 0x64006400u) - half2(1024.0h);
-    float4 a0 = float4(h0.x, h1.x, h2.x, h3.x) * xf[0];
-    float4 a1 = float4(h4.x, h5.x, h6.x, h7.x) * xf[1];
-    a0 = fma(float4(h0.y, h1.y, h2.y, h3.y), xf[2], a0);
-    a1 = fma(float4(h4.y, h5.y, h6.y, h7.y), xf[3], a1);
+    const half2 c1024 = half2(1024.0h);
+    const half2 p0 = as_type<half2>(( lo2         & 0x00030003u) | 0x64006400u) - c1024;
+    const half2 p1 = as_type<half2>(((lo2 >> 2u)  & 0x00030003u) | 0x64006400u) - c1024;
+    const half2 p2 = as_type<half2>(((lo2 >> 4u)  & 0x00030003u) | 0x64006400u) - c1024;
+    const half2 p3 = as_type<half2>(((lo2 >> 6u)  & 0x00030003u) | 0x64006400u) - c1024;
+    const half2 p4 = as_type<half2>(((lo2 >> 8u)  & 0x00030003u) | 0x64006400u) - c1024;
+    const half2 p5 = as_type<half2>(((lo2 >> 10u) & 0x00030003u) | 0x64006400u) - c1024;
+    const half2 p6 = as_type<half2>(((lo2 >> 12u) & 0x00030003u) | 0x64006400u) - c1024;
+    const half2 p7 = as_type<half2>(((lo2 >> 14u) & 0x00030003u) | 0x64006400u) - c1024;
+    float4 a0 = float4(half4(p0, p1)) * xf[0];
+    float4 a1 = float4(half4(p2, p3)) * xf[1];
+    a0 = fma(float4(half4(p4, p5)), xf[2], a0);
+    a1 = fma(float4(half4(p6, p7)), xf[3], a1);
     const float4 s = a0 + a1;
     return (s.x + s.y) + (s.z + s.w);
 }
@@ -254,40 +304,50 @@ inline float moe_dot32_q2_f4(uint2 uq, const thread float4* xf) {
     return moe_dot16_q2_f4(uq.x, xf) + moe_dot16_q2_f4(uq.y, xf + 4);
 }
 
-inline void moe_dequant16_q3(uint lo2, uint hi1, half2 sc2, half2 bi2, threadgroup half4* dst) {
-    const half2 h0 = fma(as_type<half2>(( lo2         & 0x00030003u) | ((hi1 << 2u) & 0x00040004u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    const half2 h1 = fma(as_type<half2>(((lo2 >> 2u)  & 0x00030003u) | ((hi1 << 1u) & 0x00040004u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    const half2 h2 = fma(as_type<half2>(((lo2 >> 4u)  & 0x00030003u) | ( hi1        & 0x00040004u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    const half2 h3 = fma(as_type<half2>(((lo2 >> 6u)  & 0x00030003u) | ((hi1 >> 1u) & 0x00040004u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    const half2 h4 = fma(as_type<half2>(((lo2 >> 8u)  & 0x00030003u) | ((hi1 >> 2u) & 0x00040004u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    const half2 h5 = fma(as_type<half2>(((lo2 >> 10u) & 0x00030003u) | ((hi1 >> 3u) & 0x00040004u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    const half2 h6 = fma(as_type<half2>(((lo2 >> 12u) & 0x00030003u) | ((hi1 >> 4u) & 0x00040004u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    const half2 h7 = fma(as_type<half2>(((lo2 >> 14u) & 0x00030003u) | ((hi1 >> 5u) & 0x00040004u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    dst[0] = half4(h0.x, h1.x, h2.x, h3.x);
-    dst[1] = half4(h4.x, h5.x, h6.x, h7.x);
-    dst[2] = half4(h0.y, h1.y, h2.y, h3.y);
-    dst[3] = half4(h4.y, h5.y, h6.y, h7.y);
-}
-
 inline void moe_dequant16_q2(uint lo2, half2 sc2, half2 bi2, threadgroup half4* dst) {
-    const half2 h0 = fma(as_type<half2>(( lo2         & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    const half2 h1 = fma(as_type<half2>(((lo2 >> 2u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    const half2 h2 = fma(as_type<half2>(((lo2 >> 4u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    const half2 h3 = fma(as_type<half2>(((lo2 >> 6u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    const half2 h4 = fma(as_type<half2>(((lo2 >> 8u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    const half2 h5 = fma(as_type<half2>(((lo2 >> 10u) & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    const half2 h6 = fma(as_type<half2>(((lo2 >> 12u) & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    const half2 h7 = fma(as_type<half2>(((lo2 >> 14u) & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc2, bi2);
-    dst[0] = half4(h0.x, h1.x, h2.x, h3.x);
-    dst[1] = half4(h4.x, h5.x, h6.x, h7.x);
-    dst[2] = half4(h0.y, h1.y, h2.y, h3.y);
-    dst[3] = half4(h4.y, h5.y, h6.y, h7.y);
+    const half2 c1024 = half2(1024.0h);
+    const half2 p0 = fma(as_type<half2>(( lo2         & 0x00030003u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p1 = fma(as_type<half2>(((lo2 >> 2u)  & 0x00030003u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p2 = fma(as_type<half2>(((lo2 >> 4u)  & 0x00030003u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p3 = fma(as_type<half2>(((lo2 >> 6u)  & 0x00030003u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p4 = fma(as_type<half2>(((lo2 >> 8u)  & 0x00030003u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p5 = fma(as_type<half2>(((lo2 >> 10u) & 0x00030003u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p6 = fma(as_type<half2>(((lo2 >> 12u) & 0x00030003u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p7 = fma(as_type<half2>(((lo2 >> 14u) & 0x00030003u) | 0x64006400u) - c1024, sc2, bi2);
+    dst[0] = half4(p0, p1);
+    dst[1] = half4(p2, p3);
+    dst[2] = half4(p4, p5);
+    dst[3] = half4(p6, p7);
 }
 
 inline void moe_dequant32_q3(uint3 uq, half sc, half bi, threadgroup half4* dst) {
-    const half2 sc2 = half2(sc), bi2 = half2(bi);
-    moe_dequant16_q3(uq.x, uq.z,       sc2, bi2, dst);
-    moe_dequant16_q3(uq.y, uq.z >> 8u, sc2, bi2, dst + 4);
+    const uint w0 = uq.x, w1 = uq.y, w2 = uq.z;
+    const half2 c1024 = half2(1024.0h), sc2 = half2(sc), bi2 = half2(bi);
+    const half2 p0  = fma(as_type<half2>(( w0         & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p1  = fma(as_type<half2>(((w0 >> 3u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p2  = fma(as_type<half2>(((w0 >> 6u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p3  = fma(as_type<half2>(((w0 >> 9u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p4  = fma(as_type<half2>(((w0 >> 12u) & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p5  = fma(as_type<half2>(( w1         & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p6  = fma(as_type<half2>(((w1 >> 3u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p7  = fma(as_type<half2>(((w1 >> 6u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p8  = fma(as_type<half2>(((w1 >> 9u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p9  = fma(as_type<half2>(((w1 >> 12u) & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p10 = fma(as_type<half2>(( w2         & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p11 = fma(as_type<half2>(((w2 >> 3u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p12 = fma(as_type<half2>(((w2 >> 6u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p13 = fma(as_type<half2>(((w2 >> 9u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+    const half2 p14 = fma(as_type<half2>(((w2 >> 12u) & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+    const uint hi30 = ((w0 >> 15u) & 0x00010001u) | ((w1 >> 14u) & 0x00020002u) | ((w2 >> 13u) & 0x00040004u);
+    const half2 p15 = fma(as_type<half2>(hi30 | 0x64006400u) - c1024, sc2, bi2);
+    dst[0] = half4(p0,  p1);
+    dst[1] = half4(p2,  p3);
+    dst[2] = half4(p4,  p5);
+    dst[3] = half4(p6,  p7);
+    dst[4] = half4(p8,  p9);
+    dst[5] = half4(p10, p11);
+    dst[6] = half4(p12, p13);
+    dst[7] = half4(p14, p15);
 }
 
 inline void moe_dequant32_q2(uint2 uq, half sc, half bi, threadgroup half4* dst) {
@@ -348,13 +408,60 @@ inline void moe_dequant16_bits(const device uchar* blk32_p, uint half_idx, uint 
     if (ebits == 4u) {
         moe_dequant16_q4(moe_ld8(blk32_p + half_idx * 8u, a16), sc, bi, dst);
     } else if (ebits == 3u) {
-        const uint lo2 = moe_ld4(blk32_p + half_idx * 4u, a16);
-        const uint hi1 = moe_ld4(blk32_p + 8u, a16) >> (half_idx * 8u);
-        moe_dequant16_q3(lo2, hi1, half2(sc), half2(bi), dst);
+        const half2 c1024 = half2(1024.0h), sc2 = half2(sc), bi2 = half2(bi);
+        if (half_idx == 0u) {
+            const uint2 w01 = moe_ld8(blk32_p, a16);
+            const uint w0 = w01.x, w1 = w01.y;
+            const half2 p0 = fma(as_type<half2>(( w0         & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+            const half2 p1 = fma(as_type<half2>(((w0 >> 3u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+            const half2 p2 = fma(as_type<half2>(((w0 >> 6u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+            const half2 p3 = fma(as_type<half2>(((w0 >> 9u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+            const half2 p4 = fma(as_type<half2>(((w0 >> 12u) & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+            const half2 p5 = fma(as_type<half2>(( w1         & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+            const half2 p6 = fma(as_type<half2>(((w1 >> 3u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+            const half2 p7 = fma(as_type<half2>(((w1 >> 6u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+            dst[0] = half4(p0, p1); dst[1] = half4(p2, p3);
+            dst[2] = half4(p4, p5); dst[3] = half4(p6, p7);
+        } else {
+            const uint3 uq = moe_ld12(blk32_p, a16);
+            const uint w0 = uq.x, w1 = uq.y, w2 = uq.z;
+            const half2 p8  = fma(as_type<half2>(((w1 >> 9u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+            const half2 p9  = fma(as_type<half2>(((w1 >> 12u) & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+            const half2 p10 = fma(as_type<half2>(( w2         & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+            const half2 p11 = fma(as_type<half2>(((w2 >> 3u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+            const half2 p12 = fma(as_type<half2>(((w2 >> 6u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+            const half2 p13 = fma(as_type<half2>(((w2 >> 9u)  & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+            const half2 p14 = fma(as_type<half2>(((w2 >> 12u) & 0x00070007u) | 0x64006400u) - c1024, sc2, bi2);
+            const uint hi30 = ((w0 >> 15u) & 0x00010001u) | ((w1 >> 14u) & 0x00020002u) | ((w2 >> 13u) & 0x00040004u);
+            const half2 p15 = fma(as_type<half2>(hi30 | 0x64006400u) - c1024, sc2, bi2);
+            dst[0] = half4(p8,  p9);  dst[1] = half4(p10, p11);
+            dst[2] = half4(p12, p13); dst[3] = half4(p14, p15);
+        }
     } else {
         const uint lo2 = moe_ld4(blk32_p + half_idx * 4u, a16);
         moe_dequant16_q2(lo2, half2(sc), half2(bi), dst);
     }
+}
+
+// Fast 64-weight group dot (2x 32w blocks) using 8B/16B vectorized coalesced loads when aligned16:
+template <bool ALIGN2>
+inline float moe_dot64_bits_t(const device uchar* p, uint ebits, const thread half4* xv) {
+    const bool a16 = is_function_constant_defined(FC_MOE_ALIGNED16) && FC_MOE_ALIGNED16;
+    if (moe_routed_bits() == 4u) {
+        return moe_dot32(moe_ld16_t<ALIGN2>(p), xv) + moe_dot32(moe_ld16_t<ALIGN2>(p + 16u), xv + 8);
+    }
+    if (ebits == 3u) {
+        if (a16) {
+            // 64 weights = 24 bytes = 3x 64-bit aligned uint2 loads (1.5 loads per 32w)!
+            const device uint2* p2 = (const device uint2*)p;
+            const uint2 a = p2[0], b = p2[1], c = p2[2];
+            return moe_dot32_q3(uint3(a.x, a.y, b.x), xv) + moe_dot32_q3(uint3(b.y, c.x, c.y), xv + 8);
+        }
+        return moe_dot32_q3(moe_ld12_t<ALIGN2>(p), xv) + moe_dot32_q3(moe_ld12_t<ALIGN2>(p + 12u), xv + 8);
+    }
+    // Q2: 64 weights = 16 bytes = 1 single 128-bit uint4 load!
+    const uint4 q2_64 = moe_ld16_t<ALIGN2>(p);
+    return moe_dot32_q2(q2_64.xy, xv) + moe_dot32_q2(q2_64.zw, xv + 8);
 }
 
 inline const device uchar* moe_routed_expert_ptr(
@@ -2483,28 +2590,55 @@ kernel void tfc_q4d_moe_gu_impl(
     const device half* xr = X + (ulong)m * D;
     float ag[R], au[R];
     MOE_UNROLL for (uint r = 0u; r < R; ++r) { ag[r] = 0.0f; au[r] = 0.0f; }
-    for (uint blk = lane; blk < NBLK; blk += 32u) {
-        const uint g = is_g32 ? blk : (blk >> 1u);
-        half4 xv[8];
-        float xs = 0.0f;
-        const device half4* xp = (const device half4*)(xr + blk * 32u);
-        MOE_UNROLL for (uint j = 0u; j < 8u; ++j) {
-            const half4 h = xp[j]; xv[j] = h;
-            xs += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w));
+    if (!is_g32 && moe_routed_bits() != 4u) {
+        // g64 fast path for Q3/Q2/Q2.5: 64 weights per lane per iteration (8B/16B coalesced loads, half scale/bias loads)
+        for (uint g = lane; g < G; g += 32u) {
+            half4 xv[16];
+            float xs = 0.0f;
+            const device half4* xp = (const device half4*)(xr + g * 64u);
+            MOE_UNROLL for (uint j = 0u; j < 16u; ++j) {
+                const half4 h = xp[j]; xv[j] = h;
+                xs += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w));
+            }
+            float scg[R], big[R], scu[R], biu[R], dg[R], du[R];
+            MOE_UNROLL for (uint r = 0u; r < R; ++r) {
+                const ulong o = o0 + r;
+                dg[r]  = moe_dot64_bits_t<ALIGN2>(W_G + o * row_b_g + (ulong)g * (ebits_g * 8u), ebits_g, xv);
+                du[r]  = moe_dot64_bits_t<ALIGN2>(W_U + o * row_b_u + (ulong)g * (ebits_u * 8u), ebits_u, xv);
+                scg[r] = moe_bf_t<ALIGN2>(S_G + (o * G + g) * 2u);
+                big[r] = moe_bf_t<ALIGN2>(B_G + (o * G + g) * 2u);
+                scu[r] = moe_bf_t<ALIGN2>(S_U + (o * G + g) * 2u);
+                biu[r] = moe_bf_t<ALIGN2>(B_U + (o * G + g) * 2u);
+            }
+            MOE_UNROLL for (uint r = 0u; r < R; ++r) {
+                ag[r] = fma(scg[r], dg[r], fma(big[r], xs, ag[r]));
+                au[r] = fma(scu[r], du[r], fma(biu[r], xs, au[r]));
+            }
         }
-        float scg[R], big[R], scu[R], biu[R], dg[R], du[R];
-        MOE_UNROLL for (uint r = 0u; r < R; ++r) {
-            const ulong o = o0 + r;
-            dg[r]  = moe_dot32_bits_t<ALIGN2>(W_G + o * row_b_g + (ulong)blk * (ebits_g * 4u), ebits_g, xv);
-            du[r]  = moe_dot32_bits_t<ALIGN2>(W_U + o * row_b_u + (ulong)blk * (ebits_u * 4u), ebits_u, xv);
-            scg[r] = moe_bf_t<ALIGN2>(S_G + (o * G + g) * 2u);
-            big[r] = moe_bf_t<ALIGN2>(B_G + (o * G + g) * 2u);
-            scu[r] = moe_bf_t<ALIGN2>(S_U + (o * G + g) * 2u);
-            biu[r] = moe_bf_t<ALIGN2>(B_U + (o * G + g) * 2u);
-        }
-        MOE_UNROLL for (uint r = 0u; r < R; ++r) {
-            ag[r] = fma(scg[r], dg[r], fma(big[r], xs, ag[r]));
-            au[r] = fma(scu[r], du[r], fma(biu[r], xs, au[r]));
+    } else {
+        for (uint blk = lane; blk < NBLK; blk += 32u) {
+            const uint g = is_g32 ? blk : (blk >> 1u);
+            half4 xv[8];
+            float xs = 0.0f;
+            const device half4* xp = (const device half4*)(xr + blk * 32u);
+            MOE_UNROLL for (uint j = 0u; j < 8u; ++j) {
+                const half4 h = xp[j]; xv[j] = h;
+                xs += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w));
+            }
+            float scg[R], big[R], scu[R], biu[R], dg[R], du[R];
+            MOE_UNROLL for (uint r = 0u; r < R; ++r) {
+                const ulong o = o0 + r;
+                dg[r]  = moe_dot32_bits_t<ALIGN2>(W_G + o * row_b_g + (ulong)blk * (ebits_g * 4u), ebits_g, xv);
+                du[r]  = moe_dot32_bits_t<ALIGN2>(W_U + o * row_b_u + (ulong)blk * (ebits_u * 4u), ebits_u, xv);
+                scg[r] = moe_bf_t<ALIGN2>(S_G + (o * G + g) * 2u);
+                big[r] = moe_bf_t<ALIGN2>(B_G + (o * G + g) * 2u);
+                scu[r] = moe_bf_t<ALIGN2>(S_U + (o * G + g) * 2u);
+                biu[r] = moe_bf_t<ALIGN2>(B_U + (o * G + g) * 2u);
+            }
+            MOE_UNROLL for (uint r = 0u; r < R; ++r) {
+                ag[r] = fma(scg[r], dg[r], fma(big[r], xs, ag[r]));
+                au[r] = fma(scu[r], du[r], fma(biu[r], xs, au[r]));
+            }
         }
     }
     MOE_UNROLL for (uint r = 0u; r < R; ++r) {
@@ -2540,14 +2674,34 @@ kernel void tfc_q4d_moe_gu_sh1_impl(
     const uint D = FC_MOE_D, I = FC_MOE_I, KT = FC_MOE_K, NBLK = D >> 5u;
     const uint slot = tgid.y;
     const bool sh = (slot == KT);
-    const bool is_g32 = sh ? moe_sh_is_g32() : moe_r_is_g32();
-    const uint G = is_g32 ? (D >> 5u) : (D >> 6u);
-    const ulong ES = (ulong)I * G * 2u;
-    uint ebits_g = 4u, ebits_u = 4u;
-    const device uchar *W_G, *S_G, *B_G, *W_U, *S_U, *B_U;
+    const uint o0 = (tgid.x * NSG + sg) * R;
+    float ag[R], au[R];
+    MOE_UNROLL for (uint r = 0u; r < R; ++r) { ag[r] = 0.0f; au[r] = 0.0f; }
     if (sh) {
-        W_G = WSG; S_G = SSG; B_G = BSG;
-        W_U = WSU; S_U = SSU; B_U = BSU;
+        const bool sh_g32 = moe_sh_is_g32();
+        const uint G_sh = sh_g32 ? (D >> 5u) : (D >> 6u);
+        const ulong row_b = (ulong)NBLK * 16ul;
+        for (uint blk = lane; blk < NBLK; blk += 32u) {
+            const uint g = sh_g32 ? blk : (blk >> 1u);
+            half4 xv[8];
+            float xs = 0.0f;
+            const device half4* xp = (const device half4*)(X + blk * 32u);
+            MOE_UNROLL for (uint j = 0u; j < 8u; ++j) {
+                const half4 h = xp[j]; xv[j] = h;
+                xs += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w));
+            }
+            MOE_UNROLL for (uint r = 0u; r < R; ++r) {
+                const ulong o = o0 + r;
+                const float dg = moe_dot32(moe_ld16_sh_t<ALIGN2>(WSG + o * row_b + (ulong)blk * 16ul), xv);
+                const float du = moe_dot32(moe_ld16_sh_t<ALIGN2>(WSU + o * row_b + (ulong)blk * 16ul), xv);
+                const float scg = moe_bf_t<ALIGN2>(SSG + (o * G_sh + g) * 2u);
+                const float big = moe_bf_t<ALIGN2>(BSG + (o * G_sh + g) * 2u);
+                const float scu = moe_bf_t<ALIGN2>(SSU + (o * G_sh + g) * 2u);
+                const float biu = moe_bf_t<ALIGN2>(BSU + (o * G_sh + g) * 2u);
+                ag[r] = fma(scg, dg, fma(big, xs, ag[r]));
+                au[r] = fma(scu, du, fma(biu, xs, au[r]));
+            }
+        }
     } else {
         threadgroup uint s_expert;
         if (sg == 0u) {
@@ -2595,38 +2749,61 @@ kernel void tfc_q4d_moe_gu_sh1_impl(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint e = s_expert;
-        W_G = moe_routed_expert_ptr(WG, META_G, e, (ulong)I, D, ebits_g);
-        S_G = SG + (ulong)e * ES; B_G = BG + (ulong)e * ES;
-        W_U = moe_routed_expert_ptr(WU, META_U, e, (ulong)I, D, ebits_u);
-        S_U = SU + (ulong)e * ES; B_U = BU + (ulong)e * ES;
-    }
-    const ulong row_b_g = (ulong)NBLK * (ulong)(ebits_g * 4u);
-    const ulong row_b_u = (ulong)NBLK * (ulong)(ebits_u * 4u);
-    const uint o0 = (tgid.x * NSG + sg) * R;
-    float ag[R], au[R];
-    MOE_UNROLL for (uint r = 0u; r < R; ++r) { ag[r] = 0.0f; au[r] = 0.0f; }
-    for (uint blk = lane; blk < NBLK; blk += 32u) {
-        const uint g = is_g32 ? blk : (blk >> 1u);
-        half4 xv[8];
-        float xs = 0.0f;
-        const device half4* xp = (const device half4*)(X + blk * 32u);
-        MOE_UNROLL for (uint j = 0u; j < 8u; ++j) {
-            const half4 h = xp[j]; xv[j] = h;
-            xs += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w));
-        }
-        float scg[R], big[R], scu[R], biu[R], dg[R], du[R];
-        MOE_UNROLL for (uint r = 0u; r < R; ++r) {
-            const ulong o = o0 + r;
-            dg[r]  = moe_dot32_bits_t<ALIGN2>(W_G + o * row_b_g + (ulong)blk * (ebits_g * 4u), ebits_g, xv);
-            du[r]  = moe_dot32_bits_t<ALIGN2>(W_U + o * row_b_u + (ulong)blk * (ebits_u * 4u), ebits_u, xv);
-            scg[r] = moe_bf_t<ALIGN2>(S_G + (o * G + g) * 2u);
-            big[r] = moe_bf_t<ALIGN2>(B_G + (o * G + g) * 2u);
-            scu[r] = moe_bf_t<ALIGN2>(S_U + (o * G + g) * 2u);
-            biu[r] = moe_bf_t<ALIGN2>(B_U + (o * G + g) * 2u);
-        }
-        MOE_UNROLL for (uint r = 0u; r < R; ++r) {
-            ag[r] = fma(scg[r], dg[r], fma(big[r], xs, ag[r]));
-            au[r] = fma(scu[r], du[r], fma(biu[r], xs, au[r]));
+        const bool r_g32 = moe_r_is_g32();
+        const uint G_r = r_g32 ? (D >> 5u) : (D >> 6u);
+        const ulong ES_r = (ulong)I * G_r * 2u;
+        uint ebits_g = 4u, ebits_u = 4u;
+        const device uchar* W_G = moe_routed_expert_ptr(WG, META_G, e, (ulong)I, D, ebits_g);
+        const device uchar* S_G = SG + (ulong)e * ES_r;
+        const device uchar* B_G = BG + (ulong)e * ES_r;
+        const device uchar* W_U = moe_routed_expert_ptr(WU, META_U, e, (ulong)I, D, ebits_u);
+        const device uchar* S_U = SU + (ulong)e * ES_r;
+        const device uchar* B_U = BU + (ulong)e * ES_r;
+        const ulong row_b_g = (ulong)NBLK * (ulong)(ebits_g * 4u);
+        const ulong row_b_u = (ulong)NBLK * (ulong)(ebits_u * 4u);
+        if (!r_g32 && moe_routed_bits() != 4u) {
+            for (uint g = lane; g < G_r; g += 32u) {
+                half4 xv[16];
+                float xs = 0.0f;
+                const device half4* xp = (const device half4*)(X + g * 64u);
+                MOE_UNROLL for (uint j = 0u; j < 16u; ++j) {
+                    const half4 h = xp[j]; xv[j] = h;
+                    xs += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w));
+                }
+                MOE_UNROLL for (uint r = 0u; r < R; ++r) {
+                    const ulong o = o0 + r;
+                    const float dg  = moe_dot64_bits_t<ALIGN2>(W_G + o * row_b_g + (ulong)g * (ebits_g * 8u), ebits_g, xv);
+                    const float du  = moe_dot64_bits_t<ALIGN2>(W_U + o * row_b_u + (ulong)g * (ebits_u * 8u), ebits_u, xv);
+                    const float scg = moe_bf_t<ALIGN2>(S_G + (o * G_r + g) * 2u);
+                    const float big = moe_bf_t<ALIGN2>(B_G + (o * G_r + g) * 2u);
+                    const float scu = moe_bf_t<ALIGN2>(S_U + (o * G_r + g) * 2u);
+                    const float biu = moe_bf_t<ALIGN2>(B_U + (o * G_r + g) * 2u);
+                    ag[r] = fma(scg, dg, fma(big, xs, ag[r]));
+                    au[r] = fma(scu, du, fma(biu, xs, au[r]));
+                }
+            }
+        } else {
+            for (uint blk = lane; blk < NBLK; blk += 32u) {
+                const uint g = r_g32 ? blk : (blk >> 1u);
+                half4 xv[8];
+                float xs = 0.0f;
+                const device half4* xp = (const device half4*)(X + blk * 32u);
+                MOE_UNROLL for (uint j = 0u; j < 8u; ++j) {
+                    const half4 h = xp[j]; xv[j] = h;
+                    xs += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w));
+                }
+                MOE_UNROLL for (uint r = 0u; r < R; ++r) {
+                    const ulong o = o0 + r;
+                    const float dg  = moe_dot32_bits_t<ALIGN2>(W_G + o * row_b_g + (ulong)blk * (ebits_g * 4u), ebits_g, xv);
+                    const float du  = moe_dot32_bits_t<ALIGN2>(W_U + o * row_b_u + (ulong)blk * (ebits_u * 4u), ebits_u, xv);
+                    const float scg = moe_bf_t<ALIGN2>(S_G + (o * G_r + g) * 2u);
+                    const float big = moe_bf_t<ALIGN2>(B_G + (o * G_r + g) * 2u);
+                    const float scu = moe_bf_t<ALIGN2>(S_U + (o * G_r + g) * 2u);
+                    const float biu = moe_bf_t<ALIGN2>(B_U + (o * G_r + g) * 2u);
+                    ag[r] = fma(scg, dg, fma(big, xs, ag[r]));
+                    au[r] = fma(scu, du, fma(biu, xs, au[r]));
+                }
+            }
         }
     }
     MOE_UNROLL for (uint r = 0u; r < R; ++r) {
@@ -2658,21 +2835,21 @@ kernel void tfc_q4d_moe_dn_impl(
     const uint ob = (tgid.x * NSG + sg) * R;
     float acc[NP];
     MOE_UNROLL for (uint p = 0u; p < NP; ++p) acc[p] = 0.0f;
-    for (uint j = 0u; j <= KT; ++j) {
-        const bool sh = (j == KT);
-        const uint e = sh ? 0u : IDX[(ulong)m * KT + j];
-        const float wj = sh ? SGT[m] : WT[(ulong)m * KT + j];
+    const uint gh_r = r_g32 ? hl : (hl >> 1u);
+    const bool r_a16 = is_function_constant_defined(FC_MOE_ALIGNED16) && FC_MOE_ALIGNED16;
+    const bool even_hl = ((hl & 1u) == 0u);
+    // Routed experts: compile-time constant ebits for Q4/Q3 (zero dead-branch register bloat!)
+    for (uint j = 0u; j < KT; ++j) {
+        const uint e = IDX[(ulong)m * KT + j];
+        const float wj = WT[(ulong)m * KT + j];
         uint ebits = 4u;
-        const device uchar* W_D = sh ? WSD : moe_routed_expert_ptr(WD, META_D, e, (ulong)D, I, ebits);
-        const device uchar* S_D = sh ? SSD : SD + (ulong)e * ES_r;
-        const device uchar* B_D = sh ? BSD : BD + (ulong)e * ES_r;
-        const bool g32_e = sh ? sh_g32 : r_g32;
-        const uint G_e = sh ? G_sh : G_r;
-        const uint gh = g32_e ? hl : (hl >> 1u);
+        const device uchar* W_D = moe_routed_expert_ptr(WD, META_D, e, (ulong)D, I, ebits);
+        const device uchar* S_D = SD + (ulong)e * ES_r;
+        const device uchar* B_D = BD + (ulong)e * ES_r;
         const ulong row_b = (ulong)NBLK * (ulong)(ebits * 4u);
         half4 xv[8];
         float xs = 0.0f;
-        const device half4* xp = (const device half4*)(MID + (ulong)(sh ? S + m : m * KT + j) * I + hl * 32u);
+        const device half4* xp = (const device half4*)(MID + (ulong)(m * KT + j) * I + hl * 32u);
         MOE_UNROLL for (uint t = 0u; t < 8u; ++t) {
             const half4 h = xp[t]; xv[t] = h;
             xs += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w));
@@ -2680,12 +2857,39 @@ kernel void tfc_q4d_moe_dn_impl(
         float dpv[NP], scv[NP], biv[NP];
         MOE_UNROLL for (uint p = 0u; p < NP; ++p) {
             const ulong o = ob + p * RPP + sub;
-            dpv[p] = moe_dot32_bits_t<ALIGN2>(W_D + o * row_b + (ulong)hl * (ebits * 4u), ebits, xv);
-            scv[p] = moe_bf_t<ALIGN2>(S_D + (o * G_e + gh) * 2u);
-            biv[p] = moe_bf_t<ALIGN2>(B_D + (o * G_e + gh) * 2u);
+            const device uchar* wp = W_D + o * row_b + (ulong)hl * (ebits * 4u);
+            if (moe_routed_bits() == 4u) {
+                dpv[p] = moe_dot32(moe_ld16_t<ALIGN2>(wp), xv);
+            } else if (ebits == 3u) {
+                dpv[p] = moe_dot32_q3(r_a16 ? moe_ld12_aligned4(wp, even_hl) : moe_ld12_t<ALIGN2>(wp), xv);
+            } else {
+                dpv[p] = moe_dot32_q2(moe_ld8_t<ALIGN2>(wp), xv);
+            }
+            scv[p] = moe_bf_t<ALIGN2>(S_D + (o * G_r + gh_r) * 2u);
+            biv[p] = moe_bf_t<ALIGN2>(B_D + (o * G_r + gh_r) * 2u);
         }
         MOE_UNROLL for (uint p = 0u; p < NP; ++p) {
             acc[p] = fma(wj, fma(scv[p], dpv[p], biv[p] * xs), acc[p]);
+        }
+    }
+    // Shared expert (always Q4; uses moe_ld16_sh_t so mixed routed-A16 + shared-A2 tier is 100% safe!)
+    {
+        const float wj = SGT[m];
+        const uint gh_sh = sh_g32 ? hl : (hl >> 1u);
+        const ulong row_b_sh = (ulong)NBLK * 16ul;
+        half4 xv[8];
+        float xs = 0.0f;
+        const device half4* xp = (const device half4*)(MID + (ulong)(S + m) * I + hl * 32u);
+        MOE_UNROLL for (uint t = 0u; t < 8u; ++t) {
+            const half4 h = xp[t]; xv[t] = h;
+            xs += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w));
+        }
+        MOE_UNROLL for (uint p = 0u; p < NP; ++p) {
+            const ulong o = ob + p * RPP + sub;
+            const float dp = moe_dot32(moe_ld16_sh_t<ALIGN2>(WSD + o * row_b_sh + (ulong)hl * 16ul), xv);
+            const float sc = moe_bf_t<ALIGN2>(SSD + (o * G_sh + gh_sh) * 2u);
+            const float bi = moe_bf_t<ALIGN2>(BSD + (o * G_sh + gh_sh) * 2u);
+            acc[p] = fma(wj, fma(sc, dp, bi * xs), acc[p]);
         }
     }
     MOE_UNROLL for (uint p = 0u; p < NP; ++p) {

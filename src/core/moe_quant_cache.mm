@@ -31,8 +31,8 @@ namespace mi {
 
 namespace {
 
-constexpr char     kMoeCacheMagic[16] = {'M','O','M','E','T','A','L','_','M','O','E','Q','V','1','0','0'};
-constexpr uint64_t kMoeCacheVersion   = 1ull;
+constexpr char     kMoeCacheMagic[16] = {'M','O','M','E','T','A','L','_','M','O','E','Q','V','2','0','0'};
+constexpr uint64_t kMoeCacheVersion   = 2ull;
 constexpr uint64_t kMaxHeaderBytes    = 100ull * 1024ull * 1024ull;
 
 struct alignas(8) MoeCacheHeader {
@@ -387,17 +387,23 @@ void MoeQuantCache::release() {
 }
 
 void MoeQuantCache::pack_q3_block32(const uint8_t q[32], uint32_t out[3]) noexcept {
+    // Contiguous 3-bit half2-paired layout (3 uint32_t = 12B per 32 weights, zero bitplane merge for 30/32 weights):
+    //   w0: pairs (q0,q1)..(q8,q9)   at shifts (0,16),(3,19),(6,22),(9,25),(12,28) + b15=q30[0], b31=q31[0]
+    //   w1: pairs (q10,q11)..(q18,q19) at same shifts                              + b15=q30[1], b31=q31[1]
+    //   w2: pairs (q20,q21)..(q28,q29) at same shifts                              + b15=q30[2], b31=q31[2]
     uint32_t w0 = 0u, w1 = 0u, w2 = 0u;
-    for (uint32_t k = 0u; k < 16u; ++k) {
-        w0 |= static_cast<uint32_t>(q[k] & 3u) << (2u * k);
-        w1 |= static_cast<uint32_t>(q[16u + k] & 3u) << (2u * k);
+    for (uint32_t k = 0u; k < 5u; ++k) {
+        const uint32_t sh = 3u * k;
+        w0 |= (static_cast<uint32_t>(q[2u * k + 0u] & 7u) << sh)
+            | (static_cast<uint32_t>(q[2u * k + 1u] & 7u) << (16u + sh));
+        w1 |= (static_cast<uint32_t>(q[10u + 2u * k + 0u] & 7u) << sh)
+            | (static_cast<uint32_t>(q[10u + 2u * k + 1u] & 7u) << (16u + sh));
+        w2 |= (static_cast<uint32_t>(q[20u + 2u * k + 0u] & 7u) << sh)
+            | (static_cast<uint32_t>(q[20u + 2u * k + 1u] & 7u) << (16u + sh));
     }
-    for (uint32_t k = 0u; k < 8u; ++k) {
-        w2 |= static_cast<uint32_t>((q[k]       >> 2u) & 1u) << (0u  + k);
-        w2 |= static_cast<uint32_t>((q[16u + k] >> 2u) & 1u) << (8u  + k);
-        w2 |= static_cast<uint32_t>((q[8u + k]  >> 2u) & 1u) << (16u + k);
-        w2 |= static_cast<uint32_t>((q[24u + k] >> 2u) & 1u) << (24u + k);
-    }
+    w0 |= (static_cast<uint32_t>((q[30] >> 0u) & 1u) << 15u) | (static_cast<uint32_t>((q[31] >> 0u) & 1u) << 31u);
+    w1 |= (static_cast<uint32_t>((q[30] >> 1u) & 1u) << 15u) | (static_cast<uint32_t>((q[31] >> 1u) & 1u) << 31u);
+    w2 |= (static_cast<uint32_t>((q[30] >> 2u) & 1u) << 15u) | (static_cast<uint32_t>((q[31] >> 2u) & 1u) << 31u);
     out[0] = w0;
     out[1] = w1;
     out[2] = w2;
@@ -405,19 +411,30 @@ void MoeQuantCache::pack_q3_block32(const uint8_t q[32], uint32_t out[3]) noexce
 
 void MoeQuantCache::unpack_q3_block32(const uint32_t in[3], uint8_t q[32]) noexcept {
     const uint32_t w0 = in[0], w1 = in[1], w2 = in[2];
-    for (uint32_t k = 0u; k < 8u; ++k) {
-        q[k]       = static_cast<uint8_t>(((w0 >> (2u * k))       & 3u) | (((w2 >> (0u  + k)) & 1u) << 2u));
-        q[8u + k]  = static_cast<uint8_t>(((w0 >> (16u + 2u * k)) & 3u) | (((w2 >> (16u + k)) & 1u) << 2u));
-        q[16u + k] = static_cast<uint8_t>(((w1 >> (2u * k))       & 3u) | (((w2 >> (8u  + k)) & 1u) << 2u));
-        q[24u + k] = static_cast<uint8_t>(((w1 >> (16u + 2u * k)) & 3u) | (((w2 >> (24u + k)) & 1u) << 2u));
+    for (uint32_t k = 0u; k < 5u; ++k) {
+        const uint32_t sh = 3u * k;
+        q[2u * k + 0u]       = static_cast<uint8_t>((w0 >> sh) & 7u);
+        q[2u * k + 1u]       = static_cast<uint8_t>((w0 >> (16u + sh)) & 7u);
+        q[10u + 2u * k + 0u] = static_cast<uint8_t>((w1 >> sh) & 7u);
+        q[10u + 2u * k + 1u] = static_cast<uint8_t>((w1 >> (16u + sh)) & 7u);
+        q[20u + 2u * k + 0u] = static_cast<uint8_t>((w2 >> sh) & 7u);
+        q[20u + 2u * k + 1u] = static_cast<uint8_t>((w2 >> (16u + sh)) & 7u);
     }
+    q[30] = static_cast<uint8_t>(((w0 >> 15u) & 1u) | (((w1 >> 15u) & 1u) << 1u) | (((w2 >> 15u) & 1u) << 2u));
+    q[31] = static_cast<uint8_t>(((w0 >> 31u) & 1u) | (((w1 >> 31u) & 1u) << 1u) | (((w2 >> 31u) & 1u) << 2u));
 }
 
 void MoeQuantCache::pack_q2_block32(const uint8_t q[32], uint32_t out[2]) noexcept {
+    // Zero-swizzle half2-paired Q2 layout (2 uint32_t = 8B per 32 weights):
+    //   w0: pairs (q0,q1)..(q14,q15) at shifts (0,16),(2,18),..,(14,30)
+    //   w1: pairs (q16,q17)..(q30,q31) at same shifts
     uint32_t w0 = 0u, w1 = 0u;
-    for (uint32_t k = 0u; k < 16u; ++k) {
-        w0 |= static_cast<uint32_t>(q[k] & 3u) << (2u * k);
-        w1 |= static_cast<uint32_t>(q[16u + k] & 3u) << (2u * k);
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        const uint32_t sh = 2u * k;
+        w0 |= (static_cast<uint32_t>(q[2u * k + 0u] & 3u) << sh)
+            | (static_cast<uint32_t>(q[2u * k + 1u] & 3u) << (16u + sh));
+        w1 |= (static_cast<uint32_t>(q[16u + 2u * k + 0u] & 3u) << sh)
+            | (static_cast<uint32_t>(q[16u + 2u * k + 1u] & 3u) << (16u + sh));
     }
     out[0] = w0;
     out[1] = w1;
@@ -425,9 +442,12 @@ void MoeQuantCache::pack_q2_block32(const uint8_t q[32], uint32_t out[2]) noexce
 
 void MoeQuantCache::unpack_q2_block32(const uint32_t in[2], uint8_t q[32]) noexcept {
     const uint32_t w0 = in[0], w1 = in[1];
-    for (uint32_t k = 0u; k < 16u; ++k) {
-        q[k]       = static_cast<uint8_t>((w0 >> (2u * k)) & 3u);
-        q[16u + k] = static_cast<uint8_t>((w1 >> (2u * k)) & 3u);
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        const uint32_t sh = 2u * k;
+        q[2u * k + 0u]       = static_cast<uint8_t>((w0 >> sh) & 3u);
+        q[2u * k + 1u]       = static_cast<uint8_t>((w0 >> (16u + sh)) & 3u);
+        q[16u + 2u * k + 0u] = static_cast<uint8_t>((w1 >> sh) & 3u);
+        q[16u + 2u * k + 1u] = static_cast<uint8_t>((w1 >> (16u + sh)) & 3u);
     }
 }
 
