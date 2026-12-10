@@ -90,6 +90,8 @@ inline void print_usage() {
         "  --no-keep-warm         Disable periodic idle GPU/ANE keep-warm pings in serve mode\n"
         "  --no-nvfp4-act         Inkling: skip NVFP4 activation rounding (faster, slight diff)\n"
         "  --ple-resident         Qwen4: load PLE n-gram tables into owned anonymous RAM via parallel pread (requires >=48 GB RAM; default: off / mmap)\n"
+        "  --moe-batched MODE     Qwen4 M=17..32 MoE dispatch mode: grouped|per-slot (default: grouped)\n"
+        "  --metal-runner MODE    Qwen4 decode/verify Metal runner: mtl4|mtl3 (default: mtl4)\n"
         "  --hc-bits N            Qwen4 HyperConnection mixer precision: 16|8|6|4 (default: 8 on BF16 HC)\n"
         "  --moe-bits MODE        Qwen4 routed MoE expert precision: auto|4|4g64|3|2.5 (default: auto)\n"
         "  --head-bits N          Qwen4 LM head precision: 8|6|4 (default: native / 8)\n"
@@ -201,6 +203,10 @@ struct CliOptions {
     bool exact_nvfp4_act = true;
     bool enable_pld = true;
     bool ple_resident = false;
+    std::string moe_batched = "grouped";
+    bool moe_batched_explicit = false;
+    std::string metal_runner = "mtl4";
+    bool metal_runner_explicit = false;
     int hc_bits = 0; // 0 = auto (8 on BF16 HC), else 16|8|6|4
     std::string moe_bits = "auto"; // auto|4|4g64|3|2.5
     int head_bits = 0; // 0 = auto (native), else 8|6|4
@@ -335,6 +341,8 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
             else if (a == "--raw") raw_prompt = true;
             else if (a == "--no-nvfp4-act") exact_nvfp4_act = false;
             else if (a == "--ple-resident") ple_resident = true;
+            else if (a == "--moe-batched") { moe_batched = next(); moe_batched_explicit = true; }
+            else if (a == "--metal-runner") { metal_runner = next(); metal_runner_explicit = true; }
             else if (a == "--hc-bits") hc_bits = parse_strict_int(next(), a);
             else if (a == "--moe-bits") moe_bits = next();
             else if (a == "--head-bits") head_bits = parse_strict_int(next(), a);
@@ -498,6 +506,32 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
         std::fprintf(stderr, "Error: invalid --effort \"%s\" (expected none|minimal|low|medium|high|xhigh|max).\n",
                      effort.c_str());
         return false;
+    }
+    if (moe_batched_explicit) {
+        mi::MoeBatched mb{};
+        if (!mi::parse_moe_batched(moe_batched, mb)) {
+            std::fprintf(stderr, "Error: invalid --moe-batched \"%s\" (expected grouped|per-slot).\n", moe_batched.c_str());
+            return false;
+        }
+        mi::engine_rt().moe_batched.store(static_cast<int>(mb), std::memory_order_relaxed);
+    } else if (const char* env_mb = std::getenv("MOMETAL_MOE_BATCHED")) {
+        mi::MoeBatched mb{};
+        if (mi::parse_moe_batched(env_mb, mb)) {
+            mi::engine_rt().moe_batched.store(static_cast<int>(mb), std::memory_order_relaxed);
+        }
+    }
+    if (metal_runner_explicit) {
+        mi::MetalRunner mr{};
+        if (!mi::parse_metal_runner(metal_runner, mr)) {
+            std::fprintf(stderr, "Error: invalid --metal-runner \"%s\" (expected mtl4|mtl3).\n", metal_runner.c_str());
+            return false;
+        }
+        mi::engine_rt().metal_runner.store(static_cast<int>(mr), std::memory_order_relaxed);
+    } else if (const char* env_mr = std::getenv("MOMETAL_METAL_RUNNER")) {
+        mi::MetalRunner mr{};
+        if (mi::parse_metal_runner(env_mr, mr)) {
+            mi::engine_rt().metal_runner.store(static_cast<int>(mr), std::memory_order_relaxed);
+        }
     }
     cache_max_bytes = static_cast<uint64_t>(max_disk_cache_gb) * 1024ull * 1024ull * 1024ull;
     return true;

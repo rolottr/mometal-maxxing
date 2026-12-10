@@ -150,7 +150,7 @@ struct MoeShape {
     uint32_t max_rows = 512;
 };
 
-constexpr uint32_t MOE_DECODE_MAX_ROWS = 16;
+constexpr uint32_t MOE_DECODE_MAX_ROWS = 32;
 constexpr uint32_t MOE_GEMV_MAX_ROWS = 96;
 constexpr uint32_t MOE_R1_ROWS = 2;
 constexpr uint32_t MOE_RT_BM = 32;

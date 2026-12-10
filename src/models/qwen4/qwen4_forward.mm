@@ -1,4 +1,5 @@
 #include "qwen4_impl.hpp"
+#include "engine_rt.hpp"
 
 namespace mi {
 
@@ -49,7 +50,8 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     bool ple_ready = !psplit || ples.empty() || verify;
 
     const bool serial_dec = (small && !profiling);
-    const bool use_mtl4 = dsplit && mtl4.ready();
+    const bool want_mtl4 = mi::engine_rt().metal_runner.load(std::memory_order_relaxed) != static_cast<int>(mi::MetalRunner::Mtl3);
+    const bool use_mtl4 = dsplit && mtl4.ready() && want_mtl4;
     static const bool mtl4_fb_env = (std::getenv("MOMETAL_MTL4_FEEDBACK") != nullptr &&
                                      std::string(std::getenv("MOMETAL_MTL4_FEEDBACK")) == "1");
     const bool mtl4_want_gpu = mtl4_fb_env && (gpu_ms != nullptr);
@@ -144,7 +146,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         cut(kProfCommit);
     }
     if (mtp.commit) {
-        const bool tree_gdn_path = is_tree || (verify && M > q4m::Branches::kDecodeRows && M <= q4m::Branches::kVerifyRows);
+        const bool tree_gdn_path = is_tree || (verify && M > 16u && M <= q4m::Branches::kVerifyRows);
         const bool can_fuse_gdn = tree_gdn_path || (small && mtp.commit_path.is_linear);
         if (can_fuse_gdn) {
             gdn_flush_keep = mtp.keep;
@@ -262,7 +264,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
                 br.encode_gdn_verify_tree(enc, L.gdn, gdn[static_cast<size_t>(st.state)], x, y, *tree, *gv_ptr,
                                           br_inj ? h : nil, br_inj ? inject : nil,
                                           has_gdn_flush_path ? &gdn_flush_path : nullptr);
-            } else if (verify && M > q4m::Branches::kDecodeRows && M <= q4m::Branches::kVerifyRows) {
+            } else if (verify && M > 16u && M <= q4m::Branches::kVerifyRows) {
                 const q4m::VerifyTree lin_tree = q4m::VerifyTree::make_linear(M);
                 br.encode_gdn_verify_tree(enc, L.gdn, gdn[static_cast<size_t>(st.state)], x, y, lin_tree, *gv_ptr,
                                           br_inj ? h : nil, br_inj ? inject : nil,

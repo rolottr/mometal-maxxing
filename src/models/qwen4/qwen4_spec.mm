@@ -870,7 +870,8 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         for (int j = 1; j < B; ++j)
             std::memcpy(h_dst + static_cast<size_t>(j) * H_sz, D.mask_embed.data(), H_sz * sizeof(float));
         @autoreleasepool {
-            if (I.mtl4.ready()) {
+            const bool want_mtl4 = mi::engine_rt().metal_runner.load(std::memory_order_relaxed) != static_cast<int>(mi::MetalRunner::Mtl3);
+            if (I.mtl4.ready() && want_mtl4) {
                 static const bool mtl4_fb = (std::getenv("MOMETAL_MTL4_FEEDBACK") != nullptr &&
                                              std::string(std::getenv("MOMETAL_MTL4_FEEDBACK")) == "1");
                 const bool want_gpu = mtl4_fb && (stats != nullptr || trace);

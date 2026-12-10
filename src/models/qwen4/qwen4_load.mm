@@ -1,4 +1,5 @@
 #include "qwen4_impl.hpp"
+#include "engine_rt.hpp"
 
 namespace mi {
 
@@ -1259,6 +1260,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     I.mtl4.init(I.ctx, /*max_split_cbs=*/16u, /*params_ring_bytes=*/2u << 20);
     {
         auto& rt = mi::engine_rt();
+        rt.has_metal_runner.store(I.mtl4.ready(), std::memory_order_relaxed);
         rt.has_spec_mode.store(true, std::memory_order_relaxed);
         rt.has_max_verify_tokens.store(true, std::memory_order_relaxed);
         rt.has_df_chain_blocks.store(true, std::memory_order_relaxed);

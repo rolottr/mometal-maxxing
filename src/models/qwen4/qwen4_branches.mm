@@ -101,9 +101,9 @@ struct Branches::Impl {
                                                   (head.bits == 4u && head.tile_bits == 4u));
         const bool use_q4_g32 = (!use_sb && head.bits == 4u && head.group_size == 32u);
         const bool use_t288 = (!use_sb && M >= 2u && M <= 8u && head.tile.valid() && head.bits == 4u && head.group_size == 64u && head_t288_max != nil);
-        const bool use_mma32 = (use_q4_g32 && M >= 17u && M <= 32u && head_mma32 != nil);
+        const bool use_mma32 = (!use_sb && M >= 17u && M <= 32u && head_mma32 != nil);
         const bool use_mma16 = (!use_mma32 && M >= 9u && M <= ((use_sb || use_q4_g32) ? 32u : 16u) && head_mma16 != nil);
-        const bool use_mma8 = use_t288 || (M >= 2u && M <= 8u && head_mma8 != nil);
+        const bool use_mma8 = use_t288 || (!use_mma32 && !use_mma16 && M >= 2u && M <= 8u && head_mma8 != nil);
         const bool use_mma = use_mma32 || use_mma16 || use_mma8;
         const uint32_t n_tg = use_mma32 ? ceil_div(head.out, 16u) : (use_mma ? ceil_div(head.out, 32u) : ceil_div(head.out, 8u));
         const uint32_t grid_y = use_mma16 ? ceil_div(M, 16u) : 1u;
@@ -424,6 +424,11 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
                         {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
                     if (I.head_mma16 != nil && [(id<MTLComputePipelineState>)I.head_mma16 maxTotalThreadsPerThreadgroup] < 256u)
                         I.head_mma16 = nil;
+                    I.head_mma32 = make_tfc_pipeline(
+                        dev, tfc_head_lib, head_a2 ? "tfc_head_q8_mma32_max_a2" : "tfc_head_q8_mma32_max", head_u32,
+                        {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
+                    if (I.head_mma32 != nil && [(id<MTLComputePipelineState>)I.head_mma32 maxTotalThreadsPerThreadgroup] < 256u)
+                        I.head_mma32 = nil;
                 }
             } else {
                 I.head_max = make_tfc_pipeline(
@@ -453,6 +458,11 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
                         {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
                     if (I.head_mma16 != nil && [(id<MTLComputePipelineState>)I.head_mma16 maxTotalThreadsPerThreadgroup] < 256u)
                         I.head_mma16 = nil;
+                    I.head_mma32 = make_tfc_pipeline(
+                        dev, tfc_head_lib, "tfc_head_mma32_max", head_u32,
+                        {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
+                    if (I.head_mma32 != nil && [(id<MTLComputePipelineState>)I.head_mma32 maxTotalThreadsPerThreadgroup] < 256u)
+                        I.head_mma32 = nil;
                     if (head->tile.valid() && head->group_size == 64u) {
                         I.head_t288_max = make_tfc_pipeline(
                             dev, tfc_head_lib, "tfc_head_t288_max",
@@ -874,7 +884,8 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
         return;
     }
 
-    if (M <= kDecodeRows && ((M <= 2u && I.gdn_in[0] != nil) || (M >= 3u && I.gdn_in_m8[0] != nil))) {
+    const bool gdn_core_ok = (I.gdn_core_512_p1 == nil || M <= 8u);
+    if (M <= kDecodeRows && gdn_core_ok && ((M <= 2u && I.gdn_in[0] != nil) || (M >= 3u && I.gdn_in_m8[0] != nil))) {
         // Fused 1..8 row GDN input projection (qkv + z + a + b in one dispatch), then fused core, then out_proj + inject.
         const uint32_t total_n = d.C() + d.Hv * d.Dv + 2u * d.Hv;
         const bool all_a16 = Impl::q4_a16(w.qkv) && Impl::q4_a16(w.z) && Impl::q4_a16(w.a) && Impl::q4_a16(w.b);
@@ -937,7 +948,7 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
         return;
     }
 
-    if (M > kDecodeRows && flush_keep > 0u && flush_v != nullptr) {
+    if ((M > kDecodeRows || !gdn_core_ok) && flush_keep > 0u && flush_v != nullptr) {
         encode_gdn_commit(enc, w, s, *flush_v, flush_keep, kVerifyRows);
         barrier(enc);
         flush_keep = 0u;
@@ -958,9 +969,9 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
 void Branches::encode_gdn_verify(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, id y, uint32_t M,
                                  GdnVerify& v, id h, id inject, uint32_t flush_keep) {
     const Impl& I = *impl_;
-    // Keep linear M <= kDecodeRows (16) on fused single-dispatch core_m8 (4.51 ms at M=16);
-    // route M > kDecodeRows (17..32) linear verify through Tree-WY M<=32 hardware MMA.
-    if (M > kDecodeRows && M <= kVerifyRows && I.gdn_exec.has_tree_m32()) {
+    // Keep linear M <= 16 on fused single-dispatch core_m8 (4.51 ms at M=16);
+    // route M = 17..32 linear verify through Tree-WY M<=32 hardware MMA.
+    if (M > 16u && M <= kVerifyRows && I.gdn_exec.has_tree_m32()) {
         const VerifyTree lin_tree = VerifyTree::make_linear(M);
         const VerifyCommitPath lin_flush = VerifyCommitPath::make_linear(flush_keep);
         encode_gdn_verify_tree(enc, w, s, x, y, lin_tree, v, h, inject, flush_keep > 0u ? &lin_flush : nullptr);
@@ -1229,7 +1240,7 @@ void Branches::encode_gdn_core(id<MTLComputeCommandEncoder> enc, const GdnWeight
     }
     barrier(enc);
 
-    if (M <= kDecodeRows) {   // one dispatch for the core of all M tokens; the new conv taps go to conv_next
+    if (M <= kDecodeRows && (I.gdn_core_512_p1 == nil || M <= 8u)) {   // one dispatch for the core of all M tokens; the new conv taps go to conv_next
         const bool has_flush = (flush_keep > 0u && flush_v != nullptr);
         const Q4GdnCoreRtHost cp{1e-6f / float(d.Dk), d.eps, d.Dk, d.Dv, M, has_flush ? flush_keep : 0u, 2u, 0u};
         id gdn_pso = (M <= 1u && I.gdn_core_m1 != nil) ? I.gdn_core_m1 : I.gdn_core;
@@ -1986,8 +1997,8 @@ void Branches::encode_head_argmax_rows_at(id<MTLComputeCommandEncoder> enc, cons
                                           size_t logits_off, id argmax_out, size_t argmax_off, uint32_t M, bool write_logits) {
     if (M == 0 || M > kVerifyRows) throw std::runtime_error("qwen4: encode_head_argmax_rows takes 1.." + std::to_string(kVerifyRows) + " rows");
     const size_t D = impl_->head_k, V = impl_->head_n;
-    const uint32_t step = (impl_->head_mma32 != nil) ? 32u
-                        : ((impl_->head_mma16 != nil) ? 16u : ((impl_->head_mma8 != nil) ? 8u : 16u));
+    const bool use_sb_m32 = head.tile.valid() && ((head.bits == 6u && head.tile_bits == 6u) || (head.bits == 4u && head.tile_bits == 4u)) && impl_->head_mma16 != nil;
+    const uint32_t step = (impl_->head_mma32 != nil || use_sb_m32) ? 32u : ((impl_->head_mma16 != nil) ? 16u : ((impl_->head_mma8 != nil) ? 8u : 16u));
     for (uint32_t m0 = 0; m0 < M; m0 += step)
         impl_->head_rows_impl(enc, head, x, x_off + size_t(m0) * D * 2u, logits, logits_off + size_t(m0) * V * 4u, argmax_out,
                               argmax_off + size_t(m0) * 4u, std::min(step, M - m0), m0, write_logits);

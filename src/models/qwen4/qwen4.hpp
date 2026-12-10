@@ -265,7 +265,7 @@ public:
     // dst[0..n) = src[0..n) (float32, byte offsets).
     void encode_copy_f32(id<MTLComputeCommandEncoder> enc, id src, size_t src_off, id dst, size_t dst_off, uint32_t n);
 
-    static constexpr uint32_t kDecodeRows = 16;   // the largest M of the fused decode / speculative verify path
+    static constexpr uint32_t kDecodeRows = 32;   // the largest M of the fused decode / speculative verify path
 
     // Batched decode of M <= kDecodeRows rows, row r one token of its own sequence: the input and output projections read
     // the weights once for the M rows, the core runs per row against that row's state. y as in encode_gdn / encode_attn;
