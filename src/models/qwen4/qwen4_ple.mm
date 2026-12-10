@@ -61,11 +61,21 @@ constexpr uint32_t PLE_CONV_TG = 256u;
 enum PleRole : int {
     PL_KEY1 = 0, PL_KEY2, PL_KEY3, PL_KEY4, PL_KEY8, PL_KEYT,
     PL_VAL1, PL_VAL2, PL_VAL3, PL_VAL4, PL_VAL8, PL_VALT,
-    PL_GATE, PL_CONV, PL_COUNT
+    PL_GATE, PL_CONV, PL_CONV_TREE, PL_CONV_COMMIT_PATH, PL_COUNT
 };
 
 struct QmmParamsHost { uint32_t M, N, K, add_residual; };
 struct PleRtHost { uint32_t M; float eps; uint32_t state_valid; uint32_t pad; };
+struct PleTreeRtHost {
+    uint32_t M;
+    float eps;
+    uint32_t state_valid;
+    uint32_t dil;
+    uint32_t keep;
+    uint32_t pad0, pad1, pad2;
+    int32_t  parent[32];
+    uint32_t path[32];
+};
 
 id<MTLComputePipelineState> ple_tfc_pipeline(
     id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name,
@@ -885,6 +895,8 @@ struct Ple::Impl {
     std::vector<int> last_tokens;   // tokens of the last prepare
     uint32_t last_M = 0;            // rows of the last encode
     uint32_t keep_n = 0;            // keep(n) waiting for encode_keep (0: none)
+    bool keep_is_tree = false;      // true when encode_keep must run tfc_ple_conv_commit_path
+    uint32_t keep_path_nodes[32] = {};
     id<MTLBuffer> keep_h = nil;     // scratch the state-only conv writes its (unused) h rows to
 };
 
@@ -1048,6 +1060,12 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
         I.pso[PL_CONV] = ple_tfc_pipeline(dev, ops_lib, "tfc_ple_conv",
                                           {{mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC},
                                            {mi::fc::FC_CONV_WIDTH, c.conv_kernel}});
+        I.pso[PL_CONV_TREE] = ple_tfc_pipeline(dev, ops_lib, "tfc_ple_conv_tree",
+                                               {{mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC},
+                                                {mi::fc::FC_CONV_WIDTH, c.conv_kernel}});
+        I.pso[PL_CONV_COMMIT_PATH] = ple_tfc_pipeline(dev, ops_lib, "tfc_ple_conv_commit_path",
+                                                      {{mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC},
+                                                       {mi::fc::FC_CONV_WIDTH, c.conv_kernel}});
         if ([I.pso[PL_KEY8] maxTotalThreadsPerThreadgroup] < 256u) I.pso[PL_KEY8] = nil;
         if ([I.pso[PL_VAL8] maxTotalThreadsPerThreadgroup] < 256u) I.pso[PL_VAL8] = nil;
     }
@@ -1091,6 +1109,7 @@ void Ple::reset() {
     I.state_valid = false;
     I.marked = false;
     I.keep_n = 0;
+    I.keep_is_tree = false;
 }
 
 void Ple::prepare(const int* tokens, uint32_t M) {
@@ -1250,6 +1269,154 @@ void Ple::keep(uint32_t n) {
     }
     I.hist = h;
     I.keep_n = n;
+    I.keep_is_tree = false;
+}
+
+void Ple::prepare_tree(const int* tokens, const int32_t* parent, uint32_t M) {
+    Impl& I = *impl_;
+    if (!I.ready) throw std::logic_error("Ple::prepare_tree before init");
+    if (M == 0) return;
+    if (M > 32u || M > I.d.max_rows) throw std::invalid_argument("Ple::prepare_tree: M exceeds 32 or Dims.max_rows");
+    if (I.prepared) throw std::logic_error("Ple::prepare_tree: the previous prepare was not encoded");
+    I.rows.resize(static_cast<size_t>(I.heads) * M);
+    I.hash->rows_tree(tokens, M, parent, I.hist, I.rows.data());
+    I.last_tokens.assign(tokens, tokens + M);
+
+    const uint32_t slot = I.next_slot;
+    __fp16* dst = static_cast<__fp16*>([I.emb[slot] contents]);
+    const int* rows = reinterpret_cast<const int*>(I.rows.data());
+    mi::CpuMmapQ4Weight* const* tabs = I.table_ptrs.data();
+    const ShardedMmapQ4Table* sh = I.sharded.get();
+    const TableReadahead* ra = I.readahead.get();
+    const bool has_ra = (sh != nullptr) ? I.sharded_readahead : (ra != nullptr);
+    const uint32_t heads = I.heads, rd = I.row_dim, E = I.E;
+    const uint32_t chunks = (M + kGatherRows - 1) / kGatherRows;
+    const uint64_t cold_ticks = I.cold_ticks;
+    const bool advise_all = has_ra && I.saw_cold.load(std::memory_order_relaxed);
+    I.saw_cold.store(false, std::memory_order_relaxed);
+    std::atomic<bool>* saw_cold = &I.saw_cold;
+    dispatch_apply(static_cast<size_t>(chunks) * heads, DISPATCH_APPLY_AUTO, ^(size_t t) {
+        const uint32_t h = static_cast<uint32_t>(t % heads), ch = static_cast<uint32_t>(t / heads);
+        const uint32_t m0 = ch * kGatherRows, cnt = std::min(kGatherRows, M - m0);
+        const int* r = rows + static_cast<size_t>(h) * M + m0;
+        float tmp[kMaxRowDim];
+        if (!has_ra) {
+            for (uint32_t i = 0; i < cnt; ++i) {
+                if (sh != nullptr) sh->gather_row_f32(h, r[i], tmp);
+                else tabs[h]->gather_f32(r + i, 1, tmp);
+                __fp16* o = dst + static_cast<size_t>(m0 + i) * E + static_cast<size_t>(h) * rd;
+                for (uint32_t j = 0; j < rd; ++j) o[j] = static_cast<__fp16>(tmp[j]);
+            }
+            return;
+        }
+        bool advised = false;
+        if (advise_all) {
+            if (sh != nullptr) sh->advise(h, r, cnt);
+            else ra->advise(h, r, cnt);
+            advised = true;
+        }
+        bool cold = false;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const uint64_t t0 = mach_absolute_time();
+            if (sh != nullptr) sh->gather_row_f32(h, r[i], tmp);
+            else tabs[h]->gather_f32(r + i, 1, tmp);
+            if (!cold && mach_absolute_time() - t0 > cold_ticks) {
+                cold = true;
+                saw_cold->store(true, std::memory_order_relaxed);
+            }
+            if (cold && !advised && i + 1 < cnt) {
+                if (sh != nullptr) sh->advise(h, r + i + 1, cnt - i - 1);
+                else ra->advise(h, r + i + 1, cnt - i - 1);
+                advised = true;
+            }
+            __fp16* o = dst + static_cast<size_t>(m0 + i) * E + static_cast<size_t>(h) * rd;
+            for (uint32_t j = 0; j < rd; ++j) o[j] = static_cast<__fp16>(tmp[j]);
+        }
+    });
+    I.slot = slot;
+    I.next_slot = (slot + 1) % kSlots;
+    I.prepared_M = M;
+    I.prepared = true;
+}
+
+void Ple::encode_tree(id<MTLComputeCommandEncoder> enc, id h, const int32_t* parent, uint32_t M) {
+    Impl& I = *impl_;
+    if (!I.ready) throw std::logic_error("Ple::encode_tree before init");
+    if (M == 0) return;
+    if (M > 32u) throw std::invalid_argument("Ple::encode_tree: M exceeds 32");
+    if (!I.prepared || I.prepared_M != M) throw std::logic_error("Ple::encode_tree: call prepare_tree for the same M tokens first");
+    if (I.keep_n != 0) throw std::logic_error("Ple::encode_tree: encode_keep the pending keep first");
+    id<MTLBuffer> x = I.emb[I.slot];
+    const PleRtHost rt{M, I.d.eps, I.state_valid ? 1u : 0u, I.c.ngram_size};
+    PleTreeRtHost trt{};
+    trt.M = M;
+    trt.eps = I.d.eps;
+    trt.state_valid = I.state_valid ? 1u : 0u;
+    trt.dil = I.c.ngram_size;
+    for (uint32_t i = 0; i < M; ++i) trt.parent[i] = parent[i];
+
+    auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+    barrier();
+    auto proj = [&](const Q4W& w, int role1, int role8, uint32_t m8_bn, int role_t, id<MTLBuffer> y, uint32_t N) {
+        const QmmParamsHost qp{M, N, w.in, 0u};
+        if (M <= 4) {
+            [enc setComputePipelineState:I.pso[role1 + static_cast<int>(M) - 1]];
+            bind_buffers(enc, {w.w, w.s, w.b, x, y, y});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(N / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        } else if (M <= 32 && I.pso[role8] != nil) {
+            [enc setComputePipelineState:I.pso[role8]];
+            bind_buffers(enc, {w.w, w.s, w.b, x, y});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(N / m8_bn, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            [enc setComputePipelineState:I.pso[role_t]];
+            bind_buffers(enc, {w.w, w.s, w.b, x, y});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(N / 64, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    };
+    proj(I.key, PL_KEY1, PL_KEY8, 32u, PL_KEYT, I.key_buf, I.C);
+    proj(I.val, PL_VAL1, PL_VAL8, 16u, PL_VALT, I.val_buf, I.d.D);
+    barrier();
+
+    [enc setComputePipelineState:I.pso[PL_GATE]];
+    bind_buffers(enc, {I.key_buf, I.val_buf, h, I.wk, I.wq, I.wc, I.sig_buf});
+    [enc setBytes:&rt length:sizeof(rt) atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(M) * I.d.HC, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(PLE_GATE_TG, 1, 1)];
+    barrier();
+
+    // Tree conv reads ST_IN (I.state[I.st_cur]) and leaves conv state untouched until keep_path + encode_keep.
+    [enc setComputePipelineState:I.pso[PL_CONV_TREE]];
+    bind_buffers(enc, {h, I.key_buf, I.val_buf, I.sig_buf, I.cw, I.state[I.st_cur]});
+    [enc setBytes:&trt length:sizeof(trt) atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(I.C / PLE_CONV_TG, M, 1)
+        threadsPerThreadgroup:MTLSizeMake(PLE_CONV_TG, 1, 1)];
+    barrier();
+
+    I.prepared = false;
+    I.last_M = M;
+}
+
+void Ple::keep_path(const uint32_t* path, uint32_t keep) {
+    Impl& I = *impl_;
+    if (!I.marked || keep == 0 || keep > 32u || keep > I.last_M || I.last_tokens.size() != I.last_M)
+        throw std::logic_error("Ple::keep_path: needs mark(), prepare_tree(), encode_tree()");
+    I.marked = false;
+    std::vector<int64_t> h = I.mark_hist;
+    for (uint32_t i = 0; i < keep; ++i) {
+        const uint32_t node = path[i];
+        if (node >= I.last_M) throw std::out_of_range("Ple::keep_path: node index out of range");
+        I.keep_path_nodes[i] = node;
+        if (!h.empty()) {
+            h.erase(h.begin());
+            h.push_back(static_cast<int64_t>(I.last_tokens[node]));
+        }
+    }
+    I.hist = std::move(h);
+    I.keep_n = keep;
+    I.keep_is_tree = true;
 }
 
 void Ple::refill_last(const int* tokens, uint32_t M) {
@@ -1275,6 +1442,27 @@ void Ple::refill_last(const int* tokens, uint32_t M) {
 void Ple::encode_keep(id<MTLComputeCommandEncoder> enc) {
     Impl& I = *impl_;
     if (I.keep_n == 0) return;
+    if (I.keep_is_tree) {
+        // Tree verify left I.state[I.st_cur] untouched; commit ONLY accepted path P[0..keep_n-1] into I.state[I.st_cur ^ 1u].
+        PleTreeRtHost trt{};
+        trt.M = I.last_M;
+        trt.eps = I.d.eps;
+        trt.state_valid = I.mark_valid ? 1u : 0u;
+        trt.dil = I.c.ngram_size;
+        trt.keep = I.keep_n;
+        for (uint32_t i = 0; i < I.keep_n; ++i) trt.path[i] = I.keep_path_nodes[i];
+        [enc setComputePipelineState:I.pso[PL_CONV_COMMIT_PATH]];
+        bind_buffers(enc, {I.key_buf, I.state[I.st_cur], I.state[I.st_cur ^ 1u]});
+        [enc setBytes:&trt length:sizeof(trt) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(I.C / PLE_CONV_TG, I.NS, 1)
+            threadsPerThreadgroup:MTLSizeMake(PLE_CONV_TG, 1, 1)];
+        if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        I.st_cur ^= 1u;
+        I.state_valid = true;
+        I.keep_n = 0;
+        I.keep_is_tree = false;
+        return;
+    }
     // Conv state: the conv kernel on the first n rows, from the state before the call (the other buffer) into the
     // current one; its h rows go to a scratch buffer. The conv inputs (key buffer), gate and value rows are the call's.
     if (I.keep_h == nil) {
@@ -1315,6 +1503,7 @@ void Ple::set_host_state(const std::vector<int64_t>& hist, bool valid) {
     I.prepared_M = 0;
     I.marked = false;
     I.keep_n = 0;
+    I.keep_is_tree = false;
 }
 
 }  // namespace q4m

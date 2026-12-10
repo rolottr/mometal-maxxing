@@ -2276,6 +2276,147 @@ void DFlashEngine::select_sampled(int anchor_token,
                            cand_k);
 }
 
+void DFlashEngine::score_position_for_parent(int pos,
+                                             int parent_token,
+                                             const LogitCand* topk_cands,
+                                             const uint16_t* sel_h_f16,
+                                             DraftDist& out_dist,
+                                             bool sampled,
+                                             float temperature,
+                                             int top_k,
+                                             float top_p,
+                                             float repeat_penalty,
+                                             float presence_penalty,
+                                             const int* path_tokens,
+                                             int n_path_tokens,
+                                             const uint32_t* seen_bitset,
+                                             size_t seen_bitset_bits,
+                                             int cand_k) const {
+    out_dist = DraftDist{};
+    const int n_pos = cfg_.block_size - 1;
+    const int K = (cand_k > 0) ? cand_k : cfg_.selector_top_k;
+    const int R = cfg_.selector_rank;
+    const uint32_t V = static_cast<uint32_t>(cfg_.vocab_size);
+    if (pos < 0 || pos >= n_pos || K <= 0 || R <= 0 || !pred_cb_bytes_ || !succ_cb_bytes_ ||
+        !topk_cands || !sel_h_f16) return;
+
+    alignas(16) float v_stack[512];
+    std::vector<float> v_heap;
+    float* v_buf = v_stack;
+    if (R > 512) {
+        v_heap.resize(static_cast<size_t>(R));
+        v_buf = v_heap.data();
+    }
+    const size_t row_bytes = static_cast<size_t>(R) * sizeof(uint16_t);
+    const uint32_t pred_u = (parent_token >= 0 && static_cast<uint32_t>(parent_token) < V)
+        ? static_cast<uint32_t>(parent_token) : 0u;
+    const uint8_t* pred_row = pred_cb_bytes_ + static_cast<size_t>(pred_u) * row_bytes;
+
+    int r = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const __fp16* sh = reinterpret_cast<const __fp16*>(sel_h_f16 + static_cast<size_t>(pos) * static_cast<size_t>(R));
+    for (; r + 8 <= R; r += 8) {
+        float32x4_t p0 = vreinterpretq_f32_u32(vshll_n_u16(load_u16x4_unaligned(pred_row + static_cast<size_t>(r + 0) * 2u), 16));
+        float32x4_t p1 = vreinterpretq_f32_u32(vshll_n_u16(load_u16x4_unaligned(pred_row + static_cast<size_t>(r + 4) * 2u), 16));
+        float32x4_t h0 = vcvt_f32_f16(vld1_f16(sh + r + 0));
+        float32x4_t h1 = vcvt_f32_f16(vld1_f16(sh + r + 4));
+        vst1q_f32(v_buf + r + 0, vmulq_f32(p0, h0));
+        vst1q_f32(v_buf + r + 4, vmulq_f32(p1, h1));
+    }
+#endif
+    for (; r < R; ++r) {
+        const float sh_val = f16_bits_to_f32(sel_h_f16[static_cast<size_t>(pos) * static_cast<size_t>(R) + r]);
+        v_buf[r] = bf16_bits_to_f32(load_u16_unaligned(pred_row + static_cast<size_t>(r) * 2u)) * sh_val;
+    }
+
+    const int K_clamped = std::min(K, 32);
+    const LogitCand* row_cands = topk_cands + static_cast<size_t>(pos) * static_cast<size_t>(K);
+    const float rp = (std::isfinite(repeat_penalty) && repeat_penalty > 0.0f) ? repeat_penalty : 1.0f;
+    const float pp = std::isfinite(presence_penalty) ? presence_penalty : 0.0f;
+    const bool has_pen = (pp != 0.0f || rp != 1.0f);
+
+    struct Scored { float s; uint32_t id; };
+    Scored items[32];
+    int n_valid = 0;
+    for (int k = 0; k < K_clamped; ++k) {
+        const uint32_t raw_id = row_cands[k].id;
+        if (raw_id >= V || !std::isfinite(row_cands[k].val)) continue;
+        const uint8_t* succ_row = succ_cb_bytes_ + static_cast<size_t>(raw_id) * row_bytes;
+        float dot = 0.0f;
+        int j = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+        float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+        float32x4_t acc2 = vdupq_n_f32(0.0f), acc3 = vdupq_n_f32(0.0f);
+        for (; j + 16 <= R; j += 16) {
+            float32x4_t s0 = vreinterpretq_f32_u32(vshll_n_u16(load_u16x4_unaligned(succ_row + static_cast<size_t>(j + 0) * 2u), 16));
+            float32x4_t s1 = vreinterpretq_f32_u32(vshll_n_u16(load_u16x4_unaligned(succ_row + static_cast<size_t>(j + 4) * 2u), 16));
+            float32x4_t s2 = vreinterpretq_f32_u32(vshll_n_u16(load_u16x4_unaligned(succ_row + static_cast<size_t>(j + 8) * 2u), 16));
+            float32x4_t s3 = vreinterpretq_f32_u32(vshll_n_u16(load_u16x4_unaligned(succ_row + static_cast<size_t>(j + 12) * 2u), 16));
+            acc0 = vfmaq_f32(acc0, vld1q_f32(v_buf + j + 0),  s0);
+            acc1 = vfmaq_f32(acc1, vld1q_f32(v_buf + j + 4),  s1);
+            acc2 = vfmaq_f32(acc2, vld1q_f32(v_buf + j + 8),  s2);
+            acc3 = vfmaq_f32(acc3, vld1q_f32(v_buf + j + 12), s3);
+        }
+        dot = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
+#endif
+        for (; j < R; ++j)
+            dot += v_buf[j] * bf16_bits_to_f32(load_u16_unaligned(succ_row + static_cast<size_t>(j) * 2u));
+        float sc = row_cands[k].val + dot;
+        if (has_pen) {
+            bool seen = (seen_bitset != nullptr && raw_id < seen_bitset_bits &&
+                         ((seen_bitset[raw_id >> 5u] >> (raw_id & 31u)) & 1u) != 0u);
+            for (int pi = 0; !seen && pi < n_path_tokens; ++pi)
+                if (path_tokens[pi] >= 0 && static_cast<uint32_t>(path_tokens[pi]) == raw_id) seen = true;
+            if (seen) {
+                if (pp != 0.0f) sc -= pp;
+                if (rp != 1.0f) sc = (sc > 0.0f) ? (sc / rp) : (sc * rp);
+            }
+        }
+        items[n_valid++] = Scored{sc, raw_id};
+    }
+    if (n_valid == 0) return;
+    std::sort(items, items + n_valid, [](const Scored& a, const Scored& b) {
+        if (a.s != b.s) return a.s > b.s;
+        return a.id < b.id;
+    });
+    int keep = (sampled && top_k > 0 && top_k < n_valid) ? top_k : n_valid;
+    const float inv_t = sampled ? (1.0f / std::max(temperature * 0.85f, 1e-4f)) : 1.0f;
+    const float top_s = items[0].s;
+    float sum_w = 0.0f;
+    float probs[32];
+    for (int i = 0; i < keep; ++i) {
+        float w = std::exp((items[i].s - top_s) * inv_t);
+        if (!std::isfinite(w)) w = 0.0f;
+        probs[i] = w;
+        sum_w += w;
+    }
+    if (!(sum_w > 0.0f) || !std::isfinite(sum_w)) {
+        keep = 1;
+        probs[0] = 1.0f;
+    } else {
+        for (int i = 0; i < keep; ++i) probs[i] /= sum_w;
+        if (sampled && top_p > 0.0f && top_p < 1.0f && keep > 1) {
+            float cum = 0.0f;
+            int cut = keep;
+            for (int i = 0; i < keep; ++i) {
+                cum += probs[i];
+                if (cum >= top_p) { cut = i + 1; break; }
+            }
+            keep = std::max(1, cut);
+            float ren = 0.0f;
+            for (int i = 0; i < keep; ++i) ren += probs[i];
+            if (ren > 0.0f) for (int i = 0; i < keep; ++i) probs[i] /= ren;
+        }
+    }
+    out_dist.count = static_cast<uint32_t>(keep);
+    out_dist.sampled_id = items[0].id;
+    out_dist.sampled_q = sampled ? probs[0] : 1.0f;
+    out_dist.q_top1 = probs[0];
+    out_dist.alt_count = static_cast<uint32_t>(std::min(3, std::max(0, keep - 1)));
+    for (uint32_t a = 0; a < out_dist.alt_count; ++a) out_dist.alt_id[a] = items[a + 1u].id;
+    for (int i = 0; i < keep; ++i) out_dist.cands[i] = LogitCand{probs[i], items[i].id};
+}
+
 namespace {
 
 struct DFlashTopKParamsHost {
@@ -2939,8 +3080,9 @@ DFlashPipelines DFlashEngine::build_pipelines(MetalContext& ctx,
         p.attn_p2       = mk("dflash_attn_p2", {{fc::FC_NUM_Q_HEADS, Hq}, {fc::FC_HEAD_DIM, Dh}}, {}, h_tg32);
         p.lmh_q4        = mk(lmh_bits == 8u ? "dflash_lmhead_q8_f16x" : "dflash_lmhead_q4_f16x",
                              lmh_q_u32, {{fc::FC_ALIGNED16, lmh_a8}}, h_q4);
-        p.topk_p1_idx   = mk("dflash_lmhead_topk16_p1_indexed", {{fc::FC_TOP_K, top_k}}, {}, h_tg32);
-        p.cand_select   = mk("dflash_candidate_select", {{fc::FC_DIM_N, R}, {fc::FC_TOP_K, top_k}}, {}, h_tg32);
+        p.topk_p1_idx    = mk("dflash_lmhead_topk16_p1_indexed", {{fc::FC_TOP_K, top_k}}, {}, h_tg32);
+        p.cand_select    = mk("dflash_candidate_select", {{fc::FC_DIM_N, R}, {fc::FC_TOP_K, top_k}}, {}, h_tg32);
+        p.gather_capture = mk("dflash_gather_capture_f16", {}, {}, h_threads);
     }
 
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

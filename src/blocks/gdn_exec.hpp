@@ -23,7 +23,22 @@ struct GdnExecConfig {
     bool need_f32_path = true;   // true = build f32 activation prework/rec/norm PSOs
     bool need_wy = true;
     bool need_tree_commit = false;
+    bool need_tree_m32 = false;  // true = load FP32-state Tree-WY M<=32 kernels (Qwen4)
     std::string cache_tag = "tfc_gdn";
+};
+
+struct GdnTreeM32RtHost {
+    float eps_qk = 0.0f;
+    float eps_norm = 0.0f;
+    uint32_t Dk = 128u;
+    uint32_t Dv = 128u;
+    uint32_t M = 0u;
+    uint32_t flush_keep = 0u;
+    uint32_t flags = 0u;
+    uint32_t _pad = 0u;
+    int32_t  parent[32] = {};
+    uint32_t anc_mask[32] = {};
+    uint32_t prev_path[32] = {};
 };
 
 class GdnExec {
@@ -65,6 +80,21 @@ public:
                            const TensorView& norm_w, id out_f16,
                            uint32_t M, float eps, bool use_f16 = false) const;
 
+    // Tree-WY M<=32 encoders (FP32 state, Qwen4): reads s.ssm ONCE across 128 TGs, hardware MMA.
+    void encode_tree_prework_m32(id enc, id qkv_in, const TensorView& conv_w, id conv_state_in, id conv_state_out,
+                                 id a_in, id b_in, const TensorView& A_log, const TensorView& dt_bias,
+                                 id qkv_prev, id tape_out, id q_out, const GdnTreeM32RtHost& rt) const;
+    void encode_tree_wy_factor_m32(id enc, id q_in, id tape_in, id w_buf, size_t w_off, id u_buf, size_t u_off,
+                                   id m_buf, size_t m_off, id decay_buf, size_t decay_off,
+                                   const GdnTreeM32RtHost& rt) const;
+    void encode_tree_wy_verify_m32(id enc, id q_in, id w_buf, size_t w_off, id u_buf, size_t u_off,
+                                   id m_buf, size_t m_off, id decay_buf, size_t decay_off,
+                                   id state_in, id y_out, id state_out, id tape_prev,
+                                   const GdnTreeM32RtHost& rt) const;
+    bool has_tree_m32() const noexcept {
+        return pso_tree_prework_m32_ != nil && pso_tree_wy_factor_m32_ != nil && pso_tree_wy_verify_m32_ != nil;
+    }
+
     // Direct PSO accessors for specialized callers (e.g. Tree-WY commit or custom scratch paths).
     id pso_prework_f16() const noexcept { return pso_prework_f16_; }
     id pso_prework_f32() const noexcept { return pso_prework_f32_; }
@@ -89,6 +119,9 @@ private:
     id pso_wy_factor_      = nil;
     id pso_wy_rec_         = nil;
     id pso_tree_wy_commit_ = nil;
+    id pso_tree_prework_m32_   = nil;
+    id pso_tree_wy_factor_m32_ = nil;
+    id pso_tree_wy_verify_m32_ = nil;
 };
 
 } // namespace mi::blocks

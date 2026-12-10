@@ -9,6 +9,7 @@
 #include "attn_exec.hpp"
 #include "compute_pass.hpp"
 #include "dflash.hpp"
+#include "engine_rt.hpp"
 #include "gdn_exec.hpp"
 #include "json.hpp"
 #include "linear_exec.hpp"
@@ -427,6 +428,9 @@ struct Qwen4Model::Impl {
         // A verify call waiting for its commit (recorded at the start of the next command buffer): keep of vM rows.
         bool commit = false;
         uint32_t keep = 0, vM = 0;
+        q4m::VerifyCommitPath commit_path{};
+        bool attn_commit = false;             // true after tree verify: compact KV & commit QSA ring/bkeys
+        uint32_t attn_commit_base_pos = 0;    // base_pos of the tree verify awaiting KV/QSA commit
         std::vector<q4m::GdnVerify> gv;   // per recurrent layer
         static constexpr uint32_t kMaxVerifyCands = 4096u;
         id vlogits = nil, vargmax = nil;  // verify: logits float [kVerifyRows, V] (GPU-private), argmax uint [kVerifyRows] (shared)
@@ -462,8 +466,9 @@ struct Qwen4Model::Impl {
         std::unique_ptr<DFlashEngine> engine;
         uint32_t sel_top_k = 16u, fc_sk = 2u, down_sk = 2u, cap_rows = 0u;
         int kv_len = 0, ring_valid_from = 0, pending_commit = 0, pending_pos = 0, prefill_keep_from = 0;
+        q4m::VerifyCommitPath pending_path{};
         std::vector<id> k_cache, v_cache;
-        id buf_capture = nil, buf_h = nil, buf_x = nil, buf_x2 = nil, buf_dyn = nil, buf_o = nil;
+        id buf_capture = nil, buf_capture_path = nil, buf_h = nil, buf_x = nil, buf_x2 = nil, buf_dyn = nil, buf_o = nil;
         id buf_q = nil, buf_k = nil, buf_v = nil, buf_q_h = nil, buf_kn = nil, buf_vn = nil, buf_attn_out = nil;
         id buf_split_o = nil, buf_split_lse = nil, buf_mlp_mid = nil, buf_sk_part = nil;
         id buf_topk_part = nil, buf_topk_out = nil, buf_sel_h = nil, buf_draft_ids = nil, buf_draft_dists = nil, buf_dummy = nil;
@@ -572,15 +577,19 @@ struct Qwen4Model::Impl {
     void encode_df_linear(id<MTLComputeCommandEncoder> enc, const DFlashQ4Weight& w, const __strong id* pso_set,
                           id x_buf, size_t x_off, id y_buf, size_t y_off, uint32_t M) const;
     void encode_df_context_commit(id<MTLComputeCommandEncoder> enc, uint32_t cap_row_off, uint32_t n_rows,
-                                  uint32_t pos_start) const;
+                                  uint32_t pos_start, id src_cap_buf = nil) const;
+    void encode_df_context_commit_path(id<MTLComputeCommandEncoder> enc, const q4m::VerifyCommitPath& path,
+                                       uint32_t pos_start) const;
     void flush_df_pending_commit();
-    void encode_df_draft_step(id<MTLComputeCommandEncoder> enc, int start_pos, int anchor_token, Sampler* sampler);
+    void encode_df_draft_step(id<MTLComputeCommandEncoder> enc, int start_pos, int anchor_token, Sampler* sampler,
+                              bool commit_pending = true);
+    void encode_attn_commit(id<MTLComputeCommandEncoder> enc);
 
     // verify: a speculative verify call (see run_chunk). before_commit: called after the first command buffer is
     // recorded and before its commit (the CPU-side inputs it reads may still be changed then).
     void run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify = false,
                    const std::function<void()>& before_commit = nullptr, bool write_vlogits = true,
-                   const Sampler* compact_sampler = nullptr);
+                   const Sampler* compact_sampler = nullptr, const q4m::VerifyTree* tree = nullptr);
     double enc_ms = 0.0;   // CPU time of the last run_chunk up to its last commit (MOMETAL_QWEN4_MTP_TRACE)
     bool alloc_kv_slab(uint32_t slab_idx, uint32_t num_pages, bool is_mtp);
     void trim_empty_kv_slabs(uint32_t min_keep_slabs, bool is_mtp);

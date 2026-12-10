@@ -425,6 +425,20 @@ public:
         const DraftDist* draft_dist, int& chosen_child
     );
 
+    // Exact sequential multi-branch residual tree rejection sampling (100% lossless):
+    //   p^{(0)} = target(logits, active penalties)
+    //   For m = 0..num_children-1:
+    //     q_m = child_dists[m] if non-null & valid, else delta(child_toks[m])
+    //     accept child m with prob min(1, p^{(m)}(child_toks[m]) / q_m(child_toks[m]))
+    //     else p^{(m+1)}(x) = normalize(max(0, p^{(m)}(x) - q_m(x)))
+    //   If all children rejected, samples correction token from p^{(num_children)}.
+    int verify_tree_node_sequential(
+        const LogitCand* gpu_cands, uint32_t cand_cnt, uint32_t max_cands,
+        const float* full_logits, int vocab_size,
+        const int* child_toks, const DraftDist* const* child_dists,
+        int num_children, int& chosen_child
+    );
+
     // Block verification of a depth-K draft chain (Sun et al. 2024, Algorithm 2).
     // A later ratio p_j(x_j)/q_j(x_j) > 1 can offset an earlier budget b_i < 1.
     // The chain is cut at the first draft EOS.

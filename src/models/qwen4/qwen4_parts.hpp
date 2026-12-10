@@ -248,6 +248,12 @@ public:
     void mark();
     void keep(uint32_t n);
     void encode_keep(id<MTLComputeCommandEncoder> enc);
+    // Tree-exact speculative verify: prepare_tree hashes 3-grams along parent[0..M-1] without mutating hist,
+    // encode_tree runs dilated Conv1D along ancestor hops without mutating conv state, and keep_path + encode_keep
+    // commit ONLY accepted path P[0..keep-1] into hist and conv state.
+    void prepare_tree(const int* tokens, const int32_t* parent, uint32_t M);
+    void encode_tree(id<MTLComputeCommandEncoder> enc, id h, const int32_t* parent, uint32_t M);
+    void keep_path(const uint32_t* path, uint32_t keep);
     // After mark() and the prepare() of M tokens (encoded or not, the GPU not yet run): the same M tokens with a new
     // last one. Recomputes the history and rewrites that row's n-gram embeddings in the prepared slot.
     void refill_last(const int* tokens, uint32_t M);

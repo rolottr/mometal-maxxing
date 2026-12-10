@@ -1010,6 +1010,126 @@ int Sampler::verify_tree_node_dist(
     return last_tok;
 }
 
+int Sampler::verify_tree_node_sequential(
+    const LogitCand* gpu_cands, uint32_t cand_cnt, uint32_t max_cands,
+    const float* full_logits, int vocab_size,
+    const int* child_toks, const DraftDist* const* child_dists,
+    int num_children, int& chosen_child
+) {
+    chosen_child = -1;
+    size_t keep = 0;
+    if (gpu_cands != nullptr && cand_cnt > 0 && cand_cnt <= max_cands) {
+        keep = build_distribution_from_cands(gpu_cands, cand_cnt);
+    }
+    if (keep == 0) {
+        keep = build_distribution(full_logits, vocab_size);
+    }
+    if (keep == 0) return 0;
+
+    std::uniform_real_distribution<double> dist(0.0, 1.0);
+    std::vector<double> cur_p(keep);
+    double sum_p = 0.0;
+    for (size_t i = 0; i < keep; ++i) {
+        const double w = static_cast<double>(probs_[i]);
+        cur_p[i] = (w > 0.0 && std::isfinite(w)) ? w : 0.0;
+        sum_p += cur_p[i];
+    }
+    if (sum_p > 0.0) {
+        const double inv = 1.0 / sum_p;
+        for (size_t i = 0; i < keep; ++i) cur_p[i] *= inv;
+    } else {
+        cur_p[0] = 1.0;
+    }
+
+    int fallback_tok = cands_[0].second;
+    for (int m = 0; m < num_children; ++m) {
+        const int cm = child_toks[m];
+        const DraftDist* dm = (child_dists != nullptr) ? child_dists[m] : nullptr;
+        const bool has_q = (dm != nullptr && dm->count > 0 && dm->count <= 256);
+
+        if (!has_q) {
+            bool dup = false;
+            for (int prev = 0; prev < m; ++prev) {
+                if (child_toks[prev] == cm && (child_dists == nullptr || child_dists[prev] == nullptr)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+        }
+
+        size_t idx_c = keep;
+        double pm_c = 0.0;
+        for (size_t i = 0; i < keep; ++i) {
+            if (cands_[i].second == cm) {
+                idx_c = i;
+                pm_c = cur_p[i];
+                break;
+            }
+        }
+
+        DraftDistLookup qlut;
+        bool use_q = has_q;
+        double qm_c = 1.0;
+        if (use_q) {
+            qlut.init(dm, keep, cm);
+            qm_c = qlut.get(cm);
+            if (!std::isfinite(qm_c) || !(qm_c > 0.0)) {
+                use_q = false;
+                qm_c = 1.0;
+            }
+        }
+
+        if (pm_c > 0.0) {
+            const double acc_prob = (pm_c >= qm_c) ? 1.0 : (pm_c / qm_c);
+            if (acc_prob >= 1.0 || dist(rng_) < acc_prob) {
+                chosen_child = m;
+                return cm;
+            }
+        }
+
+        double rem_sum = 0.0;
+        double best_rem = -1.0;
+        int best_rem_tok = fallback_tok;
+        if (!use_q) {
+            if (idx_c < keep) cur_p[idx_c] = 0.0;
+            for (size_t i = 0; i < keep; ++i) {
+                const double w = cur_p[i];
+                rem_sum += w;
+                if (w > best_rem) { best_rem = w; best_rem_tok = cands_[i].second; }
+            }
+        } else {
+            for (size_t i = 0; i < keep; ++i) {
+                const double diff = cur_p[i] - qlut.get(cands_[i].second);
+                const double w = (diff > 0.0) ? diff : 0.0;
+                cur_p[i] = w;
+                rem_sum += w;
+                if (w > best_rem) { best_rem = w; best_rem_tok = cands_[i].second; }
+            }
+        }
+        if (rem_sum <= 1e-12) {
+            for (size_t i = 0; i < keep; ++i) {
+                if (cands_[i].second != cm) { fallback_tok = cands_[i].second; break; }
+            }
+            return fallback_tok;
+        }
+        const double inv = 1.0 / rem_sum;
+        for (size_t i = 0; i < keep; ++i) cur_p[i] *= inv;
+        fallback_tok = best_rem_tok;
+    }
+
+    const double r = dist(rng_);
+    double acc = 0.0;
+    int last_tok = fallback_tok;
+    for (size_t i = 0; i < keep; ++i) {
+        if (cur_p[i] <= 0.0) continue;
+        last_tok = cands_[i].second;
+        acc += cur_p[i];
+        if (r <= acc) return last_tok;
+    }
+    return last_tok;
+}
+
 int Sampler::sample_gumbel_clock(
     const LogitCand* gpu_cands, uint32_t cand_cnt, uint32_t max_cands,
     const float* full_logits, int vocab_size,

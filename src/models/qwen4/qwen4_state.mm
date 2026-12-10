@@ -35,11 +35,15 @@ void Qwen4Model::Impl::reset_state() {
     suffix_stale_steps = 0;
     mtp.pend = 0;
     mtp.commit = false;
+    mtp.commit_path = {};
+    mtp.attn_commit = false;
+    mtp.attn_commit_base_pos = 0;
     mtp.n_seen = mtp.n_high = 0;
     df.kv_len = 0;
     df.ring_valid_from = 0;
     df.pending_commit = 0;
     df.pending_pos = 0;
+    df.pending_path = {};
     df.n_seen = df.n_high = 0;
     df.suffix_stream.reset();
     df.dyn.reset_cal();
@@ -348,7 +352,8 @@ void Qwen4Model::Impl::prepare_kv_write(int start_pos, int n_tokens, bool is_mtp
 
 void Qwen4Model::Impl::flush_pending_commit() {
     wait_mtp_step();
-    if (!mtp.commit) return;
+    if (!mtp.commit && !mtp.attn_commit) return;
+    const bool had_attn = mtp.attn_commit;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -357,6 +362,11 @@ void Qwen4Model::Impl::flush_pending_commit() {
         [cb commit];
         [cb waitUntilCompleted];
         MetalContext::check_command_buffer(cb, "qwen4 MTP commit flush");
+    }
+    if (had_attn) {
+        kv_pool.truncate_seq(active_kv_pages, static_cast<size_t>(pos));
+        synced_kv_pt.clear();
+        update_kv_cache_bytes();
     }
 }
 

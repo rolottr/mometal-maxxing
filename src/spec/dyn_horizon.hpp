@@ -21,8 +21,13 @@ struct DynHorizon {
     float obs_decay = 0.96f;
     float rho_draft = 0.095f;  // dimensionless T_draft / T_verify(8)
     float scale_lut[9] = {0.0f, 0.420f, 0.517f, 0.602f, 0.681f, 0.757f, 0.830f, 0.901f, 1.000f};
-    // Measured fused M=9..16 verify cost ratios T_verify(M) / T_verify(8) on Qwen4 Q4_g32 + BF16 HC + Q8 head.
-    float scale_lut_hi[8] = {1.218f, 1.293f, 1.350f, 1.400f, 1.445f, 1.489f, 1.545f, 1.598f};
+    // Measured fused M=9..16 verify cost ratios T_verify(M) / T_verify(8) on Qwen4 Q4_g32 + BF16/Q8 HC + Q8 head,
+    // and M=17..32 ratios with Tree-WY GDN + Tile320 single-read projections (~0.056/row marginal slope).
+    float scale_lut_hi[8]  = {1.218f, 1.293f, 1.350f, 1.400f, 1.445f, 1.489f, 1.545f, 1.598f};
+    float scale_lut_32[16] = {
+        1.656f, 1.714f, 1.772f, 1.830f, 1.888f, 1.946f, 2.004f, 2.062f,
+        2.120f, 2.178f, 2.236f, 2.294f, 2.352f, 2.410f, 2.468f, 2.526f
+    };
 
     float scale_m(int m) const noexcept {
         return scale_lut[std::clamp(m, 1, 8)];
@@ -31,6 +36,12 @@ struct DynHorizon {
     float scale_m16(int m) const noexcept {
         if (m <= 8) return scale_lut[std::clamp(m, 1, 8)];
         return scale_lut_hi[std::clamp(m, 9, 16) - 9];
+    }
+
+    float scale_m32(int m) const noexcept {
+        if (m <= 8) return scale_lut[std::clamp(m, 1, 8)];
+        if (m <= 16) return scale_lut_hi[m - 9];
+        return scale_lut_32[std::clamp(m, 17, 32) - 17];
     }
 
     void init_priors(int n_visits, int n_layers, const char* env_toggle = "MOMETAL_QWEN4_DYN_M") {

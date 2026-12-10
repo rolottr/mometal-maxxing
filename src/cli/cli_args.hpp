@@ -1,6 +1,7 @@
 // CLI flag definitions, usage printer, strict numeric parsers, and argument validator.
 #pragma once
 
+#include "engine_rt.hpp"
 #include "model_spec.hpp"
 #include "runtime.hpp"
 #include "sampler.hpp"
@@ -57,6 +58,11 @@ inline void print_usage() {
         "  --mtp-depth N          Number of speculative draft tokens per round (default: auto [5 Qwen3.8, 1 Qwen4, 3 Inkling])\n"
         "  --dflash [DIR]         DFlash 2 speculative drafter: auto|off|<dir> (default: auto; falls back to MTP)\n"
         "  --no-dflash            Disable DFlash 2 speculative drafter (use built-in MTP)\n"
+        "  --spec-mode MODE       Speculative decoding mode: auto|tree24|tree16|chain8|copy32|mtp|m1 (default: auto)\n"
+        "  --max-verify-tokens N  Max speculative tokens verified per round: 1..32 (default: 32)\n"
+        "  --df-chain-blocks N    DFlash 2 chained draft blocks per round: 1|2 (default: 2)\n"
+        "  --dyn-horizon          Enable Bayes-optimal dynamic verification horizon pruning (default: on)\n"
+        "  --no-dyn-horizon       Disable dynamic verification horizon pruning\n"
         "  --loop [DIR]           Qwen4 recurrent-depth loop adapter: auto|off|<dir> (default: off)\n"
         "  --no-loop              Disable Qwen4 recurrent-depth loop adapter\n"
         "  --loop-depth N         Qwen4 loop passes T (default: adapter default, e.g. 3; 1 disables looping)\n"
@@ -187,6 +193,10 @@ struct CliOptions {
     bool exact_nvfp4_act = true;
     bool enable_pld = true;
     bool ple_resident = false;
+    SpecMode spec_mode = SpecMode::Auto;
+    int max_verify_tokens = 32;
+    int df_chain_blocks = 2;
+    bool dyn_horizon = true;
     SamplerConfig sc{0.0f, 20, 0.95f, 0.0f, 1.0f, 42};
     // Byte cap of the disk prefix cache, from --max-disk-cache-gb.
     uint64_t cache_max_bytes = 0;
@@ -249,6 +259,17 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
                 dflash_explicit = true;
             }
             else if (a == "--no-dflash") { dflash_dir = "off"; dflash_explicit = true; }
+            else if (a == "--spec-mode") {
+                std::string sm = next();
+                for (char& c : sm) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (!parse_spec_mode(sm, spec_mode)) {
+                    throw std::runtime_error("Invalid --spec-mode (expected auto|tree24|tree16|chain8|copy32|mtp|m1): " + sm);
+                }
+            }
+            else if (a == "--max-verify-tokens") { max_verify_tokens = parse_strict_int(next(), a); }
+            else if (a == "--df-chain-blocks") { df_chain_blocks = parse_strict_int(next(), a); }
+            else if (a == "--dyn-horizon") { dyn_horizon = true; }
+            else if (a == "--no-dyn-horizon") { dyn_horizon = false; }
             else if (a == "--loop") {
                 if (i + 1 < argc && argv[i + 1][0] != '\0' && argv[i + 1][0] != '-') {
                     loop_opt.dir = argv[++i];
@@ -362,6 +383,15 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
     }
     if (mtp_depth < 0) {
         std::fprintf(stderr, "Error: --mtp-depth must be >= 0 (got %d).\n", mtp_depth);
+        return false;
+    }
+    if (max_verify_tokens < 1 || max_verify_tokens > EngineRuntime::kMaxVerifyTokens) {
+        std::fprintf(stderr, "Error: --max-verify-tokens must be in 1..%d (got %d).\n",
+                     EngineRuntime::kMaxVerifyTokens, max_verify_tokens);
+        return false;
+    }
+    if (df_chain_blocks != 1 && df_chain_blocks != 2) {
+        std::fprintf(stderr, "Error: --df-chain-blocks must be 1 or 2 (got %d).\n", df_chain_blocks);
         return false;
     }
     if (kv_bits != 16 && kv_bits != 8 && kv_bits != 4) {

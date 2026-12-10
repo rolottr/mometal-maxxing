@@ -78,6 +78,69 @@ struct GdnVerify {
     id tape[2] = {nil, nil};
     uint32_t cur = 0;
 };
+
+// Topological speculative verification tree (M <= 32, root at node 0 with parent[0] = -1).
+struct VerifyTree {
+    uint32_t n_nodes = 0;
+    uint32_t max_depth = 0;
+    bool     is_tree = false;
+    int32_t  parent[32] = {};
+    uint32_t depth[32] = {};
+    uint32_t anc_mask[32] = {};
+    uint8_t  anc_at_depth[32 * 32] = {};
+
+    static VerifyTree make_linear(uint32_t M) {
+        VerifyTree t{};
+        t.n_nodes = M;
+        t.max_depth = M > 0u ? (M - 1u) : 0u;
+        t.is_tree = false;
+        for (uint32_t i = 0u; i < M && i < 32u; ++i) {
+            t.parent[i] = static_cast<int32_t>(i) - 1;
+            t.depth[i] = i;
+            t.anc_mask[i] = (i == 31u) ? 0xFFFFFFFFu : ((1u << (i + 1u)) - 1u);
+            for (uint32_t d = 0u; d <= i; ++d) t.anc_at_depth[i * 32u + d] = static_cast<uint8_t>(d);
+        }
+        return t;
+    }
+
+    void finalize() {
+        max_depth = 0u;
+        is_tree = false;
+        for (uint32_t i = 0u; i < n_nodes && i < 32u; ++i) {
+            const int32_t p = parent[i];
+            if (p != static_cast<int32_t>(i) - 1) is_tree = true;
+            if (p < 0) {
+                depth[i] = 0u;
+                anc_mask[i] = 1u << i;
+                anc_at_depth[i * 32u + 0u] = static_cast<uint8_t>(i);
+            } else {
+                const uint32_t pu = static_cast<uint32_t>(p);
+                const uint32_t d = depth[pu] + 1u;
+                depth[i] = d;
+                if (d > max_depth) max_depth = d;
+                anc_mask[i] = anc_mask[pu] | (1u << i);
+                for (uint32_t k = 0u; k < d && k < 32u; ++k)
+                    anc_at_depth[i * 32u + k] = anc_at_depth[pu * 32u + k];
+                if (d < 32u) anc_at_depth[i * 32u + d] = static_cast<uint8_t>(i);
+            }
+        }
+    }
+};
+
+// Accepted root-to-node path P[0..keep-1] from a speculative verify tree.
+struct VerifyCommitPath {
+    uint32_t keep = 0;
+    bool     is_linear = true;
+    uint32_t path[32] = {};
+
+    static VerifyCommitPath make_linear(uint32_t k) {
+        VerifyCommitPath p{};
+        p.keep = k;
+        p.is_linear = true;
+        for (uint32_t i = 0u; i < k && i < 32u; ++i) p.path[i] = i;
+        return p;
+    }
+};
 // GPU pointer table for one paged attention layer (binary-compatible prefix with KvSlabTableRW/RO, plus bk_slab).
 struct Q4KvSlabTableHost {
     uint64_t k_slab[32] = {};
@@ -145,6 +208,21 @@ public:
     // first `keep` rows from v's tape into s.ssm and advances s.conv in O(1).
     void encode_gdn_commit(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, GdnVerify& v, uint32_t keep,
                            uint32_t M);
+    // Lossless tree-structured speculative verify (M <= kVerifyRows): Tree-WY M<=32 with optional fused deferred path commit.
+    void encode_gdn_verify_tree(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, id y,
+                                const VerifyTree& tree, GdnVerify& v, id h = nil, id inject = nil,
+                                const VerifyCommitPath* flush_path = nullptr);
+    // Standalone non-linear accepted-path commit into persistent GDN state (conv + ssm).
+    void encode_gdn_commit_path(id<MTLComputeCommandEncoder> enc, GdnState& s, GdnVerify& v, const VerifyCommitPath& path);
+    // Tree-exact attention (RoPE by base_pos + depth[i], dense mask_mode=1 or sparse tree QSA, zero ring/bkeys pollution).
+    void encode_attn_tree(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, id y,
+                          const VerifyTree& tree, uint32_t base_pos, id h = nil, id inject = nil, id phys_pt = nil);
+    // In-place ascending compaction of accepted tree path KV slots [base_pos + P[t]] -> [base_pos + t].
+    void encode_kv_compact_path(id<MTLComputeCommandEncoder> enc, const KvCache& c, uint32_t base_pos,
+                                const VerifyCommitPath& path, id phys_pt = nil);
+    // Commits ONLY accepted tree path P[0..keep-1] from c.idx.tree_raw_k into QSA ring & block keys.
+    void encode_qsa_commit_path(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c,
+                                uint32_t base_pos, const VerifyCommitPath& path, id phys_pt = nil);
     // y (float32 [M, D]) = Attention(x) for the M tokens at positions pos..pos+M-1 (causal over the cache, or over the QSA
     // selection once a token has more than topk complete blocks); writes their K and V into rows pos..pos+M-1 of the
     // cache and their indexer keys into c.idx. Throws when pos + M > c.cap. h and inject as in encode_gdn.

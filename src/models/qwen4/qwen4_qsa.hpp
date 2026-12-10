@@ -47,7 +47,17 @@ QsaWeights load_qsa(const mi::SafetensorsStore& st, const std::string& prefix, c
 struct QsaState {
     id ring = nil;
     id bkeys = nil;
+    id tree_raw_k = nil;   // [32, ID] float32 staging for raw indexer K during tree verify (zero ring/bkeys pollution)
     uint32_t blocks = 0;   // capacity in blocks
+};
+
+struct QsaTreeMetaHost {
+    uint32_t base_pos = 0;
+    uint32_t M = 0;
+    uint32_t nb_prefix = 0;
+    uint32_t pad = 0;
+    uint32_t depth[32] = {};
+    uint8_t  anc_at_depth[1024] = {};
 };
 
 class Qsa {
@@ -86,6 +96,15 @@ public:
     // out [M, Hq Dh]; else split partials into out [M, Hq, splits, Dh] and part_lse for attn_combine.
     void encode_attn(id<MTLComputeCommandEncoder> enc, id q, id k_cache, id v_cache, id gate, id out, id part_lse, uint32_t M,
                      uint32_t pos, uint32_t splits);
+
+    // Tree-exact QSA selection, sparse attention, and accepted-path commit (M <= 32).
+    bool sparse_tree(uint32_t base_pos, uint32_t max_depth) const;
+    void encode_select_tree(id<MTLComputeCommandEncoder> enc, const QsaWeights& w, const QsaState& s,
+                            const QsaTreeMetaHost& meta, id phys_pt = nil);
+    void encode_attn_tree(id<MTLComputeCommandEncoder> enc, id q, id k_cache, id v_cache, id gate, id out, id part_lse,
+                          const QsaTreeMetaHost& meta, uint32_t splits);
+    void encode_commit_path(id<MTLComputeCommandEncoder> enc, const QsaWeights& w, const QsaState& s,
+                            uint32_t base_pos, const uint32_t* path, uint32_t keep, id phys_pt = nil);
 
     // The last selection (shared storage): sel uint32 [max_rows, sel_stride()] (row m: cnt[m] block ids, the picked blocks
     // ascending, then the own partial block), cnt uint32 [max_rows].

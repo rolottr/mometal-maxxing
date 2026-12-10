@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "prefix_cache.hpp"
+#include "qwen4_ple_hash.hpp"
 #include "sampler.hpp"
 #include "spec_runner.hpp"
 #include "suffix_cache.hpp"
@@ -2012,6 +2013,339 @@ bool test_hybrid_dflash_contextcopy_tail_mc() {
     return true;
 }
 
+// ============================================================================
+// 12. Lossless Tree-Structured Verification (T=0 & T=0.7+pp=1.5), Entropy Tree Builder,
+//     Copy32 Policy, and Tree-Exact PLE 3-Gram Hash
+// ============================================================================
+bool test_lossless_tree_verify_builder_copy32_and_ple_hash() {
+    auto null_lazy = [](int) -> const float* { return nullptr; };
+
+    // Part A: verify_tree_lossless at T=0 greedy on a 10-node branching tree.
+    {
+        spec::SpecTreePlan plan{};
+        // Tree layout:
+        //   0 (root=10, d=0)
+        //   |- 1 (tok=20, d=1)
+        //   |  |- 4 (tok=30, d=2)
+        //   |  |  `- 7 (tok=40, d=3)
+        //   |  `- 5 (tok=31, d=2)
+        //   |- 2 (tok=21, d=1)
+        //   |  |- 6 (tok=32, d=2)
+        //   |  |  `- 8 (tok=42, d=3)
+        //   |  `- 9 (tok=99 [EOS], d=2)
+        //   `- 3 (tok=22, d=1)
+        const int toks[10]    = {10, 20, 21, 22, 30, 31, 32, 40, 42, 99};
+        const int32_t par[10] = {-1,  0,  0,  0,  1,  1,  2,  4,  6,  2};
+        plan.n_nodes = 10;
+        for (int i = 0; i < 10; ++i) {
+            plan.tokens[i] = toks[i];
+            plan.parent[i] = par[i];
+            plan.depth[i] = (par[i] < 0) ? 0 : (plan.depth[par[i]] + 1);
+        }
+        const std::vector<int> eos = {99};
+
+        // Case 1: off-spine branch 0 -> 2 -> 6 -> 8 + bonus 55
+        {
+            uint32_t am[10] = {21, 30, 32, 77, 40, 77, 42, 77, 55, 77};
+            std::vector<int> emitted;
+            auto r = spec::verify_tree_lossless(plan, am, nullptr, nullptr, nullptr, 0, 128, null_lazy, eos, emitted);
+            CHECK(r.keep == 4 && r.accepted == 3 && !r.path_is_linear, "greedy off-spine keep/linear mismatch");
+            CHECK(r.path[0] == 0 && r.path[1] == 2 && r.path[2] == 6 && r.path[3] == 8, "greedy off-spine path mismatch");
+            CHECK(emitted == std::vector<int>({21, 32, 42, 55}), "greedy off-spine emitted mismatch");
+            CHECK(!r.hit_eos, "greedy off-spine unexpected EOS");
+        }
+        // Case 2: reject at root (argmax=88 not in children {20,21,22})
+        {
+            uint32_t am[10] = {88, 30, 32, 77, 40, 77, 42, 77, 55, 77};
+            std::vector<int> emitted;
+            auto r = spec::verify_tree_lossless(plan, am, nullptr, nullptr, nullptr, 0, 128, null_lazy, eos, emitted);
+            CHECK(r.keep == 1 && r.accepted == 0 && r.path[0] == 0, "greedy root-reject path mismatch");
+            CHECK(emitted == std::vector<int>({88}), "greedy root-reject emitted mismatch");
+        }
+        // Case 3: EOS child accepted (0 -> 2 -> 9 [EOS], EOS stays uncommitted so keep == 2: [0, 2])
+        {
+            uint32_t am[10] = {21, 30, 99, 77, 40, 77, 42, 77, 55, 77};
+            std::vector<int> emitted;
+            auto r = spec::verify_tree_lossless(plan, am, nullptr, nullptr, nullptr, 0, 128, null_lazy, eos, emitted);
+            CHECK(r.keep == 2 && r.path[0] == 0 && r.path[1] == 2, "greedy eos path mismatch");
+            CHECK(emitted == std::vector<int>({21, 99}), "greedy eos emitted mismatch");
+            CHECK(r.hit_eos, "greedy eos did not stop");
+        }
+    }
+
+    // Part B: Tier C exactness — verify_tree_lossless at T=0.7, presence_penalty=1.5 over 160k trials.
+    // Proves sequential multi-branch residual sampling AND zero presence_penalty leakage from rejected siblings.
+    {
+        constexpr int V = 4;
+        constexpr uint64_t N = 160000;
+        const float temp = 0.7f;
+        const float pp = 1.5f;
+        const std::vector<float> base_lg0 = {1.35f, 0.95f, 0.45f, -0.10f};
+        const std::vector<std::vector<float>> base_lg1 = {
+            {0.40f, 1.40f, 0.65f, 0.10f},
+            {1.20f, 0.30f, 1.05f, 0.05f},
+            {0.50f, 1.15f, 0.25f, 0.90f},
+            {0.95f, 0.75f, 0.85f, 0.20f},
+        };
+        const std::vector<double> q0 = {0.46, 0.28, 0.16, 0.10};
+        const std::vector<std::vector<double>> q1 = {
+            {0.20, 0.45, 0.25, 0.10},
+            {0.40, 0.15, 0.35, 0.10},
+            {0.25, 0.35, 0.15, 0.25},
+            {0.35, 0.25, 0.25, 0.15},
+        };
+
+        auto target_probs = [&](const std::vector<float>& lg, uint32_t seen_mask) {
+            std::vector<double> z(V);
+            double mx = -1e300;
+            for (int v = 0; v < V; ++v) {
+                double lv = static_cast<double>(lg[static_cast<size_t>(v)]);
+                if ((seen_mask >> v) & 1u) lv -= static_cast<double>(pp);
+                lv /= static_cast<double>(temp);
+                z[static_cast<size_t>(v)] = lv;
+                mx = std::max(mx, lv);
+            }
+            double s = 0.0;
+            for (int v = 0; v < V; ++v) { z[static_cast<size_t>(v)] = std::exp(z[static_cast<size_t>(v)] - mx); s += z[static_cast<size_t>(v)]; }
+            for (int v = 0; v < V; ++v) z[static_cast<size_t>(v)] /= s;
+            return z;
+        };
+
+        // Initial prompt has seen token 0 -> seen_mask starts at (1u << 0).
+        const uint32_t init_mask = 1u << 0;
+        const std::vector<double> p0_true = target_probs(base_lg0, init_mask);
+        std::vector<double> p_joint_true(V * V, 0.0);
+        for (int a = 0; a < V; ++a) {
+            const auto p1_a = target_probs(base_lg1[static_cast<size_t>(a)], init_mask | (1u << a));
+            for (int b = 0; b < V; ++b) {
+                p_joint_true[static_cast<size_t>(a * V + b)] = p0_true[static_cast<size_t>(a)] * p1_a[static_cast<size_t>(b)];
+            }
+        }
+
+        SamplerConfig cfg{};
+        cfg.temperature = temp;
+        cfg.top_k = 0;
+        cfg.top_p = 1.0f;
+        cfg.presence_penalty = pp;
+        cfg.repeat_penalty = 1.0f;
+        cfg.seed = 77777ULL;
+        Sampler sampler(cfg);
+        std::mt19937_64 draft_rng(88888ULL);
+
+        std::vector<uint64_t> cnt_root(V, 0);
+        std::vector<uint64_t> cnt_joint(V * V, 0);
+        uint64_t branch_accepts = 0;
+
+        const std::vector<int> no_eos;
+        std::vector<int> emitted;
+        for (uint64_t t = 0; t < N; ++t) {
+            sampler.reset(100000ULL + t);
+            sampler.observe(0); // anchor token 0 already observed
+
+            // Build a 2-level branching tree with stochastic child 0 + deterministic siblings 1 & 2!
+            spec::SpecTreePlan plan{};
+            plan.n_nodes = 1;
+            plan.tokens[0] = 0;
+            plan.parent[0] = -1;
+            plan.depth[0] = 0;
+
+            const int x0 = sample_discrete(q0, draft_rng);
+            const DraftDist d0 = make_draft_dist(q0, x0);
+            int d1_toks[3] = {x0, (x0 + 1) % V, (x0 + 2) % V};
+            int d1_nodes[3] = {};
+            for (int m = 0; m < 3; ++m) {
+                const int idx = plan.n_nodes++;
+                d1_nodes[m] = idx;
+                plan.tokens[idx] = d1_toks[m];
+                plan.parent[idx] = 0;
+                plan.depth[idx] = 1;
+                if (m == 0) {
+                    plan.node_has_dist[idx] = true;
+                    plan.node_dist[idx] = d0;
+                }
+            }
+            // Add 2 children under each depth-1 node: stochastic child + deterministic alt.
+            for (int m = 0; m < 3; ++m) {
+                const int pnode = d1_nodes[m];
+                const int ptok = d1_toks[m];
+                const int x1 = sample_discrete(q1[static_cast<size_t>(ptok)], draft_rng);
+                const DraftDist d1 = make_draft_dist(q1[static_cast<size_t>(ptok)], x1);
+                const int c_toks[2] = {x1, (x1 + 1) % V};
+                for (int c = 0; c < 2; ++c) {
+                    const int idx = plan.n_nodes++;
+                    plan.tokens[idx] = c_toks[c];
+                    plan.parent[idx] = pnode;
+                    plan.depth[idx] = 2;
+                    if (c == 0) {
+                        plan.node_has_dist[idx] = true;
+                        plan.node_dist[idx] = d1;
+                    }
+                }
+            }
+
+            // Fill per-node target logits [plan.n_nodes x V].
+            std::vector<float> logits(static_cast<size_t>(plan.n_nodes) * V);
+            std::memcpy(logits.data(), base_lg0.data(), V * sizeof(float));
+            for (int u = 1; u < plan.n_nodes; ++u) {
+                const int tok = plan.tokens[u];
+                std::memcpy(logits.data() + static_cast<size_t>(u) * V,
+                            base_lg1[static_cast<size_t>(tok)].data(), V * sizeof(float));
+            }
+
+            emitted.clear();
+            auto lazy_lg = [&](int u) -> const float* { return logits.data() + static_cast<size_t>(u) * V; };
+            const auto res = spec::verify_tree_lossless(
+                plan, nullptr, &sampler, nullptr, nullptr, 0, V, lazy_lg, no_eos, emitted);
+            CHECK(!emitted.empty(), "sampled tree emitted 0 tokens");
+            const int y0 = emitted[0];
+            CHECK(y0 >= 0 && y0 < V, "invalid y0=%d", y0);
+            cnt_root[static_cast<size_t>(y0)]++;
+
+            int y1 = -1;
+            if (emitted.size() >= 2u) {
+                y1 = emitted[1];
+                if (res.keep >= 2 && static_cast<int>(res.path[1]) != d1_nodes[0]) {
+                    branch_accepts++;
+                }
+            } else {
+                // Rejected at depth 0: verify_tree_lossless did NOT observe rejected siblings;
+                // observe y0 now and sample y1 from exact sampler to test penalty-state exactness!
+                sampler.observe(y0);
+                y1 = sampler.sample(base_lg1[static_cast<size_t>(y0)].data(), V);
+            }
+            CHECK(y1 >= 0 && y1 < V, "invalid y1=%d", y1);
+            cnt_joint[static_cast<size_t>(y0 * V + y1)]++;
+        }
+
+        double chi2_r = 0.0, tv_r = 0.0, chi2_j = 0.0, tv_j = 0.0;
+        compute_chi2_tv(cnt_root, p0_true, N, chi2_r, tv_r);
+        compute_chi2_tv(cnt_joint, p_joint_true, N, chi2_j, tv_j);
+        CHECK(branch_accepts > N / 10, "expected off-spine branch accepts > 10%%, got %llu",
+              static_cast<unsigned long long>(branch_accepts));
+        CHECK(tv_r < 0.005 && chi2_r < chi2_crit_1e5(V - 1),
+              "tree sampled root (T=0.7, pp=1.5) failed: TV=%.5f chi2=%.2f", tv_r, chi2_r);
+        CHECK(tv_j < 0.006 && chi2_j < chi2_crit_1e5(V * V - 1),
+              "tree sampled 2-tok joint (T=0.7, pp=1.5) failed: TV=%.5f chi2=%.2f", tv_j, chi2_j);
+        std::printf("  [OK] Tree lossless sampled (T=0.7, pp=1.5): root_TV=%.5f (chi2=%.2f), joint_TV=%.5f (chi2=%.2f), off_spine=%llu\n",
+                    tv_r, chi2_r, tv_j, chi2_j, static_cast<unsigned long long>(branch_accepts));
+    }
+
+    // Part C: build_entropy_tree invariants (topological order, distinct siblings, dynamic Bayes pruning,
+    // 2-block chaining, and hybrid ContextCopy branch attachment).
+    {
+        spec::DynHorizon dyn;
+        dyn.set_qwen4_g32_profile();
+        // Warm up top confidence bin (as happens after a few confident rounds) so Block 2 chaining is net-positive.
+        const float warm_c[7] = {0.97f, 0.97f, 0.97f, 0.97f, 0.97f, 0.97f, 0.97f};
+        for (int r = 0; r < 6; ++r) dyn.observe(7, 7, warm_c);
+        std::vector<DraftDist> b1_hi(7), b2_hi(7), b1_lo(7);
+        for (int i = 0; i < 7; ++i) {
+            b1_hi[static_cast<size_t>(i)] = make_draft_dist({0.97, 0.015, 0.01, 0.005}, 0);
+            b1_hi[static_cast<size_t>(i)].cands[0].id = static_cast<uint32_t>(100 + i);
+            b1_hi[static_cast<size_t>(i)].cands[1].id = static_cast<uint32_t>(200 + i);
+            b1_hi[static_cast<size_t>(i)].cands[2].id = static_cast<uint32_t>(300 + i);
+            b1_hi[static_cast<size_t>(i)].sampled_id = static_cast<uint32_t>(100 + i);
+            b1_hi[static_cast<size_t>(i)].alt_id[0] = static_cast<uint32_t>(200 + i);
+            b1_hi[static_cast<size_t>(i)].alt_id[1] = static_cast<uint32_t>(300 + i);
+            b1_hi[static_cast<size_t>(i)].alt_count = 2;
+
+            b2_hi[static_cast<size_t>(i)] = make_draft_dist({0.97, 0.015, 0.01, 0.005}, 0);
+            b2_hi[static_cast<size_t>(i)].cands[0].id = static_cast<uint32_t>(400 + i);
+            b2_hi[static_cast<size_t>(i)].cands[1].id = static_cast<uint32_t>(500 + i);
+            b2_hi[static_cast<size_t>(i)].sampled_id = static_cast<uint32_t>(400 + i);
+            b2_hi[static_cast<size_t>(i)].alt_id[0] = static_cast<uint32_t>(500 + i);
+            b2_hi[static_cast<size_t>(i)].alt_count = 1;
+
+            b1_lo[static_cast<size_t>(i)] = make_draft_dist({0.12, 0.10, 0.09, 0.08}, 0);
+            b1_lo[static_cast<size_t>(i)].cands[0].id = static_cast<uint32_t>(10 + i);
+            b1_lo[static_cast<size_t>(i)].cands[1].id = static_cast<uint32_t>(20 + i);
+            b1_lo[static_cast<size_t>(i)].sampled_id = static_cast<uint32_t>(10 + i);
+            b1_lo[static_cast<size_t>(i)].alt_id[0] = static_cast<uint32_t>(20 + i);
+            b1_lo[static_cast<size_t>(i)].alt_count = 1;
+        }
+        const int extra_branch[4] = {777, 778, 779, 780}; // distinct root ContextCopy branch
+        auto no_off_spine = [](int, int, DraftDist&) { return false; };
+
+        const auto p_hi = spec::build_entropy_tree(
+            42, b1_hi.data(), 7, b2_hi.data(), 7, extra_branch, 4, 0.72f,
+            /*max_nodes=*/24, /*is_greedy=*/true, dyn, /*dyn_prune=*/true, /*extra_draft_rho=*/0.0f, no_off_spine);
+        const auto p_lo = spec::build_entropy_tree(
+            42, b1_lo.data(), 7, nullptr, 0, nullptr, 0, 0.0f,
+            /*max_nodes=*/24, /*is_greedy=*/true, dyn, /*dyn_prune=*/true, /*extra_draft_rho=*/0.0f, no_off_spine);
+
+        CHECK(p_hi.n_nodes >= 10 && p_hi.n_nodes <= 24, "hi-conf tree size out of range: %d", p_hi.n_nodes);
+        CHECK(p_lo.n_nodes < p_hi.n_nodes, "dyn_prune did not shrink low-conf tree (%d vs %d)", p_lo.n_nodes, p_hi.n_nodes);
+        CHECK(p_hi.parent[0] == -1 && p_hi.depth[0] == 0, "bad root");
+        bool saw_extra_777 = false;
+        int max_d = 0;
+        for (int u = 1; u < p_hi.n_nodes; ++u) {
+            CHECK(p_hi.parent[u] >= 0 && p_hi.parent[u] < u, "non-topological parent[%d]=%d", u, p_hi.parent[u]);
+            CHECK(p_hi.depth[u] == p_hi.depth[p_hi.parent[u]] + 1, "bad depth at %d", u);
+            max_d = std::max(max_d, p_hi.depth[u]);
+            if (p_hi.tokens[u] == 777) saw_extra_777 = true;
+            for (int v = u + 1; v < p_hi.n_nodes; ++v) {
+                if (p_hi.parent[v] == p_hi.parent[u]) {
+                    CHECK(p_hi.tokens[u] != p_hi.tokens[v], "duplicate sibling under parent %d", p_hi.parent[u]);
+                }
+            }
+        }
+        CHECK(max_d >= 9, "2-block chained tree did not extend past Block 1 (max_d=%d)", max_d);
+        CHECK(saw_extra_777, "hybrid ContextCopy branch token 777 missing from tree");
+        std::printf("  [OK] build_entropy_tree: hi_M=%d (max_d=%d, b2=%d, copy=%d), lo_M=%d (pruned)\n",
+                    p_hi.n_nodes, max_d, p_hi.n_spine_b2, p_hi.n_copy_nodes, p_lo.n_nodes);
+    }
+
+    // Part D: Copy32 policy & scale_m32
+    {
+        CHECK(spec::ContextCopyV2Policy::kMaxPldK == 31, "ContextCopyV2Policy::kMaxPldK != 31");
+        CHECK(spec::HybridTailPolicy::kMaxTotalK == 31, "HybridTailPolicy::kMaxTotalK != 31");
+        spec::DynHorizon dyn;
+        dyn.init_priors(40, 40, nullptr);
+        const int cap32 = spec::ContextCopyV2Policy::choose_pld_cap(
+            31, /*is_greedy=*/true, /*was_stream_cont=*/true, /*streak=*/3, /*cur_near=*/true, /*match_len=*/16, dyn, 31);
+        CHECK(cap32 > 15 && cap32 <= 31, "Copy32 cap did not widen past 15: got %d", cap32);
+        std::printf("  [OK] ContextCopy V2 M=32 cap=%d (kMaxPldK=%d)\n", cap32, spec::ContextCopyV2Policy::kMaxPldK);
+    }
+
+    // Part E: PleHash::rows_tree bit-exact parity vs linear PleHash::rows along every root-to-leaf path.
+    {
+        q4m::PleHashConfig cfg{};
+        cfg.vocab_size = 2048;
+        cfg.ngram_vocab_size_base = 1024;
+        cfg.ngram_size = 5;
+        cfg.heads_per_ngram = 4;
+        cfg.ple_index = 1;
+        cfg.eos = 999;
+        q4m::PleHash ph(cfg);
+
+        const std::vector<int64_t> init_hist = {11, 22, 33, 44};
+        constexpr uint32_t M = 12;
+        const int32_t toks[M] = {100, 101, 999, 103, 104, 105, 106, 107, 999, 109, 110, 111};
+        const int32_t par[M]  = { -1,   0,   0,   1,   1,   2,   3,   4,   4,   5,   6,   8};
+        std::vector<uint32_t> tree_rows(static_cast<size_t>(ph.heads) * M, 0u);
+        ph.rows_tree(toks, M, par, init_hist, tree_rows.data());
+
+        for (uint32_t u = 0; u < M; ++u) {
+            std::vector<int32_t> path_toks;
+            for (int32_t cur = static_cast<int32_t>(u); cur >= 0; cur = par[cur]) {
+                path_toks.push_back(toks[cur]);
+            }
+            std::reverse(path_toks.begin(), path_toks.end());
+            std::vector<int64_t> h_copy = init_hist;
+            std::vector<uint32_t> lin_rows(static_cast<size_t>(ph.heads) * path_toks.size(), 0u);
+            ph.rows(path_toks.data(), static_cast<uint32_t>(path_toks.size()), h_copy, lin_rows.data());
+            const size_t last_idx = path_toks.size() - 1u;
+            for (uint32_t h = 0; h < ph.heads; ++h) {
+                const uint32_t got = tree_rows[static_cast<size_t>(h) * M + u];
+                const uint32_t exp = lin_rows[static_cast<size_t>(h) * path_toks.size() + last_idx];
+                CHECK(got == exp, "PleHash::rows_tree mismatch at node %u head %u: got=%u exp=%u", u, h, got, exp);
+            }
+        }
+        std::printf("  [OK] PleHash::rows_tree: bit-exact across %u branching nodes (with EOS clamping)\n", M);
+    }
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::printf("[RUN ] %s\n", name);
     const auto t0 = std::chrono::steady_clock::now();
@@ -2041,6 +2375,7 @@ int main() {
     run_test("9. Adaptive M=2..8 cost curve + BayesRiskM1Gate t2_ms + monotonic cal", test_adaptive_m2_to_m8_cost_and_calibration);
     run_test("10. Lossless sampled PLD (q=delta, pp=0 & pp=1.5, 120k MC chi-squared)", test_lossless_sampled_pld_and_context_copy_v2);
     run_test("11. Hybrid DFlash+ContextCopy tail (data-dep k_tail, pp=0/1.5, EOS, 200k MC)", test_hybrid_dflash_contextcopy_tail_mc);
+    run_test("12. Lossless tree verify (T=0 & T=0.7+pp=1.5), entropy builder, Copy32, PLE tree hash", test_lossless_tree_verify_builder_copy32_and_ple_hash);
 
     std::printf("=== Summary: %d passed, %d failed ===\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
