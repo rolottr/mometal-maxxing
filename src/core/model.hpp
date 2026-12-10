@@ -176,6 +176,33 @@ public:
 
     // Optional: adds workspace or repository tokens to the suffix corpus used for speculative drafting
     virtual void add_suffix_corpus(const int* tokens, int n_tokens) { (void)tokens; (void)n_tokens; }
+
+    // ---- Multi-sequence batching (B independent sequences, one model).
+    // A model with seq_slots() == N keeps N independent sequence contexts (KV pages, recurrent/conv state, PLE history,
+    // drafter state, position). Slot 0 is the default. seq_select(s) makes slot s the live sequence: every single-sequence
+    // call above (forward, forward_greedy, forward_mtp_*, reset, rewind_to, position, snapshots, state files) then reads and
+    // writes slot s only. Selecting is O(1) (no state copy) and must not be called while a call is in flight.
+    virtual int seq_slots() const { return 1; }
+    // Allocates up to n sequence slots (slot 0 always exists; extra slots start empty at position 0). Returns the
+    // number of slots now available, which may be lower when the model or memory cannot hold n. Not while serving.
+    virtual int set_seq_slots(int n) { (void)n; return 1; }
+    virtual void seq_select(int slot) {
+        if (slot != 0) throw std::out_of_range("seq_select: model has a single sequence slot");
+    }
+    virtual int seq_selected() const { return 0; }
+    virtual int seq_position(int slot) const { return slot == 0 ? position() : 0; }
+
+    // One batched decode step: feeds tokens[i] to sequence slots[i] (distinct slots, each with position() < ctx limit) for
+    // i < n, as one forward pass whose weight reads are shared by the n rows, and advances each slot by one token.
+    // Returns the logits of row i at out + i * info().vocab_size (shared buffer valid until the next call), and the GPU
+    // argmax of each row into out_argmax[i] when out_argmax != nullptr. The selected slot is unchanged afterwards.
+    // Models without batched decode return nullptr; callers then run the slots one after another.
+    virtual bool supports_batched_decode() const { return false; }
+    virtual const float* forward_batch(const int* slots, const int* tokens, int n, int* out_argmax = nullptr,
+                                       StepStats* stats = nullptr) {
+        (void)slots; (void)tokens; (void)n; (void)out_argmax; (void)stats;
+        return nullptr;
+    }
 };
 
 } // namespace mi
