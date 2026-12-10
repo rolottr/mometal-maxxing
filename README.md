@@ -9,32 +9,51 @@
 
 Upstream [`mometal`](https://github.com/tinjakr/mometal) is a zero-dependency C++20, Objective-C++, Metal, and Apple Neural Engine (ANE) inference engine for Apple Silicon — pairing ANE prompt prefill, load-time-generated Metal decode kernels, lossless DFlash 2 speculative decoding, and paged Radix KV prefix caching in a single native binary.
 
-**`mometal-maxxing`** pushes that foundation to the hardware bandwidth and dispatch ceiling on `Qwen4-35B-A3B` (`MLX-4bit g32` + `DFlash 2`), hitting **`140.5 tok/s`** raw `M=1` decode, **`341 tok/s`** greedy coding, **`193 tok/s`** at 16k warm context (`847 ms` TTFT), and up to **`708 tok/s`** on real multi-hunk code edits — with **100% lossless verification**.
+**`mometal-maxxing`** pushes that foundation to the hardware bandwidth and dispatch ceiling on `Qwen4-35B-A3B` (`MLX-4bit g32` + `DFlash 2`), hitting **`141.6 tok/s`** lossless `M=1` decode (**`169.3 tok/s`** calibrated `Q3_MoE + Q4_HC/head`), **`352.6 tok/s`** greedy coding, **`848.7 tok/s`** on multi-hunk Copy-32 code edits (bit-exact vs `M=1`), **`2,861 tok/s`** 3-slot ANE+GPU 16k prefill, **`411.8 ms`** warm 18k TTFT, and **`344.2 tok/s`** aggregate batched speculative decode at `B=4` (`12–13×` lower tail TTFT).
 
 ---
 
 ## What's Added in `mometal-maxxing`
 
-- **Native Metal 4 Command Queue Runner (`mi::Mtl4Runner`):** Uses macOS 27's `MTL4CommandQueue` + `MTL4ArgumentTable` natively across both Qwen4 decode/verify (`M=1..16`) and DFlash 2 drafting.
-- **Disk-Cached `Q8_HC` Mixers (`320B`-superblock OLS affine `g16`):** Compresses Hyper-Connection weights from `653 → 408 MiB` across `M=1..16` while slightly *improving* perplexity over BF16 (`1.2008` vs `1.2019` @ 512, `1.6967` vs `1.6999` @ 16k).
-- **Fused `M=9..16` Verification + Lossless Hybrid `DFlash 2 + ContextCopy` Tail:** Full fused `M=9..16` kernels across all 5 subsystems (`T_verify(16)` cut from `34.58 → 20.67 ms`) paired with `M=16` ContextCopy V2 (200k Monte Carlo χ² verified lossless) for **479–708 tok/s** on code editing.
-- **Bit-Exact `ALIGN2` & Kernel Fusion Pass:** 2-byte-aligned `packed_ushort4` loads across MoE, GDN, Attention, and `lm_head`; `Tile320` MoE; zero-overhead fused Top-K (`M=2..16`); `M=1` shared-expert slot fusion; overlapped GDN state writeback; 1-SG Attention `combine_p2`; and safe resident PLE (`--ple-resident`).
-- **Full `Q4_g32` MLX Support & Pinned `S=2048` RAM Snapshots:** Native support for `donedynamics/Qwen4-35B-A3B-MLX-4bit` (`Q4_g32`, `Q8_g32` head/BitScreen, `LogitCompactor` fix) and pinned periodic mid-prompt RAM snapshots (`pin_priority = 1`) for `1.9 ms` state restore on long-context follow-ups.
+- **Native Metal 4 Runner (`mi::Mtl4Runner`) & Full `kDecodeRows=32` v6 Grouped MoE:** Runs `MTL4CommandQueue` + `MTL4ArgumentTable` natively across decode/verify (`M=1..32`) and DFlash 2 drafting (`--metal-runner mtl4|mtl3`). Adds a zero-spill 2-bucket grouped MoE kernel (`--moe-batched grouped|per-slot`) for `Q4_g32`, `Q4_g64`, and `Q3_g64` at `M=17..32` plus vectorized `grid_y=ceil_div(M,16)` `Q8_head` (`5.30 → 2.53 ms` at `M=32`), cutting total `M=32` verify latency from **`55.25 → 35.99 ms`** GPU.
+- **Lossless Tree-16/24 + Copy-32 Verification & Fused `GDN`/`QSA` Kernels:** Lossless CanOT2/KH-BTV tree verification (`--spec-tree auto|tree16|tree24|off`) with Bayes-optimal `DynHorizon`, fused 1024-thread `CHUNK=16` `tfc_q4d_gdn_core_m16` (`-3.44 ms` at `M=32`), 40-core `dv4` GDN path commit, and wave-aligned QSA split-KV (`splits=10`), achieving **`848.7 tok/s`** on 1200-token multi-hunk edits with **0-token diff vs `M=1`**.
+- **Calibrated Quantization Presets (`Q4_g64`, `Q3/Q2.5 MoE`, `Q8/Q6/Q4 HC`, `Q6/Q4 Head`, `Q4` DFlash 2):** Disk-cached `Q8_HC` (`1.2008` / `1.6967` PPL, lossless), `Q6_HC` v11, `Q4_HC`, v2 `Q3`/`Q2.5` MoE, single-buffer `160B` `Q4_HEAD_G32` & `Q6_HEAD` (`M=1..32`), and OLS `Q4` DFlash 2 (`--dflash-bits 4`, preserving BitScreen `bs_mode=2`) scaling plain `M=1` decode up to **`169.3 tok/s`** (`5.56 ms` min = `180 tok/s` peak) with verified PPL/KL curves.
+- **3-Slot CoreML ANE Prefill (`silu=tanh-v2`) & `B=2..4` Batched Speculative Decode:** Overlapped 3-slot FP16 CoreML ANE + GPU prefill (`--ane-models`, `--ane-prefill on`) reaching **`2,861.3 tok/s`** cold 16k prefill (`-32.0%` latency vs GPU-only); true multi-slot batched speculative decode (`--max-batch 4`, `forward_batch_spec`) over `kDecodeRows=32`; non-volatile pinned (`pin_priority >= 2`) shared prefix snapshots (`2.51×` faster 8-way 16k shared bursts); and live runtime inspection/tuning via `GET /v1/engine/info` & `POST /v1/engine/config`.
 
 ---
 
-## `mometal-maxxing` Benchmarks (Apple M4 Max 64 GB, Metal 4, KV8)
+## `mometal-maxxing` Benchmarks (Apple M4 Max 64 GB, Metal 4, KV8, `e266268`)
 
-Measured on **`donedynamics/Qwen4-35B-A3B-MLX-4bit`** (`Q4_g32` + `Q8_HC` + `Q8_g32` head + `RadixArk/Qwen4-35B-A3B-Dflash2`), quiet GPU, `~2.6 GiB` server physical footprint (`mmap` weights):
+### Lossless `Q4_g32` (`donedynamics/Qwen4-35B-A3B-MLX-4bit` + `Q8_HC` + `Q8_head` + `DFlash 2`)
+
+Quiet GPU, `0.000 GiB` macOS swap delta, `eval-ppl = 1.2008 @ 512` / `1.6967 @ 16k`, greedy `T=0` Copy-32 token-exact vs `M=1`:
 
 | Workload | Mode | Throughput | Notes |
 |---|---|---:|---|
-| Plain `M=1` Decode (no drafter) | Metal 4, `Q8_HC`, greedy | **`140.5 tok/s`** | `6.79 ms` min/tok |
-| Smoke Coding (`T=0`, low effort) | Metal 4 + DFlash 2 | **`341.2 tok/s`** | `128 ms` TTFT (`1020 tok`) |
-| High Reasoning (`T=0.7, pp=1.5`) | Metal 4 + DFlash 2, `high` | **`181.5 tok/s`** | `126 ms` TTFT (`2048 tok`) |
-| Code Edit Stress (`4.3k` ctx, `T=0`) | Fused `M=16` Hybrid Spec | **`479.1 tok/s`** | Lossless `DFlash 2 + ContextCopy` |
-| Real 4-Hunk File Edit (`T=0`) | Fused `M=16` Hybrid Spec | **`708.1 tok/s`** | 0-byte diff vs `M=1` |
-| `16k` Context Warm Follow-Up (`T=0.7, pp=1.5`) | Pinned `S=2048` RAM cache | **`193.2 tok/s`** | **`847 ms`** TTFT (`1.9 ms` restore) |
+| Plain `M=1` Decode (no drafter) | Metal 4, `Q8_HC`, greedy | **`138.5–141.6 tok/s`** | `6.70 ms` min GPU |
+| Smoke Coding (`T=0`) | Metal 4 + DFlash 2 (`tree16`) | **`310.5–352.6 tok/s`** | `126–151 ms` TTFT (`LruCache` CLI: `352.6`) |
+| DFlash 2 Bench (`T=0` / `T=0.7, pp=1.5`) | `tree24` / `tree16` (`--dflash-bits 4`) | **`261.0 / 245.1 tok/s`** | Lossless verification |
+| Multi-Hunk Edit (`1200t`, `T=0`) | Fused `M=32` Copy-32 + v6 MoE | **`848.7 tok/s`** | `35.99 ms` `M=32` GPU; **EXACT vs `M=1`** |
+| Code Edit Stress (`5.5k` ctx, `T=0`) | HTTP `stress_probe`, Hybrid Spec | **`377.9 tok/s`** | `2,367 ms` TTFT |
+| High Reasoning (`T=0.7, pp=0 / 1.5`) | Metal 4 + DFlash 2, `high` | **`196.2 / 206.6 tok/s`** | `156.2 tok/s` prose (`T=0.7, pp=1.5`) |
+| `16k` Cold Prefill (Bench / 18k HTTP) | 3-Slot CoreML ANE + GPU | **`2,861.3 tok/s`** | `5,726 ms` bench (`-32%`); `6,518 ms` 18k TTFT |
+| `18k` Warm Cache Follow-Up | Pinned RAM snapshot (`pin_priority>=2`) | **`178–211 tok/s`** | **`411.8 ms`** TTFT (`2.06×` faster than `847 ms`) |
+| Concurrent Batched Decode (`B=2` / `B=4`, `T=0`) | `--max-batch 4`, `forward_batch_spec` | **`287.8 / 344.2 tok/s`** | Tail TTFT **`279–302 ms`** (`12–13×` lower vs serial) |
+| Concurrent Batched Decode (`B=2` / `B=4`, `T=0.7 pp=1.5`) | `--max-batch 4`, `forward_batch_spec` | **`251.5 / 292.7 tok/s`** | `8×16k` shared burst: **`24.9 s`** (`2.51×` faster) |
+
+> **`M=32` Roofline (`Q4_g32`, `35.99 ms` GPU / `37.73 ms` profiled vs `55.25 ms` initial):** `moe=19.44 ms` (`-12.93`), `gdn=7.85 ms` (`-3.44`), `hc=4.29 ms`, `attn=3.19 ms` (`-0.71`), `head=2.53 ms` (`-2.77`), `ple=0.23 ms`, `commit=0.20 ms`.
+
+### Calibrated Speed/Quality Quantization Presets (M4 Max, Metal 4, KV8)
+
+| Preset (`--dflash-bits 4`) | `M=1` Decode | DFlash 2 | Copy-32/16 | `PPL @ 512` | `PPL @ 16k` |
+|---|---:|---:|---:|---:|---:|
+| **`Q4_g32` + `Q8_HC` + `Q8_head`** *(Lossless Default)* | `141.6 tok/s` (`6.70 ms`) | `261.0 tok/s` | **`848.7 tok/s`** | `1.2008` | `1.6967` |
+| **`Q4_g64-cal` + `Q6_HC` + `Q6_head`** | `150.9 tok/s` (`6.37 ms`) | `246.3 tok/s` | `739.9 tok/s` | `1.2076` | `1.7325` |
+| **`Q4_g64-cal` + `Q4_HC` + `Q4_head`** | `160.7 tok/s` (`5.92 ms`) | `257.3 tok/s` | `744.3 tok/s` | `1.2216` | `1.7607` |
+| **`Q4_g64-full` + `Q6_HC` + `Q6_head`** | `152.6 tok/s` (`6.17 ms`) | `264.8 tok/s` | `812.0 tok/s` | `1.1715` | `1.8276` |
+| **`Q4_g64-full` + `Q4_HC` + `Q4_head`** | **`164.9 tok/s`** (`5.73 ms`) | `252.9 tok/s` | **`843.1 tok/s`** | `1.1839` | `1.8568` |
+| **`Q4_g64-full` + `Q3_MoE` + `Q4_HC` + `Q4_head`** | **`169.3 tok/s`** (`5.56 ms`) | **`270.5 tok/s`** | **`835.1 tok/s`** | `1.2304` | `1.8156` |
+| **`Q4_g32` + `Q2.5_MoE` + `Q4_HC` + `Q4_head`** | `158.6 tok/s` (`5.92 ms`) | `259.9 tok/s` | — | `1.3082` | `1.8751` |
 
 ---
 
