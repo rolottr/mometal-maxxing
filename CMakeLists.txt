@@ -497,6 +497,16 @@ if(BUILD_TESTING)
     target_compile_options(test_qwen4_batch PRIVATE -Werror)
     add_test(NAME test_qwen4_batch COMMAND test_qwen4_batch)
 
+    # Synthetic GPU parity & rollback tests for Qwen4 tree verification (GDN, Dense+Sparse QSA Attention, PLE Conv1D).
+    add_executable(test_qwen4_tree tests/test_qwen4_tree.mm)
+    target_link_libraries(test_qwen4_tree PRIVATE mometal_core)
+    mometal_target_defaults(test_qwen4_tree)
+    target_compile_options(test_qwen4_tree PRIVATE -Werror)
+    if(TARGET mometal_shaders)
+        add_dependencies(test_qwen4_tree mometal_shaders)
+    endif()
+    add_test(NAME test_qwen4_tree COMMAND test_qwen4_tree)
+
     # Qwen4 end-to-end harness (not a test): prefill logits, teacher-forced and greedy decode, and perplexity on the full
     # model, written to files for comparison with mlx-lm. See the header of tests/qwen4_e2e.mm.
     add_executable(qwen4_e2e tests/qwen4_e2e.mm)

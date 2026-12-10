@@ -205,6 +205,13 @@ void Cli::prepare_ane_models() {
 
 // Loads the model, and the tokenizer for the commands that need one, then runs the command.
 int Cli::run_command() {
+    {
+        auto& rt = engine_rt();
+        rt.spec_mode.store(static_cast<int>(spec_mode), std::memory_order_relaxed);
+        rt.max_verify_tokens.store(max_verify_tokens, std::memory_order_relaxed);
+        rt.df_chain_blocks.store(df_chain_blocks, std::memory_order_relaxed);
+        rt.dyn_horizon.store(dyn_horizon, std::memory_order_relaxed);
+    }
     prepare_ane_models();
 
     const bool need_tokenizer = (cmd == "serve" || cmd == "run" || cmd == "chat" ||

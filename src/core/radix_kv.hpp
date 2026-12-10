@@ -404,15 +404,18 @@ public:
                        const int* tokens,
                        int n_tokens,
                        int rope_delta = 0,
-                       uint64_t img_sig = 0ull) {
+                       uint64_t img_sig = 0ull,
+                       bool truncate_tail = true) {
         if (start_pos < 0 || n_tokens <= 0 || !tokens) return;
         const uint64_t end_pos_u = static_cast<uint64_t>(start_pos) + static_cast<uint64_t>(n_tokens);
         const uint32_t keep_pages = static_cast<uint32_t>((end_pos_u + PAGE_TOK - 1ull) >> PAGE_SHIFT);
 
         // Release speculative pages allocated past `end_pos` (e.g. rejected verify rows).
-        while (seq_pages.size() > keep_pages) {
-            release(seq_pages.back());
-            seq_pages.pop_back();
+        if (truncate_tail) {
+            while (seq_pages.size() > keep_pages) {
+                release(seq_pages.back());
+                seq_pages.pop_back();
+            }
         }
 
         const uint64_t ctx_sig = make_ctx_sig(rope_delta, img_sig);

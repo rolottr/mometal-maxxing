@@ -717,19 +717,24 @@ kernel void tfc_qsa_attn_impl(
             my_sRed[(fn + 1u) * RSTR + 8u + fm] = S1.thread_elements()[1];
         } else {
             #pragma clang loop unroll(full)
-            for (uint ki = 0u; ki < NK8; ++ki) {
-                half2 kf[8];
-                tfc_qsa_unpack_kv(true, K_cache, V_cache, slabs, ok_k[ki], tok_k[ki], sidx_k[ki], kv_row_k[ki], kv_h, g, b, kf);
-                simdgroup_float8x8 S_T = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint ki = 0u; ki < NK8; ki += 2u) {
+                half2 kf0[8], kf1[8];
+                tfc_qsa_unpack_kv(true, K_cache, V_cache, slabs, ok_k[ki],      tok_k[ki],      sidx_k[ki],      kv_row_k[ki],      kv_h, g, b, kf0);
+                tfc_qsa_unpack_kv(true, K_cache, V_cache, slabs, ok_k[ki + 1u], tok_k[ki + 1u], sidx_k[ki + 1u], kv_row_k[ki + 1u], kv_h, g, b, kf1);
+                simdgroup_float8x8 S0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_float8x8 S1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 #pragma clang loop unroll(full)
                 for (uint di = 0u; di < 8u; ++di) {
-                    simdgroup_half8x8 K_mat;
-                    K_mat.thread_elements()[0] = kf[di].x;
-                    K_mat.thread_elements()[1] = kf[di].y;
-                    simdgroup_multiply_accumulate(S_T, K_mat, Q_perm[di], S_T);
+                    simdgroup_half8x8 K0, K1;
+                    K0.thread_elements()[0] = kf0[di].x; K0.thread_elements()[1] = kf0[di].y;
+                    K1.thread_elements()[0] = kf1[di].x; K1.thread_elements()[1] = kf1[di].y;
+                    simdgroup_multiply_accumulate(S0, K0, Q_perm[di], S0);
+                    simdgroup_multiply_accumulate(S1, K1, Q_perm[di], S1);
                 }
-                my_sRed[(fn + 0u) * RSTR + ki * 8u + fm] = S_T.thread_elements()[0];
-                my_sRed[(fn + 1u) * RSTR + ki * 8u + fm] = S_T.thread_elements()[1];
+                my_sRed[(fn + 0u) * RSTR + (ki + 0u) * 8u + fm] = S0.thread_elements()[0];
+                my_sRed[(fn + 1u) * RSTR + (ki + 0u) * 8u + fm] = S0.thread_elements()[1];
+                my_sRed[(fn + 0u) * RSTR + (ki + 1u) * 8u + fm] = S1.thread_elements()[0];
+                my_sRed[(fn + 1u) * RSTR + (ki + 1u) * 8u + fm] = S1.thread_elements()[1];
             }
         }
 
@@ -854,3 +859,585 @@ kernel void tfc_qsa_attn_impl(
 
 template [[host_name("tfc_qsa_attn_bk16")]] kernel void tfc_qsa_attn_impl<16u>(const device float*, const device uchar*, const device uchar*, const device uint*, const device uint*, const device float*, device half*, device float*, constant TfcQsaParams&, uint3, uint, uint, uint);
 template [[host_name("tfc_qsa_attn_bk32")]] kernel void tfc_qsa_attn_impl<32u>(const device float*, const device uchar*, const device uchar*, const device uint*, const device uint*, const device float*, device half*, device float*, constant TfcQsaParams&, uint3, uint, uint, uint);
+
+// ============================================================================
+// 5. Tree-Exact QSA Indexer Tail Scoring, Top-K, Sparse Attention, & Path Commit
+// ============================================================================
+struct TfcQsaTreeMeta {
+    uint  base_pos;
+    uint  M;
+    uint  nb_prefix;           // base_pos / CR
+    uint  pad;
+    uint  depth[32];
+    uchar anc_at_depth[1024];  // [node * 32 + d] = tree node index at depth d on root->node path
+};
+
+struct TfcQsaCommitPathRt {
+    uint  base_pos;
+    uint  keep;
+    uint  ring_mask;
+    uint  rotary_dim;
+    float rope_theta;
+    float eps;
+    uint  pad0, pad1;
+    uint  path[32];
+};
+
+// Scores completed QSA blocks blk >= nb_prefix strictly along each tree node's ancestor path.
+kernel void tfc_qsa_score_tree_tail(
+    const device uchar*  q_raw      [[buffer(0)]],
+    const device float*  ring       [[buffer(1)]],
+    const device float*  tree_raw_k [[buffer(2)]],
+    const device ushort* k_ln       [[buffer(3)]],
+    device float*        scores     [[buffer(4)]],
+    constant TfcQsaParams&   p      [[buffer(5)]],
+    constant TfcQsaTreeMeta& meta   [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    const uint IH = FC_QSA_IH, ID = 128u, CR = FC_QSA_CR;
+    const uint m = tgid.y;
+    if (m >= meta.M || m >= 32u) return;
+    const uint blk = meta.nb_prefix + tgid.x;
+    const uint nc_m = (meta.base_pos + meta.depth[m] + 1u) / CR;
+    if (blk >= nc_m) return;
+
+    const uint first = blk * CR;
+    float v[4];
+    float sq = 0.0f;
+    for (uint i = 0u; i < 4u; ++i) {
+        float acc = 0.0f;
+        for (uint r = 0u; r < CR; ++r) {
+            const uint row = first + r;
+            float x;
+            if (row < meta.base_pos) {
+                x = ring[ulong(row & p.ring_mask) * ID + i * 32u + lane];
+            } else {
+                const uint anc_node = uint(meta.anc_at_depth[m * 32u + (row - meta.base_pos)]);
+                x = tree_raw_k[ulong(anc_node) * ID + i * 32u + lane];
+            }
+            acc = (r == 0u) ? x : (acc + x);
+        }
+        v[i] = acc / float(CR);
+        sq = fma(v[i], v[i], sq);
+    }
+    const float inv_rms = rsqrt(simd_sum(sq) / float(ID) + p.eps);
+    for (uint i = 0u; i < 4u; ++i) v[i] = v[i] * inv_rms * tfc_bf16f(k_ln[i * 32u + lane]);
+    tfc_qsa_rope(v, p.rotary_dim, p.rope_theta, first, lane);
+    if (FC_QSA_BKEYS_F16) {
+        for (uint i = 0u; i < 4u; ++i) v[i] = float(tfc_clamp_h(v[i]));
+    }
+
+    float sum = 0.0f;
+    for (uint hh = 0u; hh < IH; ++hh) {
+        float dot_h = 0.0f;
+        if (FC_QSA_BKEYS_F16) {
+            const device half* qh = (const device half*)q_raw + (ulong(m) * IH + hh) * ID;
+            for (uint i = 0u; i < 4u; ++i) dot_h = fma(float(qh[i * 32u + lane]), v[i], dot_h);
+        } else {
+            const device float* qh = (const device float*)q_raw + (ulong(m) * IH + hh) * ID;
+            for (uint i = 0u; i < 4u; ++i) dot_h = fma(qh[i * 32u + lane], v[i], dot_h);
+        }
+        sum += max(simd_sum(dot_h), 0.0f);
+    }
+    if (lane == 0u) scores[ulong(m) * p.stride + blk] = sum / p.score_div;
+}
+
+template <uint NT>
+kernel void tfc_qsa_topk_whole_tree_impl(
+    const device float* scores    [[buffer(0)]],
+    device uint*        sel       [[buffer(1)]],
+    device uint*        cnt       [[buffer(2)]],
+    constant TfcQsaParams&   p    [[buffer(3)]],
+    constant TfcQsaTreeMeta& meta [[buffer(4)]],
+    uint tg   [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]])
+{
+    const uint CR = FC_QSA_CR;
+    constexpr uint NSG = NT / 32u;
+    threadgroup atomic_uint hist[4096];
+    threadgroup uint sW[NSG], sD[2];
+    if (tg >= p.M) return;
+    const uint row = p.row0 + tg;
+    const uint tok = meta.base_pos + meta.depth[row];
+    const uint nc = (tok + 1u) / CR;
+    const uint own = ((tok + 1u) % CR) != 0u ? 1u : 0u;
+    device uint* out = sel + ulong(row) * p.sel_stride;
+    const uint K = p.topk;
+    if (nc <= K) {
+        for (uint j = tid; j < nc; j += NT) out[j] = j;
+        if (tid == 0u) {
+            if (own != 0u) out[nc] = nc;
+            cnt[row] = nc + own;
+        }
+        return;
+    }
+    const device float* sc = scores + ulong(tg) * p.stride;
+    const uint n = nc;
+    const uint2 thr = tfc_qsa_threshold<NT>(sc, n, K, hist, sW, sD, tid, lane, sg);
+    const uint T = thr.x, need_eq = thr.y;
+    const uint chunk = (n + NT - 1u) / NT;
+    const uint j0 = min(n, tid * chunk), j1 = min(n, j0 + chunk);
+    uint gt = 0u, eq = 0u;
+    for (uint j = j0; j < j1; ++j) {
+        const uint key = tfc_qsa_key(sc[j]);
+        gt += key > T ? 1u : 0u;
+        eq += key == T ? 1u : 0u;
+    }
+    uint gt_b = tfc_qsa_excl_scan<NSG>(gt, sW, lane, sg);
+    uint eq_b = tfc_qsa_excl_scan<NSG>(eq, sW, lane, sg);
+    for (uint j = j0; j < j1; ++j) {
+        const uint key = tfc_qsa_key(sc[j]);
+        if (key > T) {
+            const uint o = gt_b + min(eq_b, need_eq);
+            out[o] = j;
+            ++gt_b;
+        } else if (key == T) {
+            if (eq_b < need_eq) {
+                const uint o = gt_b + eq_b;
+                out[o] = j;
+            }
+            ++eq_b;
+        }
+    }
+    if (tid == 0u) {
+        if (own != 0u) out[K] = nc;
+        cnt[row] = K + own;
+    }
+}
+
+template <uint NT>
+kernel void tfc_qsa_topk_part_tree_impl(
+    const device float* scores    [[buffer(0)]],
+    device float*       cand_s    [[buffer(1)]],
+    device uint*        cand_i    [[buffer(2)]],
+    constant TfcQsaParams&   p    [[buffer(3)]],
+    constant TfcQsaTreeMeta& meta [[buffer(4)]],
+    uint2 tgp  [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]])
+{
+    const uint CR = FC_QSA_CR;
+    constexpr uint NSG = NT / 32u;
+    threadgroup atomic_uint hist[4096];
+    threadgroup uint sW[NSG], sD[2];
+    const uint part = tgp.x, tg = tgp.y;
+    if (tg >= p.M) return;
+    const uint row = p.row0 + tg;
+    const uint nc = (meta.base_pos + meta.depth[row] + 1u) / CR;
+    const uint lo = part * p.slice;
+    if (lo >= nc) return;
+    const uint n = min(nc - lo, p.slice), K = p.topk;
+    const device float* sc = scores + ulong(tg) * p.stride + lo;
+    device float* os = cand_s + ulong(tg) * p.cand_stride + part * K;
+    device uint*  oi = cand_i + ulong(tg) * p.cand_stride + part * K;
+    if (n <= K) {
+        for (uint j = tid; j < n; j += NT) { os[j] = sc[j]; oi[j] = lo + j; }
+        return;
+    }
+    const uint2 thr = tfc_qsa_threshold<NT>(sc, n, K, hist, sW, sD, tid, lane, sg);
+    const uint T = thr.x, need_eq = thr.y;
+    const uint chunk = (n + NT - 1u) / NT;
+    const uint j0 = min(n, tid * chunk), j1 = min(n, j0 + chunk);
+    uint gt = 0u, eq = 0u;
+    for (uint j = j0; j < j1; ++j) {
+        const uint key = tfc_qsa_key(sc[j]);
+        gt += key > T ? 1u : 0u;
+        eq += key == T ? 1u : 0u;
+    }
+    uint gt_b = tfc_qsa_excl_scan<NSG>(gt, sW, lane, sg);
+    uint eq_b = tfc_qsa_excl_scan<NSG>(eq, sW, lane, sg);
+    for (uint j = j0; j < j1; ++j) {
+        const uint key = tfc_qsa_key(sc[j]);
+        if (key > T) {
+            const uint o = gt_b + min(eq_b, need_eq);
+            os[o] = sc[j]; oi[o] = lo + j;
+            ++gt_b;
+        } else if (key == T) {
+            if (eq_b < need_eq) {
+                const uint o = gt_b + eq_b;
+                os[o] = sc[j]; oi[o] = lo + j;
+            }
+            ++eq_b;
+        }
+    }
+}
+
+template <uint NT>
+kernel void tfc_qsa_topk_merge_tree_impl(
+    const device float* cand_s    [[buffer(0)]],
+    const device uint*  cand_i    [[buffer(1)]],
+    device uint*        sel       [[buffer(2)]],
+    device uint*        cnt       [[buffer(3)]],
+    constant TfcQsaParams&   p    [[buffer(4)]],
+    constant TfcQsaTreeMeta& meta [[buffer(5)]],
+    uint tg   [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]])
+{
+    const uint CR = FC_QSA_CR;
+    constexpr uint NSG = NT / 32u;
+    threadgroup atomic_uint hist[4096];
+    threadgroup uint sW[NSG], sD[2];
+    if (tg >= p.M) return;
+    const uint row = p.row0 + tg;
+    const uint tok = meta.base_pos + meta.depth[row];
+    const uint nc = (tok + 1u) / CR;
+    const uint own = ((tok + 1u) % CR) != 0u ? 1u : 0u;
+    device uint* out = sel + ulong(row) * p.sel_stride;
+    const uint K = p.topk;
+    if (nc <= K) {
+        for (uint j = tid; j < nc; j += NT) out[j] = j;
+        if (tid == 0u) {
+            if (own != 0u) out[nc] = nc;
+            cnt[row] = nc + own;
+        }
+        return;
+    }
+    const uint last = (nc - 1u) / p.slice;
+    const uint n = last * K + min(K, nc - last * p.slice);
+    const device float* sc = cand_s + ulong(tg) * p.cand_stride;
+    const device uint*  ci = cand_i + ulong(tg) * p.cand_stride;
+    const uint2 thr = tfc_qsa_threshold<NT>(sc, n, K, hist, sW, sD, tid, lane, sg);
+    const uint T = thr.x, need_eq = thr.y;
+    const uint chunk = (n + NT - 1u) / NT;
+    const uint j0 = min(n, tid * chunk), j1 = min(n, j0 + chunk);
+    uint gt = 0u, eq = 0u;
+    for (uint j = j0; j < j1; ++j) {
+        const uint key = tfc_qsa_key(sc[j]);
+        gt += key > T ? 1u : 0u;
+        eq += key == T ? 1u : 0u;
+    }
+    uint gt_b = tfc_qsa_excl_scan<NSG>(gt, sW, lane, sg);
+    uint eq_b = tfc_qsa_excl_scan<NSG>(eq, sW, lane, sg);
+    for (uint j = j0; j < j1; ++j) {
+        const uint key = tfc_qsa_key(sc[j]);
+        if (key > T) {
+            const uint o = gt_b + min(eq_b, need_eq);
+            out[o] = ci[j];
+            ++gt_b;
+        } else if (key == T) {
+            if (eq_b < need_eq) {
+                const uint o = gt_b + eq_b;
+                out[o] = ci[j];
+            }
+            ++eq_b;
+        }
+    }
+    if (tid == 0u) {
+        if (own != 0u) out[K] = nc;
+        cnt[row] = K + own;
+    }
+}
+
+template [[host_name("tfc_qsa_topk_whole_tree")]]       kernel void tfc_qsa_topk_whole_tree_impl<1024u>(const device float*, device uint*, device uint*, constant TfcQsaParams&, constant TfcQsaTreeMeta&, uint, uint, uint, uint);
+template [[host_name("tfc_qsa_topk_whole_tree_tg512")]] kernel void tfc_qsa_topk_whole_tree_impl<512u> (const device float*, device uint*, device uint*, constant TfcQsaParams&, constant TfcQsaTreeMeta&, uint, uint, uint, uint);
+template [[host_name("tfc_qsa_topk_part_tree")]]        kernel void tfc_qsa_topk_part_tree_impl<1024u> (const device float*, device float*, device uint*, constant TfcQsaParams&, constant TfcQsaTreeMeta&, uint2, uint, uint, uint);
+template [[host_name("tfc_qsa_topk_part_tree_tg512")]]  kernel void tfc_qsa_topk_part_tree_impl<512u>  (const device float*, device float*, device uint*, constant TfcQsaParams&, constant TfcQsaTreeMeta&, uint2, uint, uint, uint);
+template [[host_name("tfc_qsa_topk_merge_tree")]]       kernel void tfc_qsa_topk_merge_tree_impl<1024u>(const device float*, const device uint*, device uint*, device uint*, constant TfcQsaParams&, constant TfcQsaTreeMeta&, uint, uint, uint, uint);
+template [[host_name("tfc_qsa_topk_merge_tree_tg512")]] kernel void tfc_qsa_topk_merge_tree_impl<512u> (const device float*, const device uint*, device uint*, device uint*, constant TfcQsaParams&, constant TfcQsaTreeMeta&, uint, uint, uint, uint);
+
+// Tree-exact sparse QSA attention (BK=16): maps intra-tree positions t >= base_pos to base_pos + anc_at_depth[qt][t - base_pos].
+kernel void tfc_qsa_attn_tree_bk16(
+    const device float* Q          [[buffer(0)]],
+    const device uchar* K_cache    [[buffer(1)]],
+    const device uchar* V_cache    [[buffer(2)]],
+    const device uint*  sel        [[buffer(3)]],
+    const device uint*  cnt        [[buffer(4)]],
+    const device float* Z_gate     [[buffer(5)]],
+    device half*        Out_or_PartO [[buffer(6)]],
+    device float*       Part_LSE   [[buffer(7)]],
+    constant TfcQsaParams&   p     [[buffer(8)]],
+    constant TfcQsaTreeMeta& meta  [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]])
+{
+    constexpr uint BK = 16u, D = 256u, NK8 = 2u, RSTR = 20u, PSTR = 20u;
+    const uint HQ = FC_QSA_HQ, HKV = FC_QSA_HKV, GQA = HQ / HKV, CR = FC_QSA_CR, BPT = BK / CR;
+    threadgroup float sRed[4u * 8u * RSTR];
+    threadgroup half  sP[8u * PSTR];
+    threadgroup float sAlpha[8u];
+    threadgroup uchar sValid[BK];
+
+    const uint qt = tgid.x, kv_h = tgid.y, split_idx = tgid.z;
+    if (qt >= p.M || qt >= 32u) return;
+    const uint q_pos = meta.base_pos + meta.depth[qt];
+    const uint n_list = cnt[qt];
+    const device uint* list = sel + ulong(qt) * p.sel_stride;
+    const uint n_tiles = (n_list + BPT - 1u) / BPT;
+    const uint per_split = (n_tiles + p.num_splits - 1u) / p.num_splits;
+    const uint v_start = min(n_tiles, split_idx * per_split), v_end = min(n_tiles, v_start + per_split);
+    if (v_start >= v_end) {
+        if (p.num_splits > 1u) {
+            if (tid < GQA) Part_LSE[(ulong(qt) * HQ + kv_h * GQA + tid) * p.num_splits + split_idx] = -INFINITY;
+        } else {
+            for (uint r = 0u; r < GQA; ++r) {
+                const ulong row_off = (ulong(qt) * HQ + kv_h * GQA + r) * D;
+                *(device half2*)(Out_or_PartO + row_off + tid * 2u) = half2(0.0h);
+            }
+        }
+        return;
+    }
+
+    const uint qid = lane >> 2u;
+    const uint fm  = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn  = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint b = fn >> 1u, g = sg;
+
+    simdgroup_half8x8 Q_perm[8];
+    const uint q_dim_base = g * 64u + 16u * (fm >> 1u) + (fm & 1u);
+    {
+        const bool ok0 = (fn < GQA), ok1 = (fn + 1u < GQA);
+        const ulong off0 = ok0 ? ((ulong(qt) * HQ + kv_h * GQA + fn) * D) : 0ul;
+        const ulong off1 = ok1 ? ((ulong(qt) * HQ + kv_h * GQA + fn + 1u) * D) : 0ul;
+        #pragma clang loop unroll(full)
+        for (uint di = 0u; di < 8u; ++di) {
+            const uint dim = q_dim_base + di * 2u;
+            Q_perm[di].thread_elements()[0] = ok0 ? half(Q[off0 + dim] * p.scale_log2) : half(0.0h);
+            Q_perm[di].thread_elements()[1] = ok1 ? half(Q[off1 + dim] * p.scale_log2) : half(0.0h);
+        }
+    }
+
+    simdgroup_float8x8 O_f[8];
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < 8u; ++d) O_f[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const device TfcQ4KvSlabTableRO* slabs = FC_QSA_PAGED ? (const device TfcQ4KvSlabTableRO*)K_cache : nullptr;
+    const device uint* phys_pt = FC_QSA_PAGED ? (const device uint*)V_cache : nullptr;
+    const uint sm_half = lane >> 4u, sm_k = lane & 15u;
+    const uint sm_r = sg * 2u + sm_half;
+    const bool sm_qok = (sm_r < GQA);
+    float m_ref = -INFINITY, row_sum = 0.0f;
+
+    threadgroup float* my_sRed = sRed + g * (8u * RSTR);
+    threadgroup float* sRed0 = sRed;
+    threadgroup float* sRed1 = sRed + 1u * (8u * RSTR);
+    threadgroup float* sRed2 = sRed + 2u * (8u * RSTR);
+    threadgroup float* sRed3 = sRed + 3u * (8u * RSTR);
+
+    for (uint vt = v_start; vt < v_end; ++vt) {
+        bool  ok_k[NK8];
+        uint  tok_k[NK8], sidx_k[NK8];
+        ulong kv_row_k[NK8];
+        #pragma clang loop unroll(full)
+        for (uint ki = 0u; ki < NK8; ++ki) {
+            const uint kr = ki * 8u + fm;
+            const uint li = vt * BPT + (kr / CR);
+            bool ok = false;
+            uint tokv = 0u, sidx = 0u;
+            ulong kv_row = 0ul;
+            if (li < n_list) {
+                const uint t = list[li] * CR + (kr % CR);
+                if (t <= q_pos) {
+                    ok = true;
+                    const uint kv_tok = (t < meta.base_pos)
+                        ? t
+                        : (meta.base_pos + uint(meta.anc_at_depth[qt * 32u + (t - meta.base_pos)]));
+                    if (FC_QSA_PAGED) {
+                        const uint entry = phys_pt[kv_tok >> 5u];
+                        sidx = kv_slab_idx(entry);
+                        kv_row = (ulong(entry & 0xFFFFu) * HKV + kv_h) * 32ul + (kv_tok & 31u);
+                    } else {
+                        tokv = kv_tok;
+                    }
+                }
+            }
+            ok_k[ki] = ok;
+            tok_k[ki] = tokv;
+            sidx_k[ki] = sidx;
+            kv_row_k[ki] = kv_row;
+            if (sg == 0u && b == 0u) sValid[kr] = ok ? uchar(1u) : uchar(0u);
+        }
+
+        half2 kf0[8], kf1[8];
+        tfc_qsa_unpack_kv(true, K_cache, V_cache, slabs, ok_k[0], tok_k[0], sidx_k[0], kv_row_k[0], kv_h, g, b, kf0);
+        tfc_qsa_unpack_kv(true, K_cache, V_cache, slabs, ok_k[1], tok_k[1], sidx_k[1], kv_row_k[1], kv_h, g, b, kf1);
+        simdgroup_float8x8 S0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 S1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        #pragma clang loop unroll(full)
+        for (uint di = 0u; di < 8u; ++di) {
+            simdgroup_half8x8 K0, K1;
+            K0.thread_elements()[0] = kf0[di].x; K0.thread_elements()[1] = kf0[di].y;
+            K1.thread_elements()[0] = kf1[di].x; K1.thread_elements()[1] = kf1[di].y;
+            simdgroup_multiply_accumulate(S0, K0, Q_perm[di], S0);
+            simdgroup_multiply_accumulate(S1, K1, Q_perm[di], S1);
+        }
+        my_sRed[(fn + 0u) * RSTR + 0u + fm] = S0.thread_elements()[0];
+        my_sRed[(fn + 1u) * RSTR + 0u + fm] = S0.thread_elements()[1];
+        my_sRed[(fn + 0u) * RSTR + 8u + fm] = S1.thread_elements()[0];
+        my_sRed[(fn + 1u) * RSTR + 8u + fm] = S1.thread_elements()[1];
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint idx = sm_r * RSTR + sm_k;
+        const bool vis = sm_qok && (sValid[sm_k] != 0u);
+        const float sc = vis ? ((sRed0[idx] + sRed1[idx]) + (sRed2[idx] + sRed3[idx])) : -INFINITY;
+        float rmax = sc;
+        rmax = max(rmax, simd_shuffle_xor(rmax, 1u));
+        rmax = max(rmax, simd_shuffle_xor(rmax, 2u));
+        rmax = max(rmax, simd_shuffle_xor(rmax, 4u));
+        rmax = max(rmax, simd_shuffle_xor(rmax, 8u));
+        float al = 1.0f;
+        if (rmax > -INFINITY) {
+            const float mp = m_ref;
+            if (mp == -INFINITY)       { m_ref = rmax; al = 0.0f; }
+            else if (rmax > mp + 4.0f) { m_ref = rmax; al = exp2(mp - m_ref); }
+            const float pv = (sc > -INFINITY) ? exp2(sc - m_ref) : 0.0f;
+            sP[sm_r * PSTR + sm_k] = half(pv);
+            float tl = pv;
+            tl += simd_shuffle_xor(tl, 1u); tl += simd_shuffle_xor(tl, 2u);
+            tl += simd_shuffle_xor(tl, 4u); tl += simd_shuffle_xor(tl, 8u);
+            row_sum = fma(row_sum, al, tl);
+        } else {
+            sP[sm_r * PSTR + sm_k] = half(0.0h);
+        }
+        if (sm_k == 0u) sAlpha[sm_r] = al;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            const float al_r = sAlpha[fm];
+            if (simd_any(al_r != 1.0f)) {
+                #pragma clang loop unroll(full)
+                for (uint di = 0u; di < 8u; ++di) {
+                    O_f[di].thread_elements()[0] = (al_r == 0.0f) ? 0.0f : (O_f[di].thread_elements()[0] * al_r);
+                    O_f[di].thread_elements()[1] = (al_r == 0.0f) ? 0.0f : (O_f[di].thread_elements()[1] * al_r);
+                }
+            }
+        }
+
+        half2 vf0[8], vf1[8];
+        tfc_qsa_unpack_kv(false, K_cache, V_cache, slabs, ok_k[0], tok_k[0], sidx_k[0], kv_row_k[0], kv_h, g, b, vf0);
+        tfc_qsa_unpack_kv(false, K_cache, V_cache, slabs, ok_k[1], tok_k[1], sidx_k[1], kv_row_k[1], kv_h, g, b, vf1);
+        simdgroup_half8x8 P0, P1;
+        simdgroup_load(P0, sP + 0u, PSTR);
+        simdgroup_load(P1, sP + 8u, PSTR);
+        #pragma clang loop unroll(full)
+        for (uint di = 0u; di < 8u; ++di) {
+            simdgroup_half8x8 V0, V1;
+            V0.thread_elements()[0] = vf0[di].x; V0.thread_elements()[1] = vf0[di].y;
+            V1.thread_elements()[0] = vf1[di].x; V1.thread_elements()[1] = vf1[di].y;
+            simdgroup_multiply_accumulate(O_f[di], P0, V0, O_f[di]);
+            simdgroup_multiply_accumulate(O_f[di], P1, V1, O_f[di]);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sm_k == 0u) {
+        const bool valid = (row_sum > 0.0f && m_ref > -INFINITY);
+        sAlpha[sm_r] = valid ? (1.0f / row_sum) : 0.0f;
+        if (p.num_splits > 1u && sm_qok)
+            Part_LSE[(ulong(qt) * HQ + kv_h * GQA + sm_r) * p.num_splits + split_idx] = valid ? (m_ref + log2(row_sum)) : -INFINITY;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint r = fm;
+    if (r < GQA) {
+        const uint qh = kv_h * GQA + r;
+        const float inv_l = sAlpha[r];
+        if (p.num_splits == 1u) {
+            const ulong row_off = (ulong(qt) * HQ + qh) * D;
+            #pragma clang loop unroll(full)
+            for (uint di = 0u; di < 8u; ++di) {
+                const uint col = g * 64u + b * 16u + di * 2u;
+                float v0 = O_f[di].thread_elements()[0] * inv_l;
+                float v1 = O_f[di].thread_elements()[1] * inv_l;
+                const float2 zv = *(const device float2*)(Z_gate + row_off + col);
+                v0 *= tfc_qsa_sigmoid(zv.x);
+                v1 *= tfc_qsa_sigmoid(zv.y);
+                *(device half2*)(Out_or_PartO + row_off + col) = tfc_qsa_clamp_h2(float2(v0, v1));
+            }
+        } else {
+            device half* po_dst = Out_or_PartO + ((ulong(qt) * HQ + qh) * p.num_splits + split_idx) * D;
+            #pragma clang loop unroll(full)
+            for (uint di = 0u; di < 8u; ++di) {
+                const uint col = g * 64u + b * 16u + di * 2u;
+                *(device half2*)(po_dst + col) = tfc_qsa_clamp_h2(float2(O_f[di].thread_elements()[0] * inv_l,
+                                                                         O_f[di].thread_elements()[1] * inv_l));
+            }
+        }
+    }
+}
+
+// Commits ONLY accepted path P[0..keep-1] from tree_raw_k into qsa_ring and bkeys (single simdgroup, strictly sequential).
+inline void tfc_qsa_commit_path_body(
+    const device float*  tree_raw_k,
+    const device ushort* k_ln,
+    device float*        ring,
+    device uchar*        bkeys_raw,
+    constant TfcQ4KvSlabTableRW* slabs,
+    const device uint*   phys_pt,
+    constant TfcQsaCommitPathRt& p,
+    uint lane,
+    bool paged)
+{
+    const uint ID = 128u, CR = FC_QSA_CR;
+    const uint keep = min(p.keep, 32u);
+    const ulong elem_b = FC_QSA_BKEYS_F16 ? 2ul : 4ul;
+    for (uint step = 0u; step < keep; ++step) {
+        const uint tok = p.base_pos + step;
+        const uint node = p.path[step];
+        const device float* ksrc = tree_raw_k + ulong(node) * ID;
+        device float* rdst = ring + ulong(tok & p.ring_mask) * ID;
+        for (uint i = 0u; i < 4u; ++i) rdst[i * 32u + lane] = ksrc[i * 32u + lane];
+        simdgroup_barrier(mem_flags::mem_device);
+        if ((tok % CR) != CR - 1u) continue;
+        const uint first = tok + 1u - CR;
+        float v[4];
+        float sq = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) {
+            float acc = 0.0f;
+            for (uint r = 0u; r < CR; ++r) {
+                const float x = ring[ulong((first + r) & p.ring_mask) * ID + i * 32u + lane];
+                acc = (r == 0u) ? x : (acc + x);
+            }
+            v[i] = acc / float(CR);
+            sq = fma(v[i], v[i], sq);
+        }
+        const float inv_rms = rsqrt(simd_sum(sq) / float(ID) + p.eps);
+        for (uint i = 0u; i < 4u; ++i) v[i] = v[i] * inv_rms * tfc_bf16f(k_ln[i * 32u + lane]);
+        tfc_qsa_rope(v, p.rotary_dim, p.rope_theta, first, lane);
+        device uchar* bdst_raw;
+        if (paged) {
+            const uint blk = tok / CR;
+            const uint entry = phys_pt[blk >> 3u];
+            const uint sidx = kv_slab_idx(entry), pg_s = kv_slot_idx(entry), bk_in_pg = blk & 7u;
+            bdst_raw = slabs->bk_slab[sidx] + (ulong(pg_s) * 8ul + bk_in_pg) * ID * elem_b;
+        } else {
+            bdst_raw = bkeys_raw + ulong(tok / CR) * ID * elem_b;
+        }
+        if (FC_QSA_BKEYS_F16) {
+            device half* bdst = (device half*)bdst_raw;
+            for (uint i = 0u; i < 4u; ++i) bdst[i * 32u + lane] = tfc_clamp_h(v[i]);
+        } else {
+            device float* bdst = (device float*)bdst_raw;
+            for (uint i = 0u; i < 4u; ++i) bdst[i * 32u + lane] = v[i];
+        }
+    }
+}
+
+kernel void tfc_qsa_commit_path_flat(
+    const device float*  tree_raw_k [[buffer(0)]],
+    const device ushort* k_ln       [[buffer(1)]],
+    device float*        ring       [[buffer(2)]],
+    device uchar*        bkeys_raw  [[buffer(3)]],
+    constant TfcQsaCommitPathRt& p  [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    tfc_qsa_commit_path_body(tree_raw_k, k_ln, ring, bkeys_raw, nullptr, nullptr, p, lane, false);
+}
+
+kernel void tfc_qsa_commit_path_paged(
+    const device float*  tree_raw_k     [[buffer(0)]],
+    const device ushort* k_ln           [[buffer(1)]],
+    device float*        ring           [[buffer(2)]],
+    constant TfcQ4KvSlabTableRW& slabs  [[buffer(3)]],
+    const device uint*   phys_pt        [[buffer(4)]],
+    constant TfcQsaCommitPathRt& p      [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    tfc_qsa_commit_path_body(tree_raw_k, k_ln, ring, nullptr, &slabs, phys_pt, p, lane, true);
+}

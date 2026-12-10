@@ -985,7 +985,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 if (I.moe_cache.ready()) push_vec(weight_allocs, I.moe_cache.mtl_buffers());
             }
             for (const q4m::GdnState& s : I.gdn) push_list(state_allocs, {s.conv, s.ssm, s.conv_next});
-            for (const q4m::KvCache& c : I.kv) push_list(state_allocs, {c.buf_slab_table, c.idx.ring});
+            for (const q4m::KvCache& c : I.kv) push_list(state_allocs, {c.buf_slab_table, c.idx.ring, c.idx.tree_raw_k});
             push_list(state_allocs, {I.buf_kv_pt, I.buf_mtp_pt, I.e, I.h, I.x, I.y, I.inject, I.h_last, I.logits, I.argmax,
                        I.h_anchor, I.h_sprev, I.h_s0, I.h_anchor1, I.h_sprev1, I.h_s01, I.h_anchor2, I.h_sprev2, I.h_s02,
                        I.e1, I.h1, I.x1, I.y1, I.inject1, I.e2, I.h2, I.x2, I.y2, I.inject2});
@@ -1005,7 +1005,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             if (I.df.on) {
                 for (id b : I.df.k_cache) push_list(state_allocs, {b});
                 for (id b : I.df.v_cache) push_list(state_allocs, {b});
-                push_list(state_allocs, {I.df.buf_capture, I.df.buf_h, I.df.buf_x, I.df.buf_x2, I.df.buf_dyn, I.df.buf_o,
+                push_list(state_allocs, {I.df.buf_capture, I.df.buf_capture_path, I.df.buf_h, I.df.buf_x, I.df.buf_x2, I.df.buf_dyn, I.df.buf_o,
                            I.df.buf_q, I.df.buf_k, I.df.buf_v, I.df.buf_q_h, I.df.buf_kn, I.df.buf_vn, I.df.buf_attn_out,
                            I.df.buf_split_o, I.df.buf_split_lse, I.df.buf_mlp_mid, I.df.buf_sk_part,
                            I.df.buf_topk_part, I.df.buf_topk_out, I.df.buf_sel_h, I.df.buf_draft_ids, I.df.buf_draft_dists,
@@ -1221,6 +1221,14 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     I.gdn_state_bytes = size_t(n_gdn) * (size_t(bd.conv_kernel - 1) * bd.C() + size_t(bd.Hv) * bd.Dv * bd.Dk) * 4u;
     I.update_kv_cache_bytes();
     I.mtl4.init(I.ctx, /*max_split_cbs=*/16u, /*params_ring_bytes=*/2u << 20);
+    {
+        auto& rt = mi::engine_rt();
+        rt.has_spec_mode.store(true, std::memory_order_relaxed);
+        rt.has_max_verify_tokens.store(true, std::memory_order_relaxed);
+        rt.has_df_chain_blocks.store(true, std::memory_order_relaxed);
+        rt.has_dyn_horizon.store(true, std::memory_order_relaxed);
+        rt.set_drafter(I.df.on ? "dflash2" : (I.mtp.on ? "mtp" : "off"));
+    }
     info.load_time_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -1594,7 +1602,8 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     const size_t max_chunks = std::max<size_t>(256u, q4m::ceil_div(static_cast<uint32_t>(vocab), 2048u));
     const size_t kv_chunk_bytes = size_t(Df::kCtxChunk) * Hkv * Dh * sizeof(float);
     const uint32_t max_sk = std::max({2u, df.fc_sk, df.down_sk});
-    df.buf_capture     = buf(size_t(df.cap_rows) * n_tgt * H * sizeof(uint16_t), false);
+    df.buf_capture      = buf(size_t(df.cap_rows) * n_tgt * H * sizeof(uint16_t), false);
+    df.buf_capture_path = buf(size_t(q4m::Branches::kVerifyRows) * n_tgt * H * sizeof(uint16_t), false);
     df.buf_h           = buf(size_t(B) * H * sizeof(float), true);
     df.buf_x           = buf(size_t(std::max(Df::kCtxChunk, B)) * H * sizeof(uint16_t), false);
     df.buf_x2          = buf(size_t(B) * H * sizeof(uint16_t), false);

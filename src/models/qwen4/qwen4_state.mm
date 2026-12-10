@@ -35,11 +35,16 @@ void Qwen4Model::Impl::reset_state() {
     suffix_stale_steps = 0;
     mtp.pend = 0;
     mtp.commit = false;
+    mtp.commit_path = {};
+    mtp.attn_commit = false;
+    mtp.attn_commit_base_pos = 0;
+    mtp.attn_commit_keep = 0;
     mtp.n_seen = mtp.n_high = 0;
     df.kv_len = 0;
     df.ring_valid_from = 0;
     df.pending_commit = 0;
     df.pending_pos = 0;
+    df.pending_path = {};
     df.n_seen = df.n_high = 0;
     df.suffix_stream.reset();
     df.dyn.reset_cal();
@@ -269,11 +274,19 @@ void Qwen4Model::Impl::prepare_kv_write(int start_pos, int n_tokens, bool is_mtp
     if (n_tokens <= 0) return;
     if (!is_mtp && kv.empty()) return;
     if (is_mtp && !mtp.on) return;
-    if (start_pos < 0 || start_pos + n_tokens > ctx_limit)
+    int eff_n = n_tokens;
+    if (!is_mtp && mtp.attn_commit && mtp.commit_path.keep > 0u) {
+        uint32_t max_src = 0u;
+        for (uint32_t i = 0u; i < mtp.commit_path.keep && i < 32u; ++i)
+            max_src = std::max(max_src, mtp.commit_path.path[i]);
+        const int attn_commit_end = static_cast<int>(mtp.attn_commit_base_pos + max_src + 1u);
+        if (attn_commit_end > start_pos + eff_n) eff_n = attn_commit_end - start_pos;
+    }
+    if (start_pos < 0 || start_pos + eff_n > ctx_limit)
         throw std::runtime_error("qwen4: sequence length exceeds max_seq_len (" + std::to_string(ctx_limit) + ")");
     RadixKvPool& pool = is_mtp ? mtp_pool : kv_pool;
     std::vector<uint32_t>& pages = is_mtp ? mtp_kv_pages : active_kv_pages;
-    const int needed = start_pos + n_tokens;
+    const int needed = start_pos + eff_n;
     const uint32_t first_p = static_cast<uint32_t>(start_pos) >> RadixKvPool::PAGE_SHIFT;
     const uint32_t last_p = static_cast<uint32_t>(needed - 1) >> RadixKvPool::PAGE_SHIFT;
     const uint32_t range_pages = (last_p >= first_p) ? (last_p - first_p + 1u) : 0u;
@@ -294,7 +307,7 @@ void Qwen4Model::Impl::prepare_kv_write(int start_pos, int n_tokens, bool is_mtp
         auto trim_cb = [this, is_mtp](uint32_t min_keep) {
             trim_empty_kv_slabs(min_keep, is_mtp);
         };
-        return pool.ensure_writable_range(pages, start_pos, n_tokens, cow_ops, slab_cb, trim_cb);
+        return pool.ensure_writable_range(pages, start_pos, eff_n, cow_ops, slab_cb, trim_cb);
     };
 
     bool ok = try_ensure(/*allow_over_cap=*/false);
@@ -348,7 +361,14 @@ void Qwen4Model::Impl::prepare_kv_write(int start_pos, int n_tokens, bool is_mtp
 
 void Qwen4Model::Impl::flush_pending_commit() {
     wait_mtp_step();
-    if (!mtp.commit) return;
+    if (!mtp.commit && !mtp.attn_commit) return;
+    const bool had_attn = mtp.attn_commit;
+    const int attn_base = static_cast<int>(mtp.attn_commit_base_pos);
+    const int attn_keep = static_cast<int>(mtp.attn_commit_keep);
+    int attn_toks[32] = {};
+    if (had_attn) {
+        for (int i = 0; i < attn_keep && i < 32; ++i) attn_toks[i] = mtp.attn_commit_toks[i];
+    }
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -357,6 +377,15 @@ void Qwen4Model::Impl::flush_pending_commit() {
         [cb commit];
         [cb waitUntilCompleted];
         MetalContext::check_command_buffer(cb, "qwen4 MTP commit flush");
+    }
+    if (had_attn) {
+        mtp.attn_commit_keep = 0u;
+        if (attn_keep > 0) {
+            kv_pool.commit_tokens(active_kv_pages, attn_base, attn_toks, attn_keep, 0, 0, /*truncate_tail=*/true);
+        }
+        kv_pool.truncate_seq(active_kv_pages, static_cast<size_t>(pos));
+        sync_page_table_gpu(false, static_cast<size_t>(attn_base >> RadixKvPool::PAGE_SHIFT));
+        update_kv_cache_bytes();
     }
 }
 

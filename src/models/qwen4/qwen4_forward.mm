@@ -8,9 +8,10 @@ namespace mi {
 // call made known (encode_mtp_sync), in the same command buffer.
 void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify,
                                  const std::function<void()>& before_commit, bool write_vlogits,
-                                 const Sampler* compact_sampler) {
+                                 const Sampler* compact_sampler, const q4m::VerifyTree* tree) {
     const auto tc0 = std::chrono::steady_clock::now();
     const uint32_t D = dims.D, HC = dims.HC;
+    const bool is_tree = (verify && tree != nullptr && tree->is_tree);
     const bool dumping = !dump.dir.empty() && !verify;
     const size_t V = static_cast<size_t>(info.vocab_size), row_bytes = size_t(HC) * D * 4u;
     if (dumping) dump_alloc(M);
@@ -32,15 +33,19 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     const bool dsplit = small && !dumping && !profiling, psplit = !small;
     const bool fast_verify = (dsplit || (verify && !dumping && !profiling));
     const bool prefill_split = psplit && !verify;
+    auto prep_ple = [&](q4m::Ple& p) {
+        if (is_tree) p.prepare_tree(tokens, tree->parent, M);
+        else         p.prepare(tokens, M);
+    };
     if (verify) {
         for (auto& p : ples) p->mark();
-        if (before_commit || !dsplit) {
-            for (auto& p : ples) p->prepare(tokens, M);
+        if (before_commit || !dsplit || is_tree) {
+            for (auto& p : ples) prep_ple(*p);
         }
     } else if (!dsplit && !psplit) {
         for (auto& p : ples) p->prepare(tokens, M);
     }
-    const bool late_ple = dsplit && !(verify && before_commit);   // run PLE gather after layer 0 is committed to the GPU
+    const bool late_ple = dsplit && !(verify && before_commit) && !is_tree;   // run PLE gather after layer 0 is committed to the GPU
     bool ple_ready = !psplit || ples.empty() || verify;
 
     const bool serial_dec = (small && !profiling);
@@ -122,13 +127,30 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         q4m::barrier(enc);
     };
     uint32_t gdn_flush_keep = 0u;
+    q4m::VerifyCommitPath gdn_flush_path{};
+    bool has_gdn_flush_path = false;
     bool ple_flush = false;
+    // Commit deferred KV compaction & QSA ring/bkeys from a previous tree verify BEFORE any attention layer runs.
+    // Defer radix-pool commit_tokens / page sealing until after this CB finishes on GPU so compacted KV & bk_slab are live.
+    const bool had_deferred_attn = mtp.attn_commit;
+    const int deferred_attn_base = static_cast<int>(mtp.attn_commit_base_pos);
+    const int deferred_attn_keep = static_cast<int>(mtp.attn_commit_keep);
+    int deferred_attn_toks[32] = {};
+    if (had_deferred_attn) {
+        for (int i = 0; i < deferred_attn_keep && i < 32; ++i) deferred_attn_toks[i] = mtp.attn_commit_toks[i];
+        encode_attn_commit(enc);
+        mtp.attn_commit_keep = 0u;
+        q4m::barrier(enc);
+        cut(kProfCommit);
+    }
     if (mtp.commit) {
-        if (small) {
-            // Fuse the previous verify's GDN tape replay directly into each recurrent layer's q4d_gdn_core dispatch
-            // (zero extra ssm read/write pass), and run each PLE layer's keep right before its encode.
+        const bool tree_gdn_path = is_tree || (verify && M > q4m::Branches::kDecodeRows && M <= q4m::Branches::kVerifyRows);
+        const bool can_fuse_gdn = tree_gdn_path || (small && mtp.commit_path.is_linear);
+        if (can_fuse_gdn) {
             gdn_flush_keep = mtp.keep;
-            ple_flush = (mtp.keep < mtp.vM);
+            gdn_flush_path = mtp.commit_path;
+            has_gdn_flush_path = (gdn_flush_path.keep > 0u);
+            ple_flush = (mtp.keep < mtp.vM) || !mtp.commit_path.is_linear;
             mtp.commit = false;
         } else {
             encode_commit(enc);
@@ -139,9 +161,14 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     // Commit deferred DFlash context rows before layer capture can overwrite df.buf_capture (e.g. on PLD rounds
     // that bypassed encode_df_draft_step).
     if (df.on && df.pending_commit > 0) {
-        encode_df_context_commit(enc, 0u, static_cast<uint32_t>(df.pending_commit), static_cast<uint32_t>(df.pending_pos));
+        if (df.pending_path.keep > 0u && !df.pending_path.is_linear) {
+            encode_df_context_commit_path(enc, df.pending_path, static_cast<uint32_t>(df.pending_pos));
+        } else {
+            encode_df_context_commit(enc, 0u, static_cast<uint32_t>(df.pending_commit), static_cast<uint32_t>(df.pending_pos));
+        }
         df.kv_len = df.pending_pos + df.pending_commit;
         df.pending_commit = 0;
+        df.pending_path = {};
         cut(kProfCommit);
     }
     // DFlash 2 hidden-state capture window for this chunk: all M rows during verify, or the overlap with the
@@ -192,11 +219,12 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         if (L.ple >= 0) {   // h += ple(h)
             if (late_ple) {
                 flush();
-                ples[static_cast<size_t>(L.ple)]->prepare(tokens, M);
+                prep_ple(*ples[static_cast<size_t>(L.ple)]);
             }
             flush_inject();
             if (ple_flush) ples[static_cast<size_t>(L.ple)]->encode_keep(enc);
-            ples[static_cast<size_t>(L.ple)]->encode(enc, h, M);
+            if (is_tree) ples[static_cast<size_t>(L.ple)]->encode_tree(enc, h, tree->parent, M);
+            else         ples[static_cast<size_t>(L.ple)]->encode(enc, h, M);
             q4m::barrier(enc);
             cut(kProfPle);
         }
@@ -217,16 +245,32 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         }
         if (static_cast<int>(li) == throw_at) throw std::runtime_error("qwen4: test failure at layer " + std::to_string(li));
         const bool br_edit = edit.has_branch(li);
-        const bool br_inj = (M <= q4m::Branches::kDecodeRows) && !br_edit;
+        const bool br_inj = (M <= q4m::Branches::kVerifyRows) && (small || verify) && !br_edit;
         if (L.attn) {
             const q4m::KvCache& kc = kv[static_cast<size_t>(st.state)];
             if (!ctx.supports_residency_set()) use_kv_slab_resources(enc, kc, kv_pool.num_slabs(), true);
-            br.encode_attn(enc, L.at, kc, x, y, M, static_cast<uint32_t>(pos), br_inj ? h : nil,
-                           br_inj ? inject : nil, buf_kv_pt);
+            if (is_tree) {
+                br.encode_attn_tree(enc, L.at, kc, x, y, *tree, static_cast<uint32_t>(pos),
+                                    br_inj ? h : nil, br_inj ? inject : nil, buf_kv_pt);
+            } else {
+                br.encode_attn(enc, L.at, kc, x, y, M, static_cast<uint32_t>(pos), br_inj ? h : nil,
+                               br_inj ? inject : nil, buf_kv_pt);
+            }
         } else {
             q4m::GdnVerify* gv_ptr = (verify || gdn_flush_keep > 0u) ? &mtp.gv[static_cast<size_t>(st.state)] : nullptr;
-            br.encode_gdn(enc, L.gdn, gdn[static_cast<size_t>(st.state)], x, y, M, br_inj ? h : nil, br_inj ? inject : nil,
-                          verify ? gv_ptr : nullptr, gdn_flush_keep, gdn_flush_keep ? gv_ptr : nullptr);
+            if (is_tree) {
+                br.encode_gdn_verify_tree(enc, L.gdn, gdn[static_cast<size_t>(st.state)], x, y, *tree, *gv_ptr,
+                                          br_inj ? h : nil, br_inj ? inject : nil,
+                                          has_gdn_flush_path ? &gdn_flush_path : nullptr);
+            } else if (verify && M > q4m::Branches::kDecodeRows && M <= q4m::Branches::kVerifyRows) {
+                const q4m::VerifyTree lin_tree = q4m::VerifyTree::make_linear(M);
+                br.encode_gdn_verify_tree(enc, L.gdn, gdn[static_cast<size_t>(st.state)], x, y, lin_tree, *gv_ptr,
+                                          br_inj ? h : nil, br_inj ? inject : nil,
+                                          has_gdn_flush_path ? &gdn_flush_path : nullptr);
+            } else {
+                br.encode_gdn(enc, L.gdn, gdn[static_cast<size_t>(st.state)], x, y, M, br_inj ? h : nil, br_inj ? inject : nil,
+                              verify ? gv_ptr : nullptr, gdn_flush_keep, gdn_flush_keep ? gv_ptr : nullptr);
+            }
         }
         q4m::barrier(enc);
         if (br_edit) {
@@ -385,6 +429,13 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
             }
         }
         if (profiling) prof_ms[(mtp.on || (df.on && !verify && df_cap_n > 0u)) ? kProfMtp : kProfHead] += q4m::cb_gpu_ms(cb);
+    }
+    if (had_deferred_attn && deferred_attn_keep > 0) {
+        kv_pool.commit_tokens(active_kv_pages, deferred_attn_base, deferred_attn_toks, deferred_attn_keep, 0, 0,
+                              /*truncate_tail=*/false);
+        kv_pool.truncate_seq(active_kv_pages, static_cast<size_t>(pos + static_cast<int>(M)));
+        sync_page_table_gpu(false, static_cast<size_t>(deferred_attn_base >> RadixKvPool::PAGE_SHIFT));
+        update_kv_cache_bytes();
     }
     mtp_after(last, verify);
     if (dumping) dump_files(tokens, M);
@@ -1273,6 +1324,7 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
         I.flush_df_pending_commit();
         I.df.prefill_keep_from = std::max(0, old_pos + n_tokens - I.df.engine->config().sliding_window);
     }
+    if (I.mtp.attn_commit && n_tokens > 1) I.flush_pending_commit();
     const bool mtp_pend_row = I.mtp.on && (I.mtp.pend == 1 || (I.mtp.pend == 2 && tokens[0] != I.mtp.guess));
     const int mtp_start = mtp_pend_row ? (old_pos - 1) : old_pos;
     OnUnwind on_fail([&]() { I.fail_reset(); });

@@ -142,6 +142,7 @@ struct DFlashPipelines {
     id lmh_q4           = nil; // dflash_lmhead_q4_f16x
     id topk_p1_idx      = nil; // dflash_lmhead_topk16_p1_indexed
     id cand_select      = nil; // dflash_candidate_select
+    id gather_capture   = nil; // dflash_gather_capture_f16
 };
 
 class DFlashEngine {
@@ -334,6 +335,25 @@ public:
                         const uint32_t* seen_bitset = nullptr,
                         size_t seen_bitset_bits = 0,
                         int cand_k = 0) const;
+
+    // Exact DFlash 2 pairwise codebook scoring for a single block position `pos` given an arbitrary
+    // off-spine `parent_token` (used by entropy-guided tree expansion). Emits sorted DraftDist.
+    void score_position_for_parent(int pos,
+                                   int parent_token,
+                                   const LogitCand* topk_cands,
+                                   const uint16_t* sel_h_f16,
+                                   DraftDist& out_dist,
+                                   bool sampled = false,
+                                   float temperature = 0.0f,
+                                   int top_k = 0,
+                                   float top_p = 1.0f,
+                                   float repeat_penalty = 1.0f,
+                                   float presence_penalty = 0.0f,
+                                   const int* path_tokens = nullptr,
+                                   int n_path_tokens = 0,
+                                   const uint32_t* seen_bitset = nullptr,
+                                   size_t seen_bitset_bits = 0,
+                                   int cand_k = 0) const;
 
 private:
     bool ready_ = false;

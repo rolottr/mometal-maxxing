@@ -297,6 +297,76 @@ kernel void tfc_ple_conv(
     }
 }
 
+struct TfcPleTreeRt {
+    uint  M;
+    float eps;
+    uint  state_valid;
+    uint  dil;
+    uint  keep;
+    uint  pad0, pad1, pad2;
+    int   parent[32];
+    uint  path[32];
+};
+
+// Tree-exact dilated depthwise PLE conv: reads taps along ancestor chain [anc(3*DIL), anc(2*DIL), anc(DIL), self]
+// without modifying ST_IN.
+kernel void tfc_ple_conv_tree(
+    device float*          H     [[buffer(0)]],
+    const device float*    NC    [[buffer(1)]],
+    const device float*    V     [[buffer(2)]],
+    const device float*    SIG   [[buffer(3)]],
+    const device float*    CW    [[buffer(4)]],
+    const device float*    ST_IN [[buffer(5)]],
+    constant TfcPleTreeRt& p     [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint D    = FC_TFC_DIM_D;
+    const uint HC   = FC_TFC_HC_BRANCHES;
+    const uint C    = HC * D;
+    const uint TAPS = FC_TFC_CONV_WIDTH;
+    const uint DIL  = max(p.dil, 1u);
+    const uint NS   = (TAPS - 1u) * DIL;
+    const uint c = gid.x, r = gid.y;
+    if (c >= C || r >= p.M || r >= 32u) return;
+    float acc = 0.0f;
+    for (uint j = 0u; j < TAPS; ++j) {
+        const uint hops = (TAPS - 1u - j) * DIL;
+        int cur = int(r);
+        for (uint h = 0u; h < hops; ++h) cur = (cur >= 0) ? p.parent[cur] : (cur - 1);
+        const float x = (cur >= 0)
+            ? NC[ulong(cur) * C + c]
+            : ((p.state_valid != 0u && int(NS) + cur >= 0) ? ST_IN[ulong(int(NS) + cur) * C + c] : 0.0f);
+        acc = fma(CW[c * TAPS + j], x, acc);
+    }
+    const uint s = c / D, d = c - s * D;
+    const float gated = SIG[r * HC + s] * V[ulong(r) * D + d];
+    const ulong o = ulong(r) * C + c;
+    H[o] = H[o] + (gated + tfc_silu(acc));
+}
+
+// Commits ONLY accepted tree path P[0..keep-1] into PLE conv state ST_OUT[0..NS-1].
+kernel void tfc_ple_conv_commit_path(
+    const device float*    NC     [[buffer(0)]],
+    const device float*    ST_IN  [[buffer(1)]],
+    device float*          ST_OUT [[buffer(2)]],
+    constant TfcPleTreeRt& p      [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint D    = FC_TFC_DIM_D;
+    const uint HC   = FC_TFC_HC_BRANCHES;
+    const uint C    = HC * D;
+    const uint TAPS = FC_TFC_CONV_WIDTH;
+    const uint DIL  = max(p.dil, 1u);
+    const uint NS   = (TAPS - 1u) * DIL;
+    const uint c = gid.x, j = gid.y;
+    if (c >= C || j >= NS) return;
+    const int idx = int(min(p.keep, 32u)) - int(NS) + int(j);
+    const float x = (idx >= 0)
+        ? NC[ulong(p.path[uint(idx)]) * C + c]
+        : ((p.state_valid != 0u) ? ST_IN[ulong(idx + int(NS)) * C + c] : 0.0f);
+    ST_OUT[ulong(j) * C + c] = x;
+}
+
 // ============================================================================
 // 5. Two-Tier TFC Q4_AFFINE_G64 Multi-Row GEMV (Tier-1 MR=1..4, Tier-2 N/K/Epi)
 // ============================================================================
