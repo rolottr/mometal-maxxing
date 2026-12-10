@@ -918,12 +918,56 @@ bool handle_count_tokens(ServerState& st, int fd, std::string& body, const std::
 // parse() runs before infer_mtx is taken, run_locked() holds it for prefill and decode, and send_response()
 // serializes and sends the result after it is released. Each returns false when the request ends there.
 
-// One coalesced decode step for the requests in `subs` (distinct slots), under infer_mtx: a single batched forward
-// pass when the model supports it, else the slots one after another. Appends each fed token to its slot's token list.
+// One coalesced decode step for the requests in `subs` (distinct slots), under infer_mtx: runs batched speculative
+// decode (`forward_batch_spec`) when >=2 slots can speculate, else single-token `forward_batch`, else sequential.
+// Appends each slot's committed tokens to its token list.
 void run_batch_step(ServerState& st, std::vector<BatchSubmission*>& subs) {
     const int n = static_cast<int>(subs.size());
     if (n == 0) return;
     const int vocab = st.model.info().vocab_size;
+
+    bool any_spec = false;
+    for (int i = 0; i < n; ++i) {
+        if (subs[size_t(i)]->max_tokens >= 2) { any_spec = true; break; }
+    }
+    if (n > 1 && any_spec &&
+        engine_rt().spec_mode.load(std::memory_order_relaxed) != static_cast<int>(SpecMode::M1) &&
+        st.model.supports_batched_spec()) {
+        const size_t un = static_cast<size_t>(n);
+        std::vector<Model::BatchSpecItem> items(un);
+        std::vector<int> old_pos(un, 0);
+        for (int i = 0; i < n; ++i) {
+            BatchSubmission* s = subs[size_t(i)];
+            old_pos[size_t(i)] = st.model.seq_position(s->slot);
+            items[size_t(i)].slot = s->slot;
+            items[size_t(i)].anchor_token = s->token;
+            items[size_t(i)].max_tokens = std::max(1, s->max_tokens);
+            items[size_t(i)].sampler = s->sampler;
+        }
+        if (st.model.forward_batch_spec(items.data(), n)) {
+            for (int i = 0; i < n; ++i) {
+                BatchSubmission* s = subs[size_t(i)];
+                auto& item = items[size_t(i)];
+                const int new_p = st.model.seq_position(s->slot);
+                const int committed = std::max(1, new_p - old_pos[size_t(i)]);
+                auto& stoks = st.slot_tokens(s->slot);
+                stoks.push_back(s->token);
+                for (int j = 0; j < committed - 1 && j < static_cast<int>(item.out_tokens.size()); ++j) {
+                    stoks.push_back(item.out_tokens[size_t(j)]);
+                }
+                s->committed_tokens = committed;
+                s->new_pos = new_p;
+                s->accepted = item.accepted;
+                s->drafted = item.drafted;
+                s->pld_hits = item.pld_hits;
+                s->out_tokens = std::move(item.out_tokens);
+                s->out_token = s->out_tokens.empty() ? -1 : s->out_tokens.back();
+            }
+            st.cached_position.store(st.model.position(), std::memory_order_relaxed);
+            return;
+        }
+    }
+
     if (n > 1 && st.model.supports_batched_decode()) {
         const size_t un = static_cast<size_t>(n);
         std::vector<int> slots(un), toks(un), am(un, -1);
@@ -936,6 +980,8 @@ void run_batch_step(ServerState& st, std::vector<BatchSubmission*>& subs) {
             for (int i = 0; i < n; ++i) {
                 BatchSubmission* s = subs[size_t(i)];
                 st.slot_tokens(s->slot).push_back(s->token);
+                s->committed_tokens = 1;
+                s->new_pos = st.model.seq_position(s->slot);
                 s->out_token = s->pick ? s->pick(lg + size_t(i) * size_t(vocab), vocab) : am[size_t(i)];
             }
             st.cached_position.store(st.model.position(), std::memory_order_relaxed);
@@ -951,6 +997,8 @@ void run_batch_step(ServerState& st, std::vector<BatchSubmission*>& subs) {
         } else {
             s->out_token = st.model.forward_greedy(s->token);
         }
+        s->committed_tokens = 1;
+        s->new_pos = st.model.position();
         st.cached_position.store(st.model.position(), std::memory_order_relaxed);
     }
 }
@@ -1438,36 +1486,46 @@ bool GenerationRequest::run_locked() {
                         }
                         merged_cuts = std::move(trimmed);
                     }
-                    // Insert periodic S=2048 mid-prompt RAM GDN/KV snapshots (pin_priority=1, save_disk=false)
-                    // on long prompts so partial-prefix edits only re-prefill <= 2048 tokens; using pin_priority=1
-                    // prevents stale turn snapshots from immediately evicting fresh mid-prompt checkpoints while
-                    // StateBank LRU still keeps pin_priority=2 system/cache_control snapshots strictly protected.
-                    constexpr int kPeriodicSnapStep = 2048;
+                    // Insert periodic mid-prompt RAM GDN/KV snapshots (pin_priority=1, save_disk=false) on long
+                    // prompts so partial-prefix edits only re-prefill a small suffix. When 3-slot ANE prefill is
+                    // active, align the main periodic stride to 6144 tokens (one full 3 x 2048 run_triple sweep) so
+                    // cold 16k+ prompts run at full 3-slot ANE throughput instead of splitting into 2-slot run_pair
+                    // chunks, and add one near-tail 1024-aligned snapshot so warm-prefix follow-ups still hit near
+                    // the end of the prompt.
+                    const bool ane_on_now = engine_rt().ane_active();
+                    const int periodic_step = ane_on_now ? 6144 : 2048;
                     constexpr int kMaxPeriodicCuts = 12;
                     if (prompt_ids.size() >= 4096u &&
-                        start_idx + kPeriodicSnapStep < static_cast<int>(prompt_ids.size())) {
+                        start_idx + 2048 < static_cast<int>(prompt_ids.size())) {
                         const int limit_pos = static_cast<int>(prompt_ids.size()) - 256;
-                        const int first_pos = ((start_idx / kPeriodicSnapStep) + 1) * kPeriodicSnapStep;
+                        const int first_pos = ((start_idx / periodic_step) + 1) * periodic_step;
+                        auto try_add_periodic = [&](int pos, int min_gap) {
+                            if (pos <= start_idx || pos >= limit_pos || is_mid_image_cut(prompt_ids, img_tok, pos)) return;
+                            for (const auto& ec : merged_cuts) {
+                                if (std::abs(ec.pos - pos) < min_gap) return;
+                            }
+                            merged_cuts.push_back(PrefillCut{pos, false, 1, false});
+                        };
                         if (first_pos < limit_pos) {
                             const int span = limit_pos - first_pos;
-                            int stride = kPeriodicSnapStep;
-                            while ((span / stride) + 1 > kMaxPeriodicCuts) stride += kPeriodicSnapStep;
+                            int stride = periodic_step;
+                            while ((span / stride) + 1 > kMaxPeriodicCuts) stride += periodic_step;
                             for (int pos = first_pos; pos < limit_pos; pos += stride) {
-                                if (pos <= start_idx || is_mid_image_cut(prompt_ids, img_tok, pos)) continue;
-                                bool near_existing = false;
-                                for (const auto& ec : merged_cuts) {
-                                    if (std::abs(ec.pos - pos) < 64) {
-                                        near_existing = true;
-                                        break;
-                                    }
-                                }
-                                if (!near_existing) {
-                                    merged_cuts.push_back(PrefillCut{pos, false, 1, false});
-                                }
+                                try_add_periodic(pos, ane_on_now ? 1536 : 64);
                             }
-                            std::sort(merged_cuts.begin(), merged_cuts.end(),
-                                      [](const PrefillCut& a, const PrefillCut& b) { return a.pos < b.pos; });
                         }
+                        if (ane_on_now) {
+                            int prev_pos = start_idx;
+                            for (const auto& ec : merged_cuts) {
+                                if (ec.pos < limit_pos && ec.pos > prev_pos) prev_pos = ec.pos;
+                            }
+                            const int tail_cut = (limit_pos / 1024) * 1024;
+                            if (tail_cut - prev_pos >= 1536) {
+                                try_add_periodic(tail_cut, 1536);
+                            }
+                        }
+                        std::sort(merged_cuts.begin(), merged_cuts.end(),
+                                  [](const PrefillCut& a, const PrefillCut& b) { return a.pos < b.pos; });
                     }
 
                     auto salvage_prefill_prefix = [&](int done_pos) {
@@ -2178,6 +2236,7 @@ bool GenerationRequest::run_locked() {
                         std::optional<BatchGate::DecoderScope> decoder_scope;
                         if (multi_slot) decoder_scope.emplace(st.gate);
                         int bpos = st.model.position();   // this slot's position while infer_mtx is not held
+                        int batch_unemitted_committed = 0; // extra committed tokens to trim from state_tokens on mid-batch stop
                         int spec_rounds = 0, batch_rounds = 0, peak_batch = 1;
                         double spec_ms = 0.0;
                         const BatchGate::RunBatch run_batch = [&srv = st](std::vector<BatchSubmission*>& subs) {
@@ -2218,18 +2277,47 @@ bool GenerationRequest::run_locked() {
                                 BatchSubmission sub;
                                 sub.slot = slot;
                                 sub.token = next_tok;
+                                sub.max_tokens = is_inkling ? 1 : std::max(1, rem_toks);
                                 if (!sampler.is_greedy()) {
+                                    sub.sampler = &sampler;
                                     sub.pick = [&sampler](const float* lg, int vocab) { return sampler.sample(lg, vocab); };
                                 }
+                                const auto t_bround0 = std::chrono::steady_clock::now();
                                 st.gate.step(sub, st.infer_mtx, engine_rt().max_batch.load(std::memory_order_relaxed),
                                              std::chrono::microseconds(1500), run_batch);
                                 if (!sub.error.empty()) throw std::runtime_error("batched decode: " + sub.error);
-                                ++bpos;
+                                bpos = (sub.new_pos > 0) ? sub.new_pos : (bpos + 1);
                                 ++batch_rounds;
                                 peak_batch = std::max(peak_batch, st.gate.last_batch_size());
-                                next_tok = sub.out_token;
-                                bool emitted_n = false;
-                                keep_going = emit_tok(next_tok, emitted_n);
+                                if (!sub.out_tokens.empty()) {
+                                    spec_ms += std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - t_bround0).count();
+                                    mtp_acc += sub.accepted;
+                                    mtp_dft += sub.drafted;
+                                    pld_hits += sub.pld_hits;
+                                    defer_sse_flush = stream;
+                                    int kept_after_anchor = 0;
+                                    for (size_t j = 0; j < sub.out_tokens.size(); ++j) {
+                                        const int t = sub.out_tokens[j];
+                                        if (sampler.is_greedy() && j + 1 < sub.out_tokens.size()) sampler.observe(t);
+                                        bool emitted_j = false;
+                                        keep_going = emit_tok(t, emitted_j);
+                                        if (emitted_j && !hit_stop && j + 1 < sub.out_tokens.size()) {
+                                            ++kept_after_anchor;
+                                        }
+                                        if (!keep_going) break;
+                                    }
+                                    defer_sse_flush = false;
+                                    if (!flush_sse()) keep_going = false;
+                                    if (sub.committed_tokens - 1 > kept_after_anchor) {
+                                        batch_unemitted_committed += (sub.committed_tokens - 1) - kept_after_anchor;
+                                    }
+                                    next_tok = sub.out_tokens.back();
+                                } else {
+                                    next_tok = sub.out_token;
+                                    bool emitted_n = false;
+                                    keep_going = emit_tok(next_tok, emitted_n);
+                                }
                                 continue;
                             }
                             if (!infer_lk.owns_lock()) {
@@ -2309,6 +2397,10 @@ bool GenerationRequest::run_locked() {
                             infer_lk.lock();
                             st.select_slot(slot);
                         }
+                        if (batch_unemitted_committed > 0 &&
+                            static_cast<size_t>(batch_unemitted_committed) <= st.state_tokens.size()) {
+                            st.state_tokens.resize(st.state_tokens.size() - static_cast<size_t>(batch_unemitted_committed));
+                        }
                         st.model.set_max_spec_tokens(0);
 
                         // If a speculative batch advanced model.position() past the emitted tokens (EOS, stop or
@@ -2372,7 +2464,7 @@ bool GenerationRequest::run_locked() {
                             const int rounds = spec_rounds + batch_rounds;
                             tel.tok_per_round = rounds > 0 ? double(gen_count) / rounds : (gen_count > 0 ? 1.0 : 0.0);
                             tel.draft_accept_pct = mtp_dft > 0 ? 100.0 * mtp_acc / mtp_dft : -1.0;
-                            tel.verify_ms = spec_rounds > 0 ? spec_ms / spec_rounds : 0.0;
+                            tel.verify_ms = (spec_ms > 0.0 && rounds > 0) ? spec_ms / rounds : 0.0;
                             tel.prompt_tokens = static_cast<int>(prompt_ids.size());
                             tel.cached_tokens = start_idx;
                             tel.completion_tokens = gen_count;

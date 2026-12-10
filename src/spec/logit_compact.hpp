@@ -51,6 +51,12 @@ public:
     void encode_from_argmax(id enc_id, id logits_buf, id argmax_ids_buf,
                             uint32_t M, const Sampler* sampler, uint32_t row_offset = 0u);
 
+    // Raw-logit compaction (no GPU seen-bitset) for multi-slot batches whose samplers have distinct seen sets:
+    // compacts all tokens with raw logit >= max_logit - raw_margin from [logits_buf + row_offset*V, ...].
+    // With raw_margin = sampler->compact_margin() (for repeat_penalty == 1.0), this is a 100% lossless superset.
+    void encode_from_argmax_raw(id enc_id, id logits_buf, id argmax_ids_buf,
+                                uint32_t M, float raw_margin, uint32_t row_offset = 0u);
+
     // Mode B (Qwen3.8 linear & wide-DAG stripes): reduces `argmax_stage1` partials via `logit_max_stage2`
     // then dispatches `v2_logit_compact_scan`. Inserts its own memory barrier between max2 and scan.
     void encode_from_parts(id enc_id, id logits_buf, id argmax_parts_buf, uint32_t n_parts,

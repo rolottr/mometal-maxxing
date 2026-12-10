@@ -1697,4 +1697,311 @@ void Branches::encode_attn_rows(id<MTLComputeCommandEncoder> enc, const AttnWeig
     encode_out(enc, w.o, I.row_stage, y, M, h, inject);
 }
 
+void Branches::encode_gdn_spans_verify(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, const GdnSpan* spans,
+                                       uint32_t n_spans, GdnVerify& v, id x, id y, uint32_t M, id h, id inject) {
+    const Impl& I = *impl_;
+    const BranchDims& d = I.d;
+    if (M == 0u || M > kDecodeRows || spans == nullptr || n_spans == 0u)
+        throw std::runtime_error("qwen4: encode_gdn_spans_verify requires 1..kDecodeRows rows and spans");
+    if (w.a.out != d.Hv || w.b.out != d.Hv || w.qkv.out != d.C() || w.z.out != d.Hv * d.Dv || w.out.out != d.D)
+        throw std::runtime_error("qwen4: GatedDeltaNet weights do not match the configured shapes");
+
+    // Write all M rows' qkv directly into v.qkv[0] (bank 0, sized to kVerifyRows >= kDecodeRows).
+    id qkv_dst = v.qkv[0];
+    if ((M <= 2u && I.gdn_in[0] != nil) || (M >= 3u && I.gdn_in_m8[0] != nil)) {
+        const uint32_t total_n = d.C() + d.Hv * d.Dv + 2u * d.Hv;
+        const bool all_a16 = Impl::q4_a16(w.qkv) && Impl::q4_a16(w.z) && Impl::q4_a16(w.a) && Impl::q4_a16(w.b);
+        const int al = all_a16 ? 1 : 0;
+        const int tier = all_a16 ? 2 : ((Impl::q4_a2(w.qkv) && Impl::q4_a2(w.z) && Impl::q4_a2(w.a) && Impl::q4_a2(w.b)) ? 1 : 0);
+        const bool all_tile_g32 = w.qkv.tile.valid() && w.z.tile.valid() && w.a.tile.valid() && w.b.tile.valid() &&
+                                  w.qkv.group_size == 32u && w.z.group_size == 32u && w.a.group_size == 32u && w.b.group_size == 32u;
+        const bool all_tile_g64 = w.qkv.tile.valid() && w.z.tile.valid() && w.a.tile.valid() && w.b.tile.valid() &&
+                                  w.qkv.group_size == 64u && w.z.group_size == 64u && w.a.group_size == 64u && w.b.group_size == 64u;
+        if (M == 1u) {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in[tier]];
+            bind_buffers(enc, {w.qkv.w, w.qkv.s, w.qkv.b, w.z.w, w.z.s, w.z.b, w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b,
+                               x, qkv_dst, I.z, I.a, I.b});
+            [enc dispatchThreadgroups:MTLSizeMake(total_n / (I.g1_r * I.g1_nsg), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * I.g1_nsg, 1, 1)];
+        } else if (M == 2u) {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in_m2[tier]];
+            bind_buffers(enc, {w.qkv.w, w.qkv.s, w.qkv.b, w.z.w, w.z.s, w.z.b, w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b,
+                               x, qkv_dst, I.z, I.a, I.b});
+            [enc setBytes:&M length:sizeof(uint32_t) atIndex:17];
+            [enc dispatchThreadgroups:MTLSizeMake(total_n / (I.g1_r * I.g1_nsg), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * I.g1_nsg, 1, 1)];
+        } else if (M >= 9u && I.gdn_in_t320_m16 != nil && all_tile_g32) {
+            const QmmParams qp{M, total_n, d.D, 0u};
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in_t320_m16];
+            bind_buffers(enc, {w.qkv.tile, w.z.tile, w.a.tile, w.b.tile, x, qkv_dst, I.z, I.a, I.b});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(total_n / 16u, ceil_div(M, 16u), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (I.gdn_in_t320_m8 != nil && all_tile_g32) {
+            const QmmParams qp{M, total_n, d.D, 0u};
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in_t320_m8];
+            bind_buffers(enc, {w.qkv.tile, w.z.tile, w.a.tile, w.b.tile, x, qkv_dst, I.z, I.a, I.b});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(total_n / 16u, ceil_div(M, 8u), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (I.gdn_in_t288_m8 != nil && all_tile_g64) {
+            const QmmParams qp{M, total_n, d.D, 0u};
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in_t288_m8];
+            bind_buffers(enc, {w.qkv.tile, w.z.tile, w.a.tile, w.b.tile, x, qkv_dst, I.z, I.a, I.b});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(total_n / 32u, ceil_div(M, 8u), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            const QmmParams qp{M, total_n, d.D, 0u};
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_in_m8[al]];
+            bind_buffers(enc, {w.qkv.w, w.qkv.s, w.qkv.b, w.z.w, w.z.s, w.z.b, w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b,
+                               x, qkv_dst, I.z, I.a, I.b});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:17];
+            [enc dispatchThreadgroups:MTLSizeMake(total_n / I.gdn_in_m8_bn, ceil_div(M, 8u), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    } else {
+        encode_linear(enc, w.qkv, x, 0, qkv_dst, 0, M);
+        encode_linear(enc, w.z, x, 0, I.z, 0, M);
+        const QmmParams qp{M, d.Hv, d.D, 0u};
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)(M <= 8u ? I.ab8 : I.ab16)];
+        bind_buffers(enc, {w.a.w, w.a.s, w.a.b, w.b.w, w.b.s, w.b.b, x, I.a, I.b});
+        [enc setBytes:&qp length:sizeof(qp) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(2u * ceil_div(d.Hv, 8u), M <= 8u ? 1u : ceil_div(M, 16u), 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    barrier(enc);
+
+    const size_t c_bytes = size_t(d.C()) * 4u;
+    const size_t ab_bytes = size_t(d.Hv) * 4u;
+    const size_t z_bytes = size_t(d.Hv) * d.Dv * 4u;
+    const size_t gn_bytes = size_t(d.Hv) * d.Dv * 2u;
+    const size_t tape_bytes = (size_t(d.Hk) * d.Dk + size_t(d.Hv) * d.Dv + 2u * d.Hv) * 4u;
+
+    for (uint32_t i = 0u; i < n_spans; ++i) {
+        GdnState& sr = *spans[i].state;
+        const uint32_t off = spans[i].row_off;
+        const uint32_t nr = spans[i].n_rows;
+        const Q4GdnCoreRtHost cp{1e-6f / float(d.Dk), d.eps, d.Dk, d.Dv, nr, 0u, 1u, 0u};
+        if (nr > 8u && I.gdn_core_512_p1 != nil && I.gdn_core_512_p2 != nil) {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_core_512_p1];
+            bind_buffers(enc, {{qkv_dst, size_t(off) * c_bytes}, w.conv_w, sr.conv, sr.conv_next,
+                               {I.a, size_t(off) * ab_bytes}, {I.b, size_t(off) * ab_bytes}, w.A_log, w.dt_bias});
+            [enc setBytes:&cp length:sizeof(cp) atIndex:8];
+            bind_buffers(enc, {I.dummy, {v.tape[0], size_t(off) * tape_bytes}, I.qkv}, 9);
+            [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(I.gdn_core_tg, 1, 1)];
+            barrier(enc);
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)I.gdn_core_512_p2];
+            bind_buffers(enc, {sr.ssm, {I.z, size_t(off) * z_bytes}, w.norm, {I.gn, size_t(off) * gn_bytes}});
+            [enc setBytes:&cp length:sizeof(cp) atIndex:4];
+            bind_buffers(enc, {sr.ssm, I.dummy, {v.tape[0], size_t(off) * tape_bytes}, I.qkv}, 5);
+            [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(I.gdn_core_tg, 1, 1)];
+            barrier(enc);
+        } else {
+            id gdn_pso = (nr <= 1u && I.gdn_core_m1 != nil) ? I.gdn_core_m1 : I.gdn_core;
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)gdn_pso];
+            bind_buffers(enc, {{qkv_dst, size_t(off) * c_bytes}, w.conv_w, sr.conv, sr.conv_next,
+                               {I.a, size_t(off) * ab_bytes}, {I.b, size_t(off) * ab_bytes},
+                               w.A_log, w.dt_bias, sr.ssm, {I.z, size_t(off) * z_bytes}, w.norm,
+                               {I.gn, size_t(off) * gn_bytes}});
+            [enc setBytes:&cp length:sizeof(cp) atIndex:12];
+            bind_buffers(enc, {sr.ssm, I.dummy, I.dummy, {v.tape[0], size_t(off) * tape_bytes}}, 13);
+            [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(I.gdn_core_tg, 1, 1)];
+        }
+    }
+    v.cur = 0u;
+    barrier(enc);
+    encode_out(enc, w.out, I.gn, y, M, h, inject);
+}
+
+void Branches::encode_gdn_commit_slice(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s,
+                                       const GdnVerify& v, uint32_t row_off, uint32_t keep) {
+    const Impl& I = *impl_;
+    const BranchDims& d = I.d;
+    if (keep == 0u || row_off + keep > kVerifyRows)
+        throw std::runtime_error("qwen4: encode_gdn_commit_slice row_off/keep out of range");
+    const size_t c_bytes = size_t(d.C()) * 4u;
+    const size_t tape_bytes = (size_t(d.Hk) * d.Dk + size_t(d.Hv) * d.Dv + 2u * d.Hv) * 4u;
+    const Q4GdnCoreRtHost cp{1e-6f / float(d.Dk), -1.0f, d.Dk, d.Dv, 0u, keep, 0u, 0u};
+    id gdn_pso = (I.gdn_core_m1 != nil) ? I.gdn_core_m1 : I.gdn_core;
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)gdn_pso];
+    bind_buffers(enc, {I.dummy, w.conv_w, s.conv, s.conv_next, I.dummy, I.dummy, w.A_log, w.dt_bias, s.ssm, I.dummy, w.norm, I.dummy});
+    [enc setBytes:&cp length:sizeof(cp) atIndex:12];
+    bind_buffers(enc, {s.ssm, {v.qkv[0], size_t(row_off) * c_bytes}, {v.tape[0], size_t(row_off) * tape_bytes}, I.dummy}, 13);
+    [enc dispatchThreadgroups:MTLSizeMake(d.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(I.gdn_core_tg, 1, 1)];
+    std::swap(s.conv, s.conv_next);
+}
+
+void Branches::encode_attn_spans(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c,
+                                 const AttnSpan* spans, uint32_t n_spans, id x, id y, uint32_t M, id h, id inject) {
+    Impl& I = *impl_;
+    const BranchDims& d = I.d;
+    if (M == 0u || M > kDecodeRows || spans == nullptr || n_spans == 0u)
+        throw std::runtime_error("qwen4: encode_attn_spans requires 1..kDecodeRows rows and spans");
+    if (!d.paged_kv) throw std::runtime_error("qwen4: encode_attn_spans requires paged KV");
+    if (w.q.out != 2u * d.Hq * d.Dh || w.k.out != d.Hkv * d.Dh || w.v.out != d.Hkv * d.Dh || w.o.out != d.D)
+        throw std::runtime_error("qwen4: attention weights do not match the configured shapes");
+    if (I.attn_prep == nil || I.attn_dec == nil)
+        throw std::runtime_error("qwen4: attention decode kernels unavailable for batched verify");
+
+    const bool has_qsa = I.has_qsa && w.idx.proj.out != 0;
+    bool any_sparse = false;
+    uint32_t sum_rows = 0u;
+    for (uint32_t i = 0u; i < n_spans; ++i) {
+        if (spans[i].n_rows == 0u || spans[i].row_off != sum_rows)
+            throw std::runtime_error("qwen4: encode_attn_spans requires contiguous non-empty spans from 0");
+        sum_rows += spans[i].n_rows;
+        if (has_qsa && I.qsa.sparse(spans[i].pos, spans[i].n_rows)) any_sparse = true;
+    }
+    if (sum_rows != M) throw std::runtime_error("qwen4: encode_attn_spans sum(n_rows) != M");
+
+    id qp = I.qkv, kp = I.q, vp = I.k;
+    if (!I.attn_in_rows(enc, w, x, M, has_qsa, any_sparse)) {
+        encode_linear(enc, w.q, x, 0, qp, 0, M);
+        encode_linear(enc, w.k, x, 0, kp, 0, M);
+        encode_linear(enc, w.v, x, 0, vp, 0, M);
+        if (has_qsa) encode_linear(enc, any_sparse ? w.idx.proj : w.idx.proj_k, x, 0, I.qsa.proj(), 0, M);
+    }
+    barrier(enc);
+
+    const size_t q_row_f32 = size_t(d.Hq) * d.Dh;
+    const size_t kv_row_f32 = size_t(d.Hkv) * d.Dh;
+    const uint32_t proj_stride = has_qsa ? (any_sparse ? (d.qsa_dims.IH + 1u) * d.qsa_dims.ID : d.qsa_dims.ID) : 0u;
+    const uint32_t k_off = has_qsa ? (any_sparse ? d.qsa_dims.IH * d.qsa_dims.ID : 0u) : 0u;
+    const size_t bk_elem = d.bkeys_f16 ? 2u : 4u;
+    const size_t qsa_q_row_bytes = has_qsa ? size_t(d.qsa_dims.IH) * d.qsa_dims.ID * bk_elem : 0u;
+    const uint32_t prep_tgs = d.Hq + d.Hkv + (has_qsa ? (d.qsa_dims.IH + 1u) : 0u);
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)I.attn_prep];
+    for (uint32_t i = 0u; i < n_spans; ++i) {
+        const uint32_t off = spans[i].row_off;
+        const uint32_t nr = spans[i].n_rows;
+        const bool sp = has_qsa && I.qsa.sparse(spans[i].pos, nr);
+        const struct {
+            uint32_t M, pos, rotary_dim, proj_stride, k_off, ring_mask, do_q, pad;
+            float rope_theta, eps;
+        } apr{nr, spans[i].pos, d.rotary_dim, proj_stride, k_off, has_qsa ? I.qsa.ring_mask() : 0u,
+              sp ? 1u : 0u, 0u, d.rope_theta, d.eps};
+        const size_t qp_off = size_t(off) * 2u * q_row_f32 * 4u;
+        const size_t kv_off = size_t(off) * kv_row_f32 * 4u;
+        const size_t q_off = size_t(off) * q_row_f32 * 4u;
+        if (has_qsa) {
+            bind_buffers(enc, {{qp, qp_off}, {kp, kv_off}, {vp, kv_off}, w.q_norm, w.k_norm,
+                               {I.yg, q_off}, {I.z, q_off}, c.buf_slab_table, spans[i].phys_pt,
+                               {I.qsa.proj(), size_t(off) * proj_stride * 4u}, w.idx.q_ln, w.idx.k_ln,
+                               {I.qsa.q_buf(), size_t(off) * qsa_q_row_bytes}, spans[i].ring, I.dummy});
+        } else {
+            bind_buffers(enc, {{qp, qp_off}, {kp, kv_off}, {vp, kv_off}, w.q_norm, w.k_norm,
+                               {I.yg, q_off}, {I.z, q_off}, c.buf_slab_table, spans[i].phys_pt,
+                               I.dummy, I.dummy, I.dummy, I.dummy, I.dummy, I.dummy});
+        }
+        [enc setBytes:&apr length:sizeof(apr) atIndex:15];
+        [enc dispatchThreadgroups:MTLSizeMake(prep_tgs, nr, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+    barrier(enc);
+
+    // Safe move of [off..off+nr) -> [0..nr) in f32 elements: bounces through dead I.qkv when ranges overlap (off < nr).
+    auto move_to_zero = [&](id buf, uint32_t off, uint32_t nr, size_t row_bytes) {
+        if (off == 0u || nr == 0u || row_bytes == 0u) return;
+        const uint32_t n_f32 = static_cast<uint32_t>((size_t(nr) * row_bytes) / 4u);
+        const size_t src_off = size_t(off) * row_bytes;
+        if (off < nr) {
+            encode_copy_f32(enc, buf, src_off, I.qkv, 0u, n_f32);
+            barrier(enc);
+            encode_copy_f32(enc, I.qkv, 0u, buf, 0u, n_f32);
+        } else {
+            encode_copy_f32(enc, buf, src_off, buf, 0u, n_f32);
+        }
+    };
+
+    bool prev_open = false;
+    for (uint32_t i = 0u; i < n_spans; ++i) {
+        const uint32_t off = spans[i].row_off;
+        const uint32_t nr = spans[i].n_rows;
+        const uint32_t pos = spans[i].pos;
+        const uint32_t kv_len = pos + nr;
+        const bool sp = has_qsa && I.qsa.sparse(pos, nr);
+        const size_t q_off = size_t(off) * q_row_f32 * 4u;
+        const size_t out_off = size_t(off) * q_row_f32 * 2u;
+        if (sp) {
+            if (off > 0u) {
+                if (prev_open) barrier(enc);
+                move_to_zero(I.qsa.q_buf(), off, nr, qsa_q_row_bytes);
+                if (off < nr) barrier(enc);
+                move_to_zero(I.yg, off, nr, q_row_f32 * 4u);
+                if (off < nr) barrier(enc);
+                move_to_zero(I.z, off, nr, q_row_f32 * 4u);
+                barrier(enc);
+            }
+            encode_attn_sparse(enc, c, nr, pos, spans[i].phys_pt);
+            encode_copy_f32(enc, I.gn, 0u, I.row_stage, out_off, static_cast<uint32_t>((size_t(nr) * q_row_f32) / 2u));
+            barrier(enc);
+            prev_open = false;
+        } else if (nr >= 2u && kv_len >= 512u && nr * kv_len >= 2560u) {
+            if (off > 0u) {
+                if (prev_open) barrier(enc);
+                move_to_zero(I.yg, off, nr, q_row_f32 * 4u);
+                if (off < nr) barrier(enc);
+                move_to_zero(I.z, off, nr, q_row_f32 * 4u);
+                barrier(enc);
+            }
+            const uint32_t BQ = 24u;
+            const uint32_t splits = choose_splits(kv_len, nr, d.Hq, d.Hkv, d.Dh, I.gpu_cores, I.bw_gbs, kMaxSplitSlots, BQ, d.kv_bits);
+            UnifiedAttnParams up{};
+            up.Q_batch = nr;
+            up.kv_len = kv_len;
+            up.q_start_pos = pos;
+            up.num_splits = splits;
+            up.scale_log2 = (1.0f / std::sqrt(float(d.Dh))) * 1.4426950408889634f;
+            up.mask_mode = 0u;
+            up.mask_base_pos = pos;
+            up.min_q_pos = pos;
+            up.max_q_pos = pos + nr - 1u;
+            up.use_page_table = 2u;
+            up.num_q_heads = d.Hq;
+            up.num_kv_heads = d.Hkv;
+            up.head_dim = d.Dh;
+            up.flags = UATTN_FLAG_HAS_GATE | UATTN_FLAG_OUT_F16;
+            I.attn_exec.encode_2d_with_combine(enc, I.yg, c.buf_slab_table, spans[i].phys_pt, nil, nil,
+                                               I.z, I.gn, I.split_o, I.split_lse, I.dummy, up, BQ);
+            barrier(enc);
+            encode_copy_f32(enc, I.gn, 0u, I.row_stage, out_off, static_cast<uint32_t>((size_t(nr) * q_row_f32) / 2u));
+            barrier(enc);
+            prev_open = false;
+        } else {
+            const bool m2_batched = (nr == 2u && I.attn_dec_m2 != nil);
+            const uint32_t grid_m = m2_batched ? 1u : nr;
+            uint32_t splits = 1u;
+            if (kv_len > 64u) {
+                const uint32_t target_tgs = 2u * I.gpu_cores;
+                const uint32_t max_by_len = std::max(1u, ceil_div(kv_len, 16u));
+                const uint32_t max_by_ws = std::max(1u, kMaxSplitSlots / std::max(1u, nr * d.Hq));
+                splits = std::min({ceil_div(target_tgs, std::max(1u, grid_m * d.Hkv)), max_by_len, max_by_ws, 64u});
+                const uint32_t chunk = ((kv_len + splits - 1u) / splits + 7u) & ~7u;
+                splits = std::max(1u, ceil_div(kv_len, chunk));
+            }
+            UnifiedAttnParams up{};
+            up.Q_batch = nr;
+            up.kv_len = kv_len;
+            up.q_start_pos = pos;
+            up.num_splits = splits;
+            up.scale_log2 = (1.0f / std::sqrt(float(d.Dh))) * 1.4426950408889634f;
+            up.use_page_table = 1u;
+            up.num_q_heads = d.Hq;
+            up.num_kv_heads = d.Hkv;
+            up.head_dim = d.Dh;
+            up.flags = UATTN_FLAG_HAS_GATE | UATTN_FLAG_OUT_F16;
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)(m2_batched ? I.attn_dec_m2 : I.attn_dec)];
+            bind_buffers(enc, {{I.yg, q_off}, c.buf_slab_table, spans[i].phys_pt, {I.z, q_off},
+                               splits == 1u ? BufferBinding{I.row_stage, out_off} : BufferBinding{I.split_o, 0u},
+                               splits == 1u ? BufferBinding{I.dummy, 0u} : BufferBinding{I.split_lse, 0u}});
+            [enc setBytes:&up length:sizeof(up) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(d.Hkv, splits, grid_m) threadsPerThreadgroup:MTLSizeMake(32u * (d.Hq / d.Hkv), 1, 1)];
+            if (splits > 1u) {
+                barrier(enc);
+                I.attn_exec.encode_combine(enc, I.split_o, I.split_lse, I.z, I.row_stage, up, q_off, out_off);
+                barrier(enc);
+                prev_open = false;
+            } else {
+                prev_open = true;
+            }
+        }
+    }
+    if (prev_open) barrier(enc);
+    encode_out(enc, w.o, I.row_stage, y, M, h, inject);
+}
+
 }  // namespace q4m

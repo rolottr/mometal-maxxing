@@ -1297,8 +1297,8 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
     }();
     const int triple_floor = std::max(3 * static_cast<int>(q4m::Moe::kRoutedMinRows),
                                       use_ane ? 3 * I.ane->rows() : 0);
-    const int triple_min = triple_min_env > 0 ? std::max(triple_min_env, triple_floor)
-                                              : std::max(triple_floor, 3 * (chunk / 2));
+    const int triple_def = use_ane ? std::max(triple_floor, 6 * I.ane->rows()) : std::max(triple_floor, 3 * (chunk / 2));
+    const int triple_min = triple_min_env > 0 ? std::max(triple_min_env, triple_floor) : triple_def;
     bool used_ane = false;
     // Written for prefill-sized calls only, so decode and verify steps do not clear what the request's prefill did.
     struct NoteAne {
@@ -1336,8 +1336,13 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
             continue;
         }
         if (use_ane && rem >= I.ane_min && I.ane->usable()) {
+            const int R = I.ane->rows();
             const int pair = std::min(rem, 2 * chunk);
-            const int MA = (pair + 1) / 2, MB = pair - MA;
+            const int total_sub = (pair + R - 1) / R;
+            const int max_sub = std::max(1, chunk / R);
+            const int sA = std::max(1, std::min(max_sub, total_sub / 2));
+            const int MA = (total_sub >= 2 && sA * R < pair) ? std::min(chunk, sA * R) : ((pair + 1) / 2);
+            const int MB = pair - MA;
             used_ane = true;
             I.run_pair(tokens + done, static_cast<uint32_t>(MA), static_cast<uint32_t>(MB), done + pair == n_tokens, &gpu_ms);
             done += pair;

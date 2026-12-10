@@ -887,6 +887,215 @@ bool test_batch_zero_crosstalk_bit_exact(MetalContext& ctx, const std::string& q
     return true;
 }
 
+// ----------------------------------------------------------------------------
+// Test 7: Batched speculative decode (forward_batch_spec, greedy T=0, B=2..4)
+// Verifies 100% greedy token-exact parity vs plain M=1 reference across dense,
+// page-boundary, sparse QSA, PLE, DFlash 2, and ContextCopy/PLD, plus clean
+// transition back to single-slot forward_mtp_greedy.
+// ----------------------------------------------------------------------------
+bool test_batch_spec_greedy_bit_exact(MetalContext& ctx, const std::string& q4_dir, const std::string& df_dir) {
+    const std::vector<int> prompts[4] = {
+        make_prompt(13, 0xA101ull),   // short dense
+        make_prompt(35, 0xA202ull),   // crosses 32-tok KV page boundary, dense
+        make_prompt(65, 0xA303ull),   // crosses QSA sparse transition
+        make_prompt(73, 0xA404ull),   // deep sparse QSA
+    };
+    constexpr int kTargetGen = 16;
+
+    // Ground-truth single-slot M=1 plain greedy tokens for each prompt.
+    std::vector<int> ref_gen[4];
+    int first_tok[4] = {};
+    {
+        Qwen4Model ref(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, false, 8, "off");
+        for (int s = 0; s < 4; ++s) {
+            ref.reset();
+            int tok = -1;
+            ref.forward(prompts[s].data(), static_cast<int>(prompts[s].size()), &tok);
+            first_tok[s] = tok;
+            ref_gen[s].push_back(tok);
+            for (int t = 1; t < kTargetGen; ++t) {
+                tok = ref.forward_greedy(tok);
+                ref_gen[s].push_back(tok);
+            }
+        }
+    }
+
+    Qwen4Model m(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, true, 8, df_dir);
+    CHECK(m.supports_batched_spec(), "Qwen4Model with DFlash 2 must report supports_batched_spec() == true");
+    CHECK(m.set_seq_slots(4) == 4, "set_seq_slots(4) failed");
+
+    std::vector<int> got[4];
+    int cur_tok[4] = {};
+    for (int s = 0; s < 4; ++s) {
+        m.seq_select(s);
+        int tok = -1;
+        m.forward(prompts[s].data(), static_cast<int>(prompts[s].size()), &tok);
+        CHECK(tok == first_tok[s], "prefill first token mismatch on slot %d", s);
+        got[s].push_back(tok);
+        cur_tok[s] = tok;
+    }
+
+    // Run batched speculative rounds across B=4, then B=2 + B=2, then B=3 until every slot reaches kTargetGen.
+    m.seq_select(2);
+    int total_drafted = 0;
+    int round = 0;
+    while (got[0].size() < kTargetGen || got[1].size() < kTargetGen ||
+           got[2].size() < kTargetGen || got[3].size() < kTargetGen) {
+        std::vector<Model::BatchSpecItem> items;
+        auto add_slot = [&](int s) {
+            const int rem = kTargetGen - static_cast<int>(got[s].size());
+            if (rem <= 0) return;
+            Model::BatchSpecItem it;
+            it.slot = s;
+            it.anchor_token = cur_tok[s];
+            it.max_tokens = rem;
+            it.sampler = nullptr;
+            items.push_back(it);
+        };
+        if (round == 0) {
+            for (int s = 0; s < 4; ++s) add_slot(s);
+        } else if (round == 1) {
+            add_slot(0); add_slot(2);
+        } else if (round == 2) {
+            add_slot(1); add_slot(3);
+        } else {
+            for (int s = 0; s < 4; ++s) add_slot(s);
+        }
+        if (items.empty()) break;
+        StepStats st{};
+        CHECK(m.forward_batch_spec(items.data(), static_cast<int>(items.size()), &st),
+              "forward_batch_spec returned false at round %d", round);
+        CHECK(m.seq_selected() == 2, "forward_batch_spec must preserve seq_selected()");
+        for (const auto& it : items) {
+            CHECK(!it.out_tokens.empty() && static_cast<int>(it.out_tokens.size()) <= it.max_tokens,
+                  "slot %d emitted %zu tokens (max %d)", it.slot, it.out_tokens.size(), it.max_tokens);
+            total_drafted += it.drafted;
+            for (int t : it.out_tokens) got[it.slot].push_back(t);
+            cur_tok[it.slot] = it.out_tokens.back();
+            const int expect_pos = static_cast<int>(prompts[it.slot].size() + got[it.slot].size() - 1u);
+            CHECK(m.seq_position(it.slot) == expect_pos,
+                  "slot %d pos=%d expected %d", it.slot, m.seq_position(it.slot), expect_pos);
+        }
+        ++round;
+    }
+    CHECK(total_drafted > 0, "expected batched speculative rounds to draft > 0 tokens");
+
+    for (int s = 0; s < 4; ++s) {
+        CHECK(got[s].size() == kTargetGen, "slot %d generated %zu != %d", s, got[s].size(), kTargetGen);
+        for (int t = 0; t < kTargetGen; ++t) {
+            CHECK(got[s][static_cast<size_t>(t)] == ref_gen[s][static_cast<size_t>(t)],
+                  "slot %d tok[%d] mismatch: got %d vs ref %d", s, t,
+                  got[s][static_cast<size_t>(t)], ref_gen[s][static_cast<size_t>(t)]);
+        }
+    }
+
+    // Verify seamless transition back to B=1 forward_mtp_greedy on slot 1 and slot 3.
+    Qwen4Model ref2(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, false, 8, "off");
+    for (int s : {1, 3}) {
+        ref2.reset();
+        std::vector<int> full = prompts[s];
+        full.insert(full.end(), ref_gen[s].begin(), ref_gen[s].end() - 1);
+        int rt = -1;
+        ref2.forward(full.data(), static_cast<int>(full.size()), &rt);
+        CHECK(rt == ref_gen[s].back(), "ref2 sync mismatch");
+        std::vector<int> ref_more;
+        for (int j = 0; j < 4; ++j) { rt = ref2.forward_greedy(rt); ref_more.push_back(rt); }
+
+        m.seq_select(s);
+        std::vector<int> got_more;
+        int anchor = cur_tok[s];
+        while (got_more.size() < 4u) {
+            m.set_max_spec_tokens(static_cast<int>(4u - got_more.size()));
+            std::vector<int> step_out;
+            m.forward_mtp_greedy(anchor, step_out);
+            for (int t : step_out) got_more.push_back(t);
+            anchor = step_out.back();
+        }
+        m.set_max_spec_tokens(0);
+        CHECK(got_more == ref_more, "post-batch B=1 forward_mtp_greedy diverged on slot %d", s);
+    }
+
+    std::printf("  [PASS] test_batch_spec_greedy_bit_exact (B=2..4, 64/64 greedy exact, drafted=%d, B=1 resume exact)\n",
+                total_drafted);
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Test 8: Mixed greedy + sampled (distinct T & presence_penalty) forward_batch_spec
+// Ensures zero cross-talk between distinct samplers/seen-bitsets and exact greedy
+// invariance for a greedy slot sharing batches with T>0, pp>0 slots.
+// ----------------------------------------------------------------------------
+bool test_batch_spec_sampled_and_mixed(MetalContext& ctx, const std::string& q4_dir, const std::string& df_dir) {
+    const auto p0 = make_prompt(35, 0xB101ull);   // greedy slot (page boundary)
+    const auto p1 = make_prompt(21, 0xB202ull);   // sampled T=0.7 pp=1.5
+    const auto p2 = make_prompt(67, 0xB303ull);   // sampled T=0.9 pp=1.2 (sparse QSA)
+
+    // Reference greedy sequence for slot 0 alone.
+    std::vector<int> ref0;
+    {
+        Qwen4Model ref(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, false, 8, "off");
+        int t = -1;
+        ref.forward(p0.data(), static_cast<int>(p0.size()), &t);
+        ref0.push_back(t);
+        for (int i = 1; i < 12; ++i) { t = ref.forward_greedy(t); ref0.push_back(t); }
+    }
+
+    Qwen4Model m(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, true, 8, df_dir);
+    CHECK(m.set_seq_slots(3) == 3, "set_seq_slots(3) failed");
+
+    SamplerConfig sc1; sc1.temperature = 0.7f; sc1.top_k = 20; sc1.top_p = 0.95f; sc1.presence_penalty = 1.5f; sc1.seed = 123;
+    SamplerConfig sc2; sc2.temperature = 0.9f; sc2.top_k = 20; sc2.top_p = 0.95f; sc2.presence_penalty = 1.2f; sc2.seed = 456;
+    Sampler samp1(sc1), samp2(sc2);
+    for (int t : p1) samp1.observe(t);
+    for (int t : p2) samp2.observe(t);
+
+    int cur[3] = {};
+    m.seq_select(0);
+    m.forward(p0.data(), static_cast<int>(p0.size()), &cur[0]);
+    m.seq_select(1);
+    const float* lg1 = m.forward(p1.data(), static_cast<int>(p1.size()));
+    cur[1] = samp1.sample(lg1, TinyQ4BatchCfg::VOCAB);
+    m.seq_select(2);
+    const float* lg2 = m.forward(p2.data(), static_cast<int>(p2.size()));
+    cur[2] = samp2.sample(lg2, TinyQ4BatchCfg::VOCAB);
+
+    std::vector<int> got0{cur[0]}, got1{cur[1]}, got2{cur[2]};
+    m.seq_select(1);
+    while (got0.size() < 12u) {
+        samp1.observe(cur[1]);
+        samp2.observe(cur[2]);
+        Model::BatchSpecItem items[3];
+        items[0].slot = 0; items[0].anchor_token = cur[0]; items[0].max_tokens = static_cast<int>(12u - got0.size()); items[0].sampler = nullptr;
+        items[1].slot = 1; items[1].anchor_token = cur[1]; items[1].max_tokens = 12; items[1].sampler = &samp1;
+        // Also exercise max_tokens == 1 mixed into a speculative batch on the first round.
+        items[2].slot = 2; items[2].anchor_token = cur[2]; items[2].max_tokens = (got0.size() == 1u) ? 1 : 12; items[2].sampler = &samp2;
+        CHECK(m.forward_batch_spec(items, 3), "mixed forward_batch_spec returned false");
+        CHECK(m.seq_selected() == 1, "seq_selected() changed");
+        for (int t : items[0].out_tokens) got0.push_back(t);
+        for (int t : items[1].out_tokens) { CHECK(t >= 0 && t < TinyQ4BatchCfg::VOCAB, "slot 1 invalid tok"); got1.push_back(t); }
+        for (int t : items[2].out_tokens) { CHECK(t >= 0 && t < TinyQ4BatchCfg::VOCAB, "slot 2 invalid tok"); got2.push_back(t); }
+        cur[0] = items[0].out_tokens.back();
+        cur[1] = items[1].out_tokens.back();
+        cur[2] = items[2].out_tokens.back();
+    }
+
+    CHECK(got0 == ref0, "greedy slot 0 diverged while sharing batches with sampled pp>0 slots");
+    CHECK(m.seq_position(1) == static_cast<int>(p1.size() + got1.size() - 1u), "slot 1 pos mismatch");
+    CHECK(m.seq_position(2) == static_cast<int>(p2.size() + got2.size() - 1u), "slot 2 pos mismatch");
+
+    // Resume B=1 forward_mtp_sampled on slot 2 cleanly.
+    m.seq_select(2);
+    samp2.observe(cur[2]);
+    std::vector<int> resume_out;
+    m.set_max_spec_tokens(4);
+    m.forward_mtp_sampled(cur[2], samp2, resume_out);
+    m.set_max_spec_tokens(0);
+    CHECK(!resume_out.empty() && resume_out.size() <= 4u, "post-batch B=1 forward_mtp_sampled failed");
+    std::printf("  [PASS] test_batch_spec_sampled_and_mixed (greedy slot 0 bit-exact; sampled pp=1.5/1.2 slots=%zu/%zu toks)\n",
+                got1.size(), got2.size());
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -921,6 +1130,12 @@ int main() {
         else ++g_failed;
         run("test_slot_api_and_errors", test_slot_api_and_errors);
         run("test_batch_zero_crosstalk_bit_exact", test_batch_zero_crosstalk_bit_exact);
+        std::printf("[RUN ] test_batch_spec_greedy_bit_exact\n");
+        if (test_batch_spec_greedy_bit_exact(ctx, q4_dir, df_dir)) ++g_passed;
+        else ++g_failed;
+        std::printf("[RUN ] test_batch_spec_sampled_and_mixed\n");
+        if (test_batch_spec_sampled_and_mixed(ctx, q4_dir, df_dir)) ++g_passed;
+        else ++g_failed;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[FATAL] unhandled exception: %s\n", e.what());
         return 1;

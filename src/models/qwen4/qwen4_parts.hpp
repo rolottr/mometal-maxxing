@@ -290,6 +290,18 @@ public:
     void prepare_rows(const int* tokens, uint32_t M, Seq* const* seqs);
     void encode_rows(id<MTLComputeCommandEncoder> enc, id h, uint32_t M, Seq* const* seqs);
 
+    // Batched speculative verify of contiguous per-sequence spans (sum(n_rows) <= Dims.max_rows). Each span marks its
+    // own sequence's history/conv state so keep_span + encode_keep_span can roll back rejected drafts cleanly.
+    struct Span {
+        Seq* seq = nullptr;   // nullptr = currently live sequence
+        uint32_t row_off = 0;
+        uint32_t n_rows = 0;
+    };
+    void prepare_spans(const int* tokens, const Span* spans, uint32_t n_spans);
+    void encode_spans(id<MTLComputeCommandEncoder> enc, id h, const Span* spans, uint32_t n_spans);
+    void keep_span(Seq* seq, uint32_t keep_n);
+    void encode_keep_span(id<MTLComputeCommandEncoder> enc, Seq* seq, uint32_t row_off);
+
 private:
     struct Impl;   // defined in the part's .mm; the header stays fixed
     std::unique_ptr<Impl> impl_;

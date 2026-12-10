@@ -156,6 +156,37 @@ void LogitCompactor::encode_from_argmax(id enc_id, id logits_buf, id argmax_ids_
     [enc dispatchThreadgroups:MTLSizeMake(128u, M, 1) threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 }
 
+void LogitCompactor::encode_from_argmax_raw(id enc_id, id logits_buf, id argmax_ids_buf,
+                                            uint32_t M, float raw_margin, uint32_t row_offset) {
+    if (!ready_ || M == 0u || !(raw_margin > 0.0f) || !std::isfinite(raw_margin)) return;
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    const uint32_t vm[2] = {vocab_size_, M};
+    const size_t lg_off  = static_cast<size_t>(row_offset) * static_cast<size_t>(vocab_size_) * sizeof(float);
+    const size_t am_off  = static_cast<size_t>(row_offset) * sizeof(uint32_t);
+    const size_t r_f_off = static_cast<size_t>(row_offset) * sizeof(float);
+    const size_t r_u_off = static_cast<size_t>(row_offset) * sizeof(uint32_t);
+    const size_t r_c_off = static_cast<size_t>(row_offset) * static_cast<size_t>(max_cands_) * sizeof(LogitCand);
+
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_prep_fast_];
+    bind_buffers(enc, {{logits_buf, lg_off}, {argmax_ids_buf, am_off}, {buf_row_max_, r_f_off}, {buf_cnt_, r_u_off}});
+    [enc setBytes:vm length:sizeof(vm) atIndex:4];
+    [enc dispatchThreads:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(M, 32u), 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    PenaltyCompactParams p{};
+    p.V = vocab_size_;
+    p.max_cands = max_cands_;
+    p.seen_words = seen_words_;
+    p.margin = raw_margin;
+    p.repeat_penalty = 1.0f;
+    p.presence_penalty = 0.0f;
+    p.inv_temp = 1.0f;
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_scan_fast_];
+    bind_buffers(enc, {{logits_buf, lg_off}, {buf_row_max_, r_f_off}, {buf_cands_, r_c_off}, {buf_cnt_, r_u_off}});
+    [enc setBytes:&p length:sizeof(p) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(128u, M, 1) threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
+}
+
 void LogitCompactor::encode_from_parts(id enc_id, id logits_buf, id argmax_parts_buf, uint32_t n_parts,
                                        uint32_t M, const Sampler* sampler, uint32_t row_offset) {
     encode_from_parts_into(enc_id, logits_buf, argmax_parts_buf, n_parts,

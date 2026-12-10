@@ -12,6 +12,10 @@
 #include <string>
 #include <vector>
 
+namespace mi {
+class Sampler;
+}
+
 namespace mi::server_detail {
 
 // Leases model sequence slots to requests. At most min(n_slots, limit()) slots are leased at once; further requests
@@ -134,14 +138,22 @@ private:
 };
 
 // One request's decode step handed to the gate. `token` is fed to sequence `slot`; the leader fills `out_token`
-// (sample(logits) or the GPU argmax when greedy) or `error`.
+// (single-token step) or `out_tokens` (multi-token batched speculative round) or `error`.
 struct BatchSubmission {
     int slot = 0;
     int token = 0;
+    int max_tokens = 1;       // upper bound on tokens to emit in this round (allows batched speculation when >= 2)
+    Sampler* sampler = nullptr; // nullptr when greedy; used by leader while caller blocks in step()
     // Picks the next token from this row's logits (nullptr: take the GPU argmax). Called by the leader thread while
     // the submitting thread is blocked in step(), so it may use that request's sampler without locking.
     std::function<int(const float* logits, int vocab)> pick;
     int out_token = -1;
+    std::vector<int> out_tokens;
+    int committed_tokens = 0; // how many tokens (anchor + accepted drafts) were committed into slot's cache
+    int new_pos = 0;
+    int accepted = 0;
+    int drafted = 0;
+    int pld_hits = 0;
     std::string error;
     bool done = false;
 };

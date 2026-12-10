@@ -206,6 +206,28 @@ public:
     void encode_attn_rows(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, const AttnRow* rows, id x, id y,
                           uint32_t M, id h = nil, id inject = nil);
 
+    // Batched speculative verify of contiguous per-sequence spans (sum(n_rows) == M <= kDecodeRows):
+    // input/output projections read weights once for all M rows; GDN verify writes disjoint slices of v.qkv[0] / v.tape[0]
+    // without mutating s.ssm/s.conv, then encode_gdn_commit_slice replays `keep` rows of that slice into s.
+    struct GdnSpan {
+        GdnState* state = nullptr;
+        uint32_t row_off = 0;
+        uint32_t n_rows = 0;
+    };
+    struct AttnSpan {
+        id ring = nil;
+        id phys_pt = nil;
+        uint32_t pos = 0;
+        uint32_t row_off = 0;
+        uint32_t n_rows = 0;
+    };
+    void encode_gdn_spans_verify(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, const GdnSpan* spans, uint32_t n_spans,
+                                 GdnVerify& v, id x, id y, uint32_t M, id h = nil, id inject = nil);
+    void encode_gdn_commit_slice(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, const GdnVerify& v,
+                                 uint32_t row_off, uint32_t keep);
+    void encode_attn_spans(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, const AttnSpan* spans,
+                           uint32_t n_spans, id x, id y, uint32_t M, id h = nil, id inject = nil);
+
 private:
     // Output projection y = x W^T of M rows; with h (M = 1 only), also h[s, :] += inject[s] * y.
     void encode_out(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, id y, uint32_t M, id h, id inject);
@@ -336,6 +358,8 @@ public:
     bool supports_batched_decode() const override;
     const float* forward_batch(const int* slots, const int* tokens, int n, int* out_argmax = nullptr,
                                StepStats* stats = nullptr) override;
+    bool supports_batched_spec() const override;
+    bool forward_batch_spec(BatchSpecItem* items, int n, StepStats* stats = nullptr) override;
 
 private:
     // One speculative round; sampler null: greedy acceptance.

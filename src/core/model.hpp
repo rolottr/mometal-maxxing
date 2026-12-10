@@ -203,6 +203,26 @@ public:
         (void)slots; (void)tokens; (void)n; (void)out_argmax; (void)stats;
         return nullptr;
     }
+
+    // One batched speculative draft-and-verify round across n independent sequence slots in one shared target verify
+    // pass. Same token/position semantics per slot as forward_mtp_greedy / forward_mtp_sampled: anchor_token and any
+    // accepted drafts are committed into that slot's cache; out_tokens holds [accepted..., bonus/correction] (1..max_tokens),
+    // with out_tokens.back() not yet fed into the slot. The selected slot is unchanged afterwards.
+    struct BatchSpecItem {
+        int slot = 0;
+        int anchor_token = 0;
+        int max_tokens = 1;
+        Sampler* sampler = nullptr;
+        std::vector<int> out_tokens;
+        int accepted = 0;
+        int drafted = 0;
+        int pld_hits = 0;
+    };
+    virtual bool supports_batched_spec() const { return false; }
+    virtual bool forward_batch_spec(BatchSpecItem* items, int n, StepStats* stats = nullptr) {
+        (void)items; (void)n; (void)stats;
+        return false;
+    }
 };
 
 } // namespace mi
