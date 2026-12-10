@@ -927,7 +927,8 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
                                                            std::to_string(d.max_rows));
     if (w.a.out != d.Hv || w.b.out != d.Hv || w.qkv.out != d.C() || w.z.out != d.Hv * d.Dv || w.out.out != d.D)
         throw std::runtime_error("qwen4: GatedDeltaNet weights do not match the configured shapes");
-    if (h != nil && M > kDecodeRows) throw std::runtime_error("qwen4: encode_gdn fuses the inject only up to kDecodeRows rows");
+    if (h != nil && M > (v != nullptr ? kVerifyRows : kDecodeRows))
+        throw std::runtime_error("qwen4: encode_gdn fuses the inject only up to kDecodeRows (or kVerifyRows for verify) rows");
     if (v != nullptr) {
         if (M > kVerifyRows) throw std::runtime_error("qwen4: a verify call takes at most " + std::to_string(kVerifyRows) + " rows");
         encode_gdn_verify(enc, w, s, x, y, M, *v, h, inject, flush_keep);
