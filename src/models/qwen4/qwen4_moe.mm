@@ -94,12 +94,14 @@ struct Core {
     id<MTLComputePipelineState> f_router_nb[3] = {};     // M = 3..8 register-direct MMA router + shared gate/up [0=a1, 1=a2, 2=a16]
     id<MTLComputePipelineState> f_router_nb_m16[3] = {}; // M = 9..16 register-direct MMA router + shared gate/up [0=a1, 1=a2, 2=a16]
     id<MTLComputePipelineState> f_router_nb_m32[3] = {}; // M = 17..32 register-direct MMA router + shared gate/up [0=a1, 1=a2, 2=a16]
-    // Expert-grouped batched MoE (M = 4..32) + sh_down dedup + fused HC inject.
+    // Expert-grouped batched MoE (M = 4..32) + sh_down dedup + fused HC inject (2-bucket zero-spill split).
     id<MTLComputePipelineState> f_topk_bucket = nil;
-    id<MTLComputePipelineState> f_gu_grp[3] = {};        // [0=a1, 1=a2, 2=a16]
-    id<MTLComputePipelineState> f_dn_grp[3] = {};        // [0=a1, 1=a2, 2=a16]
-    id<MTLComputePipelineState> f_reduce_inj = nil;
-    uint32_t bucket_tg = 1024u;
+    id<MTLComputePipelineState> f_gu_sm[3] = {};         // [0=a1, 1=a2, 2=a16], cnt=1..4, 0 B TG SRAM
+    id<MTLComputePipelineState> f_gu_lg[3] = {};         // [0=a1, 1=a2, 2=a16], cnt>=5, MMA
+    id<MTLComputePipelineState> f_dn_sm[3] = {};         // [0=a1, 1=a2, 2=a16], cnt=1..4, 0 B TG SRAM
+    id<MTLComputePipelineState> f_dn_lg[3] = {};         // [0=a1, 1=a2, 2=a16], cnt>=5 (incl. sh_down), MMA
+    id<MTLComputePipelineState> f_reduce_inj = nil, f_reduce_f32 = nil;
+    uint32_t bucket_tg = 256u;
     // Its gate/up and down kernels: output rows per simdgroup and simdgroups per threadgroup.
     uint32_t gu_r = 2, gu_nsg = 4, dn_r = 4, dn_nsg = 4;
     uint32_t gu1_r = 1, gu1_nsg = 4, dn1_r = 2, dn1_nsg = 4;
@@ -248,24 +250,25 @@ struct Core {
                     id<MTLComputePipelineState> p32 = mk_tfc("tfc_q4d_moe_router_nb_m32" + sfx, a16_v, true, 0x3F39u, false);
                     if (p32.maxTotalThreadsPerThreadgroup >= 256u) f_router_nb_m32[tier] = p32;
                 }
-                f_gu_grp[tier] = mk_dec("tfc_q4d_moe_gu_grp" + sfx, a16_v, true, 0x3Fu, 128);
-                f_dn_grp[tier] = mk_dec("tfc_q4d_moe_dn_grp" + sfx, a16_v, true, 0x3Fu, 128);
+                f_gu_sm[tier] = mk_dec("tfc_q4d_moe_gu_sm" + sfx, a16_v, true, 0x3Fu, 128);
+                f_gu_lg[tier] = mk_dec("tfc_q4d_moe_gu_lg" + sfx, a16_v, true, 0x3Fu, 128);
+                f_dn_sm[tier] = mk_dec("tfc_q4d_moe_dn_sm" + sfx, a16_v, true, 0x3Fu, 128);
+                f_dn_lg[tier] = mk_dec("tfc_q4d_moe_dn_lg" + sfx, a16_v, true, 0x3Fu, 128);
             }
-            bucket_tg = 1024u;
-            f_topk_bucket = mk_tfc("tfc_q4d_moe_topk_bucket", false, false, 0x1u, false);
-            if (force_tg512 || f_topk_bucket.maxTotalThreadsPerThreadgroup < 1024u) {
-                bucket_tg = 512u;
-                f_topk_bucket = mk_tfc("tfc_q4d_moe_topk_bucket_tg512", false, false, 0x1u, false);
-            }
+            bucket_tg = 256u;
+            f_topk_bucket = mk_tfc("tfc_q4d_moe_topk_bucket", false, false, 0x0u, false);
             expect(f_topk_bucket.maxTotalThreadsPerThreadgroup >= bucket_tg, "pipeline tfc_q4d_moe_topk_bucket");
-            f_reduce_inj = mk_tfc("tfc_q4d_moe_reduce_inj", false, false, 0x26u, true);
+            f_reduce_inj = mk_tfc("tfc_q4d_moe_reduce_inj", false, false, 0x0u, true);
             expect(f_reduce_inj.maxTotalThreadsPerThreadgroup >= MOE_RED_TG, "pipeline tfc_q4d_moe_reduce_inj");
+            f_reduce_f32 = mk_tfc("tfc_q4d_moe_reduce_f32", false, false, 0x0u, false);
+            expect(f_reduce_f32.maxTotalThreadsPerThreadgroup >= MOE_RED_TG, "pipeline tfc_q4d_moe_reduce_f32");
             mi::engine_rt().has_moe_batched.store(true, std::memory_order_relaxed);
         }
         const size_t R = d.max_rows, K = d.K, slots_n = R * (K + 1);
         max_items = std::max(moe_max_items(shape, d.max_rows, MOE_BM), moe_max_items(shape, d.max_rows, MOE_BMV));
         small_items = moe_max_items(shape, d.max_rows, MOE_BM64);   // the 64-row path's second list starts here
         max_items = std::max(max_items, small_items + d.E + 1);
+        max_items = std::max(max_items, 2u * (d.E + 1u));
         auto buf = [&](size_t bytes) {
             id<MTLBuffer> b = [dev newBufferWithLength:(bytes < 16 ? 16 : bytes) options:MTLResourceStorageModeShared];
             expect(b != nil, "buffer allocation (" + std::to_string(bytes) + " bytes)");
@@ -277,11 +280,11 @@ struct Core {
         sg = buf(R * 4);
         sorted = buf(slots_n * 4);
         items = buf(static_cast<size_t>(max_items) * 16);
-        nitems = buf(16);
+        nitems = buf(32);
         counts = buf(2 * (d.E + 1) * 4);
         mid = buf(slots_n * d.I * 2);
-        slots = buf(slots_n * d.D * 2);
-        indirect_args = buf(32);
+        slots = buf(std::max(slots_n * d.D * 2, size_t(MOE_DECODE_MAX_ROWS) * (K + 1) * d.D * 4));
+        indirect_args = buf(96);
         sh_off.assign(size_t(d.max_rows) + 2u, 0u);
         for (uint32_t m = 1; m <= d.max_rows; ++m) sh_off[m + 1] = sh_off[m] + (m + MOE_BM64 - 1) / MOE_BM64;
         sh_items = buf(size_t(sh_off[d.max_rows + 1]) * 16);
@@ -334,9 +337,17 @@ struct Core {
     }
 
     bool use_grouped_moe(uint32_t M) const {
-        if (M < 4u || d.E > 256u || (d.I % 64u) != 0u || (d.D % 128u) != 0u || d.I != d.SI) return false;
+        if (M < 4u || d.E > 256u || (d.I % 16u) != 0u || (d.D % 32u) != 0u || d.I != d.SI) return false;
         if (((M * d.K) & 3u) != 0u) return false;
         if (force_grouped >= 0) return force_grouped != 0;
+        if (const char* env = std::getenv("MOMETAL_MOE_BATCHED")) {
+            if (std::string(env) == "per-slot") return false;
+            if (std::string(env) == "grouped") return true;
+        }
+        // For M <= 16, <=40 active Q4_g32 experts fit inside Apple M4 Max's 48 MiB SLC during each layer,
+        // so 2-dispatch per-slot fused GEMV (0 SO traffic, 0 bucket/reduce) beats grouped MoE (10.40 vs 11.71 ms at M=16).
+        // For M = 17..32 (Tree-24, Copy-32), 2-bucket grouped MoE + sh_down dedup wins strongly (1.08x at M=24, 1.31x at M=32 vs per-slot; ~2x vs kDecodeRows=16 fallback).
+        if (M < 17u) return false;
         return mi::engine_rt().moe_batched.load(std::memory_order_relaxed) != static_cast<int>(mi::MoeBatched::PerSlot);
     }
 
@@ -364,7 +375,8 @@ struct Core {
             const int gu_tier = q4_tier({&w.gate, &w.up});
             const int dn_tier = q4_tier({&w.down, &w.sh_down});
             const bool have_router = (M >= 17u) ? (f_router_nb_m32[r_tier] != nil) : true;
-            if (have_router && f_topk_bucket != nil && f_gu_grp[gu_tier] != nil && f_dn_grp[dn_tier] != nil) {
+            if (have_router && f_topk_bucket != nil && f_gu_sm[gu_tier] != nil && f_gu_lg[gu_tier] != nil &&
+                f_dn_sm[dn_tier] != nil && f_dn_lg[dn_tier] != nil) {
                 if (M >= 17u) {
                     [enc setComputePipelineState:f_router_nb_m32[r_tier]];
                     bind_buffers(enc, {w.router, x, logits, w.sh_router.w, w.sh_router.s, w.sh_router.b, sg});
@@ -392,27 +404,35 @@ struct Core {
                     [enc dispatchThreadgroups:MTLSizeMake(d.E / MOE_R1_ROWS + 1u + d.SI / 4u, 1, 1) threadsPerThreadgroup:t128];
                 }
                 barrier();
-                const uint32_t brt[4] = {M, d.I / 64u, d.D / 128u, 0u};
+                const uint32_t brt[4] = {M, d.I / 4u, d.D / 32u, 0u};
                 [enc setComputePipelineState:f_topk_bucket];
                 bind_buffers(enc, {logits, idx, wt, sorted, items, nitems, indirect_args});
                 [enc setBytes:brt length:sizeof(brt) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(bucket_tg, 1, 1)];
                 barrier();
-                [enc setComputePipelineState:f_gu_grp[gu_tier]];
+                [enc setComputePipelineState:f_gu_sm[gu_tier]];
                 bind_buffers(enc, {w.gate.w, w.gate.s, w.gate.b, w.up.w, w.up.s, w.up.b, x, sorted, items, nitems, mid});
                 [enc setBytes:&rt length:4 atIndex:11];
                 [enc dispatchThreadgroupsWithIndirectBuffer:indirect_args indirectBufferOffset:0 threadsPerThreadgroup:t128];
+                if (M >= 5u) {
+                    [enc setComputePipelineState:f_gu_lg[gu_tier]];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:indirect_args indirectBufferOffset:12 threadsPerThreadgroup:t128];
+                }
                 barrier();
-                [enc setComputePipelineState:f_dn_grp[dn_tier]];
+                [enc setComputePipelineState:f_dn_sm[dn_tier]];
                 bind_buffers(enc, {w.down.w, w.down.s, w.down.b, w.sh_down.w, w.sh_down.s, w.sh_down.b, mid, sorted, items, nitems, slots});
                 [enc setBytes:&rt length:4 atIndex:11];
-                [enc dispatchThreadgroupsWithIndirectBuffer:indirect_args indirectBufferOffset:12 threadsPerThreadgroup:t128];
+                [enc dispatchThreadgroupsWithIndirectBuffer:indirect_args indirectBufferOffset:24 threadsPerThreadgroup:t128];
+                if (M >= 5u) {
+                    [enc setComputePipelineState:f_dn_lg[dn_tier]];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:indirect_args indirectBufferOffset:36 threadsPerThreadgroup:t128];
+                }
                 barrier();
-                [enc setComputePipelineState:pso[MOE_REDUCE]];
+                [enc setComputePipelineState:f_reduce_f32];
                 b(slots, 0); b(wt, 1); b(sg, 2); [enc setBuffer:(id<MTLBuffer>)y offset:0 atIndex:3];
                 [enc setBytes:&rt length:4 atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((d.D / 4 + MOE_RED_TG - 1) / MOE_RED_TG, M, 1)
-                    threadsPerThreadgroup:MTLSizeMake(MOE_RED_TG, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((d.D / 4u + 63u) / 64u, M, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 return;
             }
         }
@@ -676,31 +696,41 @@ struct Core {
             [enc dispatchThreadgroups:MTLSizeMake(router_tgs + 1u + d.SI / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
         barrier();
-        if (use_grouped_moe(M) && f_topk_bucket != nil && f_gu_grp[gu_tier] != nil &&
-            f_dn_grp[dn_tier] != nil && f_reduce_inj != nil) {
-            const uint32_t brt[4] = {M, d.I / 64u, d.D / 128u, 0u};
+        if (use_grouped_moe(M) && f_topk_bucket != nil && f_gu_sm[gu_tier] != nil && f_gu_lg[gu_tier] != nil &&
+            f_dn_sm[dn_tier] != nil && f_dn_lg[dn_tier] != nil && f_reduce_inj != nil) {
+            const uint32_t brt[4] = {M, d.I / 4u, d.D / 32u, 0u};
             [enc setComputePipelineState:f_topk_bucket];
             bind_buffers(enc, {logits, idx, wt, sorted, items, nitems, indirect_args});
             [enc setBytes:brt length:sizeof(brt) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(bucket_tg, 1, 1)];
             barrier();
-            [enc setComputePipelineState:f_gu_grp[gu_tier]];
+            [enc setComputePipelineState:f_gu_sm[gu_tier]];
             bind_buffers(enc, {w.gate.w, w.gate.s, w.gate.b, w.up.w, w.up.s, w.up.b, x, sorted, items, nitems, mid});
             [enc setBytes:&rt length:4 atIndex:11];
             [enc dispatchThreadgroupsWithIndirectBuffer:indirect_args indirectBufferOffset:0
                                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (M >= 5u) {
+                [enc setComputePipelineState:f_gu_lg[gu_tier]];
+                [enc dispatchThreadgroupsWithIndirectBuffer:indirect_args indirectBufferOffset:12
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             barrier();
-            [enc setComputePipelineState:f_dn_grp[dn_tier]];
+            [enc setComputePipelineState:f_dn_sm[dn_tier]];
             bind_buffers(enc, {w.down.w, w.down.s, w.down.b, w.sh_down.w, w.sh_down.s, w.sh_down.b, mid, sorted, items, nitems, slots});
             [enc setBytes:&rt length:4 atIndex:11];
-            [enc dispatchThreadgroupsWithIndirectBuffer:indirect_args indirectBufferOffset:12
+            [enc dispatchThreadgroupsWithIndirectBuffer:indirect_args indirectBufferOffset:24
                                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (M >= 5u) {
+                [enc setComputePipelineState:f_dn_lg[dn_tier]];
+                [enc dispatchThreadgroupsWithIndirectBuffer:indirect_args indirectBufferOffset:36
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             barrier();
             [enc setComputePipelineState:f_reduce_inj];
             bind_buffers(enc, {slots, wt, sg, y, h, inject});
             [enc setBytes:&rt length:4 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((d.D / 4u + MOE_RED_TG - 1u) / MOE_RED_TG, M, 1)
-                threadsPerThreadgroup:MTLSizeMake(MOE_RED_TG, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake((d.D / 4u + 63u) / 64u, M, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             return true;
         }
         if (M <= 4u) {
