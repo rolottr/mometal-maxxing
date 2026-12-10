@@ -517,7 +517,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     const bool want_q4_head_target = (head_bits_req == 4) && (I.lm_head.bits == 8u || I.lm_head.is_bf16()) && ((I.lm_head.in & 255u) == 0u);
     const bool want_q4_head = want_q4_head_target;
     const bool want_t320 = (dm.q4_group_size == 32u);
-    const bool want_t288 = (dm.q4_group_size == 64u) && (I.lm_head.bits == 4u && I.lm_head.group_size == 64u);
+    const bool want_t288 = (dm.q4_group_size == 64u);
     const bool allow_tile_cache = (want_t288 || want_t320 || dm.hc_bf16 || want_q6_head || want_q4_head) &&
                                   ((ws_bytes == 0 || ws_bytes >= (22ull << 30)) || (std::getenv("MOMETAL_TILE_CACHE") != nullptr));
     if (allow_tile_cache && (std::getenv("MOMETAL_NO_TILE_CACHE") == nullptr || std::string(std::getenv("MOMETAL_NO_TILE_CACHE")) != "1")) {
@@ -618,22 +618,6 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 bind_t("final_hc.down", I.final_hc.down);
                 bind_t("final_hc.up",   I.final_hc.up);
             }
-            auto make_q4_head_view = [&](const TensorView& tv, uint32_t out_n, uint32_t in_k) -> q4m::Q4W {
-                size_t wo, wn, so, sn, bo, bn, tot;
-                TileQ4Cache::q4_head_g32_layout(out_n, in_k, wo, wn, so, sn, bo, bn, tot);
-                q4m::Q4W q{};
-                q.out = out_n; q.in = in_k; q.group_size = 32u; q.bits = 4u;
-                q.w = tv; q.w.offset = tv.offset + wo; q.w.nbytes = wn; q.w.dtype = DType::U32;
-                q.w.shape = {int64_t(out_n), int64_t(in_k >> 3u)};
-                if (tv.host_ptr) q.w.host_ptr = tv.host_ptr + wo;
-                q.s = tv; q.s.offset = tv.offset + so; q.s.nbytes = sn; q.s.dtype = DType::BF16;
-                q.s.shape = {int64_t(out_n), int64_t(in_k >> 5u)};
-                if (tv.host_ptr) q.s.host_ptr = tv.host_ptr + so;
-                q.b = tv; q.b.offset = tv.offset + bo; q.b.nbytes = bn; q.b.dtype = DType::BF16;
-                q.b.shape = {int64_t(out_n), int64_t(in_k >> 5u)};
-                if (tv.host_ptr) q.b.host_ptr = tv.host_ptr + bo;
-                return q;
-            };
             if (want_q6_head && I.tile_cache.has("lm_head.q6")) {
                 I.lm_head.tile = I.tile_cache.get("lm_head.q6");
                 I.lm_head.bits = 6u;
@@ -641,12 +625,10 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 I.lm_head.tile_bits = 6u;
             }
             if (want_q4_head && I.tile_cache.has("lm_head.q4")) {
-                q4m::Q4W q4h = make_q4_head_view(I.tile_cache.get("lm_head.q4"), I.lm_head.out, I.lm_head.in);
-                if (want_q4_head_target) {
-                    I.lm_head = q4h;
-                } else {
-                    I.df.lm_head = q4h;
-                }
+                I.lm_head.tile = I.tile_cache.get("lm_head.q4");
+                I.lm_head.bits = 4u;
+                I.lm_head.group_size = 32u;
+                I.lm_head.tile_bits = 4u;
             }
             if (dm.hc_bf16) {
                 bind_bf16("final_hc.down.bf16", I.final_hc.down);
@@ -1578,11 +1560,11 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     df.sel_top_k = std::clamp<uint32_t>(static_cast<uint32_t>(c.selector_top_k), 1u, 32u);
     df.cap_rows = std::max<uint32_t>(dims.max_rows, win);
 
-    // For DFlash draft head, prefer dedicated Q4_g32 df.lm_head when active (--dflash-bits 4), else target lm_head
-    // (if target lm_head is Q6 superblock, fall back to its underlying Q8 w/s/b views).
+    // For DFlash draft head, if target lm_head uses a superblock tile (Q6/Q4_HEAD), fall back to its
+    // underlying Q8_g32 w/s/b views so BitScreen bs_mode=2 stays at full Q8 draft accuracy & speed!
     q4m::Q4W dh_copy = df.lm_head.w.valid() ? df.lm_head : lm_head;
-    if (dh_copy.bits == 6u) {
-        dh_copy.bits = 8u; // underlying w/s/b from checkpoint is Q8_g32
+    if (dh_copy.tile.valid() && (dh_copy.tile_bits == 6u || dh_copy.tile_bits == 4u)) {
+        dh_copy.bits = 8u;
         df.lm_head = dh_copy;
     }
     const q4m::Q4W& dh = df.lm_head.w.valid() ? df.lm_head : lm_head;

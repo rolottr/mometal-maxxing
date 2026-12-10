@@ -42,7 +42,7 @@ struct Branches::Impl {
     mi::blocks::GdnExec gdn_exec;
     mi::blocks::AttnExec attn_exec;
     mi::PlacementArena scratch_arena;
-    id ab8 = nil, ab16 = nil, head_max = nil, head_mma8 = nil, head_mma16 = nil, head_t288_max = nil, argmax2 = nil, copy = nil;
+    id ab8 = nil, ab16 = nil, head_max = nil, head_mma8 = nil, head_mma16 = nil, head_mma32 = nil, head_t288_max = nil, argmax2 = nil, copy = nil;
     __strong id head_rows_m[5] = {};   // MR in {2, 3, 4, 8, 16}
     uint32_t head_n = 0, head_k = 0;
     // Decode: fused GDN core (M <= kDecodeRows), output projections with HC inject, and fused multi-segment input GEMVs.
@@ -97,20 +97,24 @@ struct Branches::Impl {
         if ((head_max == nil && head_mma8 == nil && head_rows_m[0] == nil) || head.out != head_n || head.in != head_k)
             throw std::runtime_error("qwen4: the LM head kernels were not generated for this weight");
         if (parts_row0 + M > kVerifyRows) throw std::runtime_error("qwen4: LM head rows past the argmax scratch");
-        const bool use_q6 = (head.bits == 6u && head.tile.valid());
-        const bool use_t288 = (!use_q6 && M >= 2u && M <= 8u && head.tile.valid() && head.bits == 4u && head.group_size == 64u && head_t288_max != nil);
-        const bool use_mma16 = (M >= 9u && M <= 16u && head_mma16 != nil);
+        const bool use_sb = head.tile.valid() && ((head.bits == 6u && head.tile_bits == 6u) ||
+                                                  (head.bits == 4u && head.tile_bits == 4u));
+        const bool use_q4_g32 = (!use_sb && head.bits == 4u && head.group_size == 32u);
+        const bool use_t288 = (!use_sb && M >= 2u && M <= 8u && head.tile.valid() && head.bits == 4u && head.group_size == 64u && head_t288_max != nil);
+        const bool use_mma32 = (use_q4_g32 && M >= 17u && M <= 32u && head_mma32 != nil);
+        const bool use_mma16 = (!use_mma32 && M >= 9u && M <= ((use_sb || use_q4_g32) ? 32u : 16u) && head_mma16 != nil);
         const bool use_mma8 = use_t288 || (M >= 2u && M <= 8u && head_mma8 != nil);
-        const bool use_mma = use_mma16 || use_mma8;
-        const uint32_t n_tg = use_mma ? ceil_div(head.out, 32u) : ceil_div(head.out, 8u);
+        const bool use_mma = use_mma32 || use_mma16 || use_mma8;
+        const uint32_t n_tg = use_mma32 ? ceil_div(head.out, 16u) : (use_mma ? ceil_div(head.out, 32u) : ceil_div(head.out, 8u));
+        const uint32_t grid_y = use_mma16 ? ceil_div(M, 16u) : 1u;
         const size_t parts_off = size_t(parts_row0) * ceil_div(head.out, 8u) * 8u;   // ArgmaxOut is 8 bytes
         const QmmParams qp{M, head.out, head.in, write_logits ? 0u : 1u};
-        if (use_q6) {
+        if (use_sb) {
             id pso = use_mma16 ? head_mma16 : (use_mma8 ? head_mma8 : head_max);
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
             bind_buffers(enc, {head.tile, {x, x_off}, {logits, logits_off}, {parts, parts_off}});
             [enc setBytes:&qp length:sizeof(qp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(n_tg, grid_y, 1)
                 threadsPerThreadgroup:use_mma ? MTLSizeMake(256, 1, 1) : MTLSizeMake(32, 4, 1)];
         } else if (use_t288) {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)head_t288_max];
@@ -118,11 +122,11 @@ struct Branches::Impl {
             [enc setBytes:&qp length:sizeof(qp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
-            id pso = use_mma16 ? head_mma16 : (use_mma8 ? head_mma8 : ((M == 1u) ? head_max : head_rows_m[head_bucket(M)]));
+            id pso = use_mma32 ? head_mma32 : (use_mma16 ? head_mma16 : (use_mma8 ? head_mma8 : ((M == 1u) ? head_max : head_rows_m[head_bucket(M)])));
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
             bind_buffers(enc, {head.w, head.s, head.b, {x, x_off}, {logits, logits_off}, {parts, parts_off}});
             [enc setBytes:&qp length:sizeof(qp) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(n_tg, grid_y, 1)
                 threadsPerThreadgroup:use_mma ? MTLSizeMake(256, 1, 1) : MTLSizeMake(32, 4, 1)];
         }
         barrier(enc);
@@ -394,14 +398,16 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
                 {mi::fc::FC_DIM_N, head->out}, {mi::fc::FC_DIM_K, head->in}
             };
             if (head->group_size != 64u) head_u32.emplace_back(mi::fc::FC_GROUP_SIZE, head->group_size);
-            if (head->bits == 6u && head->tile.valid()) {
+            if (head->tile.valid() && ((head->bits == 6u && head->tile_bits == 6u) ||
+                                       (head->bits == 4u && head->tile_bits == 4u))) {
+                const bool is_q6 = (head->bits == 6u);
                 I.head_max = make_tfc_pipeline(
-                    dev, tfc_head_lib, "tfc_head_q6_gemv1_argmax", head_u32, {}, 0x1u, true);
+                    dev, tfc_head_lib, is_q6 ? "tfc_head_q6_gemv1_argmax" : "tfc_head_q4sb_gemv1_argmax", head_u32, {}, 0x1u, true);
                 if (head->in % 256u == 0u) {
                     I.head_mma8 = make_tfc_pipeline(
-                        dev, tfc_head_lib, "tfc_head_q6_mma_max", head_u32, {}, 0x1u, true);
+                        dev, tfc_head_lib, is_q6 ? "tfc_head_q6_mma_max" : "tfc_head_q4sb_mma_max", head_u32, {}, 0x1u, true);
                     I.head_mma16 = make_tfc_pipeline(
-                        dev, tfc_head_lib, "tfc_head_q6_mma16_max", head_u32, {}, 0x1u, true);
+                        dev, tfc_head_lib, is_q6 ? "tfc_head_q6_mma16_max" : "tfc_head_q4sb_mma16_max", head_u32, {}, 0x1u, true);
                     if (I.head_mma16 != nil && [(id<MTLComputePipelineState>)I.head_mma16 maxTotalThreadsPerThreadgroup] < 256u)
                         I.head_mma16 = nil;
                 }
@@ -422,7 +428,23 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
             } else {
                 I.head_max = make_tfc_pipeline(
                     dev, tfc_lin_lib, "tfc_lin_gemv1_argmax", head_u32, {}, 0x7u, true);
-                if (head->out % 32u == 0u && head->in % 64u == 0u) {
+                if (head->group_size == 32u && head->in % 64u == 0u) {
+                    if (head->out % 32u == 0u) {
+                        I.head_mma8 = make_tfc_pipeline(
+                            dev, tfc_head_lib, "tfc_head_mma_max", head_u32,
+                            {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
+                    }
+                    I.head_mma16 = make_tfc_pipeline(
+                        dev, tfc_head_lib, "tfc_head_q4_g32_mma16_max", head_u32,
+                        {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
+                    if (I.head_mma16 != nil && [(id<MTLComputePipelineState>)I.head_mma16 maxTotalThreadsPerThreadgroup] < 256u)
+                        I.head_mma16 = nil;
+                    I.head_mma32 = make_tfc_pipeline(
+                        dev, tfc_head_lib, "tfc_head_q4_g32_mma32_max", head_u32,
+                        {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
+                    if (I.head_mma32 != nil && [(id<MTLComputePipelineState>)I.head_mma32 maxTotalThreadsPerThreadgroup] < 256u)
+                        I.head_mma32 = nil;
+                } else if (head->out % 32u == 0u && head->in % 64u == 0u) {
                     I.head_mma8 = make_tfc_pipeline(
                         dev, tfc_head_lib, "tfc_head_mma_max", head_u32,
                         {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
@@ -1940,7 +1962,7 @@ void Branches::encode_head_argmax(id<MTLComputeCommandEncoder> enc, const Q4W& h
     const uint32_t n_tg = ceil_div(head.out, 8u);
     const QmmParams qp{1u, head.out, head.in, skip_logits ? 1u : 0u};   // add_residual=1 skips writing [V] shared logits
     [enc setComputePipelineState:(id<MTLComputePipelineState>)I.head_max];
-    if (head.bits == 6u && head.tile.valid()) {
+    if (head.tile.valid() && ((head.bits == 6u && head.tile_bits == 6u) || (head.bits == 4u && head.tile_bits == 4u))) {
         bind_buffers(enc, {head.tile, {x, x_off}, {logits, logits_off}, I.parts});
         [enc setBytes:&qp length:sizeof(qp) atIndex:4];
     } else {
@@ -1964,7 +1986,8 @@ void Branches::encode_head_argmax_rows_at(id<MTLComputeCommandEncoder> enc, cons
                                           size_t logits_off, id argmax_out, size_t argmax_off, uint32_t M, bool write_logits) {
     if (M == 0 || M > kVerifyRows) throw std::runtime_error("qwen4: encode_head_argmax_rows takes 1.." + std::to_string(kVerifyRows) + " rows");
     const size_t D = impl_->head_k, V = impl_->head_n;
-    const uint32_t step = (impl_->head_mma16 != nil) ? 16u : ((impl_->head_mma8 != nil) ? 8u : 16u);
+    const uint32_t step = (impl_->head_mma32 != nil) ? 32u
+                        : ((impl_->head_mma16 != nil) ? 16u : ((impl_->head_mma8 != nil) ? 8u : 16u));
     for (uint32_t m0 = 0; m0 < M; m0 += step)
         impl_->head_rows_impl(enc, head, x, x_off + size_t(m0) * D * 2u, logits, logits_off + size_t(m0) * V * 4u, argmax_out,
                               argmax_off + size_t(m0) * 4u, std::min(step, M - m0), m0, write_logits);

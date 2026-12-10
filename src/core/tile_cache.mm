@@ -37,8 +37,8 @@ constexpr char     kTileCacheMagicV2[16] = {'M','O','M','E','T','A','L','_','T',
 constexpr uint64_t kTileCacheVersionV2   = 2ull;
 constexpr char     kTileCacheMagicV3[16] = {'M','O','M','E','T','A','L','_','T','I','L','E','Q','8','V','9'};
 constexpr uint64_t kTileCacheVersionV3   = 9ull;
-constexpr char     kTileCacheMagicV4[16] = {'M','O','M','E','T','A','L','_','T','I','L','E','Q','H','V','2'};
-constexpr uint64_t kTileCacheVersionV4   = 11ull;
+constexpr char     kTileCacheMagicV4[16] = {'M','O','M','E','T','A','L','_','T','I','L','E','Q','H','V','3'};
+constexpr uint64_t kTileCacheVersionV4   = 12ull;
 constexpr uint64_t kMaxHeaderBytes       = 100ull * 1024ull * 1024ull;
 
 inline bool is_qhc_kind(TileKind k) noexcept {
@@ -1230,14 +1230,6 @@ inline float tc_bf16_to_f32(uint16_t b) noexcept {
     return f;
 }
 
-inline uint16_t tc_f32_to_bf16(float x) noexcept {
-    if (!std::isfinite(x)) return 0u;
-    uint32_t u = 0u;
-    std::memcpy(&u, &x, sizeof(u));
-    const uint32_t r = 0x7FFFu + ((u >> 16u) & 1u);
-    return static_cast<uint16_t>((u + r) >> 16u);
-}
-
 inline void dequant_head_row_f32(const uint8_t* w_src, const uint8_t* s_src, const uint8_t* b_src,
                                  uint32_t row, uint32_t K, uint32_t src_bits, uint32_t src_gs, float* dst) noexcept {
     if (src_bits == 16u) {
@@ -1328,56 +1320,6 @@ inline void quantize_g32_ols_f16(const float vals[32], uint32_t maxq, int ols_it
     bi_out = bi_h;
 }
 
-inline void quantize_g32_ols_bf16(const float vals[32], uint32_t maxq, int ols_iters,
-                                  uint8_t q_out[32], uint16_t& sc_bf, uint16_t& bi_bf) noexcept {
-    float lo = vals[0], hi = vals[0], wm = vals[0];
-    for (uint32_t i = 1u; i < 32u; ++i) {
-        const float v = vals[i];
-        if (v < lo) lo = v;
-        if (v > hi) hi = v;
-        wm += v;
-    }
-    wm *= (1.0f / 32.0f);
-    uint16_t bi_h = tc_f32_to_bf16(lo);
-    float bi_q = tc_bf16_to_f32(bi_h);
-    const float span = hi - bi_q;
-    uint16_t sc_h = tc_f32_to_bf16((span > 0.0f) ? (span / float(maxq)) : 0.0f);
-    float sc_q = tc_bf16_to_f32(sc_h);
-    auto assign_q = [&](float sc_v, float bi_v) {
-        const float inv = (sc_v > 0.0f) ? (1.0f / sc_v) : 0.0f;
-        for (uint32_t i = 0u; i < 32u; ++i) {
-            const long qi = std::lrintf((vals[i] - bi_v) * inv);
-            q_out[i] = static_cast<uint8_t>(std::clamp<long>(qi, 0L, static_cast<long>(maxq)));
-        }
-    };
-    assign_q(sc_q, bi_q);
-    if (sc_q > 0.0f) {
-        for (int it = 0; it < ols_iters; ++it) {
-            float qm = 0.0f;
-            for (uint32_t i = 0u; i < 32u; ++i) qm += static_cast<float>(q_out[i]);
-            qm *= (1.0f / 32.0f);
-            float num = 0.0f, den = 0.0f;
-            for (uint32_t i = 0u; i < 32u; ++i) {
-                const float qd = static_cast<float>(q_out[i]) - qm;
-                num += qd * (vals[i] - wm);
-                den += qd * qd;
-            }
-            if (den <= 0.0f) break;
-            const float sc_opt = num / den;
-            const float bi_opt = wm - sc_opt * qm;
-            const uint16_t sc_c = tc_f32_to_bf16(sc_opt);
-            const uint16_t bi_c = tc_f32_to_bf16(bi_opt);
-            const float sc_cf = tc_bf16_to_f32(sc_c);
-            if (!(sc_cf > 0.0f) || !std::isfinite(sc_cf) || !std::isfinite(tc_bf16_to_f32(bi_c))) break;
-            sc_h = sc_c; bi_h = bi_c;
-            sc_q = sc_cf; bi_q = tc_bf16_to_f32(bi_c);
-            assign_q(sc_q, bi_q);
-        }
-    }
-    sc_bf = sc_h;
-    bi_bf = bi_h;
-}
-
 } // namespace
 
 void TileQ4Cache::repack_q6_head_g32(const uint8_t* w_src, const uint8_t* s_src, const uint8_t* b_src,
@@ -1437,30 +1379,30 @@ void TileQ4Cache::repack_q6_head_g32(const uint8_t* w_src, const uint8_t* s_src,
 
 void TileQ4Cache::repack_q4_head_g32(const uint8_t* w_src, const uint8_t* s_src, const uint8_t* b_src,
                                      uint32_t N, uint32_t K, uint32_t src_bits, uint32_t src_gs, uint8_t* dst) {
-    size_t w_off, w_nb, s_off, s_nb, b_off, b_nb, tot;
-    q4_head_g32_layout(N, K, w_off, w_nb, s_off, s_nb, b_off, b_nb, tot);
-    uint32_t* w_dst = reinterpret_cast<uint32_t*>(dst + w_off);
-    uint16_t* s_dst = reinterpret_cast<uint16_t*>(dst + s_off);
-    uint16_t* b_dst = reinterpret_cast<uint16_t*>(dst + b_off);
-    const uint32_t ng = K >> 5u;
-    const uint32_t row_words = K >> 3u;
+    // 160B per 256 weights (16B-aligned single-buffer superblock):
+    //   bytes   0..127: 8x uint4 lo4 (16B per g32 group g=0..7)
+    //   bytes 128..159: 8x half2 (scale, bias)
+    const uint32_t n_sb = K >> 8u;
     auto run_rows = [&](uint32_t r0, uint32_t r1) {
         std::vector<float> row_f(K);
         for (uint32_t r = r0; r < r1; ++r) {
             dequant_head_row_f32(w_src, s_src, b_src, r, K, src_bits, src_gs, row_f.data());
-            uint32_t* wr = w_dst + static_cast<size_t>(r) * row_words;
-            uint16_t* sr = s_dst + static_cast<size_t>(r) * ng;
-            uint16_t* br = b_dst + static_cast<size_t>(r) * ng;
-            for (uint32_t g = 0u; g < ng; ++g) {
-                uint8_t q[32];
-                uint16_t sc_bf = 0u, bi_bf = 0u;
-                quantize_g32_ols_bf16(row_f.data() + g * 32u, 15u, 3, q, sc_bf, bi_bf);
-                sr[g] = sc_bf;
-                br[g] = bi_bf;
-                for (uint32_t w = 0u; w < 4u; ++w) {
-                    uint32_t u = 0u;
-                    for (uint32_t i = 0u; i < 8u; ++i) u |= static_cast<uint32_t>(q[w * 8u + i] & 0xFu) << (4u * i);
-                    wr[g * 4u + w] = u;
+            uint8_t* row_dst = dst + static_cast<size_t>(r) * n_sb * 160ull;
+            for (uint32_t s = 0u; s < n_sb; ++s) {
+                uint8_t* blk = row_dst + static_cast<size_t>(s) * 160ull;
+                uint32_t* lo4_blk = reinterpret_cast<uint32_t*>(blk + 0ull);
+                __fp16*   sb_blk  = reinterpret_cast<__fp16*>(blk + 128ull);
+                for (uint32_t g = 0u; g < 8u; ++g) {
+                    uint8_t q[32];
+                    __fp16 sc_h = 0, bi_h = 0;
+                    quantize_g32_ols_f16(row_f.data() + s * 256u + g * 32u, 15u, 3, q, sc_h, bi_h);
+                    for (uint32_t w = 0u; w < 4u; ++w) {
+                        uint32_t lo = 0u;
+                        for (uint32_t i = 0u; i < 8u; ++i) lo |= static_cast<uint32_t>(q[w * 8u + i] & 0xFu) << (4u * i);
+                        lo4_blk[g * 4u + w] = lo;
+                    }
+                    sb_blk[g * 2u + 0u] = sc_h;
+                    sb_blk[g * 2u + 1u] = bi_h;
                 }
             }
         }

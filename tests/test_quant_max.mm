@@ -682,7 +682,7 @@ std::vector<float> unpack_q6_head_sb(const uint8_t* bytes, uint32_t N, uint32_t 
 }
 
 void test_head_quant_gpu(id<MTLDevice> dev, id<MTLCommandQueue> q) {
-    constexpr uint32_t V = 1024, D = 1024, max_m = 16;
+    constexpr uint32_t V = 1024, D = 1024, max_m = 32;
     std::mt19937 rng(7777u);
     std::normal_distribution<float> wdist(0.0f, 0.03f);
     std::normal_distribution<float> xdist(0.0f, 0.7f);
@@ -721,7 +721,7 @@ void test_head_quant_gpu(id<MTLDevice> dev, id<MTLCommandQueue> q) {
 
         double worst_rel = 0.0;
         bool am_exact = true;
-        for (uint32_t M : {1u, 4u, 8u, 12u, 16u}) {
+        for (uint32_t M : {1u, 4u, 8u, 12u, 16u, 24u, 32u}) {
             std::memset([b_y contents], 0, size_t(M) * V * 4);
             std::memset([b_am contents], 0, size_t(M) * 4);
             @autoreleasepool {
@@ -739,7 +739,7 @@ void test_head_quant_gpu(id<MTLDevice> dev, id<MTLCommandQueue> q) {
             const uint32_t* amp = static_cast<const uint32_t*>([b_am contents]);
             for (uint32_t m = 0; m < M; ++m) if (amp[m] != am_ref[m]) am_exact = false;
         }
-        check(worst_rel <= 2e-3 && am_exact, (std::string("head_gpu_parity_m1_to_16_") + tag).c_str(), worst_rel);
+        check(worst_rel <= 2e-3 && am_exact, (std::string("head_gpu_parity_m1_to_32_") + tag).c_str(), worst_rel);
     };
 
     // 1. Q6_HEAD (224B/256w superblock)
@@ -758,23 +758,37 @@ void test_head_quant_gpu(id<MTLDevice> dev, id<MTLCommandQueue> q) {
         run_head_case("q6_g32", hw, deq);
     }
 
-    // 2. Q4_HEAD_G32 (OLS g32)
+    // 2. Q4_HEAD_G32 (160B/256w OLS g32 superblock)
     {
-        size_t wo, wn, so, sn, bo, bn, tot;
-        mi::TileQ4Cache::q4_head_g32_layout(V, D, wo, wn, so, sn, bo, bn, tot);
-        std::vector<uint8_t> q4(tot);
+        const size_t nb = mi::TileQ4Cache::tile_nbytes(V, D, mi::TileKind::Q4_HEAD_G32);
+        std::vector<uint8_t> q4(nb);
         mi::TileQ4Cache::repack_q4_head_g32(reinterpret_cast<const uint8_t*>(w_bf16.data()), nullptr, nullptr,
                                             V, D, 16u, 0u, q4.data());
-        auto deq = dequant_q_mat(q4.data() + wo, reinterpret_cast<const uint16_t*>(q4.data() + so),
-                                 reinterpret_cast<const uint16_t*>(q4.data() + bo), V, D, 32u, 4u);
+        std::vector<float> deq(size_t(V) * D, 0.0f);
+        const uint32_t nb256 = D / 256u;
+        for (uint32_t r = 0; r < V; ++r) {
+            for (uint32_t s = 0; s < nb256; ++s) {
+                const uint8_t* blk = q4.data() + (size_t(r) * nb256 + s) * 160ull;
+                const uint32_t* lo4 = reinterpret_cast<const uint32_t*>(blk);
+                const uint16_t* sb  = reinterpret_cast<const uint16_t*>(blk + 128ull);
+                for (uint32_t g = 0; g < 8u; ++g) {
+                    const float sc = f16_to_f32(sb[g * 2u + 0u]);
+                    const float bi = f16_to_f32(sb[g * 2u + 1u]);
+                    for (uint32_t w = 0; w < 4u; ++w) {
+                        const uint32_t u = lo4[g * 4u + w];
+                        for (uint32_t i = 0; i < 8u; ++i) {
+                            deq[size_t(r) * D + s * 256u + g * 32u + w * 8u + i] = float((u >> (4u * i)) & 0xFu) * sc + bi;
+                        }
+                    }
+                }
+            }
+        }
         const double snr = compute_snr_db(deq, w_f32);
         check(snr >= 22.0, "q4_head_g32_repack_snr", snr);
         id<MTLBuffer> b_q4 = [dev newBufferWithBytes:q4.data() length:q4.size() options:MTLResourceStorageModeShared];
         q4m::Q4W hw{};
-        hw.out = V; hw.in = D; hw.bits = 4u; hw.group_size = 32u;
-        hw.w.buffer = b_q4; hw.w.offset = wo; hw.w.nbytes = wn; hw.w.dtype = mi::DType::U32;
-        hw.s.buffer = b_q4; hw.s.offset = so; hw.s.nbytes = sn; hw.s.dtype = mi::DType::BF16;
-        hw.b.buffer = b_q4; hw.b.offset = bo; hw.b.nbytes = bn; hw.b.dtype = mi::DType::BF16;
+        hw.out = V; hw.in = D; hw.bits = 4u; hw.group_size = 32u; hw.tile_bits = 4u;
+        hw.tile.buffer = b_q4; hw.tile.offset = 0u; hw.tile.nbytes = q4.size(); hw.tile.dtype = mi::DType::U8;
         run_head_case("q4_g32", hw, deq);
     }
 }
@@ -900,19 +914,20 @@ void run_microbench(id<MTLDevice> dev, id<MTLCommandQueue> q) {
         }
     }
 
-    // 3. LM Head (V=65536, D=2048 -> scale x3.79 for 248320): Q8_g32 vs Q6_g32 vs Q4_g32 at M=1 & M=16
+    // 3. LM Head (V=65536, D=2048 -> scale x3.79 for 248320): Q8_g32 vs Q6_g32 vs Q4_g32 at M=1, M=16, M=32
     {
         constexpr uint32_t V = 65536, D = 2048;
-        id<MTLBuffer> b_x  = [dev newBufferWithLength:size_t(16) * D * 2 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_y  = [dev newBufferWithLength:size_t(16) * V * 4 options:MTLResourceStorageModePrivate];
-        id<MTLBuffer> b_am = [dev newBufferWithLength:size_t(16) * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_x  = [dev newBufferWithLength:size_t(32) * D * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_y  = [dev newBufferWithLength:size_t(32) * V * 4 options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> b_am = [dev newBufferWithLength:size_t(32) * 4 options:MTLResourceStorageModeShared];
         for (uint32_t hb : {8u, 6u, 4u}) {
             q4m::Q4W hw{}; hw.out = V; hw.in = D; hw.bits = hb; hw.group_size = 32u;
             size_t tot_b = 0;
-            if (hb == 6u) {
-                tot_b = mi::TileQ4Cache::tile_nbytes(V, D, mi::TileKind::Q6_HEAD);
+            if (hb == 6u || hb == 4u) {
+                const mi::TileKind tk = (hb == 6u) ? mi::TileKind::Q6_HEAD : mi::TileKind::Q4_HEAD_G32;
+                tot_b = mi::TileQ4Cache::tile_nbytes(V, D, tk);
                 hw.tile.buffer = [dev newBufferWithLength:tot_b options:MTLResourceStorageModePrivate];
-                hw.tile.nbytes = tot_b; hw.tile.dtype = mi::DType::U8; hw.tile_bits = 6u;
+                hw.tile.nbytes = tot_b; hw.tile.dtype = mi::DType::U8; hw.tile_bits = hb;
             } else {
                 const size_t wnb = size_t(V) * D * hb / 8u;
                 const size_t snb = size_t(V) * (D / 32u) * 2u;
@@ -925,9 +940,10 @@ void run_microbench(id<MTLDevice> dev, id<MTLCommandQueue> q) {
             q4m::Branches br; br.init(dev, bd, {}, &hw, 40, 468.0, nullptr);
             const double m1  = time_gpu_ms(6, [&](id<MTLComputeCommandEncoder> enc) { br.encode_head_argmax(enc, hw, b_x, 0, b_y, b_am, 0, 0, true); });
             const double m16 = time_gpu_ms(6, [&](id<MTLComputeCommandEncoder> enc) { br.encode_head_argmax_rows(enc, hw, b_x, b_y, b_am, 16u, false); });
+            const double m32 = time_gpu_ms(6, [&](id<MTLComputeCommandEncoder> enc) { br.encode_head_argmax_rows(enc, hw, b_x, b_y, b_am, 32u, false); });
             const double full_scale = 248320.0 / double(V);
-            std::printf("  LM Head Q%u_g32 (%.1f MiB full): M=1 %.3f ms (248k=%.2f ms) | M=16 %.3f ms (248k=%.2f ms)\n",
-                        hb, double(tot_b) * full_scale / (1024.0 * 1024.0), m1, m1 * full_scale, m16, m16 * full_scale);
+            std::printf("  LM Head Q%u_g32 (%.1f MiB full): M=1 %.3f ms (248k=%.2f ms) | M=16 %.3f ms (248k=%.2f ms) | M=32 %.3f ms (248k=%.2f ms)\n",
+                        hb, double(tot_b) * full_scale / (1024.0 * 1024.0), m1, m1 * full_scale, m16, m16 * full_scale, m32, m32 * full_scale);
         }
     }
 }
