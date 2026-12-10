@@ -480,14 +480,16 @@ kernel void tfc_q4d_out_inj_t320_m8_impl(
     constexpr uint BN = 8u * TN;
     constexpr uint TPS = 4u / TN;
     threadgroup float red[KS][TN][64];
+    const uint m0 = tgid.y * 8u;
+    if (m0 >= p.M) return;
     const uint slab = tgid.x / TPS, tsub0 = (tgid.x % TPS) * TN, n0 = tgid.x * BN;
     const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
     const uint sub = fn >> 2u, sb = fm >> 1u, se = fm & 1u;
     simdgroup_float8x8 acc[TN];
     Q4D_UNROLL for (uint t = 0u; t < TN; ++t) acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    const bool mok0 = fn < p.M, mok1 = (fn + 1u) < p.M;
-    const device half* xr0 = X + (ulong)(mok0 ? fn : 0u) * K;
-    const device half* xr1 = X + (ulong)(mok1 ? (fn + 1u) : 0u) * K;
+    const bool mok0 = (m0 + fn) < p.M, mok1 = (m0 + fn + 1u) < p.M;
+    const device half* xr0 = X + (ulong)(mok0 ? (m0 + fn) : 0u) * K;
+    const device half* xr1 = X + (ulong)(mok1 ? (m0 + fn + 1u) : 0u) * K;
     for (uint g = sg; g < G; g += KS) {
         const device uchar* gbase = TILES + (((ulong)slab * G + g) * 4ul + tsub0) * 320ul;
         uint2 wq[TN];
@@ -533,11 +535,12 @@ kernel void tfc_q4d_out_inj_t320_m8_impl(
     // Coalesced epilogue: vary r_all = 0..BN-1 fastest across lanes so Y and H writes are contiguous!
     for (uint e = lane + 32u * sg; e < TN * 64u; e += 32u * KS) {
         const uint r_all = e & (BN - 1u);
-        const uint m = e / BN;
+        const uint ml = e / BN;
+        const uint m = m0 + ml;
         if (m < p.M) {
             const uint t = r_all >> 3u, r = r_all & 7u;
             float v = 0.0f;
-            Q4D_UNROLL for (uint k = 0u; k < KS; ++k) v += red[k][t][r * 8u + m];
+            Q4D_UNROLL for (uint k = 0u; k < KS; ++k) v += red[k][t][r * 8u + ml];
             const uint gn = n0 + r_all;
             Y[(ulong)m * N + gn] = v;
             for (uint s = 0u; s < HC; ++s) {

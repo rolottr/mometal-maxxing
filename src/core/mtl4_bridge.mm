@@ -28,7 +28,9 @@ struct AddrSlot {
 using SetPso4Fn     = void (*)(id, SEL, id<MTLComputePipelineState>);
 using SetAddr4Fn    = void (*)(id, SEL, MTLGPUAddress, NSUInteger);
 using DispatchTg4Fn = void (*)(id, SEL, MTLSize, MTLSize);
+using DispatchInd4Fn = void (*)(id, SEL, MTLGPUAddress, MTLSize);
 using Barrier4Fn    = void (*)(id, SEL, MTLStages, MTLStages, MTL4VisibilityOptions);
+using SigVal4Fn     = uint64_t (*)(id, SEL);
 
 } // namespace
 
@@ -50,10 +52,11 @@ API_AVAILABLE(macos(26.0))
     AddrSlot*                     _table;
     std::vector<id>*              _retained;
 
-    SetPso4Fn     _fnSetPso;
-    SetAddr4Fn    _fnSetAddr;
-    DispatchTg4Fn _fnDispatchTg;
-    Barrier4Fn    _fnBarrier;
+    SetPso4Fn      _fnSetPso;
+    SetAddr4Fn     _fnSetAddr;
+    DispatchTg4Fn  _fnDispatchTg;
+    DispatchInd4Fn _fnDispatchInd;
+    Barrier4Fn     _fnBarrier;
 }
 - (void)attachEncoder:(id<MTL4ComputeCommandEncoder>)enc
              argTable:(id<MTL4ArgumentTable>)argTab;
@@ -96,10 +99,12 @@ static inline uint64_t resolve_buf_addr_inline(MometalMtl4EncoderProxy* p, id<MT
     for (int i = 0; i < 32; ++i) _boundAddr[i] = ~0ull;
     if (enc != nil) {
         NSObject* eobj = (NSObject*)enc;
-        _fnSetPso     = reinterpret_cast<SetPso4Fn>([eobj methodForSelector:@selector(setComputePipelineState:)]);
-        _fnDispatchTg = reinterpret_cast<DispatchTg4Fn>(
+        _fnSetPso      = reinterpret_cast<SetPso4Fn>([eobj methodForSelector:@selector(setComputePipelineState:)]);
+        _fnDispatchTg  = reinterpret_cast<DispatchTg4Fn>(
             [eobj methodForSelector:@selector(dispatchThreadgroups:threadsPerThreadgroup:)]);
-        _fnBarrier    = reinterpret_cast<Barrier4Fn>(
+        _fnDispatchInd = reinterpret_cast<DispatchInd4Fn>(
+            [eobj methodForSelector:@selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:)]);
+        _fnBarrier     = reinterpret_cast<Barrier4Fn>(
             [eobj methodForSelector:@selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:)]);
         [enc setArgumentTable:argTab];
     }
@@ -214,8 +219,8 @@ static inline uint64_t resolve_buf_addr_inline(MometalMtl4EncoderProxy* p, id<MT
                          threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     _needsBarrier = YES;
     const uint64_t base = resolve_buf_addr_inline(self, indirectBuffer);
-    [_enc dispatchThreadgroupsWithIndirectBuffer:(base + indirectBufferOffset)
-                           threadsPerThreadgroup:threadsPerThreadgroup];
+    _fnDispatchInd(_enc, @selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:),
+                   base + indirectBufferOffset, threadsPerThreadgroup);
 }
 
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
@@ -265,6 +270,7 @@ struct Mtl4Runner::Impl {
     id<MTLResidencySet> rset API_AVAILABLE(macos(15.0)) = nil;
     id<MTLBuffer> params_buf = nil;
     id<MTLSharedEvent> event = nil;
+    SigVal4Fn fn_sig = nullptr;
     uint64_t event_val = 0u;
     MometalMtl4EncoderProxy* proxy API_AVAILABLE(macos(26.0)) = nil;
     std::vector<AddrSlot> addr_table;
@@ -366,6 +372,7 @@ bool Mtl4Runner::init(MetalContext& ctx, size_t max_split_cbs, size_t params_rin
 
             I->event = [dev newSharedEvent];
             if (I->event == nil) return false;
+            I->fn_sig = reinterpret_cast<SigVal4Fn>([(NSObject*)I->event methodForSelector:@selector(signaledValue)]);
 
             I->addr_table.resize(kAddrTableMask + 1u);
             I->retained_allocs.reserve(512u);
@@ -519,27 +526,33 @@ double Mtl4Runner::wait_complete(bool low_latency_spin, bool want_gpu_ms) {
         const uint64_t want = ++I.event_val;
         [I.queue signalEvent:I.event value:want];
 
-        const char* ps = std::getenv("MOMETAL_POWER_SAVE_WAIT");
-        const bool power_save = (ps != nullptr && ps[0] != '\0' && ps[0] != '0');
+        static const bool power_save = []() {
+            const char* ps = std::getenv("MOMETAL_POWER_SAVE_WAIT");
+            return ps != nullptr && ps[0] != '\0' && ps[0] != '0';
+        }();
         if (!low_latency_spin || power_save) {
-            while (I.event.signaledValue < want) {
+            while (I.fn_sig(I.event, @selector(signaledValue)) < want) {
                 usleep(50);
             }
         } else {
-            using SigValFn = uint64_t (*)(id, SEL);
-            NSObject* eobj = (NSObject*)I.event;
-            const SigValFn fn_sig = reinterpret_cast<SigValFn>([eobj methodForSelector:@selector(signaledValue)]);
-            const auto t0 = std::chrono::steady_clock::now();
+            const SigVal4Fn fn_sig = I.fn_sig;
+            bool have_t0 = false;
+            std::chrono::steady_clock::time_point t0{};
             uint32_t spins = 0;
             while (fn_sig(I.event, @selector(signaledValue)) < want) {
 #if defined(__aarch64__)
                 __builtin_arm_yield();
 #endif
                 if ((++spins & 4095u) == 0u) {
-                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - t0).count();
-                    if (ms >= 25) {
-                        usleep(50);
+                    if (!have_t0) {
+                        t0 = std::chrono::steady_clock::now();
+                        have_t0 = true;
+                    } else {
+                        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+                        if (ms >= 25) {
+                            usleep(50);
+                        }
                     }
                 }
             }
@@ -592,6 +605,9 @@ void Mtl4Runner::abort_frame() {
             while (I.event.signaledValue < want) {
                 usleep(100);
             }
+        }
+        while (I.fb_pending.load(std::memory_order_acquire) > 0u) {
+            usleep(50);
         }
         I.in_frame = false;
     }

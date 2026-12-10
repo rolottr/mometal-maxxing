@@ -1,4 +1,5 @@
 #include "qwen4_impl.hpp"
+#include "engine_rt.hpp"
 
 namespace mi {
 
@@ -44,7 +45,8 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     bool ple_ready = !psplit || ples.empty() || verify;
 
     const bool serial_dec = (small && !profiling);
-    const bool use_mtl4 = dsplit && mtl4.ready();
+    const bool want_mtl4 = mi::engine_rt().metal_runner.load(std::memory_order_relaxed) != static_cast<int>(mi::MetalRunner::Mtl3);
+    const bool use_mtl4 = dsplit && mtl4.ready() && want_mtl4;
     static const bool mtl4_fb_env = (std::getenv("MOMETAL_MTL4_FEEDBACK") != nullptr &&
                                      std::string(std::getenv("MOMETAL_MTL4_FEEDBACK")) == "1");
     const bool mtl4_want_gpu = mtl4_fb_env && (gpu_ms != nullptr);

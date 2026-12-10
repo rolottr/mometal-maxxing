@@ -1,6 +1,7 @@
 // CLI flag definitions, usage printer, strict numeric parsers, and argument validator.
 #pragma once
 
+#include "engine_rt.hpp"
 #include "model_spec.hpp"
 #include "runtime.hpp"
 #include "sampler.hpp"
@@ -83,6 +84,8 @@ inline void print_usage() {
         "  --no-keep-warm         Disable periodic idle GPU/ANE keep-warm pings in serve mode\n"
         "  --no-nvfp4-act         Inkling: skip NVFP4 activation rounding (faster, slight diff)\n"
         "  --ple-resident         Qwen4: load PLE n-gram tables into owned anonymous RAM via parallel pread (requires >=48 GB RAM; default: off / mmap)\n"
+        "  --moe-batched MODE     Qwen4 M=4..32 MoE dispatch mode: grouped|per-slot (default: grouped)\n"
+        "  --metal-runner MODE    Qwen4 decode/verify Metal runner: mtl4|mtl3 (default: mtl4)\n"
     );
 }
 
@@ -187,6 +190,10 @@ struct CliOptions {
     bool exact_nvfp4_act = true;
     bool enable_pld = true;
     bool ple_resident = false;
+    std::string moe_batched = "grouped";
+    bool moe_batched_explicit = false;
+    std::string metal_runner = "mtl4";
+    bool metal_runner_explicit = false;
     SamplerConfig sc{0.0f, 20, 0.95f, 0.0f, 1.0f, 42};
     // Byte cap of the disk prefix cache, from --max-disk-cache-gb.
     uint64_t cache_max_bytes = 0;
@@ -294,6 +301,8 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
             else if (a == "--raw") raw_prompt = true;
             else if (a == "--no-nvfp4-act") exact_nvfp4_act = false;
             else if (a == "--ple-resident") ple_resident = true;
+            else if (a == "--moe-batched") { moe_batched = next(); moe_batched_explicit = true; }
+            else if (a == "--metal-runner") { metal_runner = next(); metal_runner_explicit = true; }
             else if (model_dir.empty() && !a.empty() && a[0] != '-') {
                 model_dir = a;
             }
@@ -423,6 +432,32 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
         std::fprintf(stderr, "Error: invalid --effort \"%s\" (expected none|minimal|low|medium|high|xhigh|max).\n",
                      effort.c_str());
         return false;
+    }
+    if (moe_batched_explicit) {
+        mi::MoeBatched mb{};
+        if (!mi::parse_moe_batched(moe_batched, mb)) {
+            std::fprintf(stderr, "Error: invalid --moe-batched \"%s\" (expected grouped|per-slot).\n", moe_batched.c_str());
+            return false;
+        }
+        mi::engine_rt().moe_batched.store(static_cast<int>(mb), std::memory_order_relaxed);
+    } else if (const char* env_mb = std::getenv("MOMETAL_MOE_BATCHED")) {
+        mi::MoeBatched mb{};
+        if (mi::parse_moe_batched(env_mb, mb)) {
+            mi::engine_rt().moe_batched.store(static_cast<int>(mb), std::memory_order_relaxed);
+        }
+    }
+    if (metal_runner_explicit) {
+        mi::MetalRunner mr{};
+        if (!mi::parse_metal_runner(metal_runner, mr)) {
+            std::fprintf(stderr, "Error: invalid --metal-runner \"%s\" (expected mtl4|mtl3).\n", metal_runner.c_str());
+            return false;
+        }
+        mi::engine_rt().metal_runner.store(static_cast<int>(mr), std::memory_order_relaxed);
+    } else if (const char* env_mr = std::getenv("MOMETAL_METAL_RUNNER")) {
+        mi::MetalRunner mr{};
+        if (mi::parse_metal_runner(env_mr, mr)) {
+            mi::engine_rt().metal_runner.store(static_cast<int>(mr), std::memory_order_relaxed);
+        }
     }
     cache_max_bytes = static_cast<uint64_t>(max_disk_cache_gb) * 1024ull * 1024ull * 1024ull;
     return true;

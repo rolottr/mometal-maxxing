@@ -1,4 +1,5 @@
 #include "qwen4_impl.hpp"
+#include "engine_rt.hpp"
 
 namespace mi {
 
@@ -741,7 +742,8 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         for (int j = 1; j < B; ++j)
             std::memcpy(h_dst + static_cast<size_t>(j) * H_sz, D.mask_embed.data(), H_sz * sizeof(float));
         @autoreleasepool {
-            if (I.mtl4.ready()) {
+            const bool want_mtl4 = mi::engine_rt().metal_runner.load(std::memory_order_relaxed) != static_cast<int>(mi::MetalRunner::Mtl3);
+            if (I.mtl4.ready() && want_mtl4) {
                 static const bool mtl4_fb = (std::getenv("MOMETAL_MTL4_FEEDBACK") != nullptr &&
                                              std::string(std::getenv("MOMETAL_MTL4_FEEDBACK")) == "1");
                 const bool want_gpu = mtl4_fb && (stats != nullptr || trace);
@@ -923,7 +925,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         const uint32_t* cand_cnts = has_vc ? I.compactor.counts_host() : nullptr;
         uint32_t overflow_mask = 0u;
         if (all_cands == nullptr || cand_cnts == nullptr) {
-            overflow_mask = (1u << static_cast<uint32_t>(k + 1)) - 1u;
+            overflow_mask = (k + 1 >= 32) ? 0xFFFFFFFFu : ((1u << static_cast<uint32_t>(k + 1)) - 1u);
         } else {
             for (int j = 0; j <= k; ++j) {
                 if (cand_cnts[j] == 0u || cand_cnts[j] > Impl::Mtp::kMaxVerifyCands) {
