@@ -435,7 +435,7 @@ if(BUILD_TESTING)
     # Qwen4-35B-A3B parts against mlx-lm reference activations (single layers of the real model). They run only when
     # MOMETAL_QWEN4_REF names a directory holding refdump_f32/ and refdump/; otherwise they report Skipped. See
     # tests/qwen4_ref_test.sh for the variables.
-    foreach(_test IN ITEMS test_qwen4_hc test_qwen4_ple test_qwen4_layers test_qwen4_ane test_qwen4_model)
+    foreach(_test IN ITEMS test_qwen4_hc test_qwen4_ple test_qwen4_layers test_qwen4_ane test_qwen4_ane_packs test_qwen4_model)
         add_executable(${_test} tests/${_test}.mm)
         target_link_libraries(${_test} PRIVATE mometal_core)
         mometal_target_defaults(${_test})

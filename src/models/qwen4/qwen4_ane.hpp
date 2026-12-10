@@ -1,20 +1,27 @@
 // Qwen4 input projections on the Neural Engine (prefill): one CoreML pack per decoder layer, built by
 // mi::build_ane_linear_packs (mi::qwen4_ane_linear_packs: "L<i>_in" holds Gated DeltaNet in_proj_qkv + in_proj_z, or
-// attention q_proj + k_proj + v_proj), run on IOSurface-backed buffers that the GPU reads and writes as MTLBuffers. The
-// packs are a separate copy of these weights; the GPU keeps its own MLX 4-bit weights for everything else and for decode.
+// attention q_proj + k_proj + v_proj [+ indexer.index_qk_proj]; "L<i>_out" the output projection; "L<i>_sh" the shared
+// expert SwiGLU MLP), run on IOSurface-backed buffers that the GPU reads and writes as MTLBuffers. The packs are a
+// separate copy of these weights; the GPU keeps its own MLX 4-bit weights for everything else and for decode.
 //
 // Layout: a pack's input and output are FP16 planes [channel][token] of rows() tokens with a row stride (stride(), in
 // elements). A prefill chunk in flight owns a slot; a chunk of up to subs() * rows() tokens uses sub-blocks 0..n-1.
 //
 // Ordering: per slot, the GPU raises gpu_event(slot) once a pack's input is written (encodeSignalEvent); submit() has a
 // listener queue the pack's sub-blocks on the ANE when that value is reached, and raises ane_event(slot) to `signal` when
-// all of them are done (also on error, so the GPU never waits forever; check take_error() afterwards). A slot's packs run
-// one after another, so its two events only grow.
+// all of them are done (also on error, so the GPU never waits forever; check take_error() afterwards). Both events of a
+// slot only take the values handed out by next_gpu_value / next_ane_value, which strictly increase across calls; the
+// CPU only ever raises an event (never lowers it).
+//
+// Failure: abandon() cancels every pack still queued (an epoch counter, so packs of later calls are not affected), waits
+// for the running ones and releases the GPU waits. If a pack is still running after 30 s, the object is poisoned: usable()
+// turns false for good, so no later chunk reuses an IOSurface that pack may still write; callers then prefill on the GPU.
 #pragma once
 
 #import <Metal/Metal.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -27,12 +34,14 @@ public:
     enum PackKind { PACK_IN = 0, PACK_SH = 1, PACK_OUT = 2 };
     static constexpr int kSlots = 3;
 
-    // Loads the packs <dir>/L<i>_in_<fmt>.mlmodelc (plus optional L<i>_sh and L<i>_out when present and their planes are
-    // sized) of the is_attn.size() layers (CoreML, CPU and Neural Engine), creates the IO planes for chunks of up to
-    // max_chunk tokens and runs every pack once. channels[p] is the channel count of plane p: D, GDN in-proj (C + Hv Dv),
-    // attention in-proj (2 Hq Dh + 2 Hkv Dh [+ (IH + 1) ID]), D (output of L_sh / L_out), and core_out dim (input of L_out).
+    // Loads the packs <dir>/L<i>_in_<fmt>.mlmodelc (plus optional L<i>_sh and L<i>_out when present, wanted and their
+    // planes are sized) of the is_attn.size() layers (CoreML, CPU and Neural Engine), creates the IO planes for chunks of
+    // up to max_chunk tokens and runs every pack once. channels[p] is the channel count of plane p: D, GDN in-proj
+    // (C + Hv Dv), attention in-proj (2 Hq Dh + 2 Hkv Dh [+ (IH + 1) ID]), D (output of L_sh / L_out), and core_out dim
+    // (input of L_out).
     AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& fmt, const std::vector<bool>& is_attn,
-            const uint32_t channels[PLANES], int max_chunk, bool skip_bundle_check = false);
+            const uint32_t channels[PLANES], int max_chunk, bool skip_bundle_check = false, bool want_sh = true,
+            bool want_out = true);
     ~AneProj();
     AneProj(const AneProj&) = delete;
     AneProj& operator=(const AneProj&) = delete;
@@ -42,6 +51,8 @@ public:
     double load_ms() const { return load_ms_; }
     bool has_sh() const { return has_sh_; }
     bool has_out() const { return has_out_; }
+    // Bytes held for the ANE: the loaded bundles' weights plus the IO planes.
+    uint64_t bytes() const { return bytes_; }
     uint32_t plane_channels(Plane p) const { return channels_[p]; }
     // The MTLBuffer over plane p of (slot, sub), and its row stride in FP16 elements.
     id buffer(Plane p, int slot, int sub) const;
@@ -51,20 +62,26 @@ public:
     id gpu_event(int slot) const;
     id ane_event(int slot) const;
     // Next values of the slot's events (counters kept here, so values grow across forward calls).
-    uint64_t next_gpu_value(int slot) { return ++gpu_val_[slot]; }
-    uint64_t next_ane_value(int slot) { return ++ane_val_[slot]; }
+    uint64_t next_gpu_value(int slot);
+    uint64_t next_ane_value(int slot);
 
     // Runs layer's pack of `kind` on sub-blocks 0..n_subs-1 of `slot` once gpu_event(slot) >= wait, then sets
-    // ane_event(slot) to `signal`.
+    // ane_event(slot) to `signal`. Throws when !usable().
     void submit(int layer, int slot, int n_subs, uint64_t wait, uint64_t signal, PackKind kind = PACK_IN);
     // The first error since the last call ("" if none).
     std::string take_error();
-    // Releases every GPU wait on the ane events (after a failure, so command buffers can finish).
+    // Releases every GPU wait on the ane events (after a failure, so command buffers can finish). Thread-safe.
     void release_waits();
-    // After a prefill call stopped part-way (its command buffers ended or waited for): raises the gpu events to the last
-    // values handed out, so the packs queued for command buffers that were never committed run now instead of during a
-    // later call, waits until no pack is running (up to 30 s), releases the GPU waits and clears the error.
+    // A thread-safe callback for a command buffer's completed handler: on a GPU error it records the error and releases
+    // every GPU wait on the ane events, so later command buffers fail fast instead of waiting for the deadline. It keeps
+    // the packs' state alive by itself, so it may run after this call returned.
+    std::function<void(bool gpu_error, const std::string& what)> gpu_completion_hook() const;
+    // After a prefill call stopped part-way (its command buffers ended or waited for): cancels every pack still queued,
+    // raises the gpu events to the last values handed out so their listeners run out now (as no-ops), waits until no pack
+    // is running (up to 30 s; past that the object is poisoned), releases the GPU waits and clears the error.
     void abandon();
+    // False once a pack outlived abandon()'s deadline: the IO planes may still be written, never use them again.
+    bool usable() const;
     // Lightweight synchronous ping of layer 0 on slot 0 sub 0 to keep the ANE awake between turns.
     void ping();
 
@@ -74,9 +91,9 @@ private:
     int rows_ = 256, subs_ = 2;
     bool has_sh_ = false, has_out_ = false;
     double load_ms_ = 0.0;
+    uint64_t bytes_ = 0;
     uint32_t channels_[PLANES] = {};
     uint32_t stride_[PLANES] = {};
-    uint64_t gpu_val_[kSlots] = {}, ane_val_[kSlots] = {};
 };
 
 }  // namespace q4m
