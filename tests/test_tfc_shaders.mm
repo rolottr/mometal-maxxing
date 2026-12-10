@@ -2512,6 +2512,63 @@ int main() {
                             }
                         }
                     }
+                    // Q8_HC M=12, 16 parity (tfc_hc_downv_q8_m16 + tfc_hc_upv_q8_m16)
+                    {
+                        const size_t dn_q8_c_sz = mi::TileQ4Cache::tile_nbytes(NF, KF, mi::TileKind::Q8_HC);
+                        const size_t dn_q8_f_sz = mi::TileQ4Cache::tile_nbytes(RF, KF, mi::TileKind::Q8_HC);
+                        const size_t up_q8_sz = mi::TileQ4Cache::tile_nbytes(KF, RF, mi::TileKind::Q8_HC);
+                        id<MTLBuffer> b_dn_q8_c = [dev newBufferWithLength:dn_q8_c_sz options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> b_dn_q8_f = [dev newBufferWithLength:dn_q8_f_sz options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> b_up_q8   = [dev newBufferWithLength:up_q8_sz   options:MTLResourceStorageModeShared];
+                        mi::TileQ4Cache::repack_q8_hc(reinterpret_cast<const uint8_t*>([wdn_b contents]), NF, nullptr, 0u, KF,
+                                                      reinterpret_cast<uint8_t*>([b_dn_q8_c contents]));
+                        mi::TileQ4Cache::repack_q8_hc(reinterpret_cast<const uint8_t*>([wdn_b contents]), RF, nullptr, 0u, KF,
+                                                      reinterpret_cast<uint8_t*>([b_dn_q8_f contents]));
+                        mi::TileQ4Cache::repack_q8_hc(reinterpret_cast<const uint8_t*>([wup_b contents]), KF, nullptr, 0u, RF,
+                                                      reinterpret_cast<uint8_t*>([b_up_q8 contents]));
+                        for (uint32_t m_arg : {12u, 16u}) {
+                            for (bool comb : {true, false}) {
+                                const uint32_t N_cur = RF + (comb ? HCF : 0u);
+                                id<MTLBuffer> cur_dn = comb ? b_dn_q8_c : b_dn_q8_f;
+                                for (bool a16 : {false, true}) {
+                                    id<MTLComputePipelineState> pd = (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+                                        dev, "test_tfc_m16_q8", hc_lib31, "tfc_hc_downv_q8_m16", u32_f,
+                                        {{mi::fc::FC_ALIGNED16, a16}, {mi::fc::FC_ADD_RESIDUAL, comb}});
+                                    id<MTLComputePipelineState> pu = (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+                                        dev, "test_tfc_m16_q8", hc_lib31, "tfc_hc_upv_q8_m16", u32_f, {});
+                                    EXPECT(pd != nil && pu != nil, "failed q8 hc m16 PSOs");
+                                    std::memset([ba16 contents], 0, M_MAX * RF * 2u);
+                                    std::memset([binj16 contents], 0, M_MAX * HCF * 4u);
+                                    std::memset([bx16 contents], 0, M_MAX * DF * 2u);
+                                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                                    [enc setComputePipelineState:pd];
+                                    [enc setBuffer:cur_dn offset:0 atIndex:0]; [enc setBuffer:bh16 offset:0 atIndex:1];
+                                    [enc setBuffer:wn_b offset:0 atIndex:2]; [enc setBuffer:ba16 offset:0 atIndex:3];
+                                    [enc setBuffer:binj16 offset:0 atIndex:4]; [enc setBuffer:brinv16 offset:0 atIndex:5];
+                                    [enc setBytes:&m_arg length:4 atIndex:6]; [enc setBytes:&eps length:4 atIndex:7];
+                                    [enc dispatchThreadgroups:MTLSizeMake((N_cur + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                                    [enc setComputePipelineState:pu];
+                                    [enc setBuffer:b_up_q8 offset:0 atIndex:0]; [enc setBuffer:ba16 offset:0 atIndex:1];
+                                    [enc setBuffer:bh16 offset:0 atIndex:2]; [enc setBuffer:wn_b offset:0 atIndex:3];
+                                    [enc setBuffer:brinv16 offset:0 atIndex:4]; [enc setBuffer:bx16 offset:0 atIndex:5];
+                                    [enc setBytes:&m_arg length:4 atIndex:6];
+                                    [enc dispatchThreadgroups:MTLSizeMake(DF / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(HCF * 32u, 1, 1)];
+                                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                                    const __fp16* ap = reinterpret_cast<const __fp16*>([ba16 contents]);
+                                    const float* ip = reinterpret_cast<const float*>([binj16 contents]);
+                                    const __fp16* xp = reinterpret_cast<const __fp16*>([bx16 contents]);
+                                    float mea = 0.0f, mei = 0.0f, mex = 0.0f;
+                                    for (uint32_t i = 0; i < m_arg * RF; ++i) mea = std::max(mea, std::fabs(float(ap[i]) - a_ref[i]));
+                                    if (comb) for (uint32_t i = 0; i < m_arg * HCF; ++i) mei = std::max(mei, std::fabs(ip[i] - inj_ref[i]));
+                                    for (uint32_t i = 0; i < m_arg * DF; ++i) mex = std::max(mex, std::fabs(float(xp[i]) - x_ref[i]));
+                                    EXPECT(mea < 2e-2f && mei < 2e-2f && mex < 2e-2f,
+                                           "q8_hc m16(M=%u,comb=%d,a16=%d) vs_bf16 err a=%.5f inj=%.5f x=%.5f",
+                                           m_arg, comb ? 1 : 0, a16 ? 1 : 0, mea, mei, mex);
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2554,34 +2611,43 @@ int main() {
                         dev, "test_tfc_m16", head_lib, "tfc_head_q8_mma16_max",
                         {{mi::fc::FC_DIM_N, N}, {mi::fc::FC_DIM_K, K}, {mi::fc::FC_GROUP_SIZE, 32u}},
                         {{mi::fc::FC_ALIGNED16, true}});
-                    EXPECT(p16 != nil, "failed tfc_head_q8_mma16_max");
+                    id<MTLComputePipelineState> p16_a2 = (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+                        dev, "test_tfc_m16_a2", head_lib, "tfc_head_q8_mma16_max_a2",
+                        {{mi::fc::FC_DIM_N, N}, {mi::fc::FC_DIM_K, K}, {mi::fc::FC_GROUP_SIZE, 32u}},
+                        {{mi::fc::FC_ALIGNED16, false}});
+                    EXPECT(p16 != nil && p16_a2 != nil, "failed tfc_head_q8_mma16_max[_a2]");
+                    id<MTLBuffer> bw_a2 = [dev newBufferWithLength:w.size() * 4u + 2u options:MTLResourceStorageModeShared];
+                    std::memcpy(reinterpret_cast<uint8_t*>([bw_a2 contents]) + 2u, w.data(), w.size() * 4u);
                     for (uint32_t M : {12u, 16u}) {
-                        QmmP qp{M, N, K, 0u};
-                        id<MTLCommandBuffer> cb = [q commandBuffer];
-                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                        [enc setComputePipelineState:p16];
-                        [enc setBuffer:bw offset:0 atIndex:0]; [enc setBuffer:bs offset:0 atIndex:1];
-                        [enc setBuffer:bb offset:0 atIndex:2]; [enc setBuffer:bx offset:0 atIndex:3];
-                        [enc setBuffer:by offset:0 atIndex:4]; [enc setBuffer:bp offset:0 atIndex:5];
-                        [enc setBytes:&qp length:sizeof(qp) atIndex:6];
-                        [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-                        const float* yp = reinterpret_cast<const float*>([by contents]);
-                        const ArgOut* pp = reinterpret_cast<const ArgOut*>([bp contents]);
-                        float me = 0.0f;
-                        for (uint32_t r = 0; r < M; ++r) {
-                            for (uint32_t tg = 0; tg < ntg; ++tg) {
-                                float bv = -1e30f; uint32_t bi = 0;
-                                for (uint32_t l = 0; l < 32u && tg * 32u + l < N; ++l) {
-                                    const uint32_t gn = tg * 32u + l;
-                                    me = std::max(me, std::fabs(yp[r * N + gn] - float(dot8(xf.data() + r * K, gn))));
-                                    if (yp[r * N + gn] > bv) { bv = yp[r * N + gn]; bi = gn; }
+                        for (int tier = 0; tier < 2; ++tier) {
+                            QmmP qp{M, N, K, 0u};
+                            id<MTLCommandBuffer> cb = [q commandBuffer];
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            [enc setComputePipelineState:(tier == 0 ? p16 : p16_a2)];
+                            [enc setBuffer:(tier == 0 ? bw : bw_a2) offset:(tier == 0 ? 0u : 2u) atIndex:0];
+                            [enc setBuffer:bs offset:0 atIndex:1];
+                            [enc setBuffer:bb offset:0 atIndex:2]; [enc setBuffer:bx offset:0 atIndex:3];
+                            [enc setBuffer:by offset:0 atIndex:4]; [enc setBuffer:bp offset:0 atIndex:5];
+                            [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+                            [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                            const float* yp = reinterpret_cast<const float*>([by contents]);
+                            const ArgOut* pp = reinterpret_cast<const ArgOut*>([bp contents]);
+                            float me = 0.0f;
+                            for (uint32_t r = 0; r < M; ++r) {
+                                for (uint32_t tg = 0; tg < ntg; ++tg) {
+                                    float bv = -1e30f; uint32_t bi = 0;
+                                    for (uint32_t l = 0; l < 32u && tg * 32u + l < N; ++l) {
+                                        const uint32_t gn = tg * 32u + l;
+                                        me = std::max(me, std::fabs(yp[r * N + gn] - float(dot8(xf.data() + r * K, gn))));
+                                        if (yp[r * N + gn] > bv) { bv = yp[r * N + gn]; bi = gn; }
+                                    }
+                                    const ArgOut& ao = pp[r * ntg + tg];
+                                    EXPECT(ao.idx == bi && std::fabs(ao.val - bv) < 1e-5f, "q8_mma16(t=%d) argmax mismatch M=%u r=%u tg=%u", tier, M, r, tg);
                                 }
-                                const ArgOut& ao = pp[r * ntg + tg];
-                                EXPECT(ao.idx == bi && std::fabs(ao.val - bv) < 1e-5f, "q8_mma16 argmax mismatch M=%u r=%u tg=%u", M, r, tg);
                             }
+                            EXPECT(me < 1.5e-2f, "q8_mma16(t=%d) M=%u max_err=%.5f", tier, M, me);
                         }
-                        EXPECT(me < 1.5e-2f, "q8_mma16 M=%u max_err=%.5f", M, me);
                     }
                 }
                 // Q4_g64

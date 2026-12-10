@@ -1656,7 +1656,8 @@ kernel void tfc_head_q8_mma_max_impl(
 
 // Q8_AFFINE (g32 / g64) LM Head 16-Row Register-MMA + Argmax (M=9..16):
 // Reads Q8 weights ONCE for 2x8 row tiles (C0=rows 0..7, C1=rows 8..15) and reuses 8.1 KiB red SRAM.
-kernel void tfc_head_q8_mma16_max(
+template <bool ALIGN2 = false>
+kernel void tfc_head_q8_mma16_max_impl(
     const device uchar* W0 [[buffer(0)]],
     const device uchar* S0 [[buffer(1)]],
     const device uchar* B0 [[buffer(2)]],
@@ -1670,6 +1671,7 @@ kernel void tfc_head_q8_mma16_max(
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
     const bool is_g32 = is_function_constant_defined(FC_HEAD_GROUP_SIZE) && (FC_HEAD_GROUP_SIZE == 32u);
+    const bool is_a16 = FC_HEAD_ALIGNED16;
     const uint N = FC_HEAD_DIM_N, K = FC_HEAD_DIM_K;
     const uint KW = K >> 2u, G = K >> 6u, KG_S = is_g32 ? (K >> 5u) : G;
     threadgroup float red[8][4][65];
@@ -1697,9 +1699,13 @@ kernel void tfc_head_q8_mma16_max(
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < 4u; ++t) {
             const uint n = min(n0 + 8u * t + fm, N - 1u);
-            wq0[t] = tfc_ld_u32x4(W0, ulong(n) * KW + 16u * g + 4u * b, FC_HEAD_ALIGNED16);
-            sc0[t] = tfc_bf16f(tfc_ld_u16(S0, ulong(n) * KG_S + gs_idx));
-            bi0[t] = tfc_bf16f(tfc_ld_u16(B0, ulong(n) * KG_S + gs_idx));
+            const ulong w_off = ulong(n) * KW + 16u * g + 4u * b;
+            wq0[t] = is_a16 ? tfc_ld_u32x4(W0, w_off, true)
+                            : (ALIGN2 ? tfc_ld_u32x4_a2(W0, w_off) : tfc_ld_u32x4(W0, w_off, false));
+            sc0[t] = tfc_bf16f((ALIGN2 || is_a16) ? tfc_ld_u16_a2(S0, ulong(n) * KG_S + gs_idx)
+                                                  : tfc_ld_u16(S0, ulong(n) * KG_S + gs_idx));
+            bi0[t] = tfc_bf16f((ALIGN2 || is_a16) ? tfc_ld_u16_a2(B0, ulong(n) * KG_S + gs_idx)
+                                                  : tfc_ld_u16(B0, ulong(n) * KG_S + gs_idx));
         }
         const uint kx = 64u * g + 16u * sb + 4u * se;
         #pragma clang loop unroll(full)
@@ -1765,5 +1771,7 @@ kernel void tfc_head_q8_mma16_max(
     }
 }
 
-template [[host_name("tfc_head_q8_mma_max")]]    kernel void tfc_head_q8_mma_max_impl<false>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device TfcHeadArgmaxOut*, constant TfcHeadQmmParams&, uint3, uint3, uint, uint);
-template [[host_name("tfc_head_q8_mma_max_a2")]] kernel void tfc_head_q8_mma_max_impl<true>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device TfcHeadArgmaxOut*, constant TfcHeadQmmParams&, uint3, uint3, uint, uint);
+template [[host_name("tfc_head_q8_mma_max")]]      kernel void tfc_head_q8_mma_max_impl<false>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device TfcHeadArgmaxOut*, constant TfcHeadQmmParams&, uint3, uint3, uint, uint);
+template [[host_name("tfc_head_q8_mma_max_a2")]]   kernel void tfc_head_q8_mma_max_impl<true>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device TfcHeadArgmaxOut*, constant TfcHeadQmmParams&, uint3, uint3, uint, uint);
+template [[host_name("tfc_head_q8_mma16_max")]]    kernel void tfc_head_q8_mma16_max_impl<false>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device TfcHeadArgmaxOut*, constant TfcHeadQmmParams&, uint3, uint3, uint, uint);
+template [[host_name("tfc_head_q8_mma16_max_a2")]] kernel void tfc_head_q8_mma16_max_impl<true>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device TfcHeadArgmaxOut*, constant TfcHeadQmmParams&, uint3, uint3, uint, uint);

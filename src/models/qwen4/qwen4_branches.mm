@@ -293,7 +293,7 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
                         dev, tfc_head_lib, head_a2 ? "tfc_head_q8_mma_max_a2" : "tfc_head_q8_mma_max", head_u32,
                         {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
                     I.head_mma16 = make_tfc_pipeline(
-                        dev, tfc_head_lib, "tfc_head_q8_mma16_max", head_u32,
+                        dev, tfc_head_lib, head_a2 ? "tfc_head_q8_mma16_max_a2" : "tfc_head_q8_mma16_max", head_u32,
                         {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
                     if (I.head_mma16 != nil && [(id<MTLComputePipelineState>)I.head_mma16 maxTotalThreadsPerThreadgroup] < 256u)
                         I.head_mma16 = nil;
