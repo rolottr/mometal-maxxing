@@ -1,17 +1,44 @@
-# mometal
+# mometal-maxxing
 
-[![CI](https://github.com/tinjakr/mometal/actions/workflows/ci.yml/badge.svg)](https://github.com/tinjakr/mometal/actions/workflows/ci.yml)
-![Platform](https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon%20(M1%E2%80%93M5)-black)
-![Language](https://img.shields.io/badge/C%2B%2B20%20%2F%20Metal%20%2F%20ANE-blue)
+![Fork of tinjakr/mometal](https://img.shields.io/badge/fork%20of-tinjakr%2Fmometal-orange)
+![Platform](https://img.shields.io/badge/macOS-15%2B%20%2F%20Metal%204%20Apple%20Silicon-black)
+![Language](https://img.shields.io/badge/C%2B%2B20%20%2F%20Metal%204%20%2F%20ANE-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-A zero-dependency C++20, Objective-C++, Metal, and Apple Neural Engine (ANE) inference engine for Apple Silicon.
+> **An experimental max-performance fork of [`tinjakr/mometal`](https://github.com/tinjakr/mometal) built to squeeze every last drop of throughput out of Apple Silicon (M4 Max + Metal 4) on Qwen4-35B-A3B.**
 
-`mometal` pairs **Apple Neural Engine prompt prefill** with **load-time-generated Metal GPU decode kernels**, **lossless DFlash 2 speculative decoding**, and **paged Radix KV prefix caching** — serving both **OpenAI** and **Anthropic** HTTP APIs in a single native binary with sub-second startup.
+Upstream [`mometal`](https://github.com/tinjakr/mometal) is a zero-dependency C++20, Objective-C++, Metal, and Apple Neural Engine (ANE) inference engine for Apple Silicon — pairing ANE prompt prefill, load-time-generated Metal decode kernels, lossless DFlash 2 speculative decoding, and paged Radix KV prefix caching in a single native binary.
+
+**`mometal-maxxing`** pushes that foundation to the hardware bandwidth and dispatch ceiling on `Qwen4-35B-A3B` (`MLX-4bit g32` + `DFlash 2`), hitting **`140.5 tok/s`** raw `M=1` decode, **`341 tok/s`** greedy coding, **`193 tok/s`** at 16k warm context (`847 ms` TTFT), and up to **`708 tok/s`** on real multi-hunk code edits — with **100% lossless verification**.
 
 ---
 
-## Highlights
+## What's Added in `mometal-maxxing`
+
+- **Native Metal 4 Command Queue Runner (`mi::Mtl4Runner`):** Uses macOS 27's `MTL4CommandQueue` + `MTL4ArgumentTable` natively across both Qwen4 decode/verify (`M=1..16`) and DFlash 2 drafting.
+- **Disk-Cached `Q8_HC` Mixers (`320B`-superblock OLS affine `g16`):** Compresses Hyper-Connection weights from `653 → 408 MiB` across `M=1..16` while slightly *improving* perplexity over BF16 (`1.2008` vs `1.2019` @ 512, `1.6967` vs `1.6999` @ 16k).
+- **Fused `M=9..16` Verification + Lossless Hybrid `DFlash 2 + ContextCopy` Tail:** Full fused `M=9..16` kernels across all 5 subsystems (`T_verify(16)` cut from `34.58 → 20.67 ms`) paired with `M=16` ContextCopy V2 (200k Monte Carlo χ² verified lossless) for **479–708 tok/s** on code editing.
+- **Bit-Exact `ALIGN2` & Kernel Fusion Pass:** 2-byte-aligned `packed_ushort4` loads across MoE, GDN, Attention, and `lm_head`; `Tile320` MoE; zero-overhead fused Top-K (`M=2..16`); `M=1` shared-expert slot fusion; overlapped GDN state writeback; 1-SG Attention `combine_p2`; and safe resident PLE (`--ple-resident`).
+- **Full `Q4_g32` MLX Support & Pinned `S=2048` RAM Snapshots:** Native support for `donedynamics/Qwen4-35B-A3B-MLX-4bit` (`Q4_g32`, `Q8_g32` head/BitScreen, `LogitCompactor` fix) and pinned periodic mid-prompt RAM snapshots (`pin_priority = 1`) for `1.9 ms` state restore on long-context follow-ups.
+
+---
+
+## `mometal-maxxing` Benchmarks (Apple M4 Max 64 GB, Metal 4, KV8)
+
+Measured on **`donedynamics/Qwen4-35B-A3B-MLX-4bit`** (`Q4_g32` + `Q8_HC` + `Q8_g32` head + `RadixArk/Qwen4-35B-A3B-Dflash2`), quiet GPU, `~2.6 GiB` server physical footprint (`mmap` weights):
+
+| Workload | Mode | Throughput | Notes |
+|---|---|---:|---|
+| Plain `M=1` Decode (no drafter) | Metal 4, `Q8_HC`, greedy | **`140.5 tok/s`** | `6.79 ms` min/tok |
+| Smoke Coding (`T=0`, low effort) | Metal 4 + DFlash 2 | **`341.2 tok/s`** | `128 ms` TTFT (`1020 tok`) |
+| High Reasoning (`T=0.7, pp=1.5`) | Metal 4 + DFlash 2, `high` | **`181.5 tok/s`** | `126 ms` TTFT (`2048 tok`) |
+| Code Edit Stress (`4.3k` ctx, `T=0`) | Fused `M=16` Hybrid Spec | **`479.1 tok/s`** | Lossless `DFlash 2 + ContextCopy` |
+| Real 4-Hunk File Edit (`T=0`) | Fused `M=16` Hybrid Spec | **`708.1 tok/s`** | 0-byte diff vs `M=1` |
+| `16k` Context Warm Follow-Up (`T=0.7, pp=1.5`) | Pinned `S=2048` RAM cache | **`193.2 tok/s`** | **`847 ms`** TTFT (`1.9 ms` restore) |
+
+---
+
+## Upstream `mometal` Highlights
 
 - **Fast out of the box on Qwen4-35B-A3B (4-bit, KV8, M4 Max):** up to **`235 tok/s`** greedy (`315 tok/s` high-accept coding), **`227 tok/s`** sampled (`T=0.7`), **`2,606 tok/s`** ANE prefill, and **`144 tok/s`** sampled with `--loop T=3` (72 effective layers) — with **100% lossless** distribution (`eval-ppl = 2.7444`, GPU-vs-ANE `KL = 7.3e-9`).
 - **Heterogeneous ANE + GPU execution:** Runs bulk prefill projections on Apple's Neural Engine overlapped with Metal GPU attention and MoE compute (`IOSurface ↔ MTLBuffer`, `MTLSharedEvent`). Works with macOS SIP enabled; optional experimental single-copy ANE-Share eliminates duplicate weights on Qwen3.8.
@@ -21,7 +48,7 @@ A zero-dependency C++20, Objective-C++, Metal, and Apple Neural Engine (ANE) inf
 
 ---
 
-## Benchmarks (Apple M4 Max, 48 GiB, KV8)
+## Upstream Reference Benchmarks (`tinjakr/mometal`, M4 Max 48 GiB, KV8)
 
 ### Qwen4-35B-A3B (`mlx-community/Qwen4-35B-A3B-4bit` + `RadixArk/Qwen4-35B-A3B-Dflash2`)
 
@@ -49,10 +76,10 @@ Requires **macOS 15.0+** on **Apple Silicon (M1–M5)**, Xcode Command Line Tool
 ### 1. Build
 
 ```bash
-git clone https://github.com/tinjakr/mometal.git
-cd mometal
+git clone https://github.com/rolottr/mometal-maxxing.git
+cd mometal-maxxing
 make          # Release build with ThinLTO into build/mometal
-make test     # Run the 20-test CPU + Metal GPU suite
+make test     # Run the CPU + Metal GPU test suite
 ```
 
 Optional system install (`mometal` + precompiled shaders into `/usr/local`):
@@ -64,8 +91,8 @@ make install
 ### 2. Download a 4-bit MLX checkpoint
 
 ```bash
-# Flagship Qwen4-35B-A3B + DFlash 2 drafter (auto-discovered from HF cache)
-hf download mlx-community/Qwen4-35B-A3B-4bit
+# Flagship Qwen4-35B-A3B (g64 or g32 MLX-4bit) + DFlash 2 drafter (auto-discovered from HF cache)
+hf download donedynamics/Qwen4-35B-A3B-MLX-4bit   # or mlx-community/Qwen4-35B-A3B-4bit
 hf download RadixArk/Qwen4-35B-A3B-Dflash2
 
 # Optional: recurrent-depth loop adapter (T=2 / T=3)
