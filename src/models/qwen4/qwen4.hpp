@@ -189,6 +189,23 @@ public:
 
     static constexpr uint32_t kDecodeRows = 16;   // the largest M of the fused decode / speculative verify path
 
+    // Batched decode of M <= kDecodeRows rows, row r one token of its own sequence: the input and output projections read
+    // the weights once for the M rows, the core runs per row against that row's state. y as in encode_gdn / encode_attn;
+    // with h and inject the output projection adds inject[r, s] * y[r] into h (as encode_gdn with h for M rows).
+    // encode_gdn_rows: s[r] is row r's recurrent state (distinct states).
+    void encode_gdn_rows(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState* const* s, id x, id y, uint32_t M,
+                         id h = nil, id inject = nil);
+    // encode_attn_rows (paged KV only): c is the layer's cache (its slab table); row r writes its K, V and indexer key at
+    // position rows[r].pos through page table rows[r].phys_pt and indexer ring rows[r].ring, and attends over its own
+    // positions 0..pos.
+    struct AttnRow {
+        id ring = nil;
+        id phys_pt = nil;
+        uint32_t pos = 0;
+    };
+    void encode_attn_rows(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, const AttnRow* rows, id x, id y,
+                          uint32_t M, id h = nil, id inject = nil);
+
 private:
     // Output projection y = x W^T of M rows; with h (M = 1 only), also h[s, :] += inject[s] * y.
     void encode_out(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, id y, uint32_t M, id h, id inject);
@@ -303,6 +320,21 @@ public:
     static std::string find_dflash(const std::string& model_dir);
     static std::string find_loop(const std::string& model_dir, int desired_depth = 0);
     int loop_passes() const;
+
+    // Multi-sequence batching (qwen4_batch.mm): up to kMaxSeqSlots sequence slots sharing the weights, kernels, scratch,
+    // the paged KV pool and the RAM snapshot ring. Each slot owns its recurrent, conv, PLE, KV page table, indexer ring,
+    // MTP / DFlash drafter and suffix-session state; seq_select swaps the selected slot's state in (pointer swaps) after
+    // flushing the previous slot's pending speculative commit. forward_batch runs one token of each of n slots as one
+    // pass of n rows (not with DFlash, the looped layers' ANE path or the debug dump / profile).
+    static constexpr int kMaxSeqSlots = 4;
+    int seq_slots() const override;
+    int set_seq_slots(int n) override;
+    void seq_select(int slot) override;
+    int seq_selected() const override;
+    int seq_position(int slot) const override;
+    bool supports_batched_decode() const override;
+    const float* forward_batch(const int* slots, const int* tokens, int n, int* out_argmax = nullptr,
+                               StepStats* stats = nullptr) override;
 
 private:
     // One speculative round; sampler null: greedy acceptance.

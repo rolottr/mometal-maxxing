@@ -83,6 +83,7 @@ add_library(mometal_models STATIC
     src/models/qwen4/qwen4_branches.mm
     src/models/qwen4/qwen4_load.mm
     src/models/qwen4/qwen4_forward.mm
+    src/models/qwen4/qwen4_batch.mm
     src/models/qwen4/qwen4_spec.mm
     src/models/qwen4/qwen4_state.mm
     src/models/qwen4/qwen4_hc.mm
@@ -478,6 +479,12 @@ if(BUILD_TESTING)
     mometal_target_defaults(test_qwen4_loop)
     target_compile_options(test_qwen4_loop PRIVATE -Werror)
     add_test(NAME test_qwen4_loop COMMAND test_qwen4_loop)
+
+    add_executable(test_qwen4_batch tests/test_qwen4_batch.mm)
+    target_link_libraries(test_qwen4_batch PRIVATE mometal_core)
+    mometal_target_defaults(test_qwen4_batch)
+    target_compile_options(test_qwen4_batch PRIVATE -Werror)
+    add_test(NAME test_qwen4_batch COMMAND test_qwen4_batch)
 
     # Qwen4 end-to-end harness (not a test): prefill logits, teacher-forced and greedy decode, and perplexity on the full
     # model, written to files for comparison with mlx-lm. See the header of tests/qwen4_e2e.mm.

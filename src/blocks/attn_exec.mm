@@ -106,10 +106,10 @@ void AttnExec::init(id dev_id, const AttnExecConfig& cfg) {
 }
 
 void AttnExec::encode_combine(id enc_id, id split_o, id split_lse, id z_gate, id out_buf,
-                              const UnifiedAttnParams& up) const {
+                              const UnifiedAttnParams& up, size_t z_gate_off, size_t out_off) const {
     id<MTLComputeCommandEncoder> enc = enc_id;
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_combine_];
-    bind_buffers(enc, {split_o, split_lse, z_gate, out_buf});
+    bind_buffers(enc, {split_o, split_lse, {z_gate, z_gate_off}, {out_buf, out_off}});
     [enc setBytes:&up length:sizeof(up) atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(up.num_q_heads, up.Q_batch, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
