@@ -851,12 +851,15 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     }
 
     int k_df = 0;
+    int k_b2 = 0;
     int k_tail = 0;
     SuffixBranch hybrid_branch{};
     bool use_tree_verify = false;
-    bool built_tree_plan = false;
     mi::spec::SpecTreePlan tree_plan{};
     q4m::VerifyTree vtree{};
+    DraftDist b1_dists[8];
+    DraftDist b2_dists[8];
+    bool have_b1_dists = false;
 
     auto run_df_step_cb = [&](int step_pos, int step_anchor, bool commit_pending) {
         float* h_dst = static_cast<float*>([(id<MTLBuffer>)D.buf_h contents]);
@@ -895,7 +898,6 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         vt.resize(static_cast<size_t>(df_max_k + 1));
         float draft_confs[8] = {1, 1, 1, 1, 1, 1, 1, 1};
         bool have_confs = false;
-        DraftDist b1_dists[8];
         if (D.engine->has_gpu_codebooks() && D.pso.cand_select != nil) {
             const int* dids = static_cast<const int*>([(id<MTLBuffer>)D.buf_draft_ids contents]);
             for (int j = 1; j <= df_max_k; ++j) {
@@ -908,6 +910,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
                 draft_confs[j] = is_greedy ? dds[j].q_top1 : (0.5f * dds[j].q_top1 + 0.5f * dds[j].sampled_q);
             }
             have_confs = true;
+            have_b1_dists = true;
         } else {
             std::vector<int> cpu_ids(static_cast<size_t>(P), 0);
             const auto* cands = static_cast<const LogitCand*>([(id<MTLBuffer>)D.buf_topk_out contents]);
@@ -938,6 +941,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
                     draft_confs[j] = 0.5f * dds[j].q_top1 + 0.5f * dds[j].sampled_q;
                 }
                 have_confs = true;
+                have_b1_dists = true;
             }
             for (int j = 1; j <= df_max_k; ++j) {
                 const int tok = cpu_ids[static_cast<size_t>(j - 1)];
@@ -947,18 +951,76 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         std::memcpy(D.last_confs, draft_confs, sizeof(draft_confs));
         D.last_have_confs = have_confs;
 
-        if (allow_tree && have_confs && tree_budget >= 3) {
-            // Snapshot Block 1 topk_cands and sel_h into reusable buffers before any optional Block 2 draft overwrites them.
-            const size_t k_cnt = static_cast<size_t>(P) * static_cast<size_t>(D.sel_top_k);
-            const size_t h_cnt = static_cast<size_t>(P) * static_cast<size_t>(c.selector_rank);
-            D.b1_cands_buf.resize(k_cnt);
-            D.b1_sel_h_buf.resize(h_cnt);
-            std::memcpy(D.b1_cands_buf.data(), [(id<MTLBuffer>)D.buf_topk_out contents], k_cnt * sizeof(LogitCand));
-            std::memcpy(D.b1_sel_h_buf.data(), [(id<MTLBuffer>)D.buf_sel_h contents], h_cnt * sizeof(uint16_t));
+        // 1c. Always compute the exact Chain8 linear baseline (+ Hybrid DFlash2 + ContextCopy V2 Tail) first
+        // so `--spec-mode auto` never drops below Chain8 or skips Hybrid ContextCopy tails.
+        const int lin_k_df = (have_confs && rt_dyn_horizon && df_max_k > 1)
+            ? D.dyn.choose_k(df_max_k, draft_confs)
+            : df_max_k;
+        float s_df_all = 1.0f;
+        float exp_df_tok = 1.0f;
+        bool lin_has_eos = false;
+        for (int j = 0; j < lin_k_df; ++j) {
+            if (have_confs) {
+                s_df_all *= D.dyn.prob_of_conf(draft_confs[j]);
+                exp_df_tok += s_df_all;
+            }
+            if (is_eos(vt[static_cast<size_t>(j + 1)])) { lin_has_eos = true; break; }
+        }
+        int lin_k_tail = 0;
+        float lin_exp_tok = exp_df_tok;
+        if (I.pld_enabled && have_confs && !lin_has_eos && lin_k_df >= 1 &&
+            pld_mode_cap_k > lin_k_df && I.token_history.size() >= 2u) {
+            const float min_surv = is_greedy
+                ? mi::spec::HybridTailPolicy::kMinSurvivalGreedy
+                : mi::spec::HybridTailPolicy::kMinSurvivalSampled;
+            if (s_df_all >= min_surv) {
+                const size_t keep_hist = std::min<size_t>(I.token_history.size(), 32u);
+                D.hybrid_q_hist.clear();
+                D.hybrid_q_hist.reserve(keep_hist + static_cast<size_t>(lin_k_df));
+                D.hybrid_q_hist.insert(D.hybrid_q_hist.end(),
+                                       I.token_history.end() - static_cast<ptrdiff_t>(keep_hist),
+                                       I.token_history.end());
+                for (int j = 0; j < lin_k_df; ++j) D.hybrid_q_hist.push_back(vt[static_cast<size_t>(j)]);
+                const SuffixResult sr_tail = I.suffix.lookup(
+                    D.hybrid_q_hist, vt[static_cast<size_t>(lin_k_df)], /*mtp_d1=*/-1, SuffixBranch::MAX_CONT,
+                    I.suffix_cursor, I.suffix_from_sess);
+                bool tail_cur_near = false;
+                if (mi::spec::ContextCopyV2Policy::accept_lookup(
+                        sr_tail, I.suffix_cursor, I.suffix_from_sess, I.suffix_stale_steps, &tail_cur_near)) {
+                    const SuffixBranch& top = sr_tail.b[0];
+                    int avail_tail = 0;
+                    const int max_scan = std::min(top.cont_len, pld_mode_cap_k - lin_k_df);
+                    for (int j = 0; j < max_scan; ++j) {
+                        const int tok = top.cont[j];
+                        if (tok < 0 || tok >= V) break;
+                        ++avail_tail;
+                        if (is_eos(tok)) break;
+                    }
+                    lin_k_tail = mi::spec::HybridTailPolicy::choose_tail_k(
+                        lin_k_df, s_df_all, exp_df_tok, avail_tail, pld_mode_cap_k,
+                        is_greedy, tail_cur_near, top.match_len, D.dyn);
+                    if (lin_k_tail > 0) {
+                        hybrid_branch = top;
+                        const float p_tail = is_greedy
+                            ? ((tail_cur_near || top.match_len >= 6) ? 0.96f : 0.90f)
+                            : (tail_cur_near ? 0.92f : 0.85f);
+                        float S_tail = s_df_all;
+                        for (int kt = 1; kt <= lin_k_tail; ++kt) {
+                            S_tail *= p_tail;
+                            lin_exp_tok += S_tail;
+                        }
+                    }
+                }
+            }
+        }
+        const float lin_rate = lin_exp_tok / (D.dyn.rho_draft + D.dyn.scale_m32_cap(1 + lin_k_df + lin_k_tail, fused_cap));
 
-            // Optional 2-block chained DFlash 2 spine extension (depth 14-15) only when Block 1 survival is high (>= 0.45)
-            // so we never pay the extra Block 2 draft cost on uncertain rounds.
-            DraftDist b2_dists[8];
+        // 1d. Dynamic entropy-guided tree / 2-block chained DFlash 2 planner (strictly Pareto-gated in auto mode).
+        bool took_tree_or_b2 = false;
+        const bool skip_tree_for_hybrid = (lin_k_tail > 0 && rt_mode == mi::SpecMode::Auto);
+        if (allow_tree && have_confs && tree_budget >= 3 && !skip_tree_for_hybrid) {
+            // Optional 2-block chained DFlash 2 spine extension (depth 14-15) only when Block 1 full-block
+            // survival is high enough for M=9..15 to beat M=8 (>= 0.70 at kDecodeRows=16, >= 0.50 at 32).
             int b2_len = 0;
             float extra_draft_rho = 0.0f;
             float s_b1_all = 1.0f;
@@ -967,8 +1029,24 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
                 s_b1_all *= D.dyn.prob_of_conf(draft_confs[j]);
                 if (is_eos(vt[static_cast<size_t>(j + 1)])) { b1_has_eos = true; break; }
             }
-            if (rt_chain_blocks >= 2 && !b1_has_eos && df_max_k == P && tree_budget >= 12 &&
-                s_b1_all >= 0.45f && (old_pos + P + P) < I.ctx_limit) {
+            const float b2_min_surv = (fused_cap >= 32 || rt_mode == mi::SpecMode::Tree24) ? 0.50f : 0.70f;
+            const bool want_b2 = (rt_chain_blocks >= 2 && !b1_has_eos && df_max_k == P && tree_budget >= 12 &&
+                                  s_b1_all >= b2_min_surv && (old_pos + P + P) < I.ctx_limit);
+
+            // Snapshot Block 1 selector inputs into reusable buffers before any Block 2 draft overwrites them.
+            bool b1_snapshotted = false;
+            auto ensure_b1_snapshot = [&]() {
+                if (b1_snapshotted) return;
+                const size_t k_cnt = static_cast<size_t>(P) * static_cast<size_t>(D.sel_top_k);
+                const size_t h_cnt = static_cast<size_t>(P) * static_cast<size_t>(c.selector_rank);
+                D.b1_cands_buf.resize(k_cnt);
+                D.b1_sel_h_buf.resize(h_cnt);
+                std::memcpy(D.b1_cands_buf.data(), [(id<MTLBuffer>)D.buf_topk_out contents], k_cnt * sizeof(LogitCand));
+                std::memcpy(D.b1_sel_h_buf.data(), [(id<MTLBuffer>)D.buf_sel_h contents], h_cnt * sizeof(uint16_t));
+                b1_snapshotted = true;
+            };
+            if (want_b2) {
+                ensure_b1_snapshot();
                 const int b2_anchor = vt[static_cast<size_t>(P)];
                 run_df_step_cb(old_pos + P, b2_anchor, /*commit_pending=*/false);
                 const DraftDist* dds2 = static_cast<const DraftDist*>([(id<MTLBuffer>)D.buf_draft_dists contents]);
@@ -977,22 +1055,24 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
                 extra_draft_rho = D.dyn.rho_draft;
             }
 
-            // Optional hybrid ContextCopy branch at root (e.g. a 3-gram near-cursor match whose first token differs from Block 1).
+            // Optional hybrid ContextCopy branch at root (when distinct from Block 1 top-1).
+            SuffixBranch root_copy_branch{};
             const int* copy_ptr = nullptr;
             int copy_len = 0;
             float copy_p = 0.0f;
-            if (I.pld_enabled && I.token_history.size() >= 2u) {
+            if (I.pld_enabled && lin_k_tail == 0 && I.token_history.size() >= 2u) {
                 const SuffixResult sr_hyb = I.suffix.lookup(
                     I.token_history, anchor_token, /*mtp_d1=*/-1, SuffixBranch::MAX_CONT,
                     I.suffix_cursor, I.suffix_from_sess);
-                if (sr_hyb.n_branches >= 1 && sr_hyb.b[0].match_len >= 3 && sr_hyb.b[0].cont_len >= 2) {
+                if (sr_hyb.n_branches >= 1 && sr_hyb.b[0].match_len >= 3 && sr_hyb.b[0].cont_len >= 2 &&
+                    sr_hyb.b[0].cont[0] != vt[1]) {
                     const SuffixBranch& top = sr_hyb.b[0];
                     const bool near_c = mi::spec::ContextCopyV2Policy::is_pos_near(
                         top.best_pos, top.from_session, I.suffix_cursor, I.suffix_from_sess, I.suffix_stale_steps);
                     if (near_c || top.match_len >= 5) {
-                        hybrid_branch = top;
-                        copy_ptr = hybrid_branch.cont;
-                        copy_len = std::min(hybrid_branch.cont_len, std::max(0, tree_budget - 2));
+                        root_copy_branch = top;
+                        copy_ptr = root_copy_branch.cont;
+                        copy_len = std::min(root_copy_branch.cont_len, std::max(0, tree_budget - 2));
                         copy_p = near_c ? 0.85f : 0.72f;
                     }
                 }
@@ -1005,6 +1085,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
 
             auto score_off_spine = [&](int pos_idx, int par_tok, DraftDist& out_dd) -> bool {
                 if (pos_idx < 0 || pos_idx >= df_max_k) return false;
+                ensure_b1_snapshot();
                 D.engine->score_position_for_parent(
                     pos_idx, par_tok, D.b1_cands_buf.data(), D.b1_sel_h_buf.data(), out_dd,
                     !is_greedy, sc.temperature, sc.top_k, sc.top_p, sc.repeat_penalty, sc.presence_penalty,
@@ -1020,74 +1101,42 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
                 tree_budget, is_greedy, D.dyn, rt_dyn_horizon, extra_draft_rho,
                 score_off_spine, fused_cap);
 
-            // Populate Qwen4 VerifyTree & token array.
-            vt.resize(static_cast<size_t>(tree_plan.n_nodes));
-            vtree.n_nodes = static_cast<uint32_t>(tree_plan.n_nodes);
-            for (int i = 0; i < tree_plan.n_nodes; ++i) {
-                vt[static_cast<size_t>(i)] = tree_plan.tokens[i];
-                vtree.parent[i] = tree_plan.parent[i];
-            }
-            vtree.finalize();
-            built_tree_plan = true;
-            use_tree_verify = vtree.is_tree;
-            k_df = std::min(df_max_k, tree_plan.n_spine_b1);
-        } else {
-            // Linear Chain8 / Copy32-fallback path.
-            if (have_confs && rt_dyn_horizon && df_max_k > 1) {
-                const int opt_k = D.dyn.choose_k(df_max_k, draft_confs);
-                vt.resize(static_cast<size_t>(opt_k + 1));
-            }
-            k_df = static_cast<int>(vt.size()) - 1;
-
-            // 1c. Lossless Hybrid DFlash 2 + ContextCopy V2 Tail (widened up to M <= 32).
-            bool df_has_eos = false;
-            for (int j = 1; j <= k_df; ++j) {
-                if (is_eos(vt[static_cast<size_t>(j)])) { df_has_eos = true; break; }
-            }
-            if (I.pld_enabled && have_confs && !df_has_eos && k_df >= 1 &&
-                pld_mode_cap_k > k_df && I.token_history.size() >= 2u) {
-                float s_df_all = 1.0f;
-                float exp_df_tok = 1.0f;
-                for (int j = 0; j < k_df; ++j) {
-                    s_df_all *= D.dyn.prob_of_conf(draft_confs[j]);
-                    exp_df_tok += s_df_all;
-                }
-                const float min_surv = is_greedy
-                    ? mi::spec::HybridTailPolicy::kMinSurvivalGreedy
-                    : mi::spec::HybridTailPolicy::kMinSurvivalSampled;
-                if (s_df_all >= min_surv) {
-                    const size_t keep_hist = std::min<size_t>(I.token_history.size(), 32u);
-                    D.hybrid_q_hist.clear();
-                    D.hybrid_q_hist.reserve(keep_hist + static_cast<size_t>(k_df));
-                    D.hybrid_q_hist.insert(D.hybrid_q_hist.end(),
-                                           I.token_history.end() - static_cast<ptrdiff_t>(keep_hist),
-                                           I.token_history.end());
-                    for (int j = 0; j < k_df; ++j) D.hybrid_q_hist.push_back(vt[static_cast<size_t>(j)]);
-                    const SuffixResult sr_tail = I.suffix.lookup(
-                        D.hybrid_q_hist, vt[static_cast<size_t>(k_df)], /*mtp_d1=*/-1, SuffixBranch::MAX_CONT,
-                        I.suffix_cursor, I.suffix_from_sess);
-                    bool tail_cur_near = false;
-                    if (mi::spec::ContextCopyV2Policy::accept_lookup(
-                            sr_tail, I.suffix_cursor, I.suffix_from_sess, I.suffix_stale_steps, &tail_cur_near)) {
-                        const SuffixBranch& top = sr_tail.b[0];
-                        int avail_tail = 0;
-                        const int max_scan = std::min(top.cont_len, pld_mode_cap_k - k_df);
-                        for (int j = 0; j < max_scan; ++j) {
-                            const int tok = top.cont[j];
-                            if (tok < 0 || tok >= V) break;
-                            ++avail_tail;
-                            if (is_eos(tok)) break;
-                        }
-                        k_tail = mi::spec::HybridTailPolicy::choose_tail_k(
-                            k_df, s_df_all, exp_df_tok, avail_tail, pld_mode_cap_k,
-                            is_greedy, tail_cur_near, top.match_len, D.dyn);
-                        if (k_tail > 0) {
-                            for (int j = 0; j < k_tail; ++j) vt.push_back(top.cont[j]);
-                            hybrid_branch = top;
-                        }
+            const bool force_explicit_nodyn = (!rt_dyn_horizon && (rt_mode == mi::SpecMode::Tree16 || rt_mode == mi::SpecMode::Tree24));
+            if (tree_plan.is_tree) {
+                const float req_margin = (rt_mode == mi::SpecMode::Auto) ? (is_greedy ? 1.03f : 1.05f) : 1.00f;
+                if (force_explicit_nodyn || tree_plan.expected_rate > lin_rate * req_margin) {
+                    vt.resize(static_cast<size_t>(tree_plan.n_nodes));
+                    vtree.n_nodes = static_cast<uint32_t>(tree_plan.n_nodes);
+                    for (int i = 0; i < tree_plan.n_nodes; ++i) {
+                        vt[static_cast<size_t>(i)] = tree_plan.tokens[i];
+                        vtree.parent[i] = tree_plan.parent[i];
                     }
+                    vtree.finalize();
+                    use_tree_verify = vtree.is_tree;
+                    k_df = tree_plan.n_spine_b1;
+                    k_b2 = tree_plan.n_spine_b2;
+                    k_tail = 0;
+                    took_tree_or_b2 = true;
                 }
+            } else if (tree_plan.n_spine_b2 > 0 &&
+                       (force_explicit_nodyn || tree_plan.expected_rate > lin_rate * 1.02f)) {
+                // 2-block LINEAR spine: runs fast core_m8 + full verify_linear_block (CanOT2-BTV) with zero tree overhead!
+                vt.resize(static_cast<size_t>(tree_plan.n_nodes));
+                for (int i = 0; i < tree_plan.n_nodes; ++i) vt[static_cast<size_t>(i)] = tree_plan.tokens[i];
+                use_tree_verify = false;
+                k_df = tree_plan.n_spine_b1;
+                k_b2 = tree_plan.n_spine_b2;
+                k_tail = 0;
+                took_tree_or_b2 = true;
             }
+        }
+        if (!took_tree_or_b2) {
+            vt.resize(static_cast<size_t>(lin_k_df + 1));
+            k_df = lin_k_df;
+            k_b2 = 0;
+            k_tail = lin_k_tail;
+            for (int j = 0; j < k_tail; ++j) vt.push_back(hybrid_branch.cont[j]);
+            use_tree_verify = false;
         }
     } else {
         D.last_have_confs = false;
@@ -1114,13 +1163,14 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         std::fprintf(stderr, " | sum %.2f\n", sum);
     }
 
-    // 3. Exact lossless acceptance (tree multi-branch, greedy linear, linear block verify, or deterministic PLD verify).
+    // 3. Exact lossless acceptance (tree multi-branch, greedy linear, linear block BTV verify, or deterministic PLD verify).
     int n = 0;
+    int spine_b1_acc = 0;
     bool hit_eos_stop = false;
     q4m::VerifyCommitPath cpath{};
     int accepted_toks[q4m::Branches::kVerifyRows] = {};
 
-    if (built_tree_plan) {
+    if (use_tree_verify) {
         const uint32_t* a = static_cast<const uint32_t*>([(id<MTLBuffer>)I.mtp.vargmax contents]);
         const bool has_vc = (!is_greedy && v_margin > 0.0f && I.compactor.ready());
         const LogitCand* all_cands = has_vc ? I.compactor.cands_host() : nullptr;
@@ -1140,20 +1190,28 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
             cpath.path[i] = tres.path[i];
             accepted_toks[i] = tree_plan.tokens[tres.path[i]];
         }
+        for (int i = 1; i < tres.keep; ++i) {
+            if (tree_plan.node_kind[tres.path[i]] == 1u) ++spine_b1_acc;
+            else break;
+        }
     } else if (is_greedy) {
         const uint32_t* a = static_cast<const uint32_t*>([(id<MTLBuffer>)I.mtp.vargmax contents]);
         const auto res = mi::spec::verify_greedy_linear(k, vt.data(), a, eos, out_tokens);
         n = res.accepted;
+        spine_b1_acc = std::min(n, k_df);
         hit_eos_stop = res.hit_eos;
         cpath = q4m::VerifyCommitPath::make_linear(static_cast<uint32_t>(n + 1));
         for (int i = 0; i <= n; ++i) accepted_toks[i] = vt[static_cast<size_t>(i)];
     } else if (!used_pld) {
-        const DraftDist* raw_dds = static_cast<const DraftDist*>([(id<MTLBuffer>)D.buf_draft_dists contents]);
+        const DraftDist* raw_dds = have_b1_dists
+            ? b1_dists
+            : static_cast<const DraftDist*>([(id<MTLBuffer>)D.buf_draft_dists contents]);
         const DraftDist* dds = raw_dds;
-        if (k_tail > 0) {
+        if (k_b2 > 0 || k_tail > 0) {
             D.hybrid_dds.resize(static_cast<size_t>(k));
-            for (int j = 0; j < k_df; ++j) D.hybrid_dds[static_cast<size_t>(j)] = raw_dds[j];
-            for (int j = k_df; j < k; ++j) D.hybrid_dds[static_cast<size_t>(j)] = DraftDist{};
+            for (int j = 0; j < k_df && j < k; ++j) D.hybrid_dds[static_cast<size_t>(j)] = raw_dds[j];
+            for (int j = 0; j < k_b2 && (k_df + j) < k; ++j) D.hybrid_dds[static_cast<size_t>(k_df + j)] = b2_dists[j];
+            for (int j = k_df + k_b2; j < k; ++j) D.hybrid_dds[static_cast<size_t>(j)] = DraftDist{};
             dds = D.hybrid_dds.data();
         }
         const bool has_vc = (v_margin > 0.0f && I.compactor.ready());
@@ -1193,6 +1251,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
             all_cands ? Impl::Mtp::kMaxVerifyCands : 0u,
             /*observe_tokens=*/true, eos_for_call);
         n = lbr.accepted_count;
+        spine_b1_acc = std::min(n, k_df);
         for (int j = 0; j < n; ++j) out_tokens.push_back(vt[static_cast<size_t>(j + 1)]);
         out_tokens.push_back(lbr.bonus_token);
         hit_eos_stop = lbr.stopped_at_eos || is_eos(lbr.bonus_token);
@@ -1215,7 +1274,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     }
 
     const int bonus_tok = out_tokens.back();
-    if (!built_tree_plan && k_tail > 0 && n > k_df) {
+    if (!use_tree_verify && k_tail > 0 && n > k_df) {
         const int tail_acc = n - k_df;
         I.suffix_cursor = hybrid_branch.best_pos + tail_acc;
         I.suffix_from_sess = hybrid_branch.from_session;
@@ -1242,13 +1301,17 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     const double draft_wall_ms = std::chrono::duration<double, std::milli>(w1 - w0).count();
     const double verify_wall_ms = std::chrono::duration<double, std::milli>(w2 - w1).count();
     if (!used_pld && D.last_have_confs && k_df > 0) {
-        D.dyn.observe(k_df, std::min(n, k_df), D.last_confs);
+        D.dyn.observe(k_df, spine_b1_acc, D.last_confs);
     }
     if (trace) {
-        if (built_tree_plan) {
+        if (use_tree_verify) {
             std::fprintf(stderr, "[dflash] pos %d M=%u depth=%u accepted %d [tree b1=%d b2=%d cp=%d%s] | draft wall %.3f gpu %.3f | verify wall %.3f gpu %.3f enc %.3f ms\n",
                          old_pos, M, vtree.max_depth, n, tree_plan.n_spine_b1, tree_plan.n_spine_b2, tree_plan.n_copy_nodes,
                          cpath.is_linear ? " lin" : " br", draft_wall_ms, draft_gpu,
+                         verify_wall_ms, ms - draft_gpu, I.enc_ms);
+        } else if (k_b2 > 0) {
+            std::fprintf(stderr, "[dflash] pos %d k %d accepted %d [chain2 %d+%d] | draft wall %.3f gpu %.3f | verify wall %.3f gpu %.3f enc %.3f ms\n",
+                         old_pos, k, n, k_df, k_b2, draft_wall_ms, draft_gpu,
                          verify_wall_ms, ms - draft_gpu, I.enc_ms);
         } else if (k_tail > 0) {
             std::fprintf(stderr, "[dflash] pos %d k %d accepted %d [hybrid %d+%d] | draft wall %.3f gpu %.3f | verify wall %.3f gpu %.3f enc %.3f ms\n",

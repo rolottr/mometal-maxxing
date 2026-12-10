@@ -2291,8 +2291,15 @@ bool test_lossless_tree_verify_builder_copy32_and_ple_hash() {
         }
         CHECK(max_d >= 9, "2-block chained tree did not extend past Block 1 (max_d=%d)", max_d);
         CHECK(saw_extra_777, "hybrid ContextCopy branch token 777 missing from tree");
-        std::printf("  [OK] build_entropy_tree: hi_M=%d (max_d=%d, b2=%d, copy=%d), lo_M=%d (pruned)\n",
-                    p_hi.n_nodes, max_d, p_hi.n_spine_b2, p_hi.n_copy_nodes, p_lo.n_nodes);
+        CHECK(p_lo.n_spine_b1 <= p_lo.n_nodes - 1,
+              "post-prune n_spine_b1 (%d) exceeds pruned n_nodes-1 (%d)", p_lo.n_spine_b1, p_lo.n_nodes - 1);
+        CHECK(p_hi.n_spine_b1 + p_hi.n_spine_b2 + p_hi.n_copy_nodes <= p_hi.n_nodes - 1,
+              "post-prune node_kind sum exceeds n_nodes-1");
+        CHECK(p_hi.expected_rate > p_lo.expected_rate && p_lo.expected_rate > 0.0f,
+              "bad expected_rate hi=%.3f lo=%.3f", p_hi.expected_rate, p_lo.expected_rate);
+        std::printf("  [OK] build_entropy_tree: hi_M=%d (max_d=%d, b1=%d, b2=%d, copy=%d, rate=%.2f), lo_M=%d (b1=%d, rate=%.2f)\n",
+                    p_hi.n_nodes, max_d, p_hi.n_spine_b1, p_hi.n_spine_b2, p_hi.n_copy_nodes, p_hi.expected_rate,
+                    p_lo.n_nodes, p_lo.n_spine_b1, p_lo.expected_rate);
     }
 
     // Part D: Copy32 policy & scale_m32

@@ -309,11 +309,13 @@ struct SpecTreePlan {
     // false for deterministic alt / ContextCopy children (whose proposal distribution is Dirac delta(tokens[v])).
     bool     node_has_dist[kMaxNodes] = {};
     DraftDist node_dist[kMaxNodes] = {};
+    uint8_t  node_kind[kMaxNodes] = {}; // 0=root, 1=spine_b1, 2=spine_b2, 3=copy, 4=off_spine
     bool     is_tree = false;          // true when any node has parent[i] != i - 1
-    int      n_spine_b1 = 0;           // number of Block 1 spine nodes (depth 1..n_spine_b1)
-    int      n_spine_b2 = 0;           // number of Block 2 chained spine nodes
-    int      n_copy_nodes = 0;         // number of hybrid ContextCopy branch nodes
+    int      n_spine_b1 = 0;           // post-prune count of Block 1 spine nodes
+    int      n_spine_b2 = 0;           // post-prune count of Block 2 chained spine nodes
+    int      n_copy_nodes = 0;         // post-prune count of hybrid ContextCopy branch nodes
     float    expected_tokens = 1.0f;   // 1 + sum_{i=1..n_nodes-1} survival[i]
+    float    expected_rate = 0.0f;     // expected_tokens / effective cost (including real tree overhead)
 };
 
 struct TreeVerifyOutcome {
@@ -382,8 +384,10 @@ inline SpecTreePlan build_entropy_tree(
         const int n_cand = std::min<int>(static_cast<int>(dd.count), 8);
 
         // Primary child: sampled_id in sampled mode (with full DraftDist), top-1 in greedy mode.
+        // Match DynHorizon::observe confidence formula identically (q_top1 greedy, 0.5*(q_top1+sampled_q) sampled).
         const int primary_tok = static_cast<int>(dd.sampled_id);
-        const float primary_conf = std::clamp(is_greedy ? dd.q_top1 : dd.sampled_q, 0.0f, 1.0f);
+        const float primary_conf = std::clamp(
+            is_greedy ? dd.q_top1 : (0.5f * dd.q_top1 + 0.5f * dd.sampled_q), 0.0f, 1.0f);
         const float p0 = dyn.prob_of_conf(primary_conf);
         if (!has_child_tok(parent_idx, primary_tok)) {
             Cand c{};
@@ -399,21 +403,20 @@ inline SpecTreePlan build_entropy_tree(
             pq.push_back(c);
         }
 
-        // Off-spine alternative branches at high-entropy / low-confidence nodes (deterministic delta proposals).
-        if (max_branch >= 2 && child_depth <= 4 && n_cand >= 2 && parent_surv >= 0.14f && primary_conf < 0.78f) {
+        // Off-spine alternative branches at genuinely high-entropy splits (calibrated via dyn.prob_of_conf).
+        if (max_branch >= 2 && child_depth <= 3 && n_cand >= 2 && parent_surv >= 0.25f && primary_conf < 0.72f) {
             int added = 0;
-            const float rem_mass = std::max(1e-4f, 1.0f - primary_conf);
             float rem_surv = parent_surv * std::max(0.0f, 1.0f - p0);
             for (int k = 0; k < n_cand && added < max_branch - 1; ++k) {
                 const int alt_tok = static_cast<int>(dd.cands[k].id);
                 if (alt_tok == primary_tok || has_child_tok(parent_idx, alt_tok)) continue;
                 const float raw_q = std::clamp(dd.cands[k].val, 0.0f, 1.0f);
-                const float min_q = (added == 0) ? 0.14f : 0.20f;
+                const float min_q = (added == 0) ? 0.18f : 0.25f;
                 if (raw_q < min_q) continue;
-                if (added == 1 && primary_conf >= 0.58f) continue;
-                const float cond = std::clamp(raw_q / rem_mass, 0.05f, 0.85f);
-                const float alt_surv = rem_surv * cond * 0.85f;
-                if (alt_surv < 0.05f) continue;
+                if (added == 1 && primary_conf >= 0.52f) continue;
+                const float cal_alt = dyn.prob_of_conf(raw_q) * (is_greedy ? 0.78f : 0.85f);
+                const float alt_surv = std::min(rem_surv * 0.85f, parent_surv * cal_alt);
+                if (alt_surv < 0.08f) continue;
                 Cand c{};
                 c.parent_idx = parent_idx;
                 c.tok = alt_tok;
@@ -424,7 +427,7 @@ inline SpecTreePlan build_entropy_tree(
                 c.is_b2 = is_b2;
                 c.has_dist = false; // deterministic alt -> Dirac delta proposal (100% lossless!)
                 pq.push_back(c);
-                rem_surv *= std::max(0.0f, 1.0f - cond);
+                rem_surv = std::max(0.0f, rem_surv - alt_surv);
                 ++added;
             }
         }
@@ -488,7 +491,7 @@ inline SpecTreePlan build_entropy_tree(
         has_fork_prefix[plan.n_nodes] = has_fork_prefix[plan.n_nodes - 1] || (chosen.parent_idx != nid - 1);
 
         if (chosen.is_copy) {
-            ++plan.n_copy_nodes;
+            plan.node_kind[nid] = 3u;
             if (chosen.copy_offset < copy_len && chosen.depth + 1 < SpecTreePlan::kMaxNodes) {
                 Cand nc{};
                 nc.parent_idx = nid;
@@ -506,7 +509,7 @@ inline SpecTreePlan build_entropy_tree(
 
         if (chosen.is_spine && !chosen.is_b2 && on_b1_spine[chosen.parent_idx]) {
             on_b1_spine[nid] = true;
-            ++plan.n_spine_b1;
+            plan.node_kind[nid] = 1u;
             const int next_d = chosen.depth + 1;
             if (next_d <= b1_len && b1_dists != nullptr) {
                 push_dist_children(nid, next_d, chosen.surv, b1_dists[next_d - 1], /*is_primary_spine=*/true, /*is_b2=*/false);
@@ -515,28 +518,39 @@ inline SpecTreePlan build_entropy_tree(
                 push_dist_children(nid, next_d, chosen.surv, b2_dists[0], /*is_primary_spine=*/true, /*is_b2=*/true);
             }
         } else if (chosen.is_spine && chosen.is_b2) {
-            ++plan.n_spine_b2;
+            plan.node_kind[nid] = 2u;
             const int b2_idx = chosen.depth - b1_len; // next Block 2 position (0-based)
             if (b2_idx >= 0 && b2_idx < b2_len && b2_dists != nullptr) {
                 push_dist_children(nid, chosen.depth + 1, chosen.surv, b2_dists[b2_idx], /*is_primary_spine=*/true, /*is_b2=*/true);
             }
-        } else if (!chosen.is_b2 && chosen.depth < b1_len && chosen.surv >= 0.06f) {
+        } else if (!chosen.is_b2 && chosen.depth < b1_len && chosen.surv >= 0.08f) {
+            plan.node_kind[nid] = 4u;
             // Off-spine branch inside Block 1: score its exact pairwise child distribution!
             DraftDist child_dd{};
             if (score_off_spine_child(chosen.depth, chosen.tok, child_dd) && child_dd.count > 0u) {
                 push_dist_children(nid, chosen.depth + 1, chosen.surv, child_dd, /*is_primary_spine=*/false, /*is_b2=*/false);
             }
+        } else {
+            plan.node_kind[nid] = 4u;
         }
     }
 
+    // Honest measured tree overhead (Tree-WY GDN + tree QSA + deferred attn_commit + sampled BTV opportunity cost).
+    auto tree_overhead_for = [&](int m, bool forked) -> float {
+        if (!forked) return 0.0f;
+        const float gpu_oh = (m <= 8) ? 0.105f : ((m <= 16) ? 0.085f : 0.060f);
+        const float btv_oh = is_greedy ? 0.0f : 0.050f;
+        return gpu_oh + btv_oh;
+    };
+
     // Bayes-optimal dynamic pruning: keep the prefix M* in [2..n_nodes] maximizing expected tok/ms!
+    const float rho = dyn.rho_draft + extra_draft_rho;
     if (dyn_prune && plan.n_nodes > 2) {
-        const float rho = dyn.rho_draft + extra_draft_rho;
         int best_m = 2;
         float best_rate = -1.0f;
         for (int m = 2; m <= plan.n_nodes; ++m) {
-            const float tree_oh = has_fork_prefix[m] ? 0.035f : 0.0f;
-            const float rate = exp_tok_prefix[m] / (rho + tree_oh + dyn.scale_m32_cap(m, decode_cap));
+            const float oh = tree_overhead_for(m, has_fork_prefix[m]);
+            const float rate = exp_tok_prefix[m] / (rho + oh + dyn.scale_m32_cap(m, decode_cap));
             if (rate > best_rate) {
                 best_rate = rate;
                 best_m = m;
@@ -545,14 +559,20 @@ inline SpecTreePlan build_entropy_tree(
         plan.n_nodes = best_m;
     }
 
-    plan.expected_tokens = exp_tok_prefix[plan.n_nodes];
+    // Recompute exact post-prune counters (so DynHorizon::observe never sees pruned spine nodes!).
+    plan.n_spine_b1 = 0;
+    plan.n_spine_b2 = 0;
+    plan.n_copy_nodes = 0;
     plan.is_tree = false;
-    for (int i = 0; i < plan.n_nodes; ++i) {
-        if (plan.parent[i] != i - 1) {
-            plan.is_tree = true;
-            break;
-        }
+    for (int i = 1; i < plan.n_nodes; ++i) {
+        if (plan.parent[i] != i - 1) plan.is_tree = true;
+        if (plan.node_kind[i] == 1u) ++plan.n_spine_b1;
+        else if (plan.node_kind[i] == 2u) ++plan.n_spine_b2;
+        else if (plan.node_kind[i] == 3u) ++plan.n_copy_nodes;
     }
+    plan.expected_tokens = exp_tok_prefix[plan.n_nodes];
+    plan.expected_rate = plan.expected_tokens /
+        (rho + tree_overhead_for(plan.n_nodes, plan.is_tree) + dyn.scale_m32_cap(plan.n_nodes, decode_cap));
     return plan;
 }
 
