@@ -488,6 +488,11 @@ bool Qwen4Model::save_ram_snapshot(const std::vector<int>& tokens, const std::ve
         if (!s.valid) continue;
         if (!mi::state_bank::poll_capture_cb(s.save_cb, [&]() { invalidate_slot(s); })) continue;
         if (s.position == I.pos && s.tokens == tokens) {
+            if (pin_priority >= 2 && s.pin_priority < 2 && s.state_buf != nil &&
+                !mi::state_bank::pin_buffer_nonvolatile(s.state_buf)) {
+                invalidate_slot(s);
+                continue;
+            }
             s.pin_priority = std::max(s.pin_priority, pin_priority);
             s.last_used_seq = ++I.ram_snap_seq;
             return true;
@@ -665,12 +670,12 @@ int Qwen4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
             [cb commit];
             [cb waitUntilCompleted];
             if (cb.error || cb.status != MTLCommandBufferStatusCompleted) {
-                mi::state_bank::mark_buffer_volatile(best.state_buf);
+                if (best.pin_priority < 2) mi::state_bank::mark_buffer_volatile(best.state_buf);
                 reset();
                 return 0;
             }
         }
-        mi::state_bank::mark_buffer_volatile(best.state_buf);
+        if (best.pin_priority < 2) mi::state_bank::mark_buffer_volatile(best.state_buf);
     }
 
     for (size_t j = 0; j < I.ples.size(); ++j)

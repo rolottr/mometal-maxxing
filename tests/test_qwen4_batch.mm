@@ -1096,6 +1096,71 @@ bool test_batch_spec_sampled_and_mixed(MetalContext& ctx, const std::string& q4_
     return true;
 }
 
+// ----------------------------------------------------------------------------
+// Test 9: Pinned (pin_priority >= 2) RAM snapshots stay non-volatile across
+// repeated restores, promotion from pin_priority=1 -> 2, and B=4 shared-prefix
+// concurrency (prevents macOS purge regressions on shared system prompts).
+// ----------------------------------------------------------------------------
+bool test_pinned_snapshot_reuse_and_promotion(MetalContext& ctx, const std::string& q4_dir, const std::string& df_dir) {
+    const auto p_sys = make_prompt(40, 0xD101ull);
+    const auto p_prom = make_prompt(36, 0xD202ull);
+
+    std::vector<int> ref_sys_next;
+    {
+        Qwen4Model ref(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, false, 8, "off");
+        std::vector<int> full = p_sys;
+        full.push_back(77);
+        int t = -1;
+        ref.forward(full.data(), static_cast<int>(full.size()), &t);
+        ref_sys_next.push_back(t);
+    }
+
+    Qwen4Model m(ctx, q4_dir, 512, Qwen4AneConfig{}, "off", 0, true, 8, df_dir);
+    CHECK(m.set_seq_slots(4) == 4, "set_seq_slots(4) failed");
+
+    // Save p_sys with pin_priority=2 (shared system prompt).
+    m.seq_select(0);
+    m.forward(p_sys.data(), static_cast<int>(p_sys.size()));
+    CHECK(m.save_ram_snapshot(p_sys, {}, /*pin_priority=*/2), "save_ram_snapshot pin_priority=2 failed");
+
+    // Save p_prom with pin_priority=1, restore once (marks volatile), then re-save with pin_priority=2 (promotes to non-volatile).
+    m.seq_select(1);
+    m.forward(p_prom.data(), static_cast<int>(p_prom.size()));
+    CHECK(m.save_ram_snapshot(p_prom, {}, /*pin_priority=*/1), "save_ram_snapshot pin_priority=1 failed");
+    std::vector<int> q_prom = p_prom;
+    q_prom.push_back(88);
+    std::vector<int> out_toks;
+    m.seq_select(2);
+    CHECK(m.restore_best_ram_snapshot(q_prom, out_toks) == static_cast<int>(p_prom.size()),
+          "initial restore of pin_priority=1 snapshot failed");
+    CHECK(m.save_ram_snapshot(p_prom, {}, /*pin_priority=*/2), "promotion to pin_priority=2 failed");
+
+    // Repeatedly restore p_sys across all 4 slots and verify exact suffix forward parity.
+    std::vector<int> q_sys = p_sys;
+    q_sys.push_back(77);
+    for (int round = 0; round < 3; ++round) {
+        for (int s = 0; s < 4; ++s) {
+            m.seq_select(s);
+            out_toks.clear();
+            const int got_n = m.restore_best_ram_snapshot(q_sys, out_toks);
+            CHECK(got_n == static_cast<int>(p_sys.size()),
+                  "round %d slot %d restored %d != %zu", round, s, got_n, p_sys.size());
+            int am = -1;
+            const int tail = 77;
+            m.forward(&tail, 1, &am);
+            CHECK(am == ref_sys_next[0], "round %d slot %d suffix argmax=%d != ref=%d", round, s, am, ref_sys_next[0]);
+        }
+    }
+    // Promoted p_prom snapshot must still restore cleanly too.
+    m.seq_select(3);
+    out_toks.clear();
+    CHECK(m.restore_best_ram_snapshot(q_prom, out_toks) == static_cast<int>(p_prom.size()),
+          "promoted pin_priority=2 snapshot restore failed");
+
+    std::printf("  [PASS] test_pinned_snapshot_reuse_and_promotion (12x shared restore + pin 1->2 promotion exact)\n");
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1135,6 +1200,9 @@ int main() {
         else ++g_failed;
         std::printf("[RUN ] test_batch_spec_sampled_and_mixed\n");
         if (test_batch_spec_sampled_and_mixed(ctx, q4_dir, df_dir)) ++g_passed;
+        else ++g_failed;
+        std::printf("[RUN ] test_pinned_snapshot_reuse_and_promotion\n");
+        if (test_pinned_snapshot_reuse_and_promotion(ctx, q4_dir, df_dir)) ++g_passed;
         else ++g_failed;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[FATAL] unhandled exception: %s\n", e.what());

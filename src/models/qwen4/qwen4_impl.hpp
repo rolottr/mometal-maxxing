@@ -283,7 +283,7 @@ struct Qwen4Model::Impl {
                     continue;
                 }
             }
-            mi::state_bank::mark_buffer_volatile(s.state_buf);
+            if (s.pin_priority < 2) mi::state_bank::mark_buffer_volatile(s.state_buf);
         }
         const uint8_t lvl = pending_pressure_shed.exchange(0u, std::memory_order_acq_rel);
         if (lvl >= static_cast<uint8_t>(MemoryPressureLevel::CRITICAL)) {

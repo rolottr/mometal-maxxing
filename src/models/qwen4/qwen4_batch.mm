@@ -687,7 +687,8 @@ bool Qwen4Model::forward_batch_spec(BatchSpecItem* items, int n, StepStats* stat
     const int P_df = B_blk - 1;
     const std::vector<int>& eos = I.info.eos_token_ids;
     auto is_eos = [&](int t) { return std::find(eos.begin(), eos.end(), t) != eos.end(); };
-    const int max_total_rows = static_cast<int>(q4m::Branches::kDecodeRows);
+    const int max_total_rows = static_cast<int>(
+        std::min<uint32_t>({q4m::Branches::kDecodeRows, q4m::Branches::kVerifyRows, 32u}));
     const bool use_mtl4 = I.mtl4.ready();
     static const bool mtl4_fb_env = (std::getenv("MOMETAL_MTL4_FEEDBACK") != nullptr &&
                                      std::string(std::getenv("MOMETAL_MTL4_FEEDBACK")) == "1");
@@ -717,7 +718,7 @@ bool Qwen4Model::forward_batch_spec(BatchSpecItem* items, int n, StepStats* stat
     double gpu_ms = 0.0;
 
     // Stage 1: per-slot drafting (ContextCopy V2 / SuffixCache first, else DFlash 2 + optional hybrid tail),
-    // keeping total verify rows sum(k_i + 1) <= kDecodeRows (16) while redistributing unused rows fairly.
+    // keeping total verify rows sum(k_i + 1) <= max_total_rows (kDecodeRows) while redistributing unused rows fairly.
     int rem_rows = max_total_rows;
     bool any_sampled = false;
     for (int i = 0; i < n; ++i) {
@@ -886,9 +887,9 @@ bool Qwen4Model::forward_batch_spec(BatchSpecItem* items, int n, StepStats* stat
             if (sp.have_confs && D.dyn.enabled && df_max_k > 1) {
                 int opt_k = D.dyn.choose_k(df_max_k, sp.confs);
                 // When n >= 2 slots share one target verify pass, fixed weight-read cost is already amortized across
-                // peers so marginal per-row cost is lower than B=1; keep at least 3 drafts when budget allows and
-                // position-0 confidence isn't hopeless.
-                if (df_max_k >= 3 && sp.confs[0] >= 0.20f) opt_k = std::max(opt_k, 3);
+                // peers so marginal per-row cost is lower than B=1; keep at least 2 drafts when position-0 confidence
+                // is healthy without bloating hopeless low-confidence sampled tails.
+                if (df_max_k >= 2 && sp.confs[0] >= 0.35f) opt_k = std::max(opt_k, 2);
                 sp.vt.resize(static_cast<size_t>(opt_k + 1));
                 if (static_cast<int>(sp.dds.size()) > opt_k) sp.dds.resize(static_cast<size_t>(opt_k));
             }
@@ -1162,7 +1163,11 @@ bool Qwen4Model::forward_batch_spec(BatchSpecItem* items, int n, StepStats* stat
                 if (plans[i].is_greedy) continue;
                 const SamplerConfig& sc = items[i].sampler->config();
                 const float rp = (std::isfinite(sc.repeat_penalty) && sc.repeat_penalty > 0.0f) ? sc.repeat_penalty : 1.0f;
-                const float raw_margin = items[i].sampler->compact_margin();
+                const float t = (std::isfinite(sc.temperature) && sc.temperature > 0.0f) ? sc.temperature : 0.0f;
+                const float pp = std::isfinite(sc.presence_penalty) ? sc.presence_penalty : 0.0f;
+                // Exact tight lossless raw-logit bound for rp == 1.0 (both pp >= 0 and pp < 0):
+                // L'(v) = L(v) - pp * seen[v] >= L'_max - 18.5*T implies L(v) >= L_max - (18.5*T + |pp|).
+                const float raw_margin = std::max(0.05f, 18.5f * t + std::fabs(pp) + 0.05f);
                 if (rp == 1.0f && raw_margin > 0.0f) {
                     if (!did_barrier) { q4m::barrier(enc); did_barrier = true; }
                     I.compactor.encode_from_argmax_raw(enc, I.mtp.vlogits, I.mtp.vargmax,
