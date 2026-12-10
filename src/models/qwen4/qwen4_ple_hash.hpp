@@ -107,6 +107,46 @@ struct PleHash {
         }
         hist.assign(win.end() - (n - 1), win.end());
     }
+
+    // Tree-exact n-gram hash: for each node m in 0..M-1, walks parent[m] up to n-1 hops
+    // (falling back to committed hist[n-2 .. 0] once reaching root parent < 0), with EOS clamping.
+    // Does NOT modify hist (caller advances hist along the accepted path via keep_path).
+    void rows_tree(const int32_t* tokens, uint32_t M, const int32_t* parent,
+                   const std::vector<int64_t>& hist, uint32_t* rows_out) const {
+        const uint32_t n = cfg.ngram_size, hpn = cfg.heads_per_ngram;
+        const int64_t eos = cfg.eos;
+        if (hist.size() != n - 1)
+            throw std::invalid_argument("PleHash::rows_tree: history must hold ngram_size - 1 tokens");
+        for (uint32_t m = 0; m < M; ++m)
+            if (tokens[m] < 0 || static_cast<uint64_t>(tokens[m]) >= cfg.vocab_size)
+                throw std::invalid_argument("PleHash::rows_tree: token " + std::to_string(tokens[m]) + " outside the vocabulary");
+        std::vector<int64_t> t(n);
+        for (uint32_t m = 0; m < M; ++m) {
+            t[0] = static_cast<int64_t>(tokens[m]);
+            int32_t cur = parent[m];
+            for (uint32_t s = 1; s < n; ++s) {
+                int64_t tok;
+                if (cur >= 0) {
+                    tok = static_cast<int64_t>(tokens[cur]);
+                    cur = parent[cur];
+                } else {
+                    // cur == -1 -> hist[n-2] (most recent), cur == -2 -> hist[n-3], etc.
+                    const int64_t hidx = static_cast<int64_t>(n - 1) + static_cast<int64_t>(cur);
+                    tok = (hidx >= 0) ? hist[static_cast<size_t>(hidx)] : eos;
+                    cur -= 1;
+                }
+                t[s] = (s >= 2 && t[s - 1] == eos) ? eos : tok;
+            }
+            uint64_t mixed = static_cast<uint64_t>(t[0]) * mults[0];
+            for (uint32_t s = 1; s < n; ++s) {
+                mixed ^= static_cast<uint64_t>(t[s]) * mults[s];
+                for (uint32_t j = 0; j < hpn; ++j) {
+                    const uint32_t h = (s - 1) * hpn + j;
+                    rows_out[static_cast<size_t>(h) * M + m] = static_cast<uint32_t>(mixed % sizes[h]);
+                }
+            }
+        }
+    }
 };
 
 } // namespace q4m

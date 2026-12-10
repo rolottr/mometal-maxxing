@@ -2035,21 +2035,34 @@ kernel void dflash_candidate_select(
                     }
                 }
             } else if (!sampled) {
-                const float wv = simd_max(ok_lane ? my_v : -FLT_MAX);
-                const uint wid = simd_min((ok_lane && my_v == wv) ? my_id : 0xFFFFFFFFu);
-                float ex = ok_lane ? exp(my_v - wv) : 0.0f;
+                float sorted_v = ok_lane ? my_v : -FLT_MAX;
+                uint sorted_id = ok_lane ? my_id : 0xFFFFFFFFu;
+                if (K <= 16u) df_warp_bitonic_sort16_desc(sorted_v, sorted_id, lane);
+                else          df_warp_bitonic_sort32(sorted_v, sorted_id, lane, true);
+                const float wv = simd_broadcast(sorted_v, 0u);
+                const uint wid = simd_broadcast(sorted_id, 0u);
+                float ex = (lane < n_valid) ? exp(sorted_v - wv) : 0.0f;
                 if (!is_finite_f32(ex)) ex = 0.0f;
                 const float sum_ex = simd_sum(ex);
-                const float q1 = (sum_ex > 0.0f && is_finite_f32(sum_ex)) ? (1.0f / sum_ex) : 1.0f;
+                const float prob = (lane < n_valid && sum_ex > 0.0f && is_finite_f32(sum_ex)) ? (ex / sum_ex) : ((lane == 0u) ? 1.0f : 0.0f);
+                const float q1 = simd_broadcast(prob, 0u);
+                const uint a0 = simd_broadcast(sorted_id, 1u);
+                const uint a1 = simd_broadcast(sorted_id, 2u);
+                const uint a2 = simd_broadcast(sorted_id, 3u);
                 if (lane == 0u) {
                     s_pred = int(wid);
                     s_chosen[pos] = wid;
                     out_token_ids[dst_idx] = int(wid);
-                    if (write_draft_dists) {
-                        device DFlashDraftDist& dd = out_draft_dists[pos];
-                        dd.count = 1u; dd.sampled_id = wid; dd.sampled_q = 1.0f; dd.q_top1 = q1;
-                        dd.alt_id[0] = 0u; dd.alt_id[1] = 0u; dd.alt_id[2] = 0u; dd.alt_count = 0u;
-                        dd.cands[0] = DFlashLogitCand{1.0f, wid};
+                }
+                if (write_draft_dists) {
+                    device DFlashDraftDist& dd = out_draft_dists[pos];
+                    if (lane < n_valid) dd.cands[lane] = DFlashLogitCand{prob, sorted_id};
+                    if (lane == 0u) {
+                        dd.count = n_valid; dd.sampled_id = wid; dd.sampled_q = 1.0f; dd.q_top1 = q1;
+                        dd.alt_id[0] = (n_valid > 1u) ? a0 : 0u;
+                        dd.alt_id[1] = (n_valid > 2u) ? a1 : 0u;
+                        dd.alt_id[2] = (n_valid > 3u) ? a2 : 0u;
+                        dd.alt_count = (n_valid > 1u) ? min(3u, n_valid - 1u) : 0u;
                     }
                 }
             } else {
@@ -2123,4 +2136,27 @@ kernel void dflash_candidate_select(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+struct DFlashGatherCaptureParams {
+    uint keep;
+    uint row_elems;   // n_tgt * D (multiple of 4)
+    uint pad0, pad1;
+    uint path[32];
+};
+
+// Compacts accepted tree path rows from buf_capture[path[step]] -> dst[step] (half4 vectorized).
+kernel void dflash_gather_capture_f16(
+    const device half* src [[buffer(0)]],
+    device half* dst       [[buffer(1)]],
+    constant DFlashGatherCaptureParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint vec = gid.x, step = gid.y;
+    const uint nvec = p.row_elems >> 2u;
+    if (step >= p.keep || step >= 32u || vec >= nvec) return;
+    const uint src_row = p.path[step];
+    const device half4* s4 = (const device half4*)(src + ulong(src_row) * p.row_elems);
+    device half4* d4 = (device half4*)(dst + ulong(step) * p.row_elems);
+    d4[vec] = s4[vec];
 }

@@ -83,7 +83,9 @@ MOMETAL_FC_CONST FC_SEG_N3           = 50u;  // Fused multi-segment projection s
 MOMETAL_FC_CONST FC_IDX_HEADS        = 51u;  // QSA indexer head count (0 if QSA disabled)
 MOMETAL_FC_CONST FC_IDX_COMPRESS     = 52u;  // QSA block compression ratio (0 if QSA disabled)
 MOMETAL_FC_CONST FC_GROUP_SIZE       = 53u;  // Quantization affine group size (32 or 64; defaults to 64 when unset)
-MOMETAL_FC_CONST FC_MAX_ID           = 54u;
+MOMETAL_FC_CONST FC_MOE_ROUTED_GS    = 54u;  // Routed MoE affine group size (32 or 64; defaults to FC_GROUP_SIZE)
+MOMETAL_FC_CONST FC_MOE_ROUTED_BITS  = 55u;  // Routed MoE bit precision: 4 (Q4), 3 (Q3 planar), 2 (Q2), 25 (Q2.5 mixed)
+MOMETAL_FC_CONST FC_MAX_ID           = 56u;
 
 #ifndef __METAL_VERSION__
 } // namespace mi::fc

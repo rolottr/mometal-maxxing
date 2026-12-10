@@ -226,11 +226,29 @@ void normalize_qwen4_vlm_weights(id<MTLDevice> dev, SafetensorsStore& store, int
 
 Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len, const Qwen4AneConfig& ane_cfg,
                        const std::string& mtp_dir, int mtp_depth, bool enable_pld, int kv_bits, const std::string& dflash_dir,
-                       const q4m::LoopOptions& loop_opt, const q4m::EditOptions& edit_opt, bool ple_resident)
+                       const q4m::LoopOptions& loop_opt, const q4m::EditOptions& edit_opt, bool ple_resident,
+                       int hc_bits_req, const std::string& moe_bits_req,
+                       int head_bits_req, const std::string& dflash_bits_req)
     : impl_(std::make_unique<Impl>(ctx)) {
     Impl& I = *impl_;
     if (kv_bits != 16 && kv_bits != 8 && kv_bits != 4)
         throw std::runtime_error("Unsupported --kv-bits value for Qwen4 (expected 16, 8, or 4): " + std::to_string(kv_bits));
+    if (hc_bits_req != 0 && hc_bits_req != 16 && hc_bits_req != 8 && hc_bits_req != 6 && hc_bits_req != 4)
+        throw std::runtime_error("Unsupported --hc-bits value for Qwen4 (expected 16, 8, 6, or 4): " + std::to_string(hc_bits_req));
+    if (head_bits_req != 0 && head_bits_req != 8 && head_bits_req != 6 && head_bits_req != 4)
+        throw std::runtime_error("Unsupported --head-bits value for Qwen4 (expected 8, 6, or 4): " + std::to_string(head_bits_req));
+    int df_bits_req = 0;
+    if (dflash_bits_req == "4") df_bits_req = 4;
+    else if (dflash_bits_req == "8") df_bits_req = 8;
+    else if (!dflash_bits_req.empty() && dflash_bits_req != "auto")
+        throw std::runtime_error("Unsupported --dflash-bits value for Qwen4 (expected auto, 8, or 4): " + dflash_bits_req);
+    I.df.bits_req = df_bits_req;
+    MoeQuantMode moe_qmode = MoeQuantMode::NONE;
+    if (moe_bits_req == "4g64") moe_qmode = MoeQuantMode::Q4_G64;
+    else if (moe_bits_req == "3") moe_qmode = MoeQuantMode::Q3_G64;
+    else if (moe_bits_req == "2.5") moe_qmode = MoeQuantMode::Q25_MIX;
+    else if (!moe_bits_req.empty() && moe_bits_req != "auto" && moe_bits_req != "4")
+        throw std::runtime_error("Unsupported --moe-bits value for Qwen4 (expected auto, 4, 4g64, 3, or 2.5): " + moe_bits_req);
     I.pld_enabled = enable_pld;
     const auto t0 = std::chrono::steady_clock::now();
     id<MTLDevice> dev = (id<MTLDevice>)ctx.device();
@@ -348,7 +366,16 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         const uint32_t ch_bg[q4m::AneProj::PLANES] = {
             dm.D, bd.C() + bd.Hv * bd.Dv, 2u * bd.Hq * bd.Dh + 2u * bd.Hkv * bd.Dh, dm.D, out_in};
         const int max_chunk_bg = static_cast<int>(dm.max_rows);
-        ane_thread = std::thread([dev, ane_cfg, is_attn, ch_bg, max_chunk_bg, &ane_bg, &ane_fmt_bg, &ane_err_bg]() {
+        // MOMETAL_QWEN4_ANE_PACKS (A/B and parity triage): comma list of the pack families to run on the ANE, of "in"
+        // (always), "out" and "sh"; default all of them.
+        bool want_out_bg = true, want_sh_bg = true;
+        if (const char* pk = std::getenv("MOMETAL_QWEN4_ANE_PACKS"); pk != nullptr && *pk != 0) {
+            const std::string s = std::string(",") + pk + ",";
+            want_out_bg = s.find(",out,") != std::string::npos;
+            want_sh_bg = s.find(",sh,") != std::string::npos;
+        }
+        ane_thread = std::thread([dev, ane_cfg, is_attn, ch_bg, max_chunk_bg, want_out_bg, want_sh_bg, &ane_bg, &ane_fmt_bg,
+                                  &ane_err_bg]() {
             @autoreleasepool {
                 try {
                     std::string fmt = ane_cfg.format;
@@ -358,7 +385,8 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                     }
                     if (fmt.empty()) throw std::runtime_error("no L0_in_<format>.mlmodelc in " + ane_cfg.dir);
                     ane_fmt_bg = fmt;
-                    ane_bg = std::make_unique<q4m::AneProj>(dev, ane_cfg.dir, fmt, is_attn, ch_bg, max_chunk_bg, ane_cfg.verified);
+                    ane_bg = std::make_unique<q4m::AneProj>(dev, ane_cfg.dir, fmt, is_attn, ch_bg, max_chunk_bg, ane_cfg.verified,
+                                                            want_sh_bg, want_out_bg);
                 } catch (const std::exception& e) {
                     ane_err_bg = e.what();
                     ane_bg.reset();
@@ -368,11 +396,39 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     }
 
     // ---- weights
+    const std::string raw_pfx_early = TileQ4Cache::detect_key_prefix(model_dir, "lm_head.weight", {"", "language_model."});
+    bool use_moe_cache = false;
+    if (moe_qmode != MoeQuantMode::NONE) {
+        std::vector<MoeLayerSpec> mspecs;
+        mspecs.reserve(static_cast<size_t>(n_layers));
+        for (int i = 0; i < n_layers; ++i) {
+            const std::string lp = raw_pfx_early + "model.layers." + std::to_string(i) + ".mlp";
+            mspecs.push_back(MoeLayerSpec{
+                static_cast<uint32_t>(i),
+                lp + ".gate",
+                lp + ".switch_mlp.gate_proj",
+                lp + ".switch_mlp.up_proj",
+                lp + ".switch_mlp.down_proj",
+                dm.E, dm.D, dm.I
+            });
+        }
+        use_moe_cache = I.moe_cache.open_or_build(dev, model_dir, moe_qmode, mspecs, /*prefetch_now=*/true);
+        if (!use_moe_cache) {
+            std::fprintf(stderr, "[qwen4] Warning: routed MoE %s cache unavailable; falling back to native checkpoint weights\n",
+                         moe_bits_req.c_str());
+        }
+    }
     std::vector<std::string> skip = {"model.vision_tower.", "model.visual.", "vision_tower.", "visual.", "mtp.", "model.mtp.",
                                      "model.embed_tokens.", "language_model.model.embed_tokens."};
     for (int l : ple_layers) {
         skip.push_back("model.layers." + std::to_string(l) + ".ple.ple_embedding.");
         skip.push_back("language_model.model.layers." + std::to_string(l) + ".ple.ple_embedding.");
+    }
+    if (use_moe_cache) {
+        for (int i = 0; i < n_layers; ++i) {
+            skip.push_back("model.layers." + std::to_string(i) + ".mlp.switch_mlp.");
+            skip.push_back("language_model.model.layers." + std::to_string(i) + ".mlp.switch_mlp.");
+        }
     }
     I.store.load_dir(ctx.device(), model_dir, skip, /*prefetch_now=*/true, /*allow_unaligned_q4=*/true);
     uint32_t cfg_q4_gs = 64u;
@@ -406,6 +462,24 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         L.mlp_hc = q4m::load_hc(I.store, p + ".mlp_hyper_connection");
         if (L.attn_hc.down.is_bf16() || L.mlp_hc.down.is_bf16()) dm.hc_bf16 = true;
         L.moe = q4m::load_moe(I.store, p + ".mlp");
+        if (use_moe_cache) {
+            const std::string kp = "L" + std::to_string(i);
+            auto bind_moe_cached = [&](q4m::Q4W& dst, const std::string& key) {
+                const MoeCachedMatrix& cm = I.moe_cache.get(key);
+                dst.w = cm.w;
+                dst.s = cm.s;
+                dst.b = cm.b;
+                dst.expert_meta = cm.expert_meta;
+                dst.experts = cm.experts;
+                dst.out = cm.out;
+                dst.in = cm.in;
+                dst.group_size = cm.group_size;
+                dst.bits = cm.bits;
+            };
+            bind_moe_cached(L.moe.gate, kp + ".gate");
+            bind_moe_cached(L.moe.up,   kp + ".up");
+            bind_moe_cached(L.moe.down, kp + ".down");
+        }
         if (L.attn) {
             L.at = q4m::load_attn(I.store, p + ".self_attn");
             L.at.idx = q4m::load_qsa(I.store, p + ".self_attn.indexer", bd.qsa_dims);
@@ -417,18 +491,38 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             for (const q4m::Q4W* w : {&L.gdn.qkv, &L.gdn.z, &L.gdn.out}) linears.push_back(w);
         }
     }
-    dm.q4_group_size = !I.layers.empty() ? I.layers[0].moe.gate.group_size : cfg_q4_gs;
+    // Detect dense/shared Q4 group size separately from routed MoE group size/precision so
+    // calibrated Q4_g64 / Q3 / Q2.5 routed MoE keeps GDN, QSA, and shared experts at Q4_g32!
+    uint32_t dense_gs = cfg_q4_gs;
+    if (!I.layers.empty()) {
+        dense_gs = I.layers[0].moe.sh_gate.group_size;
+        dm.moe_group_size = I.layers[0].moe.gate.group_size;
+        dm.moe_bits = I.layers[0].moe.gate.bits;
+    } else {
+        dm.moe_group_size = cfg_q4_gs;
+        dm.moe_bits = 4u;
+    }
+    dm.q4_group_size = dense_gs;
     bd.q4_group_size = dm.q4_group_size;
+    const uint32_t eff_hc_bits = (hc_bits_req != 0) ? static_cast<uint32_t>(hc_bits_req)
+                                                    : (dm.hc_bf16 ? 8u : 4u);
+    dm.hc_bits = dm.hc_bf16 ? eff_hc_bits : 4u;
+    const bool want_qhc_tile = dm.hc_bf16 && (eff_hc_bits == 8u || eff_hc_bits == 6u || eff_hc_bits == 4u);
+    const TileKind qhc_kind = (eff_hc_bits == 6u) ? TileKind::Q6_HC
+                            : ((eff_hc_bits == 4u) ? TileKind::Q4_HC : TileKind::Q8_HC);
+    const std::string qhc_sfx = (eff_hc_bits == 6u) ? ".q6" : ((eff_hc_bits == 4u) ? ".q4" : ".q8");
     // Optional disk-backed MAP_SHARED lane-interleaved weight cache:
     //   - Q4_g64: Tile288 (~1.19 GiB) for lm_head, HC, GDN, and Attn dense projections
-    //   - Q4_g32: Tile320 (~0.75 GiB) for GDN and Attn dense projections (+ ~0.25 GiB page-aligned copies of
-    //     any unaligned BF16 HC weights so raw unaligned safetensors pages need not be faulted in)
+    //   - Q4_g32: Tile320 (~0.75 GiB) for GDN and Attn dense projections (+ page-aligned BF16 HC and Q8/Q6/Q4_HC)
+    const bool want_q6_head = (head_bits_req == 6) && (I.lm_head.bits == 8u || I.lm_head.is_bf16()) && ((I.lm_head.in & 255u) == 0u);
+    const bool want_q4_head_target = (head_bits_req == 4) && (I.lm_head.bits == 8u || I.lm_head.is_bf16()) && ((I.lm_head.in & 255u) == 0u);
+    const bool want_q4_head = want_q4_head_target;
     const bool want_t320 = (dm.q4_group_size == 32u);
     const bool want_t288 = (dm.q4_group_size == 64u) && (I.lm_head.bits == 4u && I.lm_head.group_size == 64u);
-    const bool allow_tile_cache = (want_t288 || want_t320 || dm.hc_bf16) &&
+    const bool allow_tile_cache = (want_t288 || want_t320 || dm.hc_bf16 || want_q6_head || want_q4_head) &&
                                   ((ws_bytes == 0 || ws_bytes >= (22ull << 30)) || (std::getenv("MOMETAL_TILE_CACHE") != nullptr));
     if (allow_tile_cache && (std::getenv("MOMETAL_NO_TILE_CACHE") == nullptr || std::string(std::getenv("MOMETAL_NO_TILE_CACHE")) != "1")) {
-        const std::string raw_pfx = TileQ4Cache::detect_key_prefix(model_dir, "lm_head.weight", {"", "language_model."});
+        const std::string raw_pfx = raw_pfx_early;
         const bool hc_down_fused_on_disk = !I.store.has("model.layers.0.attn_hyper_connection.block_inject_weight.weight");
         const uint32_t tile_gs = want_t320 ? 32u : 64u;
         const TileKind tile_kind = want_t320 ? TileKind::TILE320 : TileKind::TILE288;
@@ -444,20 +538,26 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             if ((q.w.offset % 16u) == 0u) return;
             specs.push_back(TileSpec{key, raw_pfx + pfx, "", q.out, q.in, TileKind::BF16_ALIGNED});
         };
-        auto add_q8_hc = [&](const std::string& key, const std::string& pfx0, const std::string& pfx1, const q4m::Q4W& q) {
-            if (!q.is_bf16() || q.out == 0u || q.in == 0u || (q.in & 255u) != 0u) return;
-            specs.push_back(TileSpec{key, raw_pfx + pfx0, pfx1.empty() ? "" : (raw_pfx + pfx1), q.out, q.in, TileKind::Q8_HC});
+        auto add_qhc = [&](const std::string& key, const std::string& pfx0, const std::string& pfx1, const q4m::Q4W& q) {
+            if (!want_qhc_tile || !q.is_bf16() || q.out == 0u || q.in == 0u || (q.in & 255u) != 0u) return;
+            specs.push_back(TileSpec{key, raw_pfx + pfx0, pfx1.empty() ? "" : (raw_pfx + pfx1), q.out, q.in, qhc_kind});
         };
         if (want_t288) {
             add_tile("lm_head", "lm_head", I.lm_head);
             add_tile("final_hc.down", "model.hyper_connection_mixer.input_mix_weight_down", I.final_hc.down);
             add_tile("final_hc.up",   "model.hyper_connection_mixer.input_mix_weight_up",   I.final_hc.up);
         }
+        if (want_q6_head) {
+            specs.push_back(TileSpec{"lm_head.q6", raw_pfx + "lm_head", "", I.lm_head.out, I.lm_head.in, TileKind::Q6_HEAD});
+        }
+        if (want_q4_head) {
+            specs.push_back(TileSpec{"lm_head.q4", raw_pfx + "lm_head", "", I.lm_head.out, I.lm_head.in, TileKind::Q4_HEAD_G32});
+        }
         if (dm.hc_bf16) {
             add_bf16_aligned("final_hc.down.bf16", "model.hyper_connection_mixer.input_mix_weight_down", I.final_hc.down);
             add_bf16_aligned("final_hc.up.bf16",   "model.hyper_connection_mixer.input_mix_weight_up",   I.final_hc.up);
-            add_q8_hc("final_hc.down.q8", "model.hyper_connection_mixer.input_mix_weight_down", "", I.final_hc.down);
-            add_q8_hc("final_hc.up.q8",   "model.hyper_connection_mixer.input_mix_weight_up",   "", I.final_hc.up);
+            add_qhc("final_hc.down" + qhc_sfx, "model.hyper_connection_mixer.input_mix_weight_down", "", I.final_hc.down);
+            add_qhc("final_hc.up" + qhc_sfx,   "model.hyper_connection_mixer.input_mix_weight_up",   "", I.final_hc.up);
         }
         for (int i = 0; i < n_layers; ++i) {
             const Impl::Layer& L = I.layers[static_cast<size_t>(i)];
@@ -480,12 +580,12 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 }
                 add_bf16_aligned(kp + ".ahc.up.bf16", p + ".attn_hyper_connection.input_mix_weight_up", L.attn_hc.up);
                 add_bf16_aligned(kp + ".mhc.up.bf16", p + ".mlp_hyper_connection.input_mix_weight_up",  L.mlp_hc.up);
-                add_q8_hc(kp + ".ahc.dn.q8", p + ".attn_hyper_connection.input_mix_weight_down",
-                          ahc_sep ? (p + ".attn_hyper_connection.block_inject_weight") : "", L.attn_hc.down);
-                add_q8_hc(kp + ".mhc.dn.q8", p + ".mlp_hyper_connection.input_mix_weight_down",
-                          mhc_sep ? (p + ".mlp_hyper_connection.block_inject_weight") : "", L.mlp_hc.down);
-                add_q8_hc(kp + ".ahc.up.q8", p + ".attn_hyper_connection.input_mix_weight_up", "", L.attn_hc.up);
-                add_q8_hc(kp + ".mhc.up.q8", p + ".mlp_hyper_connection.input_mix_weight_up",  "", L.mlp_hc.up);
+                add_qhc(kp + ".ahc.dn" + qhc_sfx, p + ".attn_hyper_connection.input_mix_weight_down",
+                        ahc_sep ? (p + ".attn_hyper_connection.block_inject_weight") : "", L.attn_hc.down);
+                add_qhc(kp + ".mhc.dn" + qhc_sfx, p + ".mlp_hyper_connection.input_mix_weight_down",
+                        mhc_sep ? (p + ".mlp_hyper_connection.block_inject_weight") : "", L.mlp_hc.down);
+                add_qhc(kp + ".ahc.up" + qhc_sfx, p + ".attn_hyper_connection.input_mix_weight_up", "", L.attn_hc.up);
+                add_qhc(kp + ".mhc.up" + qhc_sfx, p + ".mlp_hyper_connection.input_mix_weight_up",  "", L.mlp_hc.up);
             }
             if (L.attn) {
                 add_tile(kp + ".q", p + ".self_attn.q_proj", L.at.q);
@@ -505,6 +605,12 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             auto bind_t = [&](const std::string& key, q4m::Q4W& q) {
                 if (I.tile_cache.has(key)) q.tile = I.tile_cache.get(key);
             };
+            auto bind_qhc = [&](const std::string& key, q4m::Q4W& q) {
+                if (I.tile_cache.has(key)) {
+                    q.tile = I.tile_cache.get(key);
+                    q.tile_bits = eff_hc_bits;
+                }
+            };
             auto bind_bf16 = [&](const std::string& key, q4m::Q4W& q) {
                 if (I.tile_cache.has(key)) q.w = I.tile_cache.get(key);
             };
@@ -513,11 +619,41 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 bind_t("final_hc.down", I.final_hc.down);
                 bind_t("final_hc.up",   I.final_hc.up);
             }
+            auto make_q4_head_view = [&](const TensorView& tv, uint32_t out_n, uint32_t in_k) -> q4m::Q4W {
+                size_t wo, wn, so, sn, bo, bn, tot;
+                TileQ4Cache::q4_head_g32_layout(out_n, in_k, wo, wn, so, sn, bo, bn, tot);
+                q4m::Q4W q{};
+                q.out = out_n; q.in = in_k; q.group_size = 32u; q.bits = 4u;
+                q.w = tv; q.w.offset = tv.offset + wo; q.w.nbytes = wn; q.w.dtype = DType::U32;
+                q.w.shape = {int64_t(out_n), int64_t(in_k >> 3u)};
+                if (tv.host_ptr) q.w.host_ptr = tv.host_ptr + wo;
+                q.s = tv; q.s.offset = tv.offset + so; q.s.nbytes = sn; q.s.dtype = DType::BF16;
+                q.s.shape = {int64_t(out_n), int64_t(in_k >> 5u)};
+                if (tv.host_ptr) q.s.host_ptr = tv.host_ptr + so;
+                q.b = tv; q.b.offset = tv.offset + bo; q.b.nbytes = bn; q.b.dtype = DType::BF16;
+                q.b.shape = {int64_t(out_n), int64_t(in_k >> 5u)};
+                if (tv.host_ptr) q.b.host_ptr = tv.host_ptr + bo;
+                return q;
+            };
+            if (want_q6_head && I.tile_cache.has("lm_head.q6")) {
+                I.lm_head.tile = I.tile_cache.get("lm_head.q6");
+                I.lm_head.bits = 6u;
+                I.lm_head.group_size = 32u;
+                I.lm_head.tile_bits = 6u;
+            }
+            if (want_q4_head && I.tile_cache.has("lm_head.q4")) {
+                q4m::Q4W q4h = make_q4_head_view(I.tile_cache.get("lm_head.q4"), I.lm_head.out, I.lm_head.in);
+                if (want_q4_head_target) {
+                    I.lm_head = q4h;
+                } else {
+                    I.df.lm_head = q4h;
+                }
+            }
             if (dm.hc_bf16) {
                 bind_bf16("final_hc.down.bf16", I.final_hc.down);
                 bind_bf16("final_hc.up.bf16",   I.final_hc.up);
-                bind_t("final_hc.down.q8", I.final_hc.down);
-                bind_t("final_hc.up.q8",   I.final_hc.up);
+                bind_qhc("final_hc.down" + qhc_sfx, I.final_hc.down);
+                bind_qhc("final_hc.up" + qhc_sfx,   I.final_hc.up);
             }
             for (int i = 0; i < n_layers; ++i) {
                 Impl::Layer& L = I.layers[static_cast<size_t>(i)];
@@ -533,10 +669,10 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                     bind_bf16(kp + ".mhc.dn.bf16", L.mlp_hc.down);
                     bind_bf16(kp + ".ahc.up.bf16", L.attn_hc.up);
                     bind_bf16(kp + ".mhc.up.bf16", L.mlp_hc.up);
-                    bind_t(kp + ".ahc.dn.q8", L.attn_hc.down);
-                    bind_t(kp + ".mhc.dn.q8", L.mlp_hc.down);
-                    bind_t(kp + ".ahc.up.q8", L.attn_hc.up);
-                    bind_t(kp + ".mhc.up.q8", L.mlp_hc.up);
+                    bind_qhc(kp + ".ahc.dn" + qhc_sfx, L.attn_hc.down);
+                    bind_qhc(kp + ".mhc.dn" + qhc_sfx, L.mlp_hc.down);
+                    bind_qhc(kp + ".ahc.up" + qhc_sfx, L.attn_hc.up);
+                    bind_qhc(kp + ".mhc.up" + qhc_sfx, L.mlp_hc.up);
                 }
                 if (L.attn) {
                     bind_t(kp + ".q", L.at.q);
@@ -565,9 +701,10 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                     bind_t(kp + ".out", L.gdn.out);
                 }
             }
+            const std::string qhc_tag = want_qhc_tile ? ("+Q" + std::to_string(eff_hc_bits) + "HC") : (dm.hc_bf16 ? "+BF16HC" : "");
             std::fprintf(stderr, "[qwen4] %s%s dense cache ready (%.2f GiB mapped, %zu entries)\n",
                          want_t320 ? "Tile320" : (want_t288 ? "Tile288" : "HC"),
-                         dm.hc_bf16 ? "+Q8HC" : "",
+                         qhc_tag.c_str(),
                          double(I.tile_cache.mapped_bytes()) / double(1ull << 30), specs.size());
         }
     }
@@ -654,7 +791,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             I.layers[static_cast<size_t>(l)].ple = static_cast<int>(I.ples.size());
             I.ples.push_back(std::move(ple));
         }
-        I.load_dflash(model_dir, dflash_dir);
+        I.load_dflash(model_dir, dflash_dir, df_bits_req);
         if (!I.df.on) I.load_mtp(model_dir, mtp_dir, mtp_depth);
         if (I.mtp.on)
             for (const q4m::Q4W* w : {&I.mtp.fc_e, &I.mtp.fc_h, &I.mtp.at.q, &I.mtp.at.k, &I.mtp.at.v, &I.mtp.at.o, &I.mtp.at.idx.proj,
@@ -704,6 +841,14 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     I.argmax = buf(16, true);
     if (I.mtp.on) {
         Impl::Mtp& T = I.mtp;
+        const uint32_t main_moe_gs = (dm.moe_group_size != 0u) ? dm.moe_group_size : dm.q4_group_size;
+        if (T.moe.gate.bits != dm.moe_bits || T.moe.gate.group_size != main_moe_gs) {
+            q4m::Dims mdm = dm;
+            mdm.moe_group_size = T.moe.gate.group_size;
+            mdm.moe_bits = T.moe.gate.bits;
+            T.moe_exec = std::make_unique<q4m::Moe>();
+            T.moe_exec->init(dev, mdm);
+        }
         I.mtp_has_qsa = (T.at.idx.proj.out != 0);
         T.kv = I.br.new_kv_cache();
         I.buf_mtp_pt = buf(std::max<size_t>(max_pages, 64u) * sizeof(uint32_t), true);
@@ -819,10 +964,26 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                          n_packs, ane_fmt_bg.c_str(), I.ane->rows(), I.ane->has_sh() ? ", sh" : "",
                          I.ane->has_out() ? ", out" : "", I.loop.active() ? ", loop-aware" : "",
                          ane_cfg.dir.c_str(), I.ane->load_ms());
+            mi::EngineRuntime& rt = mi::engine_rt();
+            rt.ane_rows.store(I.ane->rows());
+            rt.ane_bytes.store(static_cast<int64_t>(I.ane->bytes()));
+            rt.set_ane_dir(ane_cfg.dir);
+            rt.ane_loaded.store(true);
         } else {
             std::fprintf(stderr, "[qwen4] ANE prefill unavailable (%s); running on the GPU only\n", ane_err_bg.c_str());
             I.ane.reset();
+            mi::EngineRuntime& rt = mi::engine_rt();
+            rt.ane_loaded.store(false);
+            rt.ane_rows.store(0);
+            rt.ane_bytes.store(0);
+            rt.set_ane_dir("");
         }
+    } else {
+        mi::EngineRuntime& rt = mi::engine_rt();
+        rt.ane_loaded.store(false);
+        rt.ane_rows.store(0);
+        rt.ane_bytes.store(0);
+        rt.set_ane_dir("");
     }
     reset();
     {
@@ -833,7 +994,8 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             return s;
         };
         const uint64_t weight_bytes = sum_buf_bytes(I.store.mtl_buffers()) +
-                                      (I.tile_cache.ready() ? sum_buf_bytes(I.tile_cache.mtl_buffers()) : 0ull);
+                                      (I.tile_cache.ready() ? sum_buf_bytes(I.tile_cache.mtl_buffers()) : 0ull) +
+                                      (I.moe_cache.ready() ? sum_buf_bytes(I.moe_cache.mtl_buffers()) : 0ull);
         uint64_t est_gpu_bytes = weight_bytes + sum_buf_bytes(I.resident_slab_bufs) + (256ull << 20);
         if (I.df.on && I.df.engine) est_gpu_bytes += I.df.engine->gpu_weight_bytes() + I.df.engine->gpu_codebook_bytes();
         if (I.mtp.on) est_gpu_bytes += sum_buf_bytes(I.mtp.store.mtl_buffers()) + sum_buf_bytes(I.mtp.estore.mtl_buffers());
@@ -869,9 +1031,10 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             if (!over_ws) {
                 push_vec(weight_allocs, I.store.mtl_buffers());
                 if (I.tile_cache.ready()) push_vec(weight_allocs, I.tile_cache.mtl_buffers());
+                if (I.moe_cache.ready()) push_vec(weight_allocs, I.moe_cache.mtl_buffers());
             }
             for (const q4m::GdnState& s : I.gdn) push_list(state_allocs, {s.conv, s.ssm, s.conv_next});
-            for (const q4m::KvCache& c : I.kv) push_list(state_allocs, {c.buf_slab_table, c.idx.ring});
+            for (const q4m::KvCache& c : I.kv) push_list(state_allocs, {c.buf_slab_table, c.idx.ring, c.idx.tree_raw_k});
             push_list(state_allocs, {I.buf_kv_pt, I.buf_mtp_pt, I.e, I.h, I.x, I.y, I.inject, I.h_last, I.logits, I.argmax,
                        I.h_anchor, I.h_sprev, I.h_s0, I.h_anchor1, I.h_sprev1, I.h_s01, I.h_anchor2, I.h_sprev2, I.h_s02,
                        I.e1, I.h1, I.x1, I.y1, I.inject1, I.e2, I.h2, I.x2, I.y2, I.inject2});
@@ -891,7 +1054,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             if (I.df.on) {
                 for (id b : I.df.k_cache) push_list(state_allocs, {b});
                 for (id b : I.df.v_cache) push_list(state_allocs, {b});
-                push_list(state_allocs, {I.df.buf_capture, I.df.buf_h, I.df.buf_x, I.df.buf_x2, I.df.buf_dyn, I.df.buf_o,
+                push_list(state_allocs, {I.df.buf_capture, I.df.buf_capture_path, I.df.buf_h, I.df.buf_x, I.df.buf_x2, I.df.buf_dyn, I.df.buf_o,
                            I.df.buf_q, I.df.buf_k, I.df.buf_v, I.df.buf_q_h, I.df.buf_kn, I.df.buf_vn, I.df.buf_attn_out,
                            I.df.buf_split_o, I.df.buf_split_lse, I.df.buf_mlp_mid, I.df.buf_sk_part,
                            I.df.buf_topk_part, I.df.buf_topk_out, I.df.buf_sel_h, I.df.buf_draft_ids, I.df.buf_draft_dists,
@@ -914,13 +1077,60 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     ModelInfo& info = I.info;
     info.arch = "qwen4";
     info.model_dir = model_dir;
-    const bool hc_force_bf16 = (std::getenv("MOMETAL_HC_BF16") != nullptr && std::string(std::getenv("MOMETAL_HC_BF16")) == "1");
-    const bool hc_q8_active = dm.hc_bf16 && !hc_force_bf16 && I.final_hc.down.tile.valid() && I.final_hc.up.tile.valid();
+    const bool hc_force_bf16 = (dm.hc_bits == 16u) ||
+                               (std::getenv("MOMETAL_HC_BF16") != nullptr && std::string(std::getenv("MOMETAL_HC_BF16")) == "1");
+    const bool hc_q_active = dm.hc_bf16 && !hc_force_bf16 && I.final_hc.down.tile.valid() && I.final_hc.up.tile.valid();
+    const uint32_t actual_hc_bits = hc_q_active ? (I.final_hc.down.tile_bits ? I.final_hc.down.tile_bits : 8u)
+                                                : (dm.hc_bf16 ? 16u : 4u);
+    const std::string moe_tag = (dm.moe_bits == 25u) ? "Q2.5 MoE"
+                              : ((dm.moe_bits == 3u) ? "Q3_g64 MoE"
+                              : ((dm.moe_group_size != dm.q4_group_size) ? ("Q4_g" + std::to_string(dm.moe_group_size) + " MoE") : ""));
+    const std::string hc_tag = hc_q_active ? (", Q" + std::to_string(actual_hc_bits) + " HC")
+                                           : (dm.hc_bf16 ? ", BF16 HC" : "");
+    const std::string head_tag = (I.lm_head.bits == 8u) ? ", Q8 head"
+                               : ((I.lm_head.bits == 6u) ? ", Q6 head"
+                               : ((head_bits_req == 4) ? ", Q4_g32 head" : ""));
     info.quant_desc = "4-bit affine g" + std::to_string(dm.q4_group_size) + " (mlx" +
-                      (I.lm_head.bits == 8u ? ", Q8 head" : "") +
-                      (hc_q8_active ? ", Q8 HC" : (dm.hc_bf16 ? ", BF16 HC" : "")) + "), " +
+                      (!moe_tag.empty() ? (", " + moe_tag) : "") +
+                      head_tag + hc_tag + "), " +
                       (kv_bits == 16 ? "f16" : ("kv" + std::to_string(kv_bits))) + " KV" +
                       (bd.bkeys_f16 ? "" : " (bk32)");
+    {
+        auto& rt = engine_rt();
+        rt.hc_bits.store(static_cast<int>(actual_hc_bits), std::memory_order_relaxed);
+        rt.head_bits.store(static_cast<int>(I.lm_head.bits), std::memory_order_relaxed);
+        rt.dflash_bits.store(I.df.on ? ((df_bits_req != 0) ? df_bits_req : static_cast<int>(I.df.lm_head.w.valid() ? I.df.lm_head.bits : 4u)) : 0,
+                             std::memory_order_relaxed);
+        rt.kv_bits.store(kv_bits, std::memory_order_relaxed);
+        rt.ple_resident.store(ple_resident, std::memory_order_relaxed);
+        if (dm.moe_bits == 25u) rt.set_moe_bits("2.5");
+        else if (dm.moe_bits == 3u) rt.set_moe_bits("3");
+        else if (dm.moe_group_size == 64u && dm.q4_group_size == 32u) rt.set_moe_bits("4g64");
+        else rt.set_moe_bits("4");
+        // Compute exact effective bpw across routed MoE + dense/shared/head/HC weights.
+        double routed_bpw = 4.0 + 32.0 / double(dm.moe_group_size ? dm.moe_group_size : dm.q4_group_size);
+        if (I.moe_cache.ready() && I.moe_cache.avg_bpw() > 0.0) {
+            routed_bpw = I.moe_cache.avg_bpw();
+        } else if (dm.moe_bits == 3u) {
+            routed_bpw = 3.0 + 32.0 / double(dm.moe_group_size ? dm.moe_group_size : 64u);
+        } else if (dm.moe_bits == 25u) {
+            routed_bpw = 2.767;
+        }
+        const double routed_params = double(n_layers) * double(dm.E) * 3.0 * double(dm.D) * double(dm.I);
+        const double dense_params = double(vocab) * double(dm.D) + double(n_layers) * (3.0 * double(dm.D) * double(dm.SI) + 2.0 * double(dm.HC) * double(dm.D) * double(dm.R) + 4.0 * double(dm.D) * double(dm.D));
+        const double dense_bpw = 4.0 + 32.0 / double(dm.q4_group_size);
+        const double est_bpw = (routed_params * routed_bpw + dense_params * dense_bpw) / std::max(1.0, routed_params + dense_params);
+        rt.bpw.store(est_bpw, std::memory_order_relaxed);
+        auto sum_b = [](const std::vector<id>& v) -> int64_t {
+            int64_t s = 0;
+            for (id b : v) if (b != nil) s += static_cast<int64_t>([(id<MTLBuffer>)b length]);
+            return s;
+        };
+        rt.weight_bytes.store(sum_b(I.store.mtl_buffers()) +
+                              (I.tile_cache.ready() ? sum_b(I.tile_cache.mtl_buffers()) : 0) +
+                              (I.moe_cache.ready() ? sum_b(I.moe_cache.mtl_buffers()) : 0),
+                              std::memory_order_relaxed);
+    }
     if (I.loop.active()) {
         const q4m::LoopConfig& lc = I.loop.config();
         info.quant_desc += ", loop T=" + std::to_string(lc.num_passes);
@@ -1066,7 +1276,15 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     I.gdn_state_bytes = size_t(n_gdn) * (size_t(bd.conv_kernel - 1) * bd.C() + size_t(bd.Hv) * bd.Dv * bd.Dk) * 4u;
     I.update_kv_cache_bytes();
     I.mtl4.init(I.ctx, /*max_split_cbs=*/16u, /*params_ring_bytes=*/2u << 20);
-    mi::engine_rt().has_metal_runner.store(I.mtl4.ready(), std::memory_order_relaxed);
+    {
+        auto& rt = mi::engine_rt();
+        rt.has_metal_runner.store(I.mtl4.ready(), std::memory_order_relaxed);
+        rt.has_spec_mode.store(true, std::memory_order_relaxed);
+        rt.has_max_verify_tokens.store(true, std::memory_order_relaxed);
+        rt.has_df_chain_blocks.store(true, std::memory_order_relaxed);
+        rt.has_dyn_horizon.store(true, std::memory_order_relaxed);
+        rt.set_drafter(I.df.on ? "dflash2" : (I.mtp.on ? "mtp" : "off"));
+    }
     info.load_time_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -1304,12 +1522,12 @@ void Qwen4Model::Impl::load_edit(id<MTLDevice> dev, const q4m::EditOptions& opt,
 
 
 // ------------------------------------------------------------------------------------------------ DFlash 2 drafter
-void Qwen4Model::Impl::load_dflash(const std::string& model_dir, const std::string& dflash_dir) {
+void Qwen4Model::Impl::load_dflash(const std::string& model_dir, const std::string& dflash_dir, int dflash_bits) {
     if (dflash_dir.empty() || dflash_dir == "off" || dflash_dir == "none") return;
     const std::string dir = (dflash_dir == "auto") ? Qwen4Model::find_dflash(model_dir) : dflash_dir;
     if (dir.empty()) return;
     try {
-        df.engine = std::make_unique<DFlashEngine>(ctx, dir);
+        df.engine = std::make_unique<DFlashEngine>(ctx, dir, dflash_bits);
         if (!df.engine->ready()) throw std::runtime_error("failed to initialize DFlash 2 engine");
         const DFlashConfig& c = df.engine->config();
         if (static_cast<uint32_t>(c.hidden_size) != dims.D || static_cast<uint32_t>(c.vocab_size) != lm_head.out)
@@ -1362,7 +1580,15 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     df.sel_top_k = std::clamp<uint32_t>(static_cast<uint32_t>(c.selector_top_k), 1u, 32u);
     df.cap_rows = std::max<uint32_t>(dims.max_rows, win);
 
-    df.pso = df.engine->build_pipelines(ctx, lm_head.w, lm_head.s, lm_head.b, df.sel_top_k);
+    // For DFlash draft head, prefer dedicated Q4_g32 df.lm_head when active (--dflash-bits 4), else target lm_head
+    // (if target lm_head is Q6 superblock, fall back to its underlying Q8 w/s/b views).
+    q4m::Q4W dh_copy = df.lm_head.w.valid() ? df.lm_head : lm_head;
+    if (dh_copy.bits == 6u) {
+        dh_copy.bits = 8u; // underlying w/s/b from checkpoint is Q8_g32
+        df.lm_head = dh_copy;
+    }
+    const q4m::Q4W& dh = df.lm_head.w.valid() ? df.lm_head : lm_head;
+    df.pso = df.engine->build_pipelines(ctx, dh.w, dh.s, dh.b, df.sel_top_k);
     df.fc_sk = df.pso.fc_sk;
     df.down_sk = df.pso.down_sk;
 
@@ -1440,7 +1666,8 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     const size_t max_chunks = std::max<size_t>(256u, q4m::ceil_div(static_cast<uint32_t>(vocab), 2048u));
     const size_t kv_chunk_bytes = size_t(Df::kCtxChunk) * Hkv * Dh * sizeof(float);
     const uint32_t max_sk = std::max({2u, df.fc_sk, df.down_sk});
-    df.buf_capture     = buf(size_t(df.cap_rows) * n_tgt * H * sizeof(uint16_t), false);
+    df.buf_capture      = buf(size_t(df.cap_rows) * n_tgt * H * sizeof(uint16_t), false);
+    df.buf_capture_path = buf(size_t(q4m::Branches::kVerifyRows) * n_tgt * H * sizeof(uint16_t), false);
     df.buf_h           = buf(size_t(B) * H * sizeof(float), true);
     df.buf_x           = buf(size_t(std::max(Df::kCtxChunk, B)) * H * sizeof(uint16_t), false);
     df.buf_x2          = buf(size_t(B) * H * sizeof(uint16_t), false);
@@ -1472,8 +1699,8 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     // Adaptive draft vocabulary: exact Q4 MMA over small_vocab (98,304 + special tokens) for 100% top-16 recall,
     // switching to 1-bit BitScreen for full-vocab (248k) multilingual contexts (-0.4 ms/round). Target verify always uses full vocab.
     const char* df_head_env = std::getenv("MOMETAL_QWEN4_DF_HEAD");
-    const bool bs_eligible = (lm_head.bits == 4u || lm_head.bits == 8u) &&
-                             (lm_head.group_size == 32u || lm_head.group_size == 64u);
+    const bool bs_eligible = (dh.bits == 4u || dh.bits == 8u) &&
+                             (dh.group_size == 32u || dh.group_size == 64u);
     if (!bs_eligible || (df_head_env != nullptr && (std::string(df_head_env) == "q4" || std::string(df_head_env) == "q8")))
         df.bs_mode = 0;
     else if (df_head_env != nullptr && std::string(df_head_env) == "bs")
@@ -1481,7 +1708,7 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     else if (df_head_env != nullptr && std::string(df_head_env) == "auto")
         df.bs_mode = 1;
     else
-        df.bs_mode = (lm_head.bits == 8u) ? 2 : 1;
+        df.bs_mode = (dh.bits == 8u || dh.group_size == 32u) ? 2 : 1;
     df.bs = bs_eligible && (df.bs_mode != 0) && vocab >= 4096 && H % 64u == 0u && H <= 8192u && P >= 1u && P <= 8u;
     df.normal_vocab = std::min<uint32_t>(static_cast<uint32_t>(vocab), 248000u);
     df.small_vocab = std::min<uint32_t>(98304u, df.normal_vocab);
@@ -1504,13 +1731,13 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
         bso.bs_vocab = df.bs_vocab;
         bso.bs_small = df.bs_small;
         bso.max_batch_p = P;
-        bso.weight_bits = lm_head.bits;
-        bso.group_size  = lm_head.group_size;
+        bso.weight_bits = dh.bits;
+        bso.group_size  = dh.group_size;
         bso.need_topk = true;
         bso.p_mask = 1u << (P - 1u);
-        df.bs_head.init(ctx, lm_head.w.buffer, lm_head.w.offset,
-                        lm_head.s.buffer, lm_head.s.offset,
-                        lm_head.b.buffer, lm_head.b.offset, bso);
+        df.bs_head.init(ctx, dh.w.buffer, dh.w.offset,
+                        dh.s.buffer, dh.s.offset,
+                        dh.b.buffer, dh.b.offset, bso);
     }
 }
 

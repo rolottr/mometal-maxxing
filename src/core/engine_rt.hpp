@@ -93,6 +93,8 @@ struct EngineRuntime {
     std::atomic<double> bpw{0.0};
     std::atomic<int> kv_bits{8};
     std::atomic<int> hc_bits{0};      // 16 = BF16, 8/6/4 = Q8_HC/Q6_HC/Q4_HC, 0 = unknown
+    std::atomic<int> head_bits{0};    // 8/6/4 = Q8/Q6/Q4 lm_head, 0 = unknown
+    std::atomic<int> dflash_bits{0};  // 8/4 = DFlash2 draft precision, 0 = auto/off
     std::atomic<bool> ple_resident{false};
     std::atomic<int> loop_depth{1};
     std::atomic<int64_t> weight_bytes{0};

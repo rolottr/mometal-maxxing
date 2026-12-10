@@ -31,11 +31,17 @@ struct Q4W {
     mi::TensorView w, s, b;
     uint32_t out = 0, in = 0;
     uint32_t experts = 0;   // 0 for a plain matrix
-    mi::TensorView tile;    // optional lane-interleaved Tile288 view from TileQ4Cache
+    mi::TensorView tile;    // optional lane-interleaved Tile288/Tile320 or Q8/Q6/Q4_HC superblock view
+    mi::TensorView expert_meta; // optional [E] uint32_t per-expert (offset_16B:28 | bits:4) for mixed Q2.5 MoE
     uint32_t group_size = 64;
-    uint32_t bits = 4;
+    uint32_t bits = 4;      // 16=bf16, 8=Q8, 4=Q4, 3=Q3 planar, 2=Q2, 25=mixed Q2.5
+    uint32_t tile_bits = 0; // 0=default(8 for HC tile), 8=Q8_HC, 6=Q6_HC, 4=Q4_HC
 
     bool is_bf16() const noexcept { return w.dtype == mi::DType::BF16; }
+    bool is_q3() const noexcept { return bits == 3u; }
+    bool is_q25() const noexcept { return bits == 25u || (bits == 2u && expert_meta.valid()); }
+    bool is_q2() const noexcept { return bits == 2u && !expert_meta.valid(); }
+    bool is_lowbit_moe() const noexcept { return bits == 3u || bits == 2u || bits == 25u; }
 };
 
 inline Q4W load_q4w(const mi::SafetensorsStore& st, const std::string& prefix, uint32_t expected_in = 0) {
@@ -58,13 +64,18 @@ inline Q4W load_q4w(const mi::SafetensorsStore& st, const std::string& prefix, u
             q.bits = 4u;
         } else if (static_cast<uint64_t>(w_words) * 4ull == static_cast<uint64_t>(expected_in)) {
             q.bits = 8u;
+        } else if (static_cast<uint64_t>(w_words) * 32ull == static_cast<uint64_t>(expected_in) * 3ull) {
+            q.bits = 3u;
+        } else if (static_cast<uint64_t>(w_words) * 16ull == static_cast<uint64_t>(expected_in)) {
+            q.bits = 2u;
         } else {
             throw std::runtime_error(prefix + ".weight: packed width does not match expected_in " + std::to_string(expected_in));
         }
+        q.in = expected_in;
     } else {
         q.bits = 4u;
+        q.in = w_words * 8u;
     }
-    q.in = w_words * (32u / q.bits);
     const int64_t s_groups = q.s.shape.back();
     if (s_groups <= 0 || (q.in % static_cast<uint32_t>(s_groups)) != 0u) {
         throw std::runtime_error(prefix + ": scales shape does not divide input dimension");
@@ -72,6 +83,10 @@ inline Q4W load_q4w(const mi::SafetensorsStore& st, const std::string& prefix, u
     q.group_size = q.in / static_cast<uint32_t>(s_groups);
     if (q.group_size != 64u && q.group_size != 32u) {
         throw std::runtime_error(prefix + ": unsupported affine group size " + std::to_string(q.group_size));
+    }
+    if (st.has(prefix + ".expert_meta")) {
+        q.expert_meta = st.get(prefix + ".expert_meta");
+        q.bits = 25u;
     }
     return q;
 }
@@ -87,7 +102,10 @@ struct Dims {
     uint32_t SI = 512;          // shared_expert_intermediate_size
     float eps = 1e-6f;          // rms_norm_eps
     uint32_t max_rows = 512;    // the largest M any encode call receives (prefill chunk size)
-    uint32_t q4_group_size = 64;// affine quantization group size (64 or 32)
+    uint32_t q4_group_size = 64;// dense & shared-expert affine quantization group size (64 or 32)
+    uint32_t moe_group_size = 0;// routed MoE affine group size (0 => same as q4_group_size)
+    uint32_t moe_bits = 4;      // routed MoE bits: 4 (Q4), 3 (Q3_g64), 25 (Q2.5 mixed Q3/Q2_g64)
+    uint32_t hc_bits = 8;       // HyperConnection target bits when hc_bf16: 16 (BF16), 8 (Q8_HC), 6 (Q6_HC), 4 (Q4_HC)
     bool hc_bf16 = false;       // true when HyperConnection mixers are unquantized BF16
 };
 
@@ -248,6 +266,12 @@ public:
     void mark();
     void keep(uint32_t n);
     void encode_keep(id<MTLComputeCommandEncoder> enc);
+    // Tree-exact speculative verify: prepare_tree hashes 3-grams along parent[0..M-1] without mutating hist,
+    // encode_tree runs dilated Conv1D along ancestor hops without mutating conv state, and keep_path + encode_keep
+    // commit ONLY accepted path P[0..keep-1] into hist and conv state.
+    void prepare_tree(const int* tokens, const int32_t* parent, uint32_t M);
+    void encode_tree(id<MTLComputeCommandEncoder> enc, id h, const int32_t* parent, uint32_t M);
+    void keep_path(const uint32_t* path, uint32_t keep);
     // After mark() and the prepare() of M tokens (encoded or not, the GPU not yet run): the same M tokens with a new
     // last one. Recomputes the history and rewrites that row's n-gram embeddings in the prepared slot.
     void refill_last(const int* tokens, uint32_t M);
@@ -256,6 +280,33 @@ public:
     id conv_state_buf() const;
     void get_host_state(std::vector<int64_t>& hist, bool& valid) const;
     void set_host_state(const std::vector<int64_t>& hist, bool valid);
+
+    // Multi-sequence: the live sequence's state (n-gram history, conv state, verify marks) is the one every call above
+    // uses; another sequence parks its own in a Seq. swap_seq exchanges the two (no copies). new_seq: a reset() sequence
+    // with its own conv-state buffers (seq_buffers lists them).
+    struct Seq;
+    struct SeqDeleter { void operator()(Seq* s) const; };
+    using SeqPtr = std::unique_ptr<Seq, SeqDeleter>;
+    SeqPtr new_seq(id<MTLDevice> dev) const;
+    void swap_seq(Seq& s);
+    static std::vector<id> seq_buffers(const Seq& s);
+    // Batched decode: row r of the M rows is the next token of sequence seqs[r] (nullptr: the live one; the sequences are
+    // distinct). prepare_rows hashes each row against its own sequence's history; encode_rows runs the projections and
+    // gate once over the M rows and the conv per row against its own sequence's conv state. No pending keep allowed.
+    void prepare_rows(const int* tokens, uint32_t M, Seq* const* seqs);
+    void encode_rows(id<MTLComputeCommandEncoder> enc, id h, uint32_t M, Seq* const* seqs);
+
+    // Batched speculative verify of contiguous per-sequence spans (sum(n_rows) <= Dims.max_rows). Each span marks its
+    // own sequence's history/conv state so keep_span + encode_keep_span can roll back rejected drafts cleanly.
+    struct Span {
+        Seq* seq = nullptr;   // nullptr = currently live sequence
+        uint32_t row_off = 0;
+        uint32_t n_rows = 0;
+    };
+    void prepare_spans(const int* tokens, const Span* spans, uint32_t n_spans);
+    void encode_spans(id<MTLComputeCommandEncoder> enc, id h, const Span* spans, uint32_t n_spans);
+    void keep_span(Seq* seq, uint32_t keep_n);
+    void encode_keep_span(id<MTLComputeCommandEncoder> enc, Seq* seq, uint32_t row_off);
 
 private:
     struct Impl;   // defined in the part's .mm; the header stays fixed

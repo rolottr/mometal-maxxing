@@ -37,7 +37,24 @@ constexpr char     kTileCacheMagicV2[16] = {'M','O','M','E','T','A','L','_','T',
 constexpr uint64_t kTileCacheVersionV2   = 2ull;
 constexpr char     kTileCacheMagicV3[16] = {'M','O','M','E','T','A','L','_','T','I','L','E','Q','8','V','9'};
 constexpr uint64_t kTileCacheVersionV3   = 9ull;
+constexpr char     kTileCacheMagicV4[16] = {'M','O','M','E','T','A','L','_','T','I','L','E','Q','H','V','2'};
+constexpr uint64_t kTileCacheVersionV4   = 11ull;
 constexpr uint64_t kMaxHeaderBytes       = 100ull * 1024ull * 1024ull;
+
+inline bool is_qhc_kind(TileKind k) noexcept {
+    return k == TileKind::Q8_HC || k == TileKind::Q6_HC || k == TileKind::Q4_HC;
+}
+
+inline bool is_head_quant_kind(TileKind k) noexcept {
+    return k == TileKind::Q6_HEAD || k == TileKind::Q4_HEAD_G32;
+}
+
+inline bool specs_need_v4(const std::vector<TileSpec>& specs) noexcept {
+    for (const auto& sp : specs) {
+        if (sp.kind == TileKind::Q6_HC || sp.kind == TileKind::Q4_HC || is_head_quant_kind(sp.kind)) return true;
+    }
+    return false;
+}
 
 inline bool specs_need_v3(const std::vector<TileSpec>& specs) noexcept {
     for (const auto& sp : specs) {
@@ -425,6 +442,8 @@ bool build_cache_file(const std::string& cache_path,
         const RawTensorLoc* w1 = nullptr;
         const RawTensorLoc* s1 = nullptr;
         const RawTensorLoc* b1 = nullptr;
+        uint32_t src_bits = 4u;
+        uint32_t src_gs = 64u;
     };
 
     std::vector<BuildJob> jobs;
@@ -442,7 +461,7 @@ bool build_cache_file(const std::string& cache_path,
         if (sp.kind == TileKind::BF16_ALIGNED) {
             if ((sp.K & 7u) != 0u) return false;
             if (!find_bf16(sp.src_prefix0, sp.N, sp.K, job.w0)) return false;
-        } else if (sp.kind == TileKind::Q8_HC) {
+        } else if (is_qhc_kind(sp.kind)) {
             if ((sp.K & 255u) != 0u) return false;
             if (sp.src_prefix1.empty()) {
                 if (!find_bf16(sp.src_prefix0, sp.N, sp.K, job.w0)) return false;
@@ -460,6 +479,36 @@ bool build_cache_file(const std::string& cache_path,
                     w1.nbytes != static_cast<size_t>(w1.shape[0]) * static_cast<size_t>(sp.K) * 2u) return false;
                 job.w0 = &w0;
                 job.w1 = &w1;
+            }
+        } else if (is_head_quant_kind(sp.kind)) {
+            if ((sp.K & 255u) != 0u) return false;
+            auto iw = raw_idx.find(sp.src_prefix0 + ".weight");
+            if (iw == raw_idx.end()) return false;
+            const RawTensorLoc& w = iw->second;
+            if (w.shape.size() != 2 || static_cast<uint64_t>(w.shape[0]) != sp.N) return false;
+            if (w.dtype == DType::BF16 && static_cast<uint64_t>(w.shape[1]) == sp.K &&
+                w.nbytes == static_cast<size_t>(sp.N) * sp.K * 2u) {
+                job.w0 = &w;
+                job.src_bits = 16u;
+                job.src_gs = 0u;
+            } else if (w.dtype == DType::U32) {
+                auto is = raw_idx.find(sp.src_prefix0 + ".scales");
+                auto ib = raw_idx.find(sp.src_prefix0 + ".biases");
+                if (is == raw_idx.end() || ib == raw_idx.end()) return false;
+                const RawTensorLoc& s = is->second;
+                const RawTensorLoc& b = ib->second;
+                if (s.dtype != DType::BF16 || b.dtype != DType::BF16) return false;
+                if (s.shape.size() != 2 || b.shape.size() != 2) return false;
+                if (static_cast<uint64_t>(s.shape[0]) != sp.N || static_cast<uint64_t>(b.shape[0]) != sp.N) return false;
+                if (s.shape[1] != b.shape[1] || s.shape[1] <= 0) return false;
+                const uint32_t gs = static_cast<uint32_t>(sp.K / static_cast<uint64_t>(s.shape[1]));
+                const uint32_t bits = static_cast<uint32_t>((static_cast<uint64_t>(w.shape[1]) * 32ull) / sp.K);
+                if ((gs != 32u && gs != 64u) || (bits != 8u && bits != 4u)) return false;
+                job.w0 = &w; job.s0 = &s; job.b0 = &b;
+                job.src_bits = bits;
+                job.src_gs = gs;
+            } else {
+                return false;
             }
         } else {
             if ((sp.K & 63u) != 0u) return false;
@@ -540,13 +589,27 @@ bool build_cache_file(const std::string& cache_path,
                 const uint8_t* w0 = reinterpret_cast<const uint8_t*>(maps[job.w0->shard_idx].ptr) + job.w0->byte_offset;
                 if (sp.kind == TileKind::BF16_ALIGNED) {
                     std::memcpy(scratch.data(), w0, rec.data_nbytes);
-                } else if (sp.kind == TileKind::Q8_HC) {
+                } else if (is_qhc_kind(sp.kind)) {
                     const uint32_t n0 = static_cast<uint32_t>(job.w0->shape[0]);
                     const uint8_t* w1 = job.w1
                         ? (reinterpret_cast<const uint8_t*>(maps[job.w1->shard_idx].ptr) + job.w1->byte_offset)
                         : nullptr;
                     const uint32_t n1 = job.w1 ? static_cast<uint32_t>(job.w1->shape[0]) : 0u;
-                    TileQ4Cache::repack_q8_hc(w0, n0, w1, n1, sp.K, scratch.data());
+                    if (sp.kind == TileKind::Q8_HC) {
+                        TileQ4Cache::repack_q8_hc(w0, n0, w1, n1, sp.K, scratch.data());
+                    } else if (sp.kind == TileKind::Q6_HC) {
+                        TileQ4Cache::repack_q6_hc(w0, n0, w1, n1, sp.K, scratch.data());
+                    } else {
+                        TileQ4Cache::repack_q4_hc(w0, n0, w1, n1, sp.K, scratch.data());
+                    }
+                } else if (is_head_quant_kind(sp.kind)) {
+                    const uint8_t* s0 = job.s0 ? (reinterpret_cast<const uint8_t*>(maps[job.s0->shard_idx].ptr) + job.s0->byte_offset) : nullptr;
+                    const uint8_t* b0 = job.b0 ? (reinterpret_cast<const uint8_t*>(maps[job.b0->shard_idx].ptr) + job.b0->byte_offset) : nullptr;
+                    if (sp.kind == TileKind::Q6_HEAD) {
+                        TileQ4Cache::repack_q6_head_g32(w0, s0, b0, sp.N, sp.K, job.src_bits, job.src_gs, scratch.data());
+                    } else {
+                        TileQ4Cache::repack_q4_head_g32(w0, s0, b0, sp.N, sp.K, job.src_bits, job.src_gs, scratch.data());
+                    }
                 } else {
                     const uint8_t* s0 = reinterpret_cast<const uint8_t*>(maps[job.s0->shard_idx].ptr) + job.s0->byte_offset;
                     const uint8_t* b0 = reinterpret_cast<const uint8_t*>(maps[job.b0->shard_idx].ptr) + job.b0->byte_offset;
@@ -841,6 +904,163 @@ void TileQ4Cache::repack_q8_hc(const uint8_t* w0_bf16, uint32_t N0,
     }
 }
 
+namespace {
+
+inline void quantize_g16_ols_hc(const uint16_t* grp, uint32_t maxq, int ols_iters,
+                                uint8_t q_out[16], __fp16& sc_out, __fp16& bi_out) noexcept {
+    auto bf16_to_f32 = [](uint16_t b) noexcept -> float {
+        const uint32_t u = static_cast<uint32_t>(b) << 16u;
+        float f = 0.0f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    float vals[16];
+    float lo = bf16_to_f32(grp[0]);
+    float hi = lo;
+    vals[0] = lo;
+    for (uint32_t i = 1u; i < 16u; ++i) {
+        const float v = bf16_to_f32(grp[i]);
+        vals[i] = v;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    const __fp16 bi_h0 = static_cast<__fp16>(lo);
+    float bi_q = static_cast<float>(bi_h0);
+    const float span = hi - bi_q;
+    __fp16 sc_h = static_cast<__fp16>((span > 0.0f) ? (span / static_cast<float>(maxq)) : 0.0f);
+    __fp16 bi_h = bi_h0;
+    float sc_q = static_cast<float>(sc_h);
+    if (span > 0.0f && sc_q == 0.0f) {
+        const uint16_t min_sub = 1u;
+        std::memcpy(&sc_h, &min_sub, sizeof(sc_h));
+        sc_q = static_cast<float>(sc_h);
+    }
+    auto quantize_16 = [&](float sc_v, float bi_v) {
+        const float inv = (sc_v > 0.0f) ? (1.0f / sc_v) : 0.0f;
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            const long qi = std::lrintf((vals[i] - bi_v) * inv);
+            q_out[i] = static_cast<uint8_t>(std::clamp<long>(qi, 0L, static_cast<long>(maxq)));
+        }
+    };
+    quantize_16(sc_q, bi_q);
+    if (sc_q > 0.0f) {
+        float wm = 0.0f;
+        for (uint32_t i = 0u; i < 16u; ++i) wm += vals[i];
+        wm *= (1.0f / 16.0f);
+        for (int it = 0; it < ols_iters; ++it) {
+            float qm = 0.0f;
+            for (uint32_t i = 0u; i < 16u; ++i) qm += static_cast<float>(q_out[i]);
+            qm *= (1.0f / 16.0f);
+            float num = 0.0f, den = 0.0f;
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const float qd = static_cast<float>(q_out[i]) - qm;
+                num += qd * (vals[i] - wm);
+                den += qd * qd;
+            }
+            if (den <= 0.0f) break;
+            const float sc_opt = num / den;
+            const float bi_opt = wm - sc_opt * qm;
+            const __fp16 sc_c = static_cast<__fp16>(sc_opt);
+            const __fp16 bi_c = static_cast<__fp16>(bi_opt);
+            const float sc_cf = static_cast<float>(sc_c);
+            if (!(sc_cf > 0.0f) || !std::isfinite(sc_cf) || !std::isfinite(static_cast<float>(bi_c))) break;
+            sc_h = sc_c; bi_h = bi_c;
+            sc_q = sc_cf; bi_q = static_cast<float>(bi_c);
+            quantize_16(sc_q, bi_q);
+        }
+    }
+    sc_out = sc_h;
+    bi_out = bi_h;
+}
+
+} // namespace
+
+void TileQ4Cache::repack_q6_hc(const uint8_t* w0_bf16, uint32_t N0,
+                               const uint8_t* w1_bf16, uint32_t N1,
+                               uint32_t K, uint8_t* dst) {
+    // Interleaved 16B-per-g16 superblock layout (16 groups * 16B = 256B per 256 weights):
+    // Each 16-weight group q is ONE 128-bit uint4 load:
+    //   v.x: lo4 of weights 0..7   (0..3 in lo16, 4..7 in hi16 -> half2 pairs (0,4),(1,5),(2,6),(3,7))
+    //   v.y: lo4 of weights 8..15  (8..11 in lo16, 12..15 in hi16 -> half2 pairs (8,12),(9,13),(10,14),(11,15))
+    //   v.z: hi2 of weights 0..15 pre-paired for half2:
+    //        (0..3 -> bits 0..7, 8..11 -> bits 8..15, 4..7 -> bits 16..23, 12..15 -> bits 24..31)
+    //   v.w: FP16 (scale, bias) packed as half2.
+    const uint32_t N = N0 + N1;
+    const uint32_t n_sb = K >> 8u;
+    const uint16_t* p0 = reinterpret_cast<const uint16_t*>(w0_bf16);
+    const uint16_t* p1 = reinterpret_cast<const uint16_t*>(w1_bf16);
+
+    for (uint32_t r = 0u; r < N; ++r) {
+        const uint16_t* rp = (r < N0) ? (p0 + static_cast<size_t>(r) * K)
+                                      : (p1 + static_cast<size_t>(r - N0) * K);
+        uint8_t* row_dst = dst + static_cast<size_t>(r) * n_sb * 256ull;
+        for (uint32_t s = 0u; s < n_sb; ++s) {
+            uint32_t* blk_u32 = reinterpret_cast<uint32_t*>(row_dst + static_cast<size_t>(s) * 256ull);
+            for (uint32_t g = 0u; g < 16u; ++g) {
+                const uint16_t* grp = rp + static_cast<size_t>(s) * 256u + static_cast<size_t>(g) * 16u;
+                uint8_t q[16];
+                __fp16 sc_h = 0, bi_h = 0;
+                quantize_g16_ols_hc(grp, 63u, 3, q, sc_h, bi_h);
+                uint32_t lo0 = 0u, lo1 = 0u, hi2 = 0u;
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    lo0 |= static_cast<uint32_t>(q[i] & 0xFu) << (4u * i);
+                    lo1 |= static_cast<uint32_t>(q[8u + i] & 0xFu) << (4u * i);
+                }
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    hi2 |= static_cast<uint32_t>((q[i]       >> 4u) & 0x3u) << (2u * i);
+                    hi2 |= static_cast<uint32_t>((q[8u + i]  >> 4u) & 0x3u) << (8u + 2u * i);
+                    hi2 |= static_cast<uint32_t>((q[4u + i]  >> 4u) & 0x3u) << (16u + 2u * i);
+                    hi2 |= static_cast<uint32_t>((q[12u + i] >> 4u) & 0x3u) << (24u + 2u * i);
+                }
+                uint16_t sb16[2];
+                std::memcpy(&sb16[0], &sc_h, 2u);
+                std::memcpy(&sb16[1], &bi_h, 2u);
+                uint32_t sb_u32 = 0u;
+                std::memcpy(&sb_u32, sb16, 4u);
+                blk_u32[g * 4u + 0u] = lo0;
+                blk_u32[g * 4u + 1u] = lo1;
+                blk_u32[g * 4u + 2u] = hi2;
+                blk_u32[g * 4u + 3u] = sb_u32;
+            }
+        }
+    }
+}
+
+void TileQ4Cache::repack_q4_hc(const uint8_t* w0_bf16, uint32_t N0,
+                               const uint8_t* w1_bf16, uint32_t N1,
+                               uint32_t K, uint8_t* dst) {
+    const uint32_t N = N0 + N1;
+    const uint32_t n_sb = K >> 8u;
+    const uint16_t* p0 = reinterpret_cast<const uint16_t*>(w0_bf16);
+    const uint16_t* p1 = reinterpret_cast<const uint16_t*>(w1_bf16);
+
+    for (uint32_t r = 0u; r < N; ++r) {
+        const uint16_t* rp = (r < N0) ? (p0 + static_cast<size_t>(r) * K)
+                                      : (p1 + static_cast<size_t>(r - N0) * K);
+        uint8_t* row_dst = dst + static_cast<size_t>(r) * n_sb * 192ull;
+        for (uint32_t s = 0u; s < n_sb; ++s) {
+            uint8_t* blk = row_dst + static_cast<size_t>(s) * 192ull;
+            uint32_t* lo4_blk = reinterpret_cast<uint32_t*>(blk);
+            __fp16* sb_blk = reinterpret_cast<__fp16*>(blk + 128ull);
+            for (uint32_t g = 0u; g < 16u; ++g) {
+                const uint16_t* grp = rp + static_cast<size_t>(s) * 256u + static_cast<size_t>(g) * 16u;
+                uint8_t q[16];
+                __fp16 sc_h = 0, bi_h = 0;
+                quantize_g16_ols_hc(grp, 15u, 4, q, sc_h, bi_h);
+                uint32_t lo0 = 0u, lo1 = 0u;
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    lo0 |= static_cast<uint32_t>(q[i] & 0xFu) << (4u * i);
+                    lo1 |= static_cast<uint32_t>(q[8u + i] & 0xFu) << (4u * i);
+                }
+                lo4_blk[g * 2u + 0u] = lo0;
+                lo4_blk[g * 2u + 1u] = lo1;
+                sb_blk[g * 2u + 0u] = sc_h;
+                sb_blk[g * 2u + 1u] = bi_h;
+            }
+        }
+    }
+}
+
 bool TileQ4Cache::open_or_build(id device_id, const std::string& model_dir,
                                 const std::vector<TileSpec>& specs, bool prefetch_now) {
     release();
@@ -870,16 +1090,17 @@ bool TileQ4Cache::open_or_build(id device_id, const std::string& model_dir,
         });
     }
 
-    const bool use_v3 = specs_need_v3(specs);
-    const bool use_v2 = !use_v3 && specs_need_v2(specs);
-    const char* magic = use_v3 ? kTileCacheMagicV3 : (use_v2 ? kTileCacheMagicV2 : kTileCacheMagicV1);
-    const uint64_t version = use_v3 ? kTileCacheVersionV3 : (use_v2 ? kTileCacheVersionV2 : kTileCacheVersionV1);
+    const bool use_v4 = specs_need_v4(specs);
+    const bool use_v3 = !use_v4 && specs_need_v3(specs);
+    const bool use_v2 = !use_v4 && !use_v3 && specs_need_v2(specs);
+    const char* magic = use_v4 ? kTileCacheMagicV4 : (use_v3 ? kTileCacheMagicV3 : (use_v2 ? kTileCacheMagicV2 : kTileCacheMagicV1));
+    const uint64_t version = use_v4 ? kTileCacheVersionV4 : (use_v3 ? kTileCacheVersionV3 : (use_v2 ? kTileCacheVersionV2 : kTileCacheVersionV1));
 
     uint64_t fp_lo = 0, fp_hi = 0;
     std::string hex16;
     compute_fingerprint(shards, specs, magic, version, fp_lo, fp_hi, hex16);
 
-    const std::string path = cache_dir + (use_v3 ? "/tileq4_q8hc_" : (use_v2 ? "/tileq4_t320_" : "/tileq4_")) + hex16 + ".bin";
+    const std::string path = cache_dir + (use_v4 ? "/tileq4_qhc_" : (use_v3 ? "/tileq4_q8hc_" : (use_v2 ? "/tileq4_t320_" : "/tileq4_"))) + hex16 + ".bin";
     const std::string lock_path = path + ".lock";
     const size_t page_size = static_cast<size_t>(getpagesize());
 
@@ -998,6 +1219,265 @@ std::vector<id> TileQ4Cache::mtl_buffers() const {
         if (sr.mtl_buffer != nil) out.push_back(sr.mtl_buffer);
     }
     return out;
+}
+
+namespace {
+
+inline float tc_bf16_to_f32(uint16_t b) noexcept {
+    const uint32_t u = static_cast<uint32_t>(b) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline uint16_t tc_f32_to_bf16(float x) noexcept {
+    if (!std::isfinite(x)) return 0u;
+    uint32_t u = 0u;
+    std::memcpy(&u, &x, sizeof(u));
+    const uint32_t r = 0x7FFFu + ((u >> 16u) & 1u);
+    return static_cast<uint16_t>((u + r) >> 16u);
+}
+
+inline void dequant_head_row_f32(const uint8_t* w_src, const uint8_t* s_src, const uint8_t* b_src,
+                                 uint32_t row, uint32_t K, uint32_t src_bits, uint32_t src_gs, float* dst) noexcept {
+    if (src_bits == 16u) {
+        const uint8_t* rp = w_src + static_cast<size_t>(row) * K * 2ull;
+        for (uint32_t k = 0u; k < K; ++k) {
+            uint16_t h = 0u;
+            std::memcpy(&h, rp + k * 2u, 2u);
+            dst[k] = tc_bf16_to_f32(h);
+        }
+        return;
+    }
+    const uint32_t ng = K / src_gs;
+    const uint32_t per_word = 32u / src_bits;
+    const uint32_t wpg = src_gs / per_word;
+    const uint32_t row_words = K / per_word;
+    const uint32_t mask = (1u << src_bits) - 1u;
+    const uint8_t* wr = w_src + static_cast<size_t>(row) * row_words * 4ull;
+    const uint8_t* sr = s_src + static_cast<size_t>(row) * ng * 2ull;
+    const uint8_t* br = b_src + static_cast<size_t>(row) * ng * 2ull;
+    for (uint32_t g = 0u; g < ng; ++g) {
+        uint16_t sh = 0u, bh = 0u;
+        std::memcpy(&sh, sr + g * 2u, 2u);
+        std::memcpy(&bh, br + g * 2u, 2u);
+        const float sc = tc_bf16_to_f32(sh), bi = tc_bf16_to_f32(bh);
+        float* dg = dst + g * src_gs;
+        for (uint32_t wi = 0u; wi < wpg; ++wi) {
+            uint32_t wd = 0u;
+            std::memcpy(&wd, wr + (g * wpg + wi) * 4u, 4u);
+            for (uint32_t k = 0u; k < per_word; ++k) {
+                dg[wi * per_word + k] = static_cast<float>((wd >> (k * src_bits)) & mask) * sc + bi;
+            }
+        }
+    }
+}
+
+inline void quantize_g32_ols_f16(const float vals[32], uint32_t maxq, int ols_iters,
+                                 uint8_t q_out[32], __fp16& sc_out, __fp16& bi_out) noexcept {
+    float lo = vals[0], hi = vals[0], wm = vals[0];
+    for (uint32_t i = 1u; i < 32u; ++i) {
+        const float v = vals[i];
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+        wm += v;
+    }
+    wm *= (1.0f / 32.0f);
+    __fp16 bi_h = static_cast<__fp16>(lo);
+    float bi_q = static_cast<float>(bi_h);
+    const float span = hi - bi_q;
+    __fp16 sc_h = static_cast<__fp16>((span > 0.0f) ? (span / float(maxq)) : 0.0f);
+    float sc_q = static_cast<float>(sc_h);
+    if (span > 0.0f && sc_q == 0.0f) {
+        const uint16_t min_sub = 1u;
+        std::memcpy(&sc_h, &min_sub, 2u);
+        sc_q = static_cast<float>(sc_h);
+    }
+    auto assign_q = [&](float sc_v, float bi_v) {
+        const float inv = (sc_v > 0.0f) ? (1.0f / sc_v) : 0.0f;
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const long qi = std::lrintf((vals[i] - bi_v) * inv);
+            q_out[i] = static_cast<uint8_t>(std::clamp<long>(qi, 0L, static_cast<long>(maxq)));
+        }
+    };
+    assign_q(sc_q, bi_q);
+    if (sc_q > 0.0f) {
+        for (int it = 0; it < ols_iters; ++it) {
+            float qm = 0.0f;
+            for (uint32_t i = 0u; i < 32u; ++i) qm += static_cast<float>(q_out[i]);
+            qm *= (1.0f / 32.0f);
+            float num = 0.0f, den = 0.0f;
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                const float qd = static_cast<float>(q_out[i]) - qm;
+                num += qd * (vals[i] - wm);
+                den += qd * qd;
+            }
+            if (den <= 0.0f) break;
+            const float sc_opt = num / den;
+            const float bi_opt = wm - sc_opt * qm;
+            const __fp16 sc_c = static_cast<__fp16>(sc_opt);
+            const __fp16 bi_c = static_cast<__fp16>(bi_opt);
+            const float sc_cf = static_cast<float>(sc_c);
+            if (!(sc_cf > 0.0f) || !std::isfinite(sc_cf) || !std::isfinite(static_cast<float>(bi_c))) break;
+            sc_h = sc_c; bi_h = bi_c;
+            sc_q = sc_cf; bi_q = static_cast<float>(bi_c);
+            assign_q(sc_q, bi_q);
+        }
+    }
+    sc_out = sc_h;
+    bi_out = bi_h;
+}
+
+inline void quantize_g32_ols_bf16(const float vals[32], uint32_t maxq, int ols_iters,
+                                  uint8_t q_out[32], uint16_t& sc_bf, uint16_t& bi_bf) noexcept {
+    float lo = vals[0], hi = vals[0], wm = vals[0];
+    for (uint32_t i = 1u; i < 32u; ++i) {
+        const float v = vals[i];
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+        wm += v;
+    }
+    wm *= (1.0f / 32.0f);
+    uint16_t bi_h = tc_f32_to_bf16(lo);
+    float bi_q = tc_bf16_to_f32(bi_h);
+    const float span = hi - bi_q;
+    uint16_t sc_h = tc_f32_to_bf16((span > 0.0f) ? (span / float(maxq)) : 0.0f);
+    float sc_q = tc_bf16_to_f32(sc_h);
+    auto assign_q = [&](float sc_v, float bi_v) {
+        const float inv = (sc_v > 0.0f) ? (1.0f / sc_v) : 0.0f;
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const long qi = std::lrintf((vals[i] - bi_v) * inv);
+            q_out[i] = static_cast<uint8_t>(std::clamp<long>(qi, 0L, static_cast<long>(maxq)));
+        }
+    };
+    assign_q(sc_q, bi_q);
+    if (sc_q > 0.0f) {
+        for (int it = 0; it < ols_iters; ++it) {
+            float qm = 0.0f;
+            for (uint32_t i = 0u; i < 32u; ++i) qm += static_cast<float>(q_out[i]);
+            qm *= (1.0f / 32.0f);
+            float num = 0.0f, den = 0.0f;
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                const float qd = static_cast<float>(q_out[i]) - qm;
+                num += qd * (vals[i] - wm);
+                den += qd * qd;
+            }
+            if (den <= 0.0f) break;
+            const float sc_opt = num / den;
+            const float bi_opt = wm - sc_opt * qm;
+            const uint16_t sc_c = tc_f32_to_bf16(sc_opt);
+            const uint16_t bi_c = tc_f32_to_bf16(bi_opt);
+            const float sc_cf = tc_bf16_to_f32(sc_c);
+            if (!(sc_cf > 0.0f) || !std::isfinite(sc_cf) || !std::isfinite(tc_bf16_to_f32(bi_c))) break;
+            sc_h = sc_c; bi_h = bi_c;
+            sc_q = sc_cf; bi_q = tc_bf16_to_f32(bi_c);
+            assign_q(sc_q, bi_q);
+        }
+    }
+    sc_bf = sc_h;
+    bi_bf = bi_h;
+}
+
+} // namespace
+
+void TileQ4Cache::repack_q6_head_g32(const uint8_t* w_src, const uint8_t* s_src, const uint8_t* b_src,
+                                     uint32_t N, uint32_t K, uint32_t src_bits, uint32_t src_gs, uint8_t* dst) {
+    // 224B per 256 weights: bytes 0..127 = 8x uint4 lo4, bytes 128..191 = 8x uint2 hi2_paired, bytes 192..223 = 8x half2 sb.
+    const uint32_t n_sb = K >> 8u;
+    auto run_rows = [&](uint32_t r0, uint32_t r1) {
+        std::vector<float> row_f(K);
+        for (uint32_t r = r0; r < r1; ++r) {
+            dequant_head_row_f32(w_src, s_src, b_src, r, K, src_bits, src_gs, row_f.data());
+            uint8_t* row_dst = dst + static_cast<size_t>(r) * n_sb * 224ull;
+            for (uint32_t s = 0u; s < n_sb; ++s) {
+                uint8_t* blk = row_dst + static_cast<size_t>(s) * 224ull;
+                uint32_t* lo4_blk = reinterpret_cast<uint32_t*>(blk + 0ull);
+                uint32_t* hi2_blk = reinterpret_cast<uint32_t*>(blk + 128ull);
+                __fp16*   sb_blk  = reinterpret_cast<__fp16*>(blk + 192ull);
+                for (uint32_t g = 0u; g < 8u; ++g) {
+                    uint8_t q[32];
+                    __fp16 sc_h = 0, bi_h = 0;
+                    quantize_g32_ols_f16(row_f.data() + s * 256u + g * 32u, 63u, 3, q, sc_h, bi_h);
+                    for (uint32_t w = 0u; w < 4u; ++w) {
+                        uint32_t lo = 0u;
+                        for (uint32_t i = 0u; i < 8u; ++i) lo |= static_cast<uint32_t>(q[w * 8u + i] & 0xFu) << (4u * i);
+                        lo4_blk[g * 4u + w] = lo;
+                    }
+                    for (uint32_t h = 0u; h < 2u; ++h) {
+                        const uint8_t* qh = q + h * 16u;
+                        uint32_t hi2 = 0u;
+                        for (uint32_t i = 0u; i < 4u; ++i) {
+                            hi2 |= static_cast<uint32_t>((qh[i]       >> 4u) & 0x3u) << (2u * i);
+                            hi2 |= static_cast<uint32_t>((qh[8u + i]  >> 4u) & 0x3u) << (8u + 2u * i);
+                            hi2 |= static_cast<uint32_t>((qh[4u + i]  >> 4u) & 0x3u) << (16u + 2u * i);
+                            hi2 |= static_cast<uint32_t>((qh[12u + i] >> 4u) & 0x3u) << (24u + 2u * i);
+                        }
+                        hi2_blk[g * 2u + h] = hi2;
+                    }
+                    sb_blk[g * 2u + 0u] = sc_h;
+                    sb_blk[g * 2u + 1u] = bi_h;
+                }
+            }
+        }
+    };
+    const unsigned nt = (N >= 4096u) ? std::max(1u, std::min<unsigned>(8u, std::thread::hardware_concurrency())) : 1u;
+    if (nt <= 1u) {
+        run_rows(0u, N);
+        return;
+    }
+    std::vector<std::thread> threads;
+    threads.reserve(nt);
+    for (unsigned t = 0u; t < nt; ++t) {
+        const uint32_t r0 = static_cast<uint32_t>((static_cast<uint64_t>(N) * t) / nt);
+        const uint32_t r1 = static_cast<uint32_t>((static_cast<uint64_t>(N) * (t + 1u)) / nt);
+        threads.emplace_back(run_rows, r0, r1);
+    }
+    for (auto& th : threads) th.join();
+}
+
+void TileQ4Cache::repack_q4_head_g32(const uint8_t* w_src, const uint8_t* s_src, const uint8_t* b_src,
+                                     uint32_t N, uint32_t K, uint32_t src_bits, uint32_t src_gs, uint8_t* dst) {
+    size_t w_off, w_nb, s_off, s_nb, b_off, b_nb, tot;
+    q4_head_g32_layout(N, K, w_off, w_nb, s_off, s_nb, b_off, b_nb, tot);
+    uint32_t* w_dst = reinterpret_cast<uint32_t*>(dst + w_off);
+    uint16_t* s_dst = reinterpret_cast<uint16_t*>(dst + s_off);
+    uint16_t* b_dst = reinterpret_cast<uint16_t*>(dst + b_off);
+    const uint32_t ng = K >> 5u;
+    const uint32_t row_words = K >> 3u;
+    auto run_rows = [&](uint32_t r0, uint32_t r1) {
+        std::vector<float> row_f(K);
+        for (uint32_t r = r0; r < r1; ++r) {
+            dequant_head_row_f32(w_src, s_src, b_src, r, K, src_bits, src_gs, row_f.data());
+            uint32_t* wr = w_dst + static_cast<size_t>(r) * row_words;
+            uint16_t* sr = s_dst + static_cast<size_t>(r) * ng;
+            uint16_t* br = b_dst + static_cast<size_t>(r) * ng;
+            for (uint32_t g = 0u; g < ng; ++g) {
+                uint8_t q[32];
+                uint16_t sc_bf = 0u, bi_bf = 0u;
+                quantize_g32_ols_bf16(row_f.data() + g * 32u, 15u, 3, q, sc_bf, bi_bf);
+                sr[g] = sc_bf;
+                br[g] = bi_bf;
+                for (uint32_t w = 0u; w < 4u; ++w) {
+                    uint32_t u = 0u;
+                    for (uint32_t i = 0u; i < 8u; ++i) u |= static_cast<uint32_t>(q[w * 8u + i] & 0xFu) << (4u * i);
+                    wr[g * 4u + w] = u;
+                }
+            }
+        }
+    };
+    const unsigned nt = (N >= 4096u) ? std::max(1u, std::min<unsigned>(8u, std::thread::hardware_concurrency())) : 1u;
+    if (nt <= 1u) {
+        run_rows(0u, N);
+        return;
+    }
+    std::vector<std::thread> threads;
+    threads.reserve(nt);
+    for (unsigned t = 0u; t < nt; ++t) {
+        const uint32_t r0 = static_cast<uint32_t>((static_cast<uint64_t>(N) * t) / nt);
+        const uint32_t r1 = static_cast<uint32_t>((static_cast<uint64_t>(N) * (t + 1u)) / nt);
+        threads.emplace_back(run_rows, r0, r1);
+    }
+    for (auto& th : threads) th.join();
 }
 
 std::string TileQ4Cache::detect_key_prefix(const std::string& model_dir, const std::string& suffix,

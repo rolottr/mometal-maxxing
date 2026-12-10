@@ -1,6 +1,7 @@
 // Pure C++20 CLI entry point (zero ObjC++ / zero Metal headers).
 
 #include "cli.hpp"
+#include "engine_rt.hpp"
 #include "ane_builder.hpp"
 #include "ane_policy.hpp"
 #include "json.hpp"
@@ -59,6 +60,10 @@ ModelLoadConfig Cli::make_load_config() const {
     cfg.dflash_explicit = dflash_explicit;
     cfg.exact_nvfp4_act = exact_nvfp4_act;
     cfg.ple_resident = ple_resident;
+    cfg.hc_bits = hc_bits;
+    cfg.moe_bits = moe_bits;
+    cfg.head_bits = head_bits;
+    cfg.dflash_bits = dflash_bits;
     cfg.edit_scale = edit_opt.scale;
     cfg.loop_opt = loop_opt;
     cfg.edit_opt = edit_opt;
@@ -202,6 +207,13 @@ void Cli::prepare_ane_models() {
 
 // Loads the model, and the tokenizer for the commands that need one, then runs the command.
 int Cli::run_command() {
+    {
+        auto& rt = engine_rt();
+        rt.spec_mode.store(static_cast<int>(spec_mode), std::memory_order_relaxed);
+        rt.max_verify_tokens.store(max_verify_tokens, std::memory_order_relaxed);
+        rt.df_chain_blocks.store(df_chain_blocks, std::memory_order_relaxed);
+        rt.dyn_horizon.store(dyn_horizon, std::memory_order_relaxed);
+    }
     prepare_ane_models();
 
     const bool need_tokenizer = (cmd == "serve" || cmd == "run" || cmd == "chat" ||
@@ -408,6 +420,16 @@ int Cli::serve() {
     srv_cfg.cors_origin = cors_origin;
     srv_cfg.api_key = api_key;
     srv_cfg.default_effort = effort;
+    srv_cfg.max_batch = max_batch;
+    srv_cfg.version = std::string(mometal_version()) + " (" + mometal_git_hash() + ")";
+    {
+        EngineRuntime& rt = engine_rt();
+        rt.kv_bits.store(kv_bits);
+        rt.ple_resident.store(ple_resident);
+        if (loop_opt.depth > 0) rt.loop_depth.store(loop_opt.depth);
+        rt.set_drafter(model->has_dflash() ? "dflash" : (model->has_mtp() ? "mtp" : "off"));
+        rt.weight_bytes.store(static_cast<int64_t>(model->info().mapped_weight_bytes));
+    }
     run_http_server(*model, tok, srv_cfg);
     return 0;
 }

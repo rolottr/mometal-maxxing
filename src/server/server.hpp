@@ -22,6 +22,10 @@ struct ServerConfig {
     std::string api_key;
     // Default reasoning effort for OpenAI requests that omit reasoning_effort / enable_thinking (default: "none").
     std::string default_effort = "none";
+    // Concurrent requests with isolated model state (--max-batch, 1..4); 1 = one request at a time.
+    int max_batch = 1;
+    // Reported by GET /v1/engine/info.
+    std::string version;
 };
 
 void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg);

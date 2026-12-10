@@ -116,6 +116,7 @@ struct Qsa::Impl {
     QsaDims d;
     id<MTLDevice> dev = nil;
     id<MTLComputePipelineState> prep = nil, score2 = nil, score8 = nil, topk = nil, attn = nil, attn32 = nil, topk_part = nil, topk_merge = nil;
+    id<MTLComputePipelineState> score_tree_tail = nil, topk_tree = nil, topk_part_tree = nil, topk_merge_tree = nil, attn_tree = nil, commit_path = nil;
     id<MTLBuffer> proj = nil, q = nil, sel = nil, cnt = nil, scores = nil, cand_s = nil, cand_i = nil;
     uint32_t sel_stride = 0;
     uint32_t topk_tg = 1024u;
@@ -202,6 +203,23 @@ void Qsa::init(id<MTLDevice> dev, const QsaDims& d) {
         const std::vector<std::pair<uint32_t, bool>> attn_b = {{mi::fc::FC_KV_PAGED, d.paged}};
         I.attn   = qsa_tfc_pipeline(dev, lib, "tfc_qsa_attn_bk16", attn_u32, attn_b, 0u);
         I.attn32 = qsa_tfc_pipeline(dev, lib, "tfc_qsa_attn_bk32", attn_u32, attn_b, 0u);
+        // Tree-exact QSA pipelines
+        I.score_tree_tail = qsa_tfc_pipeline(
+            dev, lib, "tfc_qsa_score_tree_tail",
+            {{mi::fc::FC_DIM_N, d.IH}, {mi::fc::FC_DIM_K, d.compress}},
+            {{mi::fc::FC_BKEYS_F16, d.bkeys_f16}}, 0x8u);
+        const bool tg512 = (I.topk_tg == 512u);
+        I.topk_tree = qsa_tfc_pipeline(dev, lib, tg512 ? "tfc_qsa_topk_whole_tree_tg512" : "tfc_qsa_topk_whole_tree",
+                                       {{mi::fc::FC_DIM_K, d.compress}});
+        I.topk_part_tree = qsa_tfc_pipeline(dev, lib, tg512 ? "tfc_qsa_topk_part_tree_tg512" : "tfc_qsa_topk_part_tree",
+                                            {{mi::fc::FC_DIM_K, d.compress}});
+        I.topk_merge_tree = qsa_tfc_pipeline(dev, lib, tg512 ? "tfc_qsa_topk_merge_tree_tg512" : "tfc_qsa_topk_merge_tree",
+                                             {{mi::fc::FC_DIM_K, d.compress}});
+        I.attn_tree = qsa_tfc_pipeline(dev, lib, "tfc_qsa_attn_tree_bk16", attn_u32, attn_b, 0u);
+        I.commit_path = qsa_tfc_pipeline(
+            dev, lib, d.paged ? "tfc_qsa_commit_path_paged" : "tfc_qsa_commit_path_flat",
+            {{mi::fc::FC_DIM_K, d.compress}},
+            {{mi::fc::FC_BKEYS_F16, d.bkeys_f16}}, d.paged ? 0x12u : 0x2u);
     }
     for (id<MTLComputePipelineState> ps : {I.topk, I.topk_part, I.topk_merge})
         if ([ps maxTotalThreadsPerThreadgroup] < I.topk_tg)
@@ -226,6 +244,7 @@ QsaState Qsa::new_state(uint32_t tokens) {
     Impl& I = *impl_;
     QsaState s;
     s.ring = I.buffer(size_t(ring_rows(I.d)) * I.d.ID * 4u);
+    s.tree_raw_k = I.buffer(size_t(32u) * I.d.ID * 4u);
     if (!I.d.paged) {
         s.blocks = tokens / I.d.compress + 64u;   // the score tiles read up to 32 blocks past the last one
         s.bkeys = I.buffer(size_t(s.blocks) * I.d.ID * (I.d.bkeys_f16 ? 2u : 4u));
@@ -340,6 +359,125 @@ void Qsa::encode_attn(id<MTLComputeCommandEncoder> enc, id q, id k_cache, id v_c
     bind_buffers(enc, {q, k_cache, v_cache, I.sel, I.cnt, gate, out, part_lse});
     [enc setBytes:&p length:sizeof(p) atIndex:8];
     [enc dispatchThreadgroups:MTLSizeMake(M, I.d.Hkv, p.num_splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+bool Qsa::sparse_tree(uint32_t base_pos, uint32_t max_depth) const {
+    return (uint64_t(base_pos) + uint64_t(max_depth) + 1ull) / impl_->d.compress > impl_->d.topk;
+}
+
+void Qsa::encode_select_tree(id<MTLComputeCommandEncoder> enc, const QsaWeights& w, const QsaState& s,
+                             const QsaTreeMetaHost& meta, id phys_pt) {
+    Impl& I = *impl_;
+    const uint32_t M = meta.M;
+    if (M == 0u || M > 32u) throw std::invalid_argument("qwen4 QSA: tree M outside 1..32");
+    uint32_t max_d = 0u;
+    for (uint32_t i = 0u; i < M; ++i) max_d = std::max(max_d, meta.depth[i]);
+    const uint32_t nb_max = (meta.base_pos + max_d + 1u) / I.d.compress;
+    const uint32_t stride = (nb_max + 31u) & ~31u;
+    if (I.scores == nil) I.scores = I.buffer(kScoreBytes);
+    if (size_t(M) * stride * 4u > kScoreBytes)
+        throw std::runtime_error("qwen4 QSA: score buffer too small for tree rows");
+    const bool small = (M <= 8u && I.score2 != nil);
+    const uint32_t TQ = small ? 2u : 8u;
+    QsaParams p = I.params(M, meta.base_pos);
+    p.row0 = 0u;
+    p.n_blocks = nb_max;
+    p.stride = stride;
+
+    // 1. Score prefix blocks 0 .. nb_prefix - 1 via existing bkeys score kernel.
+    if (meta.nb_prefix > 0u) {
+        [enc setComputePipelineState:(small ? I.score2 : I.score8)];
+        bind_buffers(enc, {I.q, s.bkeys, I.scores});
+        [enc setBytes:&p length:sizeof(p) atIndex:3];
+        if (I.d.paged) [enc setBuffer:(id<MTLBuffer>)phys_pt offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(meta.nb_prefix, 32u), ceil_div(M, TQ), 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        barrier(enc);
+    }
+
+    // 2. Score tree-completed tail blocks blk in [nb_prefix .. nc(m) - 1] strictly along each node's ancestor path.
+    if (nb_max > meta.nb_prefix) {
+        const uint32_t max_tail = nb_max - meta.nb_prefix;
+        [enc setComputePipelineState:I.score_tree_tail];
+        bind_buffers(enc, {I.q, s.ring, s.tree_raw_k, w.k_ln, I.scores});
+        [enc setBytes:&p length:sizeof(p) atIndex:5];
+        [enc setBytes:&meta length:sizeof(meta) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(max_tail, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        barrier(enc);
+    }
+
+    // 3. Tree-aware radix top-k using tok = base_pos + depth[row].
+    uint32_t slice = 0u, parts = 0u;
+    if (small && nb_max >= I.d.topk2_min_blocks && nb_max > I.d.topk) {
+        slice = I.d.topk2_slice;
+        if (slice == 0u) {
+            slice = 2u * I.d.topk;
+            while (uint64_t(slice) * slice < uint64_t(nb_max) * I.d.topk) slice *= 2u;
+        }
+        slice = std::max(slice, ceil_div(nb_max, kMaxParts));
+        parts = ceil_div(nb_max, slice);
+    }
+    p.slice = slice;
+    p.cand_stride = parts * I.d.topk;
+    if (parts > 0u) {
+        [enc setComputePipelineState:I.topk_part_tree];
+        bind_buffers(enc, {I.scores, I.cand_s, I.cand_i});
+        [enc setBytes:&p length:sizeof(p) atIndex:3];
+        [enc setBytes:&meta length:sizeof(meta) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(parts, M, 1) threadsPerThreadgroup:MTLSizeMake(I.topk_tg, 1, 1)];
+        barrier(enc);
+        [enc setComputePipelineState:I.topk_merge_tree];
+        bind_buffers(enc, {I.cand_s, I.cand_i, I.sel, I.cnt});
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc setBytes:&meta length:sizeof(meta) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(I.topk_tg, 1, 1)];
+    } else {
+        [enc setComputePipelineState:I.topk_tree];
+        bind_buffers(enc, {I.scores, I.sel, I.cnt});
+        [enc setBytes:&p length:sizeof(p) atIndex:3];
+        [enc setBytes:&meta length:sizeof(meta) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(I.topk_tg, 1, 1)];
+    }
+}
+
+void Qsa::encode_attn_tree(id<MTLComputeCommandEncoder> enc, id q, id k_cache, id v_cache, id gate, id out, id part_lse,
+                           const QsaTreeMetaHost& meta, uint32_t splits) {
+    const Impl& I = *impl_;
+    QsaParams p = I.params(meta.M, meta.base_pos);
+    p.num_splits = std::max(1u, splits);
+    [enc setComputePipelineState:I.attn_tree];
+    bind_buffers(enc, {q, k_cache, v_cache, I.sel, I.cnt, gate, out, part_lse});
+    [enc setBytes:&p length:sizeof(p) atIndex:8];
+    [enc setBytes:&meta length:sizeof(meta) atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake(meta.M, I.d.Hkv, p.num_splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void Qsa::encode_commit_path(id<MTLComputeCommandEncoder> enc, const QsaWeights& w, const QsaState& s,
+                             uint32_t base_pos, const uint32_t* path, uint32_t keep, id phys_pt) {
+    const Impl& I = *impl_;
+    if (keep == 0u || keep > 32u) return;
+    struct {
+        uint32_t base_pos, keep, ring_mask, rotary_dim;
+        float rope_theta, eps;
+        uint32_t pad0, pad1;
+        uint32_t path[32];
+    } cp{};
+    cp.base_pos = base_pos;
+    cp.keep = keep;
+    cp.ring_mask = ring_rows(I.d) - 1u;
+    cp.rotary_dim = I.d.rotary_dim;
+    cp.rope_theta = I.d.rope_theta;
+    cp.eps = I.d.eps;
+    for (uint32_t i = 0u; i < keep; ++i) cp.path[i] = path[i];
+    [enc setComputePipelineState:I.commit_path];
+    if (I.d.paged) {
+        bind_buffers(enc, {s.tree_raw_k, w.k_ln, s.ring, s.bkeys, phys_pt});
+        [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+    } else {
+        bind_buffers(enc, {s.tree_raw_k, w.k_ln, s.ring, s.bkeys});
+        [enc setBytes:&cp length:sizeof(cp) atIndex:4];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
 }  // namespace q4m

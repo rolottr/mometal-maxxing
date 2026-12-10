@@ -63,6 +63,7 @@ add_library(mometal_host STATIC
 add_library(mometal_runtime STATIC
     src/core/safetensors.mm
     src/core/tile_cache.mm
+    src/core/moe_quant_cache.mm
     src/core/metal_ctx.mm
     src/core/mtl4_bridge.mm
     src/core/vision.mm
@@ -83,6 +84,7 @@ add_library(mometal_models STATIC
     src/models/qwen4/qwen4_branches.mm
     src/models/qwen4/qwen4_load.mm
     src/models/qwen4/qwen4_forward.mm
+    src/models/qwen4/qwen4_batch.mm
     src/models/qwen4/qwen4_spec.mm
     src/models/qwen4/qwen4_state.mm
     src/models/qwen4/qwen4_hc.mm
@@ -395,6 +397,13 @@ if(BUILD_TESTING)
     target_compile_options(test_v2_invariants PRIVATE -Werror)
     add_test(NAME test_v2_invariants COMMAND test_v2_invariants)
 
+    # Serve scheduler (slot pool, batch gate) and /v1/engine/* JSON: headers only, no model, no GPU.
+    add_executable(test_serve_batch tests/test_serve_batch.cpp)
+    target_include_directories(test_serve_batch PRIVATE ${MOMETAL_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/src/server)
+    mometal_target_defaults(test_serve_batch)
+    target_compile_options(test_serve_batch PRIVATE -Werror)
+    add_test(NAME test_serve_batch COMMAND test_serve_batch)
+
     # Phase 0 v2 GPU & hardware gates: archive stress, AGX occupancy, SIP fallback, zero-swap guard.
     add_executable(test_v2_gpu_gates tests/test_v2_gpu_gates.mm)
     target_link_libraries(test_v2_gpu_gates PRIVATE mometal_core)
@@ -428,7 +437,7 @@ if(BUILD_TESTING)
     # Qwen4-35B-A3B parts against mlx-lm reference activations (single layers of the real model). They run only when
     # MOMETAL_QWEN4_REF names a directory holding refdump_f32/ and refdump/; otherwise they report Skipped. See
     # tests/qwen4_ref_test.sh for the variables.
-    foreach(_test IN ITEMS test_qwen4_hc test_qwen4_ple test_qwen4_layers test_qwen4_ane test_qwen4_model)
+    foreach(_test IN ITEMS test_qwen4_hc test_qwen4_ple test_qwen4_layers test_qwen4_ane test_qwen4_ane_packs test_qwen4_model)
         add_executable(${_test} tests/${_test}.mm)
         target_link_libraries(${_test} PRIVATE mometal_core)
         mometal_target_defaults(${_test})
@@ -447,6 +456,16 @@ if(BUILD_TESTING)
         set_tests_properties(${_test} PROPERTIES SKIP_REGULAR_EXPRESSION ": skipped ")
     endforeach()
     add_test(NAME test_qwen4_ple_synthetic COMMAND test_qwen4_ple --synthetic)
+
+    # Wave 1 quantization suite: Q6_HC/Q4_HC M=1..32, Q3/Q2.5/Q4_g64 MoE (aligned16 + ALIGN2), bit-pack & OLS SNR.
+    add_executable(test_quant_max tests/test_quant_max.mm)
+    target_link_libraries(test_quant_max PRIVATE mometal_core)
+    mometal_target_defaults(test_quant_max)
+    target_compile_options(test_quant_max PRIVATE -Werror)
+    if(TARGET mometal_shaders)
+        add_dependencies(test_quant_max mometal_shaders)
+    endif()
+    add_test(NAME test_quant_max COMMAND test_quant_max)
     # The whole model in the default setup (ANE prefill and MTP) against the GPU-only model: follow-up turns after MTP
     # rounds, ANE pair splits, the MTP head's effect on prefill, and failed calls (see tests/test_qwen4_model.mm).
     foreach(_mode IN ITEMS turns pairs mtphead abort cache)
@@ -471,6 +490,22 @@ if(BUILD_TESTING)
     mometal_target_defaults(test_qwen4_loop)
     target_compile_options(test_qwen4_loop PRIVATE -Werror)
     add_test(NAME test_qwen4_loop COMMAND test_qwen4_loop)
+
+    add_executable(test_qwen4_batch tests/test_qwen4_batch.mm)
+    target_link_libraries(test_qwen4_batch PRIVATE mometal_core)
+    mometal_target_defaults(test_qwen4_batch)
+    target_compile_options(test_qwen4_batch PRIVATE -Werror)
+    add_test(NAME test_qwen4_batch COMMAND test_qwen4_batch)
+
+    # Synthetic GPU parity & rollback tests for Qwen4 tree verification (GDN, Dense+Sparse QSA Attention, PLE Conv1D).
+    add_executable(test_qwen4_tree tests/test_qwen4_tree.mm)
+    target_link_libraries(test_qwen4_tree PRIVATE mometal_core)
+    mometal_target_defaults(test_qwen4_tree)
+    target_compile_options(test_qwen4_tree PRIVATE -Werror)
+    if(TARGET mometal_shaders)
+        add_dependencies(test_qwen4_tree mometal_shaders)
+    endif()
+    add_test(NAME test_qwen4_tree COMMAND test_qwen4_tree)
 
     # Qwen4 end-to-end harness (not a test): prefill logits, teacher-forced and greedy decode, and perplexity on the full
     # model, written to files for comparison with mlx-lm. See the header of tests/qwen4_e2e.mm.

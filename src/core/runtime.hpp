@@ -51,6 +51,10 @@ struct ModelLoadConfig {
     bool        exact_nvfp4_act  = false;
     bool        enable_vision    = true;
     bool        ple_resident     = false;
+    int         hc_bits          = 0;     // Qwen4 HC precision: 0=auto (8 on BF16 HC), 16, 8, 6, or 4
+    std::string moe_bits         = "auto";// Qwen4 routed MoE precision: auto|4|4g64|3|2.5
+    int         head_bits        = 0;     // Qwen4 lm_head precision: 0=auto (native), 8, 6, or 4
+    std::string dflash_bits      = "auto";// Qwen4 DFlash 2 drafter precision: auto|8|4
     float       edit_scale       = std::numeric_limits<float>::quiet_NaN();
     LoopAdapterOptions loop_opt;
     EditAdapterOptions edit_opt;

@@ -61,11 +61,21 @@ constexpr uint32_t PLE_CONV_TG = 256u;
 enum PleRole : int {
     PL_KEY1 = 0, PL_KEY2, PL_KEY3, PL_KEY4, PL_KEY8, PL_KEYT,
     PL_VAL1, PL_VAL2, PL_VAL3, PL_VAL4, PL_VAL8, PL_VALT,
-    PL_GATE, PL_CONV, PL_COUNT
+    PL_GATE, PL_CONV, PL_CONV_TREE, PL_CONV_COMMIT_PATH, PL_COUNT
 };
 
 struct QmmParamsHost { uint32_t M, N, K, add_residual; };
 struct PleRtHost { uint32_t M; float eps; uint32_t state_valid; uint32_t pad; };
+struct PleTreeRtHost {
+    uint32_t M;
+    float eps;
+    uint32_t state_valid;
+    uint32_t dil;
+    uint32_t keep;
+    uint32_t pad0, pad1, pad2;
+    int32_t  parent[32];
+    uint32_t path[32];
+};
 
 id<MTLComputePipelineState> ple_tfc_pipeline(
     id<MTLDevice> dev, id<MTLLibrary> lib, const std::string& name,
@@ -885,6 +895,8 @@ struct Ple::Impl {
     std::vector<int> last_tokens;   // tokens of the last prepare
     uint32_t last_M = 0;            // rows of the last encode
     uint32_t keep_n = 0;            // keep(n) waiting for encode_keep (0: none)
+    bool keep_is_tree = false;      // true when encode_keep must run tfc_ple_conv_commit_path
+    uint32_t keep_path_nodes[32] = {};
     id<MTLBuffer> keep_h = nil;     // scratch the state-only conv writes its (unused) h rows to
 };
 
@@ -1048,6 +1060,12 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
         I.pso[PL_CONV] = ple_tfc_pipeline(dev, ops_lib, "tfc_ple_conv",
                                           {{mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC},
                                            {mi::fc::FC_CONV_WIDTH, c.conv_kernel}});
+        I.pso[PL_CONV_TREE] = ple_tfc_pipeline(dev, ops_lib, "tfc_ple_conv_tree",
+                                               {{mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC},
+                                                {mi::fc::FC_CONV_WIDTH, c.conv_kernel}});
+        I.pso[PL_CONV_COMMIT_PATH] = ple_tfc_pipeline(dev, ops_lib, "tfc_ple_conv_commit_path",
+                                                      {{mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC},
+                                                       {mi::fc::FC_CONV_WIDTH, c.conv_kernel}});
         if ([I.pso[PL_KEY8] maxTotalThreadsPerThreadgroup] < 256u) I.pso[PL_KEY8] = nil;
         if ([I.pso[PL_VAL8] maxTotalThreadsPerThreadgroup] < 256u) I.pso[PL_VAL8] = nil;
     }
@@ -1091,6 +1109,7 @@ void Ple::reset() {
     I.state_valid = false;
     I.marked = false;
     I.keep_n = 0;
+    I.keep_is_tree = false;
 }
 
 void Ple::prepare(const int* tokens, uint32_t M) {
@@ -1250,6 +1269,154 @@ void Ple::keep(uint32_t n) {
     }
     I.hist = h;
     I.keep_n = n;
+    I.keep_is_tree = false;
+}
+
+void Ple::prepare_tree(const int* tokens, const int32_t* parent, uint32_t M) {
+    Impl& I = *impl_;
+    if (!I.ready) throw std::logic_error("Ple::prepare_tree before init");
+    if (M == 0) return;
+    if (M > 32u || M > I.d.max_rows) throw std::invalid_argument("Ple::prepare_tree: M exceeds 32 or Dims.max_rows");
+    if (I.prepared) throw std::logic_error("Ple::prepare_tree: the previous prepare was not encoded");
+    I.rows.resize(static_cast<size_t>(I.heads) * M);
+    I.hash->rows_tree(tokens, M, parent, I.hist, I.rows.data());
+    I.last_tokens.assign(tokens, tokens + M);
+
+    const uint32_t slot = I.next_slot;
+    __fp16* dst = static_cast<__fp16*>([I.emb[slot] contents]);
+    const int* rows = reinterpret_cast<const int*>(I.rows.data());
+    mi::CpuMmapQ4Weight* const* tabs = I.table_ptrs.data();
+    const ShardedMmapQ4Table* sh = I.sharded.get();
+    const TableReadahead* ra = I.readahead.get();
+    const bool has_ra = (sh != nullptr) ? I.sharded_readahead : (ra != nullptr);
+    const uint32_t heads = I.heads, rd = I.row_dim, E = I.E;
+    const uint32_t chunks = (M + kGatherRows - 1) / kGatherRows;
+    const uint64_t cold_ticks = I.cold_ticks;
+    const bool advise_all = has_ra && I.saw_cold.load(std::memory_order_relaxed);
+    I.saw_cold.store(false, std::memory_order_relaxed);
+    std::atomic<bool>* saw_cold = &I.saw_cold;
+    dispatch_apply(static_cast<size_t>(chunks) * heads, DISPATCH_APPLY_AUTO, ^(size_t t) {
+        const uint32_t h = static_cast<uint32_t>(t % heads), ch = static_cast<uint32_t>(t / heads);
+        const uint32_t m0 = ch * kGatherRows, cnt = std::min(kGatherRows, M - m0);
+        const int* r = rows + static_cast<size_t>(h) * M + m0;
+        float tmp[kMaxRowDim];
+        if (!has_ra) {
+            for (uint32_t i = 0; i < cnt; ++i) {
+                if (sh != nullptr) sh->gather_row_f32(h, r[i], tmp);
+                else tabs[h]->gather_f32(r + i, 1, tmp);
+                __fp16* o = dst + static_cast<size_t>(m0 + i) * E + static_cast<size_t>(h) * rd;
+                for (uint32_t j = 0; j < rd; ++j) o[j] = static_cast<__fp16>(tmp[j]);
+            }
+            return;
+        }
+        bool advised = false;
+        if (advise_all) {
+            if (sh != nullptr) sh->advise(h, r, cnt);
+            else ra->advise(h, r, cnt);
+            advised = true;
+        }
+        bool cold = false;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const uint64_t t0 = mach_absolute_time();
+            if (sh != nullptr) sh->gather_row_f32(h, r[i], tmp);
+            else tabs[h]->gather_f32(r + i, 1, tmp);
+            if (!cold && mach_absolute_time() - t0 > cold_ticks) {
+                cold = true;
+                saw_cold->store(true, std::memory_order_relaxed);
+            }
+            if (cold && !advised && i + 1 < cnt) {
+                if (sh != nullptr) sh->advise(h, r + i + 1, cnt - i - 1);
+                else ra->advise(h, r + i + 1, cnt - i - 1);
+                advised = true;
+            }
+            __fp16* o = dst + static_cast<size_t>(m0 + i) * E + static_cast<size_t>(h) * rd;
+            for (uint32_t j = 0; j < rd; ++j) o[j] = static_cast<__fp16>(tmp[j]);
+        }
+    });
+    I.slot = slot;
+    I.next_slot = (slot + 1) % kSlots;
+    I.prepared_M = M;
+    I.prepared = true;
+}
+
+void Ple::encode_tree(id<MTLComputeCommandEncoder> enc, id h, const int32_t* parent, uint32_t M) {
+    Impl& I = *impl_;
+    if (!I.ready) throw std::logic_error("Ple::encode_tree before init");
+    if (M == 0) return;
+    if (M > 32u) throw std::invalid_argument("Ple::encode_tree: M exceeds 32");
+    if (!I.prepared || I.prepared_M != M) throw std::logic_error("Ple::encode_tree: call prepare_tree for the same M tokens first");
+    if (I.keep_n != 0) throw std::logic_error("Ple::encode_tree: encode_keep the pending keep first");
+    id<MTLBuffer> x = I.emb[I.slot];
+    const PleRtHost rt{M, I.d.eps, I.state_valid ? 1u : 0u, I.c.ngram_size};
+    PleTreeRtHost trt{};
+    trt.M = M;
+    trt.eps = I.d.eps;
+    trt.state_valid = I.state_valid ? 1u : 0u;
+    trt.dil = I.c.ngram_size;
+    for (uint32_t i = 0; i < M; ++i) trt.parent[i] = parent[i];
+
+    auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+    barrier();
+    auto proj = [&](const Q4W& w, int role1, int role8, uint32_t m8_bn, int role_t, id<MTLBuffer> y, uint32_t N) {
+        const QmmParamsHost qp{M, N, w.in, 0u};
+        if (M <= 4) {
+            [enc setComputePipelineState:I.pso[role1 + static_cast<int>(M) - 1]];
+            bind_buffers(enc, {w.w, w.s, w.b, x, y, y});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(N / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        } else if (M <= 32 && I.pso[role8] != nil) {
+            [enc setComputePipelineState:I.pso[role8]];
+            bind_buffers(enc, {w.w, w.s, w.b, x, y});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(N / m8_bn, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            [enc setComputePipelineState:I.pso[role_t]];
+            bind_buffers(enc, {w.w, w.s, w.b, x, y});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(N / 64, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    };
+    proj(I.key, PL_KEY1, PL_KEY8, 32u, PL_KEYT, I.key_buf, I.C);
+    proj(I.val, PL_VAL1, PL_VAL8, 16u, PL_VALT, I.val_buf, I.d.D);
+    barrier();
+
+    [enc setComputePipelineState:I.pso[PL_GATE]];
+    bind_buffers(enc, {I.key_buf, I.val_buf, h, I.wk, I.wq, I.wc, I.sig_buf});
+    [enc setBytes:&rt length:sizeof(rt) atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(M) * I.d.HC, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(PLE_GATE_TG, 1, 1)];
+    barrier();
+
+    // Tree conv reads ST_IN (I.state[I.st_cur]) and leaves conv state untouched until keep_path + encode_keep.
+    [enc setComputePipelineState:I.pso[PL_CONV_TREE]];
+    bind_buffers(enc, {h, I.key_buf, I.val_buf, I.sig_buf, I.cw, I.state[I.st_cur]});
+    [enc setBytes:&trt length:sizeof(trt) atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(I.C / PLE_CONV_TG, M, 1)
+        threadsPerThreadgroup:MTLSizeMake(PLE_CONV_TG, 1, 1)];
+    barrier();
+
+    I.prepared = false;
+    I.last_M = M;
+}
+
+void Ple::keep_path(const uint32_t* path, uint32_t keep) {
+    Impl& I = *impl_;
+    if (!I.marked || keep == 0 || keep > 32u || keep > I.last_M || I.last_tokens.size() != I.last_M)
+        throw std::logic_error("Ple::keep_path: needs mark(), prepare_tree(), encode_tree()");
+    I.marked = false;
+    std::vector<int64_t> h = I.mark_hist;
+    for (uint32_t i = 0; i < keep; ++i) {
+        const uint32_t node = path[i];
+        if (node >= I.last_M) throw std::out_of_range("Ple::keep_path: node index out of range");
+        I.keep_path_nodes[i] = node;
+        if (!h.empty()) {
+            h.erase(h.begin());
+            h.push_back(static_cast<int64_t>(I.last_tokens[node]));
+        }
+    }
+    I.hist = std::move(h);
+    I.keep_n = keep;
+    I.keep_is_tree = true;
 }
 
 void Ple::refill_last(const int* tokens, uint32_t M) {
@@ -1275,6 +1442,27 @@ void Ple::refill_last(const int* tokens, uint32_t M) {
 void Ple::encode_keep(id<MTLComputeCommandEncoder> enc) {
     Impl& I = *impl_;
     if (I.keep_n == 0) return;
+    if (I.keep_is_tree) {
+        // Tree verify left I.state[I.st_cur] untouched; commit ONLY accepted path P[0..keep_n-1] into I.state[I.st_cur ^ 1u].
+        PleTreeRtHost trt{};
+        trt.M = I.last_M;
+        trt.eps = I.d.eps;
+        trt.state_valid = I.mark_valid ? 1u : 0u;
+        trt.dil = I.c.ngram_size;
+        trt.keep = I.keep_n;
+        for (uint32_t i = 0; i < I.keep_n; ++i) trt.path[i] = I.keep_path_nodes[i];
+        [enc setComputePipelineState:I.pso[PL_CONV_COMMIT_PATH]];
+        bind_buffers(enc, {I.key_buf, I.state[I.st_cur], I.state[I.st_cur ^ 1u]});
+        [enc setBytes:&trt length:sizeof(trt) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(I.C / PLE_CONV_TG, I.NS, 1)
+            threadsPerThreadgroup:MTLSizeMake(PLE_CONV_TG, 1, 1)];
+        if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        I.st_cur ^= 1u;
+        I.state_valid = true;
+        I.keep_n = 0;
+        I.keep_is_tree = false;
+        return;
+    }
     // Conv state: the conv kernel on the first n rows, from the state before the call (the other buffer) into the
     // current one; its h rows go to a scratch buffer. The conv inputs (key buffer), gate and value rows are the call's.
     if (I.keep_h == nil) {
@@ -1315,6 +1503,305 @@ void Ple::set_host_state(const std::vector<int64_t>& hist, bool valid) {
     I.prepared_M = 0;
     I.marked = false;
     I.keep_n = 0;
+    I.keep_is_tree = false;
+}
+
+// ---- Multi-sequence state (see qwen4_parts.hpp). Field for field the per-sequence part of Ple::Impl.
+struct Ple::Seq {
+    std::vector<int64_t> hist;
+    id<MTLBuffer> state[2] = {nil, nil};
+    uint32_t st_cur = 0;
+    bool state_valid = false;
+    std::vector<int64_t> mark_hist;
+    bool mark_valid = false, marked = false;
+    std::vector<int> last_tokens;
+    uint32_t last_M = 0;
+    uint32_t keep_n = 0;
+};
+
+void Ple::SeqDeleter::operator()(Seq* s) const { delete s; }
+
+Ple::SeqPtr Ple::new_seq(id<MTLDevice> dev) const {
+    const Impl& I = *impl_;
+    if (!I.ready) throw std::logic_error("Ple::new_seq before init");
+    SeqPtr s(new Seq());
+    if (dev == nil) return s;   // empty shell for the currently live slot
+    const size_t bytes = std::max<size_t>(I.NS, 1) * I.C * sizeof(float);
+    for (int i = 0; i < 2; ++i) {
+        s->state[i] = [dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        if (s->state[i] == nil) throw std::runtime_error("Ple: buffer allocation failed");
+    }
+    s->hist.assign(I.c.ngram_size - 1, static_cast<int64_t>(I.c.eos_token_id));
+    return s;
+}
+
+void Ple::swap_seq(Seq& s) {
+    Impl& I = *impl_;
+    std::swap(I.hist, s.hist);
+    std::swap(I.state[0], s.state[0]);
+    std::swap(I.state[1], s.state[1]);
+    std::swap(I.st_cur, s.st_cur);
+    std::swap(I.state_valid, s.state_valid);
+    std::swap(I.mark_hist, s.mark_hist);
+    std::swap(I.mark_valid, s.mark_valid);
+    std::swap(I.marked, s.marked);
+    std::swap(I.last_tokens, s.last_tokens);
+    std::swap(I.last_M, s.last_M);
+    std::swap(I.keep_n, s.keep_n);
+}
+
+std::vector<id> Ple::seq_buffers(const Seq& s) { return {s.state[0], s.state[1]}; }
+
+void Ple::prepare_rows(const int* tokens, uint32_t M, Seq* const* seqs) {
+    Impl& I = *impl_;
+    if (!I.ready) throw std::logic_error("Ple::prepare_rows before init");
+    if (M == 0) return;
+    if (M > I.d.max_rows) throw std::invalid_argument("Ple::prepare_rows: M exceeds Dims.max_rows");
+    if (I.prepared) throw std::logic_error("Ple::prepare_rows: the previous prepare was not encoded");
+    for (uint32_t r = 0; r < M; ++r) {
+        if (tokens[r] < 0 || static_cast<uint32_t>(tokens[r]) >= I.c.vocab_size)
+            throw std::invalid_argument("Ple::prepare_rows: token id outside the vocabulary");
+        if ((seqs[r] != nullptr ? seqs[r]->keep_n : I.keep_n) != 0)
+            throw std::logic_error("Ple::prepare_rows: a sequence has a pending keep");
+    }
+    const uint32_t heads = I.heads, rd = I.row_dim, E = I.E;
+    I.rows.resize(static_cast<size_t>(heads) * M);
+    std::vector<uint32_t> one(heads);
+    for (uint32_t r = 0; r < M; ++r) {   // each row against its own sequence's history
+        Seq* s = seqs[r];
+        if (s != nullptr) swap_seq(*s);
+        I.hash->rows(tokens + r, 1, I.hist, one.data());
+        I.last_tokens.assign(1, tokens[r]);
+        if (s != nullptr) swap_seq(*s);
+        for (uint32_t h = 0; h < heads; ++h) I.rows[static_cast<size_t>(h) * M + r] = one[h];
+    }
+    const uint32_t slot = I.next_slot;
+    __fp16* dst = static_cast<__fp16*>([I.emb[slot] contents]);
+    const int* rows = reinterpret_cast<const int*>(I.rows.data());
+    mi::CpuMmapQ4Weight* const* tabs = I.table_ptrs.data();
+    const ShardedMmapQ4Table* sh = I.sharded.get();
+    dispatch_apply(static_cast<size_t>(M) * heads, DISPATCH_APPLY_AUTO, ^(size_t t) {
+        const uint32_t h = static_cast<uint32_t>(t % heads), m = static_cast<uint32_t>(t / heads);
+        const int r = rows[static_cast<size_t>(h) * M + m];
+        float tmp[kMaxRowDim];
+        if (sh != nullptr) sh->gather_row_f32(h, r, tmp);
+        else tabs[h]->gather_f32(&r, 1, tmp);
+        __fp16* o = dst + static_cast<size_t>(m) * E + static_cast<size_t>(h) * rd;
+        for (uint32_t j = 0; j < rd; ++j) o[j] = static_cast<__fp16>(tmp[j]);
+    });
+    I.slot = slot;
+    I.next_slot = (slot + 1) % kSlots;
+    I.prepared_M = M;
+    I.prepared = true;
+}
+
+void Ple::encode_rows(id<MTLComputeCommandEncoder> enc, id h, uint32_t M, Seq* const* seqs) {
+    Impl& I = *impl_;
+    if (!I.ready) throw std::logic_error("Ple::encode_rows before init");
+    if (M == 0) return;
+    if (!I.prepared || I.prepared_M != M) throw std::logic_error("Ple::encode_rows: call prepare_rows for the same M rows first");
+    id<MTLBuffer> x = I.emb[I.slot];
+    auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+    barrier();
+    auto proj = [&](const Q4W& w, int role1, int role8, uint32_t m8_bn, int role_t, id<MTLBuffer> y, uint32_t N) {
+        const QmmParamsHost qp{M, N, w.in, 0u};
+        if (M <= 4) {
+            [enc setComputePipelineState:I.pso[role1 + static_cast<int>(M) - 1]];
+            bind_buffers(enc, {w.w, w.s, w.b, x, y, y});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(N / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        } else if (M <= 16 && I.pso[role8] != nil) {
+            [enc setComputePipelineState:I.pso[role8]];
+            bind_buffers(enc, {w.w, w.s, w.b, x, y});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(N / m8_bn, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            [enc setComputePipelineState:I.pso[role_t]];
+            bind_buffers(enc, {w.w, w.s, w.b, x, y});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(N / 64, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    };
+    proj(I.key, PL_KEY1, PL_KEY8, 32u, PL_KEYT, I.key_buf, I.C);
+    proj(I.val, PL_VAL1, PL_VAL8, 16u, PL_VALT, I.val_buf, I.d.D);
+    barrier();
+
+    const PleRtHost grt{M, I.d.eps, 0u, I.c.ngram_size};   // the gate is per row and reads no state
+    [enc setComputePipelineState:I.pso[PL_GATE]];
+    bind_buffers(enc, {I.key_buf, I.val_buf, h, I.wk, I.wq, I.wc, I.sig_buf});
+    [enc setBytes:&grt length:sizeof(grt) atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(M) * I.d.HC, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(PLE_GATE_TG, 1, 1)];
+    barrier();
+
+    // The dilated conv per row, each on its own sequence's conv state (rows and states are disjoint: no barrier).
+    for (uint32_t r = 0; r < M; ++r) {
+        Seq* s = seqs[r];
+        if (s != nullptr) swap_seq(*s);
+        const PleRtHost rt{1u, I.d.eps, I.state_valid ? 1u : 0u, I.c.ngram_size};
+        [enc setComputePipelineState:I.pso[PL_CONV]];
+        bind_buffers(enc, {{h, size_t(r) * I.C * 4u}, {I.key_buf, size_t(r) * I.C * 4u}, {I.val_buf, size_t(r) * I.d.D * 4u},
+                           {I.sig_buf, size_t(r) * I.d.HC * 4u}, I.cw, I.state[I.st_cur], I.state[I.st_cur ^ 1u]});
+        [enc setBytes:&rt length:sizeof(rt) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(I.C / PLE_CONV_TG, 1u + I.NS, 1) threadsPerThreadgroup:MTLSizeMake(PLE_CONV_TG, 1, 1)];
+        I.st_cur ^= 1u;
+        I.state_valid = true;
+        I.marked = false;
+        I.last_M = 1;
+        if (s != nullptr) swap_seq(*s);
+    }
+    barrier();
+    I.prepared = false;
+}
+
+void Ple::prepare_spans(const int* tokens, const Span* spans, uint32_t n_spans) {
+    Impl& I = *impl_;
+    if (!I.ready) throw std::logic_error("Ple::prepare_spans before init");
+    if (n_spans == 0) return;
+    uint32_t M = 0;
+    for (uint32_t i = 0; i < n_spans; ++i) {
+        if (spans[i].n_rows == 0 || spans[i].row_off != M)
+            throw std::invalid_argument("Ple::prepare_spans: spans must be non-empty and contiguous from 0");
+        M += spans[i].n_rows;
+        if ((spans[i].seq != nullptr ? spans[i].seq->keep_n : I.keep_n) != 0)
+            throw std::logic_error("Ple::prepare_spans: a sequence has a pending keep");
+    }
+    if (M > I.d.max_rows) throw std::invalid_argument("Ple::prepare_spans: M exceeds Dims.max_rows");
+    if (I.prepared) throw std::logic_error("Ple::prepare_spans: the previous prepare was not encoded");
+    for (uint32_t r = 0; r < M; ++r) {
+        if (tokens[r] < 0 || static_cast<uint32_t>(tokens[r]) >= I.c.vocab_size)
+            throw std::invalid_argument("Ple::prepare_spans: token id outside the vocabulary");
+    }
+    const uint32_t heads = I.heads, rd = I.row_dim, E = I.E;
+    I.rows.resize(static_cast<size_t>(heads) * M);
+    std::vector<uint32_t> tmp_rows;
+    for (uint32_t i = 0; i < n_spans; ++i) {
+        Seq* s = spans[i].seq;
+        const uint32_t off = spans[i].row_off;
+        const uint32_t nr = spans[i].n_rows;
+        tmp_rows.resize(static_cast<size_t>(heads) * nr);
+        if (s != nullptr) swap_seq(*s);
+        mark();
+        I.hash->rows(tokens + off, nr, I.hist, tmp_rows.data());
+        I.last_tokens.assign(tokens + off, tokens + off + nr);
+        I.last_M = nr;
+        if (s != nullptr) swap_seq(*s);
+        for (uint32_t h = 0; h < heads; ++h) {
+            for (uint32_t r = 0; r < nr; ++r) {
+                I.rows[static_cast<size_t>(h) * M + off + r] = tmp_rows[static_cast<size_t>(h) * nr + r];
+            }
+        }
+    }
+    const uint32_t slot = I.next_slot;
+    __fp16* dst = static_cast<__fp16*>([I.emb[slot] contents]);
+    const int* rows = reinterpret_cast<const int*>(I.rows.data());
+    mi::CpuMmapQ4Weight* const* tabs = I.table_ptrs.data();
+    const ShardedMmapQ4Table* sh = I.sharded.get();
+    dispatch_apply(static_cast<size_t>(M) * heads, DISPATCH_APPLY_AUTO, ^(size_t t) {
+        const uint32_t h = static_cast<uint32_t>(t % heads), m = static_cast<uint32_t>(t / heads);
+        const int r = rows[static_cast<size_t>(h) * M + m];
+        float tmp[kMaxRowDim];
+        if (sh != nullptr) sh->gather_row_f32(h, r, tmp);
+        else tabs[h]->gather_f32(&r, 1, tmp);
+        __fp16* o = dst + static_cast<size_t>(m) * E + static_cast<size_t>(h) * rd;
+        for (uint32_t j = 0; j < rd; ++j) o[j] = static_cast<__fp16>(tmp[j]);
+    });
+    I.slot = slot;
+    I.next_slot = (slot + 1) % kSlots;
+    I.prepared_M = M;
+    I.prepared = true;
+}
+
+void Ple::encode_spans(id<MTLComputeCommandEncoder> enc, id h, const Span* spans, uint32_t n_spans) {
+    Impl& I = *impl_;
+    if (!I.ready) throw std::logic_error("Ple::encode_spans before init");
+    if (n_spans == 0) return;
+    uint32_t M = 0;
+    for (uint32_t i = 0; i < n_spans; ++i) M += spans[i].n_rows;
+    if (!I.prepared || I.prepared_M != M) throw std::logic_error("Ple::encode_spans: call prepare_spans for the same M rows first");
+    id<MTLBuffer> x = I.emb[I.slot];
+    auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+    barrier();
+    auto proj = [&](const Q4W& w, int role1, int role8, uint32_t m8_bn, int role_t, id<MTLBuffer> y, uint32_t N) {
+        const QmmParamsHost qp{M, N, w.in, 0u};
+        if (M <= 4) {
+            [enc setComputePipelineState:I.pso[role1 + static_cast<int>(M) - 1]];
+            bind_buffers(enc, {w.w, w.s, w.b, x, y, y});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(N / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        } else if (M <= 16 && I.pso[role8] != nil) {
+            [enc setComputePipelineState:I.pso[role8]];
+            bind_buffers(enc, {w.w, w.s, w.b, x, y});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(N / m8_bn, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            [enc setComputePipelineState:I.pso[role_t]];
+            bind_buffers(enc, {w.w, w.s, w.b, x, y});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(N / 64, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    };
+    proj(I.key, PL_KEY1, PL_KEY8, 32u, PL_KEYT, I.key_buf, I.C);
+    proj(I.val, PL_VAL1, PL_VAL8, 16u, PL_VALT, I.val_buf, I.d.D);
+    barrier();
+
+    const PleRtHost grt{M, I.d.eps, 0u, I.c.ngram_size};
+    [enc setComputePipelineState:I.pso[PL_GATE]];
+    bind_buffers(enc, {I.key_buf, I.val_buf, h, I.wk, I.wq, I.wc, I.sig_buf});
+    [enc setBytes:&grt length:sizeof(grt) atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(M) * I.d.HC, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(PLE_GATE_TG, 1, 1)];
+    barrier();
+
+    for (uint32_t i = 0; i < n_spans; ++i) {
+        Seq* s = spans[i].seq;
+        const uint32_t off = spans[i].row_off;
+        const uint32_t nr = spans[i].n_rows;
+        if (s != nullptr) swap_seq(*s);
+        const PleRtHost rt{nr, I.d.eps, I.state_valid ? 1u : 0u, I.c.ngram_size};
+        [enc setComputePipelineState:I.pso[PL_CONV]];
+        bind_buffers(enc, {{h, size_t(off) * I.C * 4u}, {I.key_buf, size_t(off) * I.C * 4u},
+                           {I.val_buf, size_t(off) * I.d.D * 4u}, {I.sig_buf, size_t(off) * I.d.HC * 4u},
+                           I.cw, I.state[I.st_cur], I.state[I.st_cur ^ 1u]});
+        [enc setBytes:&rt length:sizeof(rt) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(I.C / PLE_CONV_TG, nr + I.NS, 1) threadsPerThreadgroup:MTLSizeMake(PLE_CONV_TG, 1, 1)];
+        I.st_cur ^= 1u;
+        I.state_valid = true;
+        I.last_M = nr;
+        if (s != nullptr) swap_seq(*s);
+    }
+    barrier();
+    I.prepared = false;
+}
+
+void Ple::keep_span(Seq* seq, uint32_t keep_n) {
+    if (seq != nullptr) swap_seq(*seq);
+    keep(keep_n);
+    if (seq != nullptr) swap_seq(*seq);
+}
+
+void Ple::encode_keep_span(id<MTLComputeCommandEncoder> enc, Seq* seq, uint32_t row_off) {
+    Impl& I = *impl_;
+    if (seq != nullptr) swap_seq(*seq);
+    if (I.keep_n != 0) {
+        if (I.keep_h == nil) {
+            I.keep_h = [[enc device] newBufferWithLength:size_t(I.d.max_rows) * I.C * sizeof(float) options:MTLResourceStorageModePrivate];
+            if (I.keep_h == nil) {
+                if (seq != nullptr) swap_seq(*seq);
+                throw std::runtime_error("Ple: buffer allocation failed");
+            }
+        }
+        const uint32_t n = I.keep_n;
+        const PleRtHost rt{n, I.d.eps, I.mark_valid ? 1u : 0u, I.c.ngram_size};
+        [enc setComputePipelineState:I.pso[PL_CONV]];
+        bind_buffers(enc, {I.keep_h, {I.key_buf, size_t(row_off) * I.C * 4u}, {I.val_buf, size_t(row_off) * I.d.D * 4u},
+                           {I.sig_buf, size_t(row_off) * I.d.HC * 4u}, I.cw, I.state[I.st_cur ^ 1u], I.state[I.st_cur]});
+        [enc setBytes:&rt length:sizeof(rt) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(I.C / PLE_CONV_TG, n + I.NS, 1) threadsPerThreadgroup:MTLSizeMake(PLE_CONV_TG, 1, 1)];
+        if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        I.keep_n = 0;
+    }
+    if (seq != nullptr) swap_seq(*seq);
 }
 
 }  // namespace q4m

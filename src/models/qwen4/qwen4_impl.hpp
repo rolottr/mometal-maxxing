@@ -9,6 +9,7 @@
 #include "attn_exec.hpp"
 #include "compute_pass.hpp"
 #include "dflash.hpp"
+#include "engine_rt.hpp"
 #include "gdn_exec.hpp"
 #include "json.hpp"
 #include "linear_exec.hpp"
@@ -17,6 +18,7 @@
 #include "metal_arena.hpp"
 #include "metal_bind.hpp"
 #include "mtl4_bridge.hpp"
+#include "engine_rt.hpp"
 #include "mometal_fc.h"
 #include "prefix_cache.hpp"
 #include "spec_engine.hpp"
@@ -28,6 +30,8 @@
 #include "sampler.hpp"
 #include "suffix_cache.hpp"
 #include "tile_cache.hpp"
+#include "moe_quant_cache.hpp"
+#include "engine_rt.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -162,6 +166,12 @@ struct Qwen4Model::Impl {
         mtl4.shutdown();
         kv_pool.release_pages(active_kv_pages);
         mtp_pool.release_pages(mtp_kv_pages);
+        for (auto& sl : seq_slots_) {
+            if (!sl) continue;
+            kv_pool.release_pages(sl->active_kv_pages);
+            mtp_pool.release_pages(sl->mtp_kv_pages);
+        }
+        seq_slots_.clear();
         if (ctx.supports_residency_set()) {
             std::vector<id> all_dead;
             all_dead.reserve(res_allocs.size() + resident_slab_bufs.size());
@@ -212,6 +222,7 @@ struct Qwen4Model::Impl {
     q4m::Q4W lm_head;
     SafetensorsStore store;
     TileQ4Cache tile_cache;
+    MoeQuantCache moe_cache;
     CpuMmapQ4Weight embed;
     q4m::HyperConn hc;
     q4m::Moe moe;
@@ -273,7 +284,7 @@ struct Qwen4Model::Impl {
                     continue;
                 }
             }
-            mi::state_bank::mark_buffer_volatile(s.state_buf);
+            if (s.pin_priority < 2) mi::state_bank::mark_buffer_volatile(s.state_buf);
         }
         const uint8_t lvl = pending_pressure_shed.exchange(0u, std::memory_order_acq_rel);
         if (lvl >= static_cast<uint8_t>(MemoryPressureLevel::CRITICAL)) {
@@ -411,6 +422,7 @@ struct Qwen4Model::Impl {
         q4m::HcWeights attn_hc, mlp_hc, final_hc;
         q4m::AttnWeights at;
         q4m::MoeWeights moe;
+        std::unique_ptr<q4m::Moe> moe_exec; // optional dedicated MoE executor when MTP routed precision differs from main model
         q4m::KvCache kv;
         id rms_e = nil, rms_h = nil, fuse = nil, p_embed = nil, p_pick = nil;
         // e float [2 R, D] (shared; embeddings, CPU- or GPU-filled), ne half [R, D], fe float [R, D], nh half [R, HC D],
@@ -427,6 +439,11 @@ struct Qwen4Model::Impl {
         // A verify call waiting for its commit (recorded at the start of the next command buffer): keep of vM rows.
         bool commit = false;
         uint32_t keep = 0, vM = 0;
+        q4m::VerifyCommitPath commit_path{};
+        bool attn_commit = false;             // true after tree verify: compact KV & commit QSA ring/bkeys
+        uint32_t attn_commit_base_pos = 0;    // base_pos of the tree verify awaiting KV/QSA commit
+        uint32_t attn_commit_keep = 0;        // number of accepted tokens awaiting radix KV commit
+        int attn_commit_toks[32] = {};        // accepted token IDs awaiting post-GPU radix KV commit
         std::vector<q4m::GdnVerify> gv;   // per recurrent layer
         static constexpr uint32_t kMaxVerifyCands = 4096u;
         id vlogits = nil, vargmax = nil;  // verify: logits float [kVerifyRows, V] (GPU-private), argmax uint [kVerifyRows] (shared)
@@ -459,11 +476,14 @@ struct Qwen4Model::Impl {
         static constexpr uint32_t kMaxSplitSlots = 8192u;
         static constexpr uint32_t kCtxChunk = 256u;
         bool on = false;
+        int bits_req = 0;  // 0 = auto, 8 = Q8 draft head, 4 = OLS Q4 + Q4_g32 draft head
+        q4m::Q4W lm_head;  // optional dedicated draft LM head (e.g. Q4_g32 while target lm_head stays Q8_g32)
         std::unique_ptr<DFlashEngine> engine;
         uint32_t sel_top_k = 16u, fc_sk = 2u, down_sk = 2u, cap_rows = 0u;
         int kv_len = 0, ring_valid_from = 0, pending_commit = 0, pending_pos = 0, prefill_keep_from = 0;
+        q4m::VerifyCommitPath pending_path{};
         std::vector<id> k_cache, v_cache;
-        id buf_capture = nil, buf_h = nil, buf_x = nil, buf_x2 = nil, buf_dyn = nil, buf_o = nil;
+        id buf_capture = nil, buf_capture_path = nil, buf_h = nil, buf_x = nil, buf_x2 = nil, buf_dyn = nil, buf_o = nil;
         id buf_q = nil, buf_k = nil, buf_v = nil, buf_q_h = nil, buf_kn = nil, buf_vn = nil, buf_attn_out = nil;
         id buf_split_o = nil, buf_split_lse = nil, buf_mlp_mid = nil, buf_sk_part = nil;
         id buf_topk_part = nil, buf_topk_out = nil, buf_sel_h = nil, buf_draft_ids = nil, buf_draft_dists = nil, buf_dummy = nil;
@@ -502,6 +522,8 @@ struct Qwen4Model::Impl {
         bool last_have_confs = false;
         std::vector<DraftDist> hybrid_dds;
         std::vector<int> hybrid_q_hist;
+        std::vector<LogitCand> b1_cands_buf;
+        std::vector<uint16_t> b1_sel_h_buf;
         std::vector<float> mask_embed;   // cached dequantized embedding of c.mask_token_id [H]
     } df;
 
@@ -523,7 +545,7 @@ struct Qwen4Model::Impl {
     void encode_edit(id<MTLComputeCommandEncoder> enc, int32_t slot, float scale, id y_buf, id h_buf, id inj_buf, uint32_t M) const;
 
     mi::spec::LogitCompactor compactor;
-    void load_dflash(const std::string& model_dir, const std::string& dflash_dir);
+    void load_dflash(const std::string& model_dir, const std::string& dflash_dir, int dflash_bits = 0);
     void init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int vocab);
     void init_verify_compact(int vocab);
     const float* read_private_vlogits_row(uint32_t row) const {
@@ -572,15 +594,19 @@ struct Qwen4Model::Impl {
     void encode_df_linear(id<MTLComputeCommandEncoder> enc, const DFlashQ4Weight& w, const __strong id* pso_set,
                           id x_buf, size_t x_off, id y_buf, size_t y_off, uint32_t M) const;
     void encode_df_context_commit(id<MTLComputeCommandEncoder> enc, uint32_t cap_row_off, uint32_t n_rows,
-                                  uint32_t pos_start) const;
+                                  uint32_t pos_start, id src_cap_buf = nil) const;
+    void encode_df_context_commit_path(id<MTLComputeCommandEncoder> enc, const q4m::VerifyCommitPath& path,
+                                       uint32_t pos_start) const;
     void flush_df_pending_commit();
-    void encode_df_draft_step(id<MTLComputeCommandEncoder> enc, int start_pos, int anchor_token, Sampler* sampler);
+    void encode_df_draft_step(id<MTLComputeCommandEncoder> enc, int start_pos, int anchor_token, Sampler* sampler,
+                              bool commit_pending = true);
+    void encode_attn_commit(id<MTLComputeCommandEncoder> enc);
 
     // verify: a speculative verify call (see run_chunk). before_commit: called after the first command buffer is
     // recorded and before its commit (the CPU-side inputs it reads may still be changed then).
     void run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify = false,
                    const std::function<void()>& before_commit = nullptr, bool write_vlogits = true,
-                   const Sampler* compact_sampler = nullptr);
+                   const Sampler* compact_sampler = nullptr, const q4m::VerifyTree* tree = nullptr);
     double enc_ms = 0.0;   // CPU time of the last run_chunk up to its last commit (MOMETAL_QWEN4_MTP_TRACE)
     bool alloc_kv_slab(uint32_t slab_idx, uint32_t num_pages, bool is_mtp);
     void trim_empty_kv_slabs(uint32_t min_keep_slabs, bool is_mtp);
@@ -613,6 +639,51 @@ struct Qwen4Model::Impl {
     void reset_state();       // reset() past the wait for a draft step
     void fail_reset();        // after a call failed part-way: reset(), ignoring a failed draft step
     double run_mtp_rows(uint32_t h_row0, uint32_t rows, const int* next_tokens);
+    // ---- Multi-sequence slots & batched decode (qwen4_batch.mm).
+    // While slot s == cur_slot is selected, its state lives in Impl's fields above and seq_slots_[s] is an empty shell;
+    // every other slot parks its per-sequence state here. Pending speculative commits are flushed on slot switch so
+    // parked slots hold no uncommitted verify/capture state.
+    struct SeqSlot {
+        int pos = 0;
+        std::vector<q4m::GdnState> gdn;
+        std::vector<id> qsa_rings;
+        std::vector<q4m::Ple::SeqPtr> ple_seqs;
+        std::vector<uint32_t> active_kv_pages, synced_kv_pt;
+        id buf_kv_pt = nil;
+        std::vector<uint32_t> mtp_kv_pages, synced_mtp_pt;
+        id buf_mtp_pt = nil;
+        id mtp_qsa_ring = nil;
+        id mtp_hlast = nil, mtp_hpend = nil;
+        int mtp_pend = 0, mtp_guess = -1, mtp_d1 = -1;
+        float mtp_c1 = 1.0f;
+        uint64_t mtp_n_seen = 0, mtp_n_high = 0;
+        std::vector<id> df_k_cache, df_v_cache;
+        int df_kv_len = 0, df_ring_valid_from = 0;
+        uint64_t df_n_seen = 0, df_n_high = 0;
+        mi::spec::SuffixStreamState df_suffix_stream;
+        mi::spec::DynHorizon df_dyn;
+        float df_last_confs[8] = {};
+        bool df_last_have_confs = false;
+        SuffixCache suffix_sess;
+        std::vector<int> token_history;
+        int32_t suffix_cursor = -1;
+        bool suffix_from_sess = true;
+        int suffix_streak = 0;
+        int suffix_stale_steps = 0;
+        uint64_t suffix_compact_epoch = 0;
+    };
+    int cur_slot = 0;
+    std::vector<std::unique_ptr<SeqSlot>> seq_slots_;   // empty when single-slot (slot 0 live in Impl)
+    id batch_logits = nil, batch_argmax = nil;
+    int num_seq_slots() const noexcept { return seq_slots_.empty() ? 1 : static_cast<int>(seq_slots_.size()); }
+    std::unique_ptr<SeqSlot> make_seq_slot(bool empty_shell);
+    void swap_live_with(SeqSlot& s);
+    void select_slot(int slot);
+    void wait_snapshot_blits();
+    void register_extra_buffers(const std::vector<id>& bufs);
+    void unregister_extra_buffers(const std::vector<id>& bufs);
+    std::vector<id> collect_slot_buffers(const SeqSlot& s) const;
+
     // The last draft's probability under the softmax over its rescored BitScreen candidates (1 with the Q4 head).
     float draft_conf() const {
         if (!mtp.bs || !mtp.bs_head.ready()) return 1.0f;
