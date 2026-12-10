@@ -28,6 +28,8 @@
 #include "sampler.hpp"
 #include "suffix_cache.hpp"
 #include "tile_cache.hpp"
+#include "moe_quant_cache.hpp"
+#include "engine_rt.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -212,6 +214,7 @@ struct Qwen4Model::Impl {
     q4m::Q4W lm_head;
     SafetensorsStore store;
     TileQ4Cache tile_cache;
+    MoeQuantCache moe_cache;
     CpuMmapQ4Weight embed;
     q4m::HyperConn hc;
     q4m::Moe moe;
@@ -411,6 +414,7 @@ struct Qwen4Model::Impl {
         q4m::HcWeights attn_hc, mlp_hc, final_hc;
         q4m::AttnWeights at;
         q4m::MoeWeights moe;
+        std::unique_ptr<q4m::Moe> moe_exec; // optional dedicated MoE executor when MTP routed precision differs from main model
         q4m::KvCache kv;
         id rms_e = nil, rms_h = nil, fuse = nil, p_embed = nil, p_pick = nil;
         // e float [2 R, D] (shared; embeddings, CPU- or GPU-filled), ne half [R, D], fe float [R, D], nh half [R, HC D],

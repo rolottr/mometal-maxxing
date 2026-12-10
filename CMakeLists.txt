@@ -63,6 +63,7 @@ add_library(mometal_host STATIC
 add_library(mometal_runtime STATIC
     src/core/safetensors.mm
     src/core/tile_cache.mm
+    src/core/moe_quant_cache.mm
     src/core/metal_ctx.mm
     src/core/mtl4_bridge.mm
     src/core/vision.mm
@@ -447,6 +448,16 @@ if(BUILD_TESTING)
         set_tests_properties(${_test} PROPERTIES SKIP_REGULAR_EXPRESSION ": skipped ")
     endforeach()
     add_test(NAME test_qwen4_ple_synthetic COMMAND test_qwen4_ple --synthetic)
+
+    # Wave 1 quantization suite: Q6_HC/Q4_HC M=1..32, Q3/Q2.5/Q4_g64 MoE (aligned16 + ALIGN2), bit-pack & OLS SNR.
+    add_executable(test_quant_max tests/test_quant_max.mm)
+    target_link_libraries(test_quant_max PRIVATE mometal_core)
+    mometal_target_defaults(test_quant_max)
+    target_compile_options(test_quant_max PRIVATE -Werror)
+    if(TARGET mometal_shaders)
+        add_dependencies(test_quant_max mometal_shaders)
+    endif()
+    add_test(NAME test_quant_max COMMAND test_quant_max)
     # The whole model in the default setup (ANE prefill and MTP) against the GPU-only model: follow-up turns after MTP
     # rounds, ANE pair splits, the MTP head's effect on prefill, and failed calls (see tests/test_qwen4_model.mm).
     foreach(_mode IN ITEMS turns pairs mtphead abort cache)

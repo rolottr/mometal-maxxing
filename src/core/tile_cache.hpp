@@ -20,7 +20,9 @@ enum class TileKind : uint32_t {
     TILE576      = 2u, // fused (gate, up) pair: [N/32][K/64][4] * 576 B
     TILE320      = 3u, // single Q4_g32 matrix: [N/32][K/64][4] * 320 B (256B nibbles + 64B interleaved sb)
     BF16_ALIGNED = 4u, // raw row-major 2-D BF16 matrix: N * K * 2 B, page-aligned for 16B vector loads
-    Q8_HC        = 5u  // affine uint8 g16 320B-superblock HC matrix: [N][K/256] * 320 B (256B uint8 + 64B f16 (scale,bias))
+    Q8_HC        = 5u, // affine uint8 g16 320B-superblock HC matrix: [N][K/256] * 320 B (256B uint8 + 64B f16 (scale,bias))
+    Q6_HC        = 6u, // affine uint6 g16 256B-superblock HC matrix: [N][K/256] * 256 B (128B lo4 + 64B hi2 + 64B f16 sb)
+    Q4_HC        = 7u  // affine uint4 g16 192B-superblock HC matrix: [N][K/256] * 192 B (128B lo4 + 64B f16 (scale,bias))
 };
 
 struct TileSpec {
@@ -66,6 +68,12 @@ public:
     static void repack_q8_hc(const uint8_t* w0_bf16, uint32_t N0,
                              const uint8_t* w1_bf16, uint32_t N1,
                              uint32_t K, uint8_t* dst);
+    static void repack_q6_hc(const uint8_t* w0_bf16, uint32_t N0,
+                             const uint8_t* w1_bf16, uint32_t N1,
+                             uint32_t K, uint8_t* dst);
+    static void repack_q4_hc(const uint8_t* w0_bf16, uint32_t N0,
+                             const uint8_t* w1_bf16, uint32_t N1,
+                             uint32_t K, uint8_t* dst);
 
     static size_t tile_nbytes(uint32_t N, uint32_t K, TileKind kind) noexcept {
         if (kind == TileKind::BF16_ALIGNED) {
@@ -73,6 +81,12 @@ public:
         }
         if (kind == TileKind::Q8_HC) {
             return static_cast<size_t>(N) * (static_cast<size_t>(K) >> 8u) * 320ull;
+        }
+        if (kind == TileKind::Q6_HC) {
+            return static_cast<size_t>(N) * (static_cast<size_t>(K) >> 8u) * 256ull;
+        }
+        if (kind == TileKind::Q4_HC) {
+            return static_cast<size_t>(N) * (static_cast<size_t>(K) >> 8u) * 192ull;
         }
         const size_t n_slabs = (static_cast<size_t>(N) + 31u) / 32u;
         const size_t n_tiles = n_slabs * 4u * (static_cast<size_t>(K) / 64u);

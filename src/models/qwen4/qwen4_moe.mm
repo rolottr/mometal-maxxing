@@ -38,12 +38,17 @@ void expect(bool ok, const std::string& what) {
 bool is_bf16(const mi::TensorView& t) { return t.dtype == mi::DType::BF16; }
 
 void check_q4(const Q4W& q, const std::string& name, uint32_t experts, uint32_t out, uint32_t in) {
-    expect(q.w.dtype == mi::DType::U32 && is_bf16(q.s) && is_bf16(q.b), name + ": expected U32 weight and bf16 scales/biases");
+    const bool valid_w_dt = (q.w.dtype == mi::DType::U32) || (q.is_q25() && q.w.dtype == mi::DType::U8);
+    expect(valid_w_dt && is_bf16(q.s) && is_bf16(q.b), name + ": expected U32/U8 weight and bf16 scales/biases");
     expect(q.experts == experts && q.out == out && q.in == in,
            name + ": shape [" + std::to_string(q.experts) + ", " + std::to_string(q.out) + ", " + std::to_string(q.in) + "], expected [" +
                std::to_string(experts) + ", " + std::to_string(out) + ", " + std::to_string(in) + "]");
     const size_t groups = static_cast<size_t>(experts ? experts : 1) * out * (in / q.group_size);
     expect(q.s.nbytes == groups * 2 && q.b.nbytes == groups * 2, name + ": scales/biases size");
+    if (q.is_q25()) {
+        expect(q.expert_meta.valid() && q.expert_meta.nbytes >= static_cast<size_t>(experts) * 4u,
+               name + ": Q2.5 requires valid expert_meta [E] uint32 buffer");
+    }
 }
 
 }  // namespace
@@ -51,19 +56,45 @@ void check_q4(const Q4W& q, const std::string& name, uint32_t experts, uint32_t 
 MoeWeights load_moe(const mi::SafetensorsStore& st, const std::string& prefix) {
     MoeWeights w;
     w.router = st.get(prefix + ".gate.weight");
-    w.gate = load_q4w(st, prefix + ".switch_mlp.gate_proj");
-    w.up = load_q4w(st, prefix + ".switch_mlp.up_proj");
-    w.down = load_q4w(st, prefix + ".switch_mlp.down_proj");
-    w.sh_gate = load_q4w(st, prefix + ".shared_expert.gate_proj");
-    w.sh_up = load_q4w(st, prefix + ".shared_expert.up_proj");
-    w.sh_down = load_q4w(st, prefix + ".shared_expert.down_proj");
-    w.sh_router = load_q4w(st, prefix + ".shared_expert_gate");
     expect(is_bf16(w.router) && w.router.shape.size() == 2, prefix + ".gate.weight: expected bf16 [E, D] (not quantized)");
     const uint32_t E = static_cast<uint32_t>(w.router.shape[0]), D = static_cast<uint32_t>(w.router.shape[1]);
-    const uint32_t I = w.gate.out, SI = w.sh_gate.out;
-    check_q4(w.gate, prefix + ".switch_mlp.gate_proj", E, I, D);
-    check_q4(w.up, prefix + ".switch_mlp.up_proj", E, I, D);
-    check_q4(w.down, prefix + ".switch_mlp.down_proj", E, D, I);
+    w.sh_gate = load_q4w(st, prefix + ".shared_expert.gate_proj", D);
+    w.sh_up = load_q4w(st, prefix + ".shared_expert.up_proj", D);
+    const uint32_t SI = w.sh_gate.out;
+    w.sh_down = load_q4w(st, prefix + ".shared_expert.down_proj", SI);
+    w.sh_router = load_q4w(st, prefix + ".shared_expert_gate", D);
+    auto load_routed = [&](const std::string& pfx, uint32_t exp_out, uint32_t exp_in) -> Q4W {
+        if (!st.has(pfx + ".weight")) {
+            Q4W empty;
+            empty.experts = E;
+            empty.out = exp_out;
+            empty.in = exp_in;
+            return empty;
+        }
+        if (st.has(pfx + ".expert_meta")) {
+            Q4W q;
+            q.w = st.get(pfx + ".weight");
+            q.s = st.get(pfx + ".scales");
+            q.b = st.get(pfx + ".biases");
+            q.expert_meta = st.get(pfx + ".expert_meta");
+            q.experts = E;
+            q.out = static_cast<uint32_t>(q.s.shape[1]);
+            q.in = exp_in;
+            q.group_size = q.in / static_cast<uint32_t>(q.s.shape[2]);
+            q.bits = 25u;
+            return q;
+        }
+        return load_q4w(st, pfx, exp_in);
+    };
+    w.gate = load_routed(prefix + ".switch_mlp.gate_proj", SI, D);
+    w.up   = load_routed(prefix + ".switch_mlp.up_proj", SI, D);
+    const uint32_t I = w.gate.out ? w.gate.out : SI;
+    w.down = load_routed(prefix + ".switch_mlp.down_proj", D, I);
+    if (w.gate.w.valid()) {
+        check_q4(w.gate, prefix + ".switch_mlp.gate_proj", E, I, D);
+        check_q4(w.up, prefix + ".switch_mlp.up_proj", E, I, D);
+        check_q4(w.down, prefix + ".switch_mlp.down_proj", E, D, I);
+    }
     check_q4(w.sh_gate, prefix + ".shared_expert.gate_proj", 0, SI, D);
     check_q4(w.sh_up, prefix + ".shared_expert.up_proj", 0, SI, D);
     check_q4(w.sh_down, prefix + ".shared_expert.down_proj", 0, D, SI);
@@ -111,6 +142,7 @@ struct Core {
     // read after: sh_items uint4 at item sh_off[M] (ceil(M / 64) items: expert E, first slot M K + 64 j, rows), sh_nit
     // uint [max_rows + 1] their count.
     id<MTLBuffer> sh_items = nil, sh_nit = nil;
+    id<MTLBuffer> dummy_meta = nil;
     std::vector<uint32_t> sh_off;
     uint32_t max_items = 0, small_items = 0;
     uint32_t sort_tg = MOE_SORT_TG;
@@ -141,6 +173,10 @@ struct Core {
                 };
                 if (with_hc) u32c.emplace_back(mi::fc::FC_HC_BRANCHES, d.HC);
                 if (d.q4_group_size != 64u) u32c.emplace_back(mi::fc::FC_GROUP_SIZE, d.q4_group_size);
+                const uint32_t r_gs = (d.moe_group_size != 0u) ? d.moe_group_size : d.q4_group_size;
+                if (r_gs != d.q4_group_size) u32c.emplace_back(mi::fc::FC_MOE_ROUTED_GS, r_gs);
+                const uint32_t r_bits = (d.moe_bits != 0u) ? d.moe_bits : 4u;
+                if (r_bits != 4u) u32c.emplace_back(mi::fc::FC_MOE_ROUTED_BITS, r_bits);
                 std::vector<std::pair<uint32_t, bool>> boolc;
                 if (with_a16) boolc.emplace_back(mi::fc::FC_ALIGNED16, a16_v);
                 return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
@@ -261,6 +297,8 @@ struct Core {
         for (uint32_t m = 1; m <= d.max_rows; ++m) sh_off[m + 1] = sh_off[m] + (m + MOE_BM64 - 1) / MOE_BM64;
         sh_items = buf(size_t(sh_off[d.max_rows + 1]) * 16);
         sh_nit = buf((size_t(d.max_rows) + 1) * 4);
+        dummy_meta = buf(std::max<size_t>(size_t(d.E) * 4u, 16u));
+        std::memset([dummy_meta contents], 0, [dummy_meta length]);
         uint32_t* it = static_cast<uint32_t*>([sh_items contents]);
         uint32_t* nit = static_cast<uint32_t*>([sh_nit contents]);
         for (uint32_t m = 1; m <= d.max_rows; ++m) {
@@ -322,6 +360,10 @@ struct Core {
         auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
         auto done = [&]() { return stop_after > 0 && ++n_disp >= stop_after; };
         auto tv = [&](const mi::TensorView& t, NSUInteger i) { [enc setBuffer:(id<MTLBuffer>)t.buffer offset:t.offset atIndex:i]; };
+        auto meta_bind = [&](const Q4W& q, NSUInteger i) {
+            if (q.expert_meta.valid()) tv(q.expert_meta, i);
+            else [enc setBuffer:dummy_meta offset:0 atIndex:i];
+        };
         auto q4 = [&](const Q4W& q, NSUInteger i) { tv(q.w, i); tv(q.s, i + 1); tv(q.b, i + 2); };
         auto b = [&](id<MTLBuffer> buf, NSUInteger i) { [enc setBuffer:buf offset:0 atIndex:i]; };
         auto pick = [&](int a16_role, bool aligned) { [enc setComputePipelineState:pso[aligned ? a16_role : a16_role + 1]]; };
@@ -340,6 +382,7 @@ struct Core {
             [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:12]; b(sorted, 13);
             [enc setBuffer:sh_items offset:sh_it atIndex:14]; [enc setBuffer:sh_nit offset:sh_n atIndex:15]; b(mid, 16);
             [enc setBytes:&rt length:4 atIndex:17];
+            meta_bind(w.gate, 18); meta_bind(w.up, 19);
             [enc dispatchThreadgroups:MTLSizeMake(d.I / 32, n_sh, 1) threadsPerThreadgroup:t128];
         };
         auto shared_dn = [&]() {
@@ -348,6 +391,7 @@ struct Core {
             b(mid, 6); b(sorted, 7); [enc setBuffer:sh_items offset:sh_it atIndex:8]; [enc setBuffer:sh_nit offset:sh_n atIndex:9];
             b(slots, 10);
             [enc setBytes:&rt length:4 atIndex:11];
+            meta_bind(w.down, 12);
             [enc dispatchThreadgroups:MTLSizeMake(d.D / 64, n_sh, 1) threadsPerThreadgroup:t128];
         };
 
@@ -381,6 +425,7 @@ struct Core {
             q4(w.gate, 0); q4(w.up, 3); q4(w.sh_gate, 6); q4(w.sh_up, 9);
             [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:12]; b(idx, 13); b(mid, 14);
             [enc setBytes:&rt length:4 atIndex:15];
+            meta_bind(w.gate, 16); meta_bind(w.up, 17);
             [enc dispatchThreadgroups:MTLSizeMake(d.I / (4 * MOE_GU1_R), M * (K + 1), 1) threadsPerThreadgroup:t128];
             if (done()) return;
             barrier();
@@ -388,6 +433,7 @@ struct Core {
             q4(w.down, 0); q4(w.sh_down, 3);
             b(mid, 6); b(idx, 7); b(wt, 8); b(sg, 9); [enc setBuffer:(id<MTLBuffer>)y offset:0 atIndex:10];
             [enc setBytes:&rt length:4 atIndex:11];
+            meta_bind(w.down, 12);
             const uint32_t rpp_dec = 32u / (d.I / 32u);
             const uint32_t dn1_r_eff = std::max(MOE_DN1_R, rpp_dec);
             [enc dispatchThreadgroups:MTLSizeMake(d.D / (4u * dn1_r_eff), M, 1) threadsPerThreadgroup:t128];
@@ -411,6 +457,7 @@ struct Core {
         q4(w.gate, 0); q4(w.up, 3); q4(w.sh_gate, 6); q4(w.sh_up, 9);
         [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:12]; b(sorted, 13); b(items, 14); b(nitems, 15); b(mid, 16);
         [enc setBytes:&rt length:4 atIndex:17];
+        meta_bind(w.gate, 18); meta_bind(w.up, 19);
         [enc dispatchThreadgroups:MTLSizeMake(gv ? d.I / (4 * MOE_GUV_R) : (t64 ? d.I / 32 : d.I / MOE_GU_BN), n_items, 1)
             threadsPerThreadgroup:t128];
         if (t64) {
@@ -426,6 +473,7 @@ struct Core {
         q4(w.down, 0); q4(w.sh_down, 3);
         b(mid, 6); b(sorted, 7); b(items, 8); b(nitems, 9); b(slots, 10);
         [enc setBytes:&rt length:4 atIndex:11];
+        meta_bind(w.down, 12);
         const uint32_t rpp_gv = 32u / (d.I / 32u);
         const uint32_t dnv_r_eff = std::max(MOE_DNV_R, rpp_gv);
         [enc dispatchThreadgroups:MTLSizeMake(gv ? d.D / (4u * dnv_r_eff) : (t64 ? d.D / 64 : d.D / MOE_DN_BN), n_items, 1)
@@ -453,6 +501,10 @@ struct Core {
         const uint32_t rt = M;
         auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
         auto tv = [&](const mi::TensorView& t, NSUInteger i) { [enc setBuffer:(id<MTLBuffer>)t.buffer offset:t.offset atIndex:i]; };
+        auto meta_bind = [&](const Q4W& q, NSUInteger i) {
+            if (q.expert_meta.valid()) tv(q.expert_meta, i);
+            else [enc setBuffer:dummy_meta offset:0 atIndex:i];
+        };
         auto q4 = [&](const Q4W& q, NSUInteger i) { tv(q.w, i); tv(q.s, i + 1); tv(q.b, i + 2); };
         auto b = [&](id<MTLBuffer> buf, NSUInteger i) { [enc setBuffer:buf offset:0 atIndex:i]; };
         auto pick = [&](int a16_role, bool aligned) { [enc setComputePipelineState:pso[aligned ? a16_role : a16_role + 1]]; };
@@ -488,6 +540,7 @@ struct Core {
         q4(w.gate, 0); q4(w.up, 3); q4(w.sh_gate, 6); q4(w.sh_up, 9);
         [enc setBuffer:(id<MTLBuffer>)x offset:0 atIndex:12]; b(sorted, 13); b(items, 14); b(nitems, 15); b(mid, 16);
         [enc setBytes:&rt length:4 atIndex:17];
+        meta_bind(w.gate, 18); meta_bind(w.up, 19);
         [enc dispatchThreadgroups:MTLSizeMake(d.I / 32, n_items, 1) threadsPerThreadgroup:t128];
         pick(MOE_GUT_A16, gu_al);
         [enc setBuffer:items offset:small_items * 16 atIndex:14];
@@ -500,6 +553,7 @@ struct Core {
         q4(w.down, 0); q4(w.sh_down, 3);
         b(mid, 6); b(sorted, 7); b(items, 8); b(nitems, 9); b(slots, 10);
         [enc setBytes:&rt length:4 atIndex:11];
+        meta_bind(w.down, 12);
         [enc dispatchThreadgroups:MTLSizeMake(d.D / 64, n_items, 1) threadsPerThreadgroup:t128];
         pick(MOE_DNT_A16, dn_al);
         [enc setBuffer:items offset:small_items * 16 atIndex:8];
@@ -529,6 +583,10 @@ struct Core {
         check_weights(w);
         const uint32_t rt = M, K = d.K;
         auto barrier = [&]() { if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+        auto meta_bind = [&](const Q4W& q, NSUInteger i) {
+            if (q.expert_meta.valid()) [enc setBuffer:(id<MTLBuffer>)q.expert_meta.buffer offset:q.expert_meta.offset atIndex:i];
+            else [enc setBuffer:dummy_meta offset:0 atIndex:i];
+        };
         const int r_tier  = (a16({&w.router}) && q4_a16({&w.sh_router, &w.sh_gate, &w.sh_up})) ? 2
                           : ((((w.router.offset & 1u) == 0u) && q4_a2({&w.sh_router, &w.sh_gate, &w.sh_up})) ? 1 : 0);
         const int gu_tier = q4_tier({&w.gate, &w.up});
@@ -548,12 +606,14 @@ struct Core {
                                x, logits, mid});
             [enc setBytes:&rt length:4 atIndex:15];
             bind_buffers(enc, {idx, wt}, 16);
+            meta_bind(w.gate, 18); meta_bind(w.up, 19);
             [enc dispatchThreadgroups:MTLSizeMake(d.I / (gu1_nsg * gu1_r), K + 1u, 1) threadsPerThreadgroup:MTLSizeMake(32 * gu1_nsg, 1, 1)];
             barrier();
             [enc setComputePipelineState:f_dn1[dn_tier]];
             bind_buffers(enc, {w.down.w, w.down.s, w.down.b, w.sh_down.w, w.sh_down.s, w.sh_down.b, mid, idx, wt, sg, y});
             [enc setBytes:&rt length:4 atIndex:11];
             bind_buffers(enc, {h, inject}, 12);
+            meta_bind(w.down, 14);
             [enc dispatchThreadgroups:MTLSizeMake(d.D / (dn1_nsg * dn1_r), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * dn1_nsg, 1, 1)];
             return true;
         }
@@ -584,6 +644,7 @@ struct Core {
             bind_buffers(enc, {w.gate.w, w.gate.s, w.gate.b, w.up.w, w.up.s, w.up.b, x, logits, mid});
             [enc setBytes:&rt length:4 atIndex:9];
             bind_buffers(enc, {idx, wt}, 10);
+            meta_bind(w.gate, 12); meta_bind(w.up, 13);
             [enc dispatchThreadgroups:MTLSizeMake(d.I / (gu_small_nsg * gu_small_r), M * K, 1)
                 threadsPerThreadgroup:MTLSizeMake(32 * gu_small_nsg, 1, 1)];
         } else {
@@ -591,6 +652,7 @@ struct Core {
             bind_buffers(enc, {w.gate.w, w.gate.s, w.gate.b, w.up.w, w.up.s, w.up.b, x, logits, mid});
             [enc setBytes:&rt length:4 atIndex:9];
             bind_buffers(enc, {idx, wt}, 10);
+            meta_bind(w.gate, 12); meta_bind(w.up, 13);
             [enc dispatchThreadgroups:MTLSizeMake(d.I / (gu_nsg * gu_r), M * K, 1)
                 threadsPerThreadgroup:MTLSizeMake(32 * gu_nsg, 1, 1)];
         }
@@ -599,6 +661,7 @@ struct Core {
         bind_buffers(enc, {w.down.w, w.down.s, w.down.b, w.sh_down.w, w.sh_down.s, w.sh_down.b, mid, idx, wt, sg, y});
         [enc setBytes:&rt length:4 atIndex:11];
         bind_buffers(enc, {h, inject}, 12);
+        meta_bind(w.down, 14);
         [enc dispatchThreadgroups:MTLSizeMake(d.D / (dn_nsg * dn_r), M, 1) threadsPerThreadgroup:MTLSizeMake(32 * dn_nsg, 1, 1)];
         return true;
     }

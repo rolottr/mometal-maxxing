@@ -239,7 +239,8 @@ public:
     Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = kDefaultMaxContext, const Qwen4AneConfig& ane = {},
                const std::string& mtp_dir = "", int mtp_depth = 0, bool enable_pld = true, int kv_bits = 8,
                const std::string& dflash_dir = "", const q4m::LoopOptions& loop_opt = {},
-               const q4m::EditOptions& edit_opt = {}, bool ple_resident = false);
+               const q4m::EditOptions& edit_opt = {}, bool ple_resident = false,
+               int hc_bits = 0, const std::string& moe_bits = "auto");
     ~Qwen4Model() override;
 
     const ModelInfo& info() const override;

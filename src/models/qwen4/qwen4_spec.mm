@@ -429,8 +429,9 @@ void Qwen4Model::Impl::encode_mtp_layer(id<MTLComputeCommandEncoder> enc, uint32
     if (fuse_inj) hc.encode_mix(enc, T.mlp_hc, T.h, x, inject, rows);
     else          hc.encode_inject_mix(enc, T.mlp_hc, T.h, y, x, inject, rows);
     q4m::barrier(enc);
-    if (rows > q4m::Branches::kDecodeRows || !moe.encode_inject(enc, T.moe, x, y, T.h, inject, rows)) {
-        moe.encode(enc, T.moe, x, y, rows);
+    q4m::Moe& mtp_moe = T.moe_exec ? *T.moe_exec : moe;
+    if (rows > q4m::Branches::kDecodeRows || !mtp_moe.encode_inject(enc, T.moe, x, y, T.h, inject, rows)) {
+        mtp_moe.encode(enc, T.moe, x, y, rows);
         q4m::barrier(enc);
         hc.encode_inject(enc, T.h, y, inject, rows);
     }

@@ -83,6 +83,8 @@ inline void print_usage() {
         "  --no-keep-warm         Disable periodic idle GPU/ANE keep-warm pings in serve mode\n"
         "  --no-nvfp4-act         Inkling: skip NVFP4 activation rounding (faster, slight diff)\n"
         "  --ple-resident         Qwen4: load PLE n-gram tables into owned anonymous RAM via parallel pread (requires >=48 GB RAM; default: off / mmap)\n"
+        "  --hc-bits N            Qwen4 HyperConnection mixer precision: 16|8|6|4 (default: 8 on BF16 HC)\n"
+        "  --moe-bits MODE        Qwen4 routed MoE expert precision: auto|4|4g64|3|2.5 (default: auto)\n"
     );
 }
 
@@ -187,6 +189,8 @@ struct CliOptions {
     bool exact_nvfp4_act = true;
     bool enable_pld = true;
     bool ple_resident = false;
+    int hc_bits = 0; // 0 = auto (8 on BF16 HC), else 16|8|6|4
+    std::string moe_bits = "auto"; // auto|4|4g64|3|2.5
     SamplerConfig sc{0.0f, 20, 0.95f, 0.0f, 1.0f, 42};
     // Byte cap of the disk prefix cache, from --max-disk-cache-gb.
     uint64_t cache_max_bytes = 0;
@@ -294,6 +298,8 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
             else if (a == "--raw") raw_prompt = true;
             else if (a == "--no-nvfp4-act") exact_nvfp4_act = false;
             else if (a == "--ple-resident") ple_resident = true;
+            else if (a == "--hc-bits") hc_bits = parse_strict_int(next(), a);
+            else if (a == "--moe-bits") moe_bits = next();
             else if (model_dir.empty() && !a.empty() && a[0] != '-') {
                 model_dir = a;
             }
@@ -366,6 +372,14 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
     }
     if (kv_bits != 16 && kv_bits != 8 && kv_bits != 4) {
         std::fprintf(stderr, "Error: --kv-bits must be 16, 8, or 4 (got %d).\n", kv_bits);
+        return false;
+    }
+    if (hc_bits != 0 && hc_bits != 16 && hc_bits != 8 && hc_bits != 6 && hc_bits != 4) {
+        std::fprintf(stderr, "Error: --hc-bits must be 16, 8, 6, or 4 (got %d).\n", hc_bits);
+        return false;
+    }
+    if (moe_bits != "auto" && moe_bits != "4" && moe_bits != "4g64" && moe_bits != "3" && moe_bits != "2.5") {
+        std::fprintf(stderr, "Error: --moe-bits must be auto, 4, 4g64, 3, or 2.5 (got \"%s\").\n", moe_bits.c_str());
         return false;
     }
     if (port < 1 || port > 65535) {
