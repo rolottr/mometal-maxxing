@@ -1258,7 +1258,7 @@ bool GenerationRequest::run_locked() {
                     // Snapshot cut points inside the prefill:
                     // (a) the leading system+tools prefix (pin_priority=2, also saved to disk when long enough)
                     // (b) explicit cache_control breakpoints (pin_priority=2)
-                    // (c) periodic 2048-token mid-prompt RAM checkpoints (pin_priority=0, save_disk=false)
+                    // (c) periodic 2048-token mid-prompt RAM checkpoints (pin_priority=1, save_disk=false)
                     const int img_tok = st.model.image_token_id();
                     struct PrefillCut {
                         int pos = 0;
@@ -1303,9 +1303,10 @@ bool GenerationRequest::run_locked() {
                         }
                         merged_cuts = std::move(trimmed);
                     }
-                    // Insert periodic S=2048 mid-prompt RAM GDN/KV snapshots (pin_priority=0, save_disk=false)
-                    // on long prompts so partial-prefix edits only re-prefill <= 2048 tokens while StateBank LRU
-                    // keeps pin_priority=2 system and pin_priority=1 turn snapshots ahead of mid-prompt checkpoints.
+                    // Insert periodic S=2048 mid-prompt RAM GDN/KV snapshots (pin_priority=1, save_disk=false)
+                    // on long prompts so partial-prefix edits only re-prefill <= 2048 tokens; using pin_priority=1
+                    // prevents stale turn snapshots from immediately evicting fresh mid-prompt checkpoints while
+                    // StateBank LRU still keeps pin_priority=2 system/cache_control snapshots strictly protected.
                     constexpr int kPeriodicSnapStep = 2048;
                     constexpr int kMaxPeriodicCuts = 12;
                     if (prompt_ids.size() >= 4096u &&
@@ -1326,7 +1327,7 @@ bool GenerationRequest::run_locked() {
                                     }
                                 }
                                 if (!near_existing) {
-                                    merged_cuts.push_back(PrefillCut{pos, false, 0, false});
+                                    merged_cuts.push_back(PrefillCut{pos, false, 1, false});
                                 }
                             }
                             std::sort(merged_cuts.begin(), merged_cuts.end(),
