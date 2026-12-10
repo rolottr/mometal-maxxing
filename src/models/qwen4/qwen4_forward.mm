@@ -448,7 +448,13 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
     size_t committed = 0, release = 0;
     for (size_t si = 0; si < exec_steps.size(); ++si)
         if (layers[exec_steps[si].layer_idx].ple >= 0) release = std::max(release, 2 * si);
+    const auto gpu_hook = A.gpu_completion_hook();
     auto commit = [&](id<MTLCommandBuffer> cb) {
+        // A GPU error before a gpu-event signal would leave every later wait on the ANE events hanging until the deadline.
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status == MTLCommandBufferStatusError)
+                gpu_hook(true, done.error ? std::string(done.error.localizedDescription.UTF8String ?: "error") : "error");
+        }];
         cbs.push_back(cb);
         if (cbs.size() <= release) return;
         for (; committed < cbs.size(); ++committed) [cbs[committed] commit];
@@ -477,6 +483,7 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
             [cbs[i] waitUntilCompleted];
         }
         A.abandon();
+        if (!A.usable()) mi::engine_rt().ane_loaded.store(false);
     });
     const int throw_at = test_throw_layer();
     // Chunk c's half [M, ch] -> plane [ch][token] in sub-blocks of R tokens; then the ANE pack runs once GPU signals.
@@ -803,7 +810,12 @@ void Qwen4Model::Impl::run_triple(const int* tokens, uint32_t M0, uint32_t M1, u
     const uint32_t idx_dim = (bd.qsa_dims.IH + 1u) * bd.qsa_dims.ID;
     const bool has_idx = bd.qsa && A.plane_channels(q4m::AneProj::OUT_ATTN) == 2u * QD + 2u * KVD + idx_dim;
     size_t committed = 0;
+    const auto gpu_hook = A.gpu_completion_hook();
     auto commit = [&](id<MTLCommandBuffer> cb, int kind = 0) {
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status == MTLCommandBufferStatusError)
+                gpu_hook(true, done.error ? std::string(done.error.localizedDescription.UTF8String ?: "error") : "error");
+        }];
         cbs.push_back(cb);
         cb_kind.push_back(kind);
         [cb commit];
@@ -829,6 +841,7 @@ void Qwen4Model::Impl::run_triple(const int* tokens, uint32_t M0, uint32_t M1, u
             [cbs[i] waitUntilCompleted];
         }
         A.abandon();
+        if (!A.usable()) mi::engine_rt().ane_loaded.store(false);
     });
     const int throw_at = test_throw_layer();
     auto to_ane = [&](id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc, int c, id src, uint32_t ch,
@@ -1271,8 +1284,29 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
     std::fill(std::begin(I.prof_ms), std::end(I.prof_ms), 0.0);
     // With the ANE loaded, prefill runs two chunks at a time (run_pair) while at least ane_min tokens remain; the layer
     // activation dump and the stage profile run on the GPU only.
-    const bool use_ane = I.ane != nullptr && !I.loop_ple_in_core && I.dump.n_slots == 0 && !I.prof_on &&
-                         std::getenv("MOMETAL_QWEN4_CHUNK") == nullptr;
+    // The runtime toggle (POST /v1/engine/config, --ane-prefill) is read once per call.
+    mi::EngineRuntime& rt = mi::engine_rt();
+    const bool ane_on = rt.ane_prefill_enabled.load(std::memory_order_relaxed);
+    const bool use_ane = ane_on && I.ane != nullptr && I.ane->usable() && !I.loop_ple_in_core && I.dump.n_slots == 0 &&
+                         !I.prof_on && std::getenv("MOMETAL_QWEN4_CHUNK") == nullptr;
+    // Three chunks in flight (run_triple, with the out and shared-expert packs) while more than this many tokens remain;
+    // MOMETAL_QWEN4_ANE_TRIPLE_MIN tunes it (default: more than two full chunks).
+    static const int triple_min_env = [] {
+        const char* v = std::getenv("MOMETAL_QWEN4_ANE_TRIPLE_MIN");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    const int triple_min = triple_min_env > 0 ? std::max(triple_min_env, 3 * static_cast<int>(q4m::Moe::kRoutedMinRows))
+                                              : 2 * chunk + 1;
+    bool used_ane = false;
+    // Written for prefill-sized calls only, so decode and verify steps do not clear what the request's prefill did.
+    struct NoteAne {
+        mi::EngineRuntime& rt;
+        const bool& used;
+        bool prefill;
+        ~NoteAne() {
+            if (prefill) rt.last_prefill_used_ane.store(used, std::memory_order_relaxed);
+        }
+    } note_ane{rt, used_ane, n_tokens > 32};
     int done = 0;
     for (; done < n_tokens;) {
         if (done > 0 && I.prefill_cancel_fn && I.prefill_cancel_fn()) {
@@ -1280,7 +1314,7 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
             break;
         }
         const int rem = n_tokens - done;
-        if (use_ane && I.ane->has_out() && rem > 2 * chunk) {
+        if (use_ane && I.ane->has_out() && rem >= triple_min && I.ane->usable()) {
             const int R = I.ane->rows();
             const int max_sub = std::max(1, chunk / R);
             const int max_c = std::min(chunk, max_sub * R);
@@ -1291,6 +1325,7 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
             const int M0 = std::min(max_c, std::min(triple - 2, s0 * R));
             const int M1 = std::min(max_c, std::min(triple - M0 - 1, s1 * R));
             const int M2 = triple - M0 - M1;
+            used_ane = true;
             I.run_triple(tokens + done, static_cast<uint32_t>(M0), static_cast<uint32_t>(M1), static_cast<uint32_t>(M2),
                          done + triple == n_tokens, &gpu_ms);
             done += triple;
@@ -1298,9 +1333,10 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
             I.dump.call_done = static_cast<uint32_t>(done);
             continue;
         }
-        if (use_ane && rem >= I.ane_min) {
+        if (use_ane && rem >= I.ane_min && I.ane->usable()) {
             const int pair = std::min(rem, 2 * chunk);
             const int MA = (pair + 1) / 2, MB = pair - MA;
+            used_ane = true;
             I.run_pair(tokens + done, static_cast<uint32_t>(MA), static_cast<uint32_t>(MB), done + pair == n_tokens, &gpu_ms);
             done += pair;
             I.pos += pair;

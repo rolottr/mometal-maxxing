@@ -3050,6 +3050,9 @@ std::string linear_meta_string(const std::string& canon_model_dir, const std::st
             const uint8_t k = static_cast<uint8_t>(p.kind);
             h = fnv1a_update(h, &k, sizeof(k));
             h = fnv1a_update(h, &p.mid, sizeof(p.mid));
+            // The MIL's activation formulation: packs built with the ANE's own silu are rejected (and rebuilt).
+            static const char kSwigluForm[] = "silu=tanh-v2";
+            if (p.kind == AnePackKind::SwigluMlp) h = fnv1a_update(h, kSwigluForm, sizeof(kSwigluForm) - 1);
         }
     }
     char hb[24];
@@ -3170,7 +3173,13 @@ bool build_one_linear_pack(const ShardPool& pool, const std::unordered_map<std::
             << "pad_type = conv_pad_type, strides = conv_strides, weight = w_gate, x = x)[name = string(\"g\")];\n"
             << "            tensor<fp16, " << m_sh << "> u = conv(dilations = conv_dilations, groups = conv_groups, pad = conv_pad, "
             << "pad_type = conv_pad_type, strides = conv_strides, weight = w_up, x = x)[name = string(\"u\")];\n"
-            << "            tensor<fp16, " << m_sh << "> s = silu(x = g)[name = string(\"s\")];\n"
+            // silu(g) = g sigmoid(g) = g/2 + g/2 tanh(g/2): the ANE's silu (and sigmoid) lowering is a coarse
+            // approximation (about 7e-3 relative L2 error at the MLP output against float, 1e-3 through tanh).
+            << "            fp16 hh = const()[name = string(\"hh\"), val = fp16(0.5)];\n"
+            << "            tensor<fp16, " << m_sh << "> gh = mul(x = g, y = hh)[name = string(\"gh\")];\n"
+            << "            tensor<fp16, " << m_sh << "> th = tanh(x = gh)[name = string(\"th\")];\n"
+            << "            tensor<fp16, " << m_sh << "> t1 = mul(x = gh, y = th)[name = string(\"t1\")];\n"
+            << "            tensor<fp16, " << m_sh << "> s = add(x = gh, y = t1)[name = string(\"s\")];\n"
             << "            tensor<fp16, " << m_sh << "> act = mul(x = s, y = u)[name = string(\"act\")];\n"
             << "            tensor<fp16, " << sh4(1, O, 1, uint32_t(rows)) << "> y = conv(dilations = conv_dilations, groups = conv_groups, "
             << "pad = conv_pad, pad_type = conv_pad_type, strides = conv_strides, weight = w_down, x = act)[name = string(\"y\")];\n"
@@ -3485,7 +3494,7 @@ bool verify_ane_linear_packs(const AneLinearBuildOptions& opts, const std::strin
         fs::path canon = fs::weakly_canonical(fs::path(opts.model_dir), ec_c);
         const std::string want = linear_meta_string(ec_c ? opts.model_dir : canon.string(), compute_model_fingerprint(opts.model_dir, wmap),
                                                     opts.format, opts.rows, packs);
-        if (ss.str() != want) return fail("build metadata does not match the model, format or rows");
+        if (ss.str() != want) return fail("build metadata does not match the model, format, rows or pack plan (rebuild with mometal build-ane)");
         const size_t np = packs.size();
         const size_t nw = std::max<size_t>(1, std::min<size_t>(8, np));
         std::atomic<size_t> next{0};

@@ -48,7 +48,13 @@ struct AneProj::Impl {
     std::mutex ev_mtx;
     std::string err;
     std::atomic<int> in_flight{0};
-    std::atomic<bool> cancelled{false};
+    // Bumped by abandon(): a listener of an older epoch skips its pack (raising its event only).
+    std::atomic<uint64_t> epoch{0};
+    std::atomic<bool> poisoned{false};
+    // Last values handed out per slot (only the encoding thread raises them; error paths read them from any thread).
+    std::atomic<uint64_t> gpu_val[kSlots] = {}, ane_val[kSlots] = {};
+    // Last values submitted per slot, enforcing strict monotonicity across submit() calls.
+    std::atomic<uint64_t> last_sub_wait[kSlots] = {}, last_sub_sig[kSlots] = {};
 
     mi::AneIoPlane& plane(int p, int slot, int sub) {
         return planes[(size_t(p) * kSlots + size_t(slot)) * size_t(n_subs) + size_t(sub)];
@@ -60,13 +66,17 @@ struct AneProj::Impl {
     void raise(id<MTLSharedEvent> ev, uint64_t v) {
         mi::monotonic_signal_shared_event(ev, v, ev_mtx);
     }
+    void release_waits() {
+        epoch.fetch_add(1, std::memory_order_acq_rel);
+        for (int s = 0; s < kSlots; ++s) raise(ane_ev[s], ane_val[s].load(std::memory_order_acquire));
+    }
     ~Impl() {
         for (auto& P : planes) mi::destroy_ane_io_plane(P);
     }
 };
 
 AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& fmt, const std::vector<bool>& is_attn,
-                 const uint32_t channels[PLANES], int max_chunk, bool skip_bundle_check)
+                 const uint32_t channels[PLANES], int max_chunk, bool skip_bundle_check, bool want_sh, bool want_out)
     : impl_(std::make_shared<Impl>()) {
     const auto t0 = std::chrono::steady_clock::now();
     Impl& I = *impl_;
@@ -83,8 +93,8 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
         }
         return n_layers > 0;
     };
-    has_sh_ = channels_[OUT_D] > 0 && all_exist("_sh_");
-    has_out_ = channels_[OUT_D] > 0 && channels_[IN_OUT] > 0 && all_exist("_out_");
+    has_sh_ = want_sh && channels_[OUT_D] > 0 && all_exist("_sh_");
+    has_out_ = want_out && channels_[OUT_D] > 0 && channels_[IN_OUT] > 0 && all_exist("_out_");
     if (!has_sh_ && !has_out_) channels_[OUT_D] = 0;
     if (!has_out_) channels_[IN_OUT] = 0;
 
@@ -162,6 +172,7 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
                 mi::AneIoPlane& P = I.plane(p, s, b);
                 P = mi::create_ane_io_plane(dev, rows_, static_cast<int>(channels_[p]),
                                             /*conv4d=*/true, /*want_texture=*/false, /*require_mtl_buffer=*/true);
+                bytes_ += static_cast<uint64_t>(P.bytes_per_row) * channels_[p];
                 if (b == 0 && s == 0) stride_[p] = static_cast<uint32_t>(P.bytes_per_row / 2u);
                 else if (stride_[p] != P.bytes_per_row / 2u) throw std::runtime_error("ANE packs: IOSurface row strides differ");
             }
@@ -213,6 +224,11 @@ AneProj::AneProj(id<MTLDevice> dev, const std::string& dir, const std::string& f
         for (auto& t : th) t.join();
     }
     if (!I.err.empty()) throw std::runtime_error("ANE packs: " + I.err);
+    for (const PackJob& jb : jobs) {
+        std::error_code fec;
+        const auto sz = std::filesystem::file_size(jb.path + "/weights/weight.bin", fec);
+        if (!fec) bytes_ += static_cast<uint64_t>(sz);
+    }
 
     for (int s = 0; s < kSlots; ++s) {
         I.gpu_ev[s] = [dev newSharedEvent];
@@ -271,6 +287,9 @@ std::vector<id> AneProj::all_buffers() const {
 }
 id AneProj::gpu_event(int slot) const { return impl_->gpu_ev[slot]; }
 id AneProj::ane_event(int slot) const { return impl_->ane_ev[slot]; }
+uint64_t AneProj::next_gpu_value(int slot) { return impl_->gpu_val[slot].fetch_add(1, std::memory_order_acq_rel) + 1; }
+uint64_t AneProj::next_ane_value(int slot) { return impl_->ane_val[slot].fetch_add(1, std::memory_order_acq_rel) + 1; }
+bool AneProj::usable() const { return !impl_->poisoned.load(std::memory_order_acquire); }
 
 std::string AneProj::take_error() {
     std::lock_guard<std::mutex> lk(impl_->err_mtx);
@@ -279,32 +298,38 @@ std::string AneProj::take_error() {
     return e;
 }
 
-void AneProj::release_waits() {
-    for (int s = 0; s < kSlots; ++s) impl_->raise(impl_->ane_ev[s], ane_val_[s]);
+void AneProj::release_waits() { impl_->release_waits(); }
+
+std::function<void(bool, const std::string&)> AneProj::gpu_completion_hook() const {
+    std::shared_ptr<Impl> I = impl_;
+    return [I](bool gpu_error, const std::string& what) {
+        if (!gpu_error) return;
+        I->fail("GPU command buffer failed during ANE prefill: " + what);
+        I->release_waits();
+    };
 }
 
 void AneProj::abandon() {
     Impl& I = *impl_;
-    // Set cancelled BEFORE raising gpu_ev so queued listeners short-circuit instead of firing
-    // concurrent CoreML predictions against the same per-slot IOSurfaces.
-    I.cancelled.store(true, std::memory_order_release);
-    for (int s = 0; s < kSlots; ++s) I.raise(I.gpu_ev[s], gpu_val_[s]);
+    // Cancel BEFORE raising gpu_ev so the queued listeners of this call skip their packs instead of running CoreML on
+    // IOSurfaces a later call reuses. The epoch (not a flag) keeps packs submitted by later calls unaffected.
+    I.epoch.fetch_add(1, std::memory_order_acq_rel);
+    for (int s = 0; s < kSlots; ++s) I.raise(I.gpu_ev[s], I.gpu_val[s].load(std::memory_order_acquire));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (I.in_flight.load(std::memory_order_acquire) > 0 && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    if (I.in_flight.load(std::memory_order_acquire) > 0)
-        std::fprintf(stderr, "[qwen4] ANE: %d pack runs still in flight after a failed prefill\n",
-                     I.in_flight.load(std::memory_order_acquire));
-    release_waits();
-    take_error();
-    if (I.in_flight.load(std::memory_order_acquire) == 0) {
-        I.cancelled.store(false, std::memory_order_release);
+    if (const int left = I.in_flight.load(std::memory_order_acquire); left > 0) {
+        I.poisoned.store(true, std::memory_order_release);
+        std::fprintf(stderr, "[qwen4] ANE: %d pack runs still in flight 30 s after a failed prefill; ANE prefill disabled\n", left);
     }
+    I.release_waits();
+    take_error();
 }
 
 void AneProj::ping() {
     Impl& I = *impl_;
-    if (I.packs_in.empty() || I.in_flight.load(std::memory_order_acquire) > 0) return;
+    if (I.packs_in.empty() || I.poisoned.load(std::memory_order_acquire) || I.in_flight.load(std::memory_order_acquire) > 0)
+        return;
     @autoreleasepool {
         Impl::Pack& pk = I.packs_in[0];
         NSError* e = nil;
@@ -314,28 +339,41 @@ void AneProj::ping() {
 
 void AneProj::submit(int layer, int slot, int n_subs, uint64_t wait, uint64_t signal, PackKind kind) {
     std::shared_ptr<Impl> I = impl_;
+    if (I->poisoned.load(std::memory_order_acquire)) throw std::runtime_error("AneProj::submit: the ANE packs are disabled");
     auto& vec = (kind == PACK_IN) ? I->packs_in : ((kind == PACK_SH) ? I->packs_sh : I->packs_out);
     if (layer < 0 || size_t(layer) >= vec.size() || slot < 0 || slot >= kSlots || n_subs < 1 || n_subs > subs_)
         throw std::out_of_range("AneProj::submit: bad layer, kind, slot or sub-block count");
+    if (wait == 0 || signal == 0 ||
+        signal > I->ane_val[slot].load(std::memory_order_acquire) ||
+        wait > I->gpu_val[slot].load(std::memory_order_acquire))
+        throw std::logic_error("AneProj::submit: event values must come from next_gpu_value / next_ane_value");
+    const uint64_t prev_w = I->last_sub_wait[slot].load(std::memory_order_acquire);
+    const uint64_t prev_s = I->last_sub_sig[slot].load(std::memory_order_acquire);
+    if (wait <= prev_w || signal <= prev_s)
+        throw std::logic_error("AneProj::submit: event values must be strictly monotonic per slot");
+    I->last_sub_wait[slot].store(wait, std::memory_order_release);
+    I->last_sub_sig[slot].store(signal, std::memory_order_release);
     Impl::Pack* pk = &vec[size_t(layer)];
     id<MTLSharedEvent> done_ev = I->ane_ev[slot];
+    const uint64_t ep = I->epoch.load(std::memory_order_acquire);
     I->in_flight.fetch_add(1, std::memory_order_acq_rel);
     @try {
         [I->gpu_ev[slot] notifyListener:I->listener atValue:wait block:^(id<MTLSharedEvent>, uint64_t) {
-            if (I->cancelled.load(std::memory_order_acquire)) {
-                I->raise(done_ev, signal);
+            auto stale = [&]() { return I->epoch.load(std::memory_order_acquire) != ep; };
+            if (stale()) {
                 I->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+                I->raise(done_ev, signal);
                 return;
             }
             auto left = std::make_shared<std::atomic<int>>(n_subs);
             auto finish_one = [I, left, done_ev, signal]() {
                 if (left->fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    I->raise(done_ev, signal);
                     I->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+                    I->raise(done_ev, signal);
                 }
             };
             for (int b = 0; b < n_subs; ++b) {
-                if (I->cancelled.load(std::memory_order_acquire)) {
+                if (stale()) {
                     finish_one();
                     continue;
                 }
@@ -360,6 +398,9 @@ void AneProj::submit(int layer, int slot, int n_subs, uint64_t wait, uint64_t si
         }];
     } @catch (NSException* ex) {
         I->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+        // Nothing will raise `signal` now: raise it here so a command buffer already waiting for it cannot hang.
+        I->fail("AneProj::submit notifyListener exception");
+        I->raise(done_ev, signal);
         throw std::runtime_error("AneProj::submit notifyListener exception: " +
                                  (ex.reason ? std::string([ex.reason UTF8String]) : std::string("NSException")));
     }

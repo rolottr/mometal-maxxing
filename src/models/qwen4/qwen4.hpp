@@ -221,7 +221,7 @@ namespace mi {
 struct Qwen4AneConfig {
     std::string dir;              // pack directory; empty: GPU only
     std::string format;           // pack format (bundle suffix: f16 or i8); empty: the first of these found in dir
-    int min_tokens = 640;         // forward calls run on the ANE while at least this many of their tokens remain
+    int min_tokens = 512;         // forward calls run on the ANE while at least this many of their tokens remain
     bool verified = false;        // true when caller already verified bundles via verify_ane_linear_packs
 };
 

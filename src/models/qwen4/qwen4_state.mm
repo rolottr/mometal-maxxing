@@ -750,7 +750,8 @@ void Qwen4Model::keep_warm() {
         }
     }
     const auto now = std::chrono::steady_clock::now();
-    if (I.ane && (!I.has_ane_warm || std::chrono::duration<double>(now - I.last_ane_warm).count() >= 10.0)) {
+    if (I.ane && mi::engine_rt().ane_prefill_enabled.load(std::memory_order_relaxed) &&
+        (!I.has_ane_warm || std::chrono::duration<double>(now - I.last_ane_warm).count() >= 10.0)) {
         I.ane->ping();
         I.last_ane_warm = now;
         I.has_ane_warm = true;

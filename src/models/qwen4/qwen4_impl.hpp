@@ -17,6 +17,7 @@
 #include "metal_arena.hpp"
 #include "metal_bind.hpp"
 #include "mtl4_bridge.hpp"
+#include "engine_rt.hpp"
 #include "mometal_fc.h"
 #include "prefix_cache.hpp"
 #include "spec_engine.hpp"
