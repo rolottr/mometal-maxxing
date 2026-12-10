@@ -431,6 +431,8 @@ struct Qwen4Model::Impl {
         q4m::VerifyCommitPath commit_path{};
         bool attn_commit = false;             // true after tree verify: compact KV & commit QSA ring/bkeys
         uint32_t attn_commit_base_pos = 0;    // base_pos of the tree verify awaiting KV/QSA commit
+        uint32_t attn_commit_keep = 0;        // number of accepted tokens awaiting radix KV commit
+        int attn_commit_toks[32] = {};        // accepted token IDs awaiting post-GPU radix KV commit
         std::vector<q4m::GdnVerify> gv;   // per recurrent layer
         static constexpr uint32_t kMaxVerifyCands = 4096u;
         id vlogits = nil, vargmax = nil;  // verify: logits float [kVerifyRows, V] (GPU-private), argmax uint [kVerifyRows] (shared)

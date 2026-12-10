@@ -16,6 +16,7 @@
 #include "mometal_fc.h"
 #include "qwen4.hpp"
 #include "qwen4_parts.hpp"
+#include "radix_kv.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -699,6 +700,289 @@ void test_ple_conv_tree(mi::MetalContext& ctx) {
     check(st_commit_err < 1e-6, "ple_conv_tree_commit_path_state_parity", st_commit_err);
 }
 
+// =========================================================================
+// TEST 4: Paged Q8 KV + Sparse QSA Cross-Page-Boundary Tree Verify & Deferred Commit
+//   Verifies:
+//     - Tree at base_pos=30 (straddling 32-token page 0 [0..31] and page 1 [32..45], sparse QSA active).
+//     - Non-linear accepted path P=[0, 2, 6, 11] where node 2 sits at slot 32 (page 1) and compacts into
+//       slot 31 (page 0), crossing the 32-token page boundary backwards!
+//     - Deferred commit_tokens ordering: pages remain unsealed & unshrunk across next-round prepare_kv_write
+//       until encode_kv_compact_path_paged + encode_qsa_commit_path_paged finish on GPU, after which page 0
+//       seals & radix-indexes cleanly with exact compacted KV & bk_slab.
+// =========================================================================
+void test_paged_kv_cross_page_tree_commit(mi::MetalContext& ctx) {
+    id<MTLDevice> dev = (id<MTLDevice>)ctx.device();
+    id<MTLCommandQueue> queue = (id<MTLCommandQueue>)ctx.queue();
+    std::vector<id<MTLBuffer>> keepalive;
+    std::mt19937 rng(202699);
+
+    q4m::BranchDims bd{};
+    bd.D = 256;
+    bd.Hk = 2;
+    bd.Hv = 8;
+    bd.Dk = 128;
+    bd.Dv = 128;
+    bd.conv_kernel = 4;
+    bd.Hq = 4;
+    bd.Hkv = 2;
+    bd.Dh = 256;
+    bd.rotary_dim = 64;
+    bd.rope_theta = 1e6f;
+    bd.eps = 1e-6f;
+    bd.gate_sigmoid = true;
+    bd.max_rows = 64;
+    bd.kv_capacity = 256;
+    bd.hc = 4;
+    bd.kv_bits = 8;        // Q8_G64 paged KV (production Qwen4 default)
+    bd.paged_kv = true;
+    bd.bkeys_f16 = false;
+    bd.qsa = true;
+    bd.q4_group_size = 64;
+    bd.qsa_dims.D = bd.D;
+    bd.qsa_dims.IH = 4;
+    bd.qsa_dims.ID = 128;
+    bd.qsa_dims.compress = 4;
+    bd.qsa_dims.topk = 4;  // sparse QSA triggers at pos >= 20!
+    bd.qsa_dims.Hq = bd.Hq;
+    bd.qsa_dims.Hkv = bd.Hkv;
+    bd.qsa_dims.Dh = bd.Dh;
+    bd.qsa_dims.rotary_dim = bd.rotary_dim;
+    bd.qsa_dims.rope_theta = bd.rope_theta;
+    bd.qsa_dims.eps = bd.eps;
+    bd.qsa_dims.max_rows = bd.max_rows;
+    bd.qsa_dims.kv_bits = bd.kv_bits;
+    bd.qsa_dims.paged = true;
+    bd.qsa_dims.bkeys_f16 = bd.bkeys_f16;
+
+    const float sc = 0.02f;
+    q4m::AttnWeights aw{};
+    aw.q = make_rand_q4(dev, 2u * bd.Hq * bd.Dh, bd.D, bd.q4_group_size, rng, sc, keepalive);
+    aw.k = make_rand_q4(dev, bd.Hkv * bd.Dh, bd.D, bd.q4_group_size, rng, sc, keepalive);
+    aw.v = make_rand_q4(dev, bd.Hkv * bd.Dh, bd.D, bd.q4_group_size, rng, sc, keepalive);
+    aw.o = make_rand_q4(dev, bd.D, bd.Hq * bd.Dh, bd.q4_group_size, rng, sc, keepalive);
+    aw.idx.proj = make_rand_q4(dev, (bd.qsa_dims.IH + 1u) * bd.qsa_dims.ID, bd.D, bd.q4_group_size, rng, sc, keepalive);
+    {
+        aw.idx.proj_k = aw.idx.proj;
+        const size_t lo = static_cast<size_t>(bd.qsa_dims.IH) * bd.qsa_dims.ID;
+        const size_t wrow = bd.D / 2u, srow = (bd.D / bd.q4_group_size) * 2u;
+        aw.idx.proj_k.w.offset += lo * wrow;
+        aw.idx.proj_k.w.nbytes = static_cast<size_t>(bd.qsa_dims.ID) * wrow;
+        aw.idx.proj_k.s.offset += lo * srow;
+        aw.idx.proj_k.s.nbytes = static_cast<size_t>(bd.qsa_dims.ID) * srow;
+        aw.idx.proj_k.b.offset += lo * srow;
+        aw.idx.proj_k.b.nbytes = static_cast<size_t>(bd.qsa_dims.ID) * srow;
+        aw.idx.proj_k.out = bd.qsa_dims.ID;
+
+        std::vector<float> qn(bd.Dh, 1.0f), kn(bd.Dh, 1.0f), iqn(bd.qsa_dims.ID, 1.0f), ikn(bd.qsa_dims.ID, 1.0f);
+        aw.q_norm = make_bf16_vec(dev, qn, keepalive);
+        aw.k_norm = make_bf16_vec(dev, kn, keepalive);
+        aw.idx.q_ln = make_bf16_vec(dev, iqn, keepalive);
+        aw.idx.k_ln = make_bf16_vec(dev, ikn, keepalive);
+    }
+
+    std::vector<const q4m::Q4W*> linears = {&aw.q, &aw.k, &aw.v, &aw.o, &aw.idx.proj, &aw.idx.proj_k};
+    q4m::Branches br;
+    br.init(dev, bd, linears, nullptr, ctx.estimated_gpu_cores(), ctx.estimated_bandwidth_gbs(), &ctx);
+
+    constexpr uint32_t kSlabPages = 16u;
+    const size_t slab_kv_sz = static_cast<size_t>(kSlabPages) * mi::RadixKvPool::PAGE_TOK * bd.Hkv * bd.Dh; // 8-bit = 1 byte/elem
+    const size_t slab_sb_sz = static_cast<size_t>(kSlabPages) * mi::RadixKvPool::PAGE_TOK * bd.Hkv * (bd.Dh / 64u) * 2u * sizeof(uint16_t);
+    const size_t slab_bk_sz = static_cast<size_t>(kSlabPages) * (mi::RadixKvPool::PAGE_TOK / bd.qsa_dims.compress) * bd.qsa_dims.ID * sizeof(float);
+
+    auto init_paged_kv = [&](q4m::KvCache& c) {
+        c = br.new_kv_cache(bd.kv_capacity);
+        c.k_slabs[0]  = make_shared(dev, slab_kv_sz, keepalive);
+        c.v_slabs[0]  = make_shared(dev, slab_kv_sz, keepalive);
+        c.ks_slabs[0] = make_shared(dev, slab_sb_sz, keepalive);
+        c.vs_slabs[0] = make_shared(dev, slab_sb_sz, keepalive);
+        c.bk_slabs[0] = make_shared(dev, slab_bk_sz, keepalive);
+        c.slab_table.k_slab[0]  = [(id<MTLBuffer>)c.k_slabs[0] gpuAddress];
+        c.slab_table.v_slab[0]  = [(id<MTLBuffer>)c.v_slabs[0] gpuAddress];
+        c.slab_table.ks_slab[0] = [(id<MTLBuffer>)c.ks_slabs[0] gpuAddress];
+        c.slab_table.vs_slab[0] = [(id<MTLBuffer>)c.vs_slabs[0] gpuAddress];
+        c.slab_table.bk_slab[0] = [(id<MTLBuffer>)c.bk_slabs[0] gpuAddress];
+        std::memcpy([(id<MTLBuffer>)c.buf_slab_table contents], &c.slab_table, sizeof(q4m::Q4KvSlabTableHost));
+        if (ctx.supports_residency_set()) {
+            ctx.add_resident_allocations({c.k_slabs[0], c.v_slabs[0], c.ks_slabs[0], c.vs_slabs[0], c.bk_slabs[0]},
+                                         /*commit_now=*/true);
+        }
+    };
+    auto use_slabs = [&](id<MTLComputeCommandEncoder> enc, const q4m::KvCache& c) {
+        if (ctx.supports_residency_set()) return;
+        __unsafe_unretained id<MTLResource> res[5] = {
+            (id<MTLBuffer>)c.k_slabs[0], (id<MTLBuffer>)c.v_slabs[0],
+            (id<MTLBuffer>)c.ks_slabs[0], (id<MTLBuffer>)c.vs_slabs[0], (id<MTLBuffer>)c.bk_slabs[0]
+        };
+        [enc useResources:res count:5 usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+    };
+
+    q4m::KvCache kv_tree{}, kv_ref{};
+    init_paged_kv(kv_tree);
+    init_paged_kv(kv_ref);
+
+    mi::RadixKvPool pool_tree, pool_ref;
+    pool_tree.register_slab(0u, kSlabPages);
+    pool_ref.register_slab(0u, kSlabPages);
+    std::vector<uint32_t> pages_tree, pages_ref;
+    id<MTLBuffer> pt_tree = make_shared(dev, 64u * sizeof(uint32_t), keepalive);
+    id<MTLBuffer> pt_ref  = make_shared(dev, 64u * sizeof(uint32_t), keepalive);
+    auto sync_pt = [](const mi::RadixKvPool& pool, const std::vector<uint32_t>& pages, id<MTLBuffer> pt_buf) {
+        uint32_t* pt = static_cast<uint32_t*>([pt_buf contents]);
+        for (size_t i = 0; i < pages.size(); ++i) pt[i] = pool.packed_id(pages[i]);
+    };
+    auto no_alloc = [](uint32_t, uint32_t) { return false; };
+
+    constexpr uint32_t base_pos = 30u; // 2 tokens before the 32-token page boundary!
+    constexpr uint32_t M = 16u;
+    const q4m::VerifyTree tree = make_branching_tree(M);
+
+    std::normal_distribution<float> xdist(0.0f, 0.5f);
+    auto fill_half_rows = [&](id<MTLBuffer> b, uint32_t rows) {
+        __fp16* p = static_cast<__fp16*>([b contents]);
+        for (size_t i = 0; i < static_cast<size_t>(rows) * bd.D; ++i) p[i] = static_cast<__fp16>(xdist(rng));
+    };
+    id<MTLBuffer> x_pre  = make_shared(dev, base_pos * bd.D * 2u, keepalive);
+    id<MTLBuffer> y_pre  = make_shared(dev, base_pos * bd.D * 4u, keepalive);
+    id<MTLBuffer> x_tree = make_shared(dev, M * bd.D * 2u, keepalive);
+    id<MTLBuffer> y_tree = make_shared(dev, M * bd.D * 4u, keepalive);
+    id<MTLBuffer> x_fu   = make_shared(dev, 2u * bd.D * 2u, keepalive);
+    id<MTLBuffer> y_fu_t = make_shared(dev, 2u * bd.D * 4u, keepalive);
+    id<MTLBuffer> y_fu_r = make_shared(dev, 2u * bd.D * 4u, keepalive);
+    id<MTLBuffer> x_one  = make_shared(dev, bd.D * 2u, keepalive);
+    id<MTLBuffer> y_one  = make_shared(dev, bd.D * 4u, keepalive);
+    fill_half_rows(x_pre, base_pos);
+    fill_half_rows(x_tree, M);
+    fill_half_rows(x_fu, 2u);
+
+    std::vector<int> pre_toks(base_pos);
+    for (uint32_t i = 0; i < base_pos; ++i) pre_toks[i] = 100 + static_cast<int>(i);
+
+    std::vector<mi::RadixKvPool::CowCopyOp> cows;
+    pool_tree.ensure_writable_range(pages_tree, 0, base_pos, cows, no_alloc);
+    pool_ref.ensure_writable_range(pages_ref, 0, base_pos, cows, no_alloc);
+    sync_pt(pool_tree, pages_tree, pt_tree);
+    sync_pt(pool_ref, pages_ref, pt_ref);
+
+    // Prefill 30 tokens into both paged caches.
+    run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+        use_slabs(enc, kv_tree);
+        br.encode_attn(enc, aw, kv_tree, x_pre, y_pre, base_pos, 0u, nil, nil, pt_tree);
+    });
+    run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+        use_slabs(enc, kv_ref);
+        br.encode_attn(enc, aw, kv_ref, x_pre, y_pre, base_pos, 0u, nil, nil, pt_ref);
+    });
+    pool_tree.commit_tokens(pages_tree, 0, pre_toks.data(), base_pos);
+    pool_ref.commit_tokens(pages_ref, 0, pre_toks.data(), base_pos);
+
+    // Allocate speculative pages for tree verify [30..45] (page 0 + page 1).
+    pool_tree.ensure_writable_range(pages_tree, base_pos, M, cows, no_alloc);
+    sync_pt(pool_tree, pages_tree, pt_tree);
+    check(pages_tree.size() == 2u && !pool_tree.page(pages_tree[0]).sealed, "paged_tree_alloc_straddles_page_boundary");
+
+    // Run paged sparse QSA tree verify!
+    run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+        use_slabs(enc, kv_tree);
+        br.encode_attn_tree(enc, aw, kv_tree, x_tree, y_tree, tree, base_pos, nil, nil, pt_tree);
+    });
+
+    // Accept non-linear path P = [0, 2, 6, 11] (keep = 4):
+    //   P[0]=0 -> pos 30 (page 0) -> slot 30 (page 0)
+    //   P[1]=2 -> pos 32 (page 1!) -> slot 31 (page 0!)  <-- crosses page boundary backwards!
+    //   P[2]=6 -> pos 36 (page 1) -> slot 32 (page 1)
+    //   P[3]=11 -> pos 41 (page 1) -> slot 33 (page 1)
+    q4m::VerifyCommitPath P{};
+    P.keep = 4;
+    P.is_linear = false;
+    P.path[0] = 0; P.path[1] = 2; P.path[2] = 6; P.path[3] = 11;
+    const int acc_toks[4] = {500, 502, 506, 511};
+
+    // Simulate the EXACT deferred next-round flow:
+    //   1) Do NOT call commit_tokens yet; next round prepares range [34..41] (pages remain unshrunk & unsealed!).
+    //   2) Single CB runs encode_kv_compact_path_paged + encode_qsa_commit_path_paged, barrier, then next-round decode!
+    //   3) After GPU completes, call commit_tokens(..., truncate_tail=false) -> page 0 seals & radix-indexes cleanly!
+    pool_tree.ensure_writable_range(pages_tree, base_pos + P.keep, 8, cows, no_alloc);
+    sync_pt(pool_tree, pages_tree, pt_tree);
+    check(pages_tree.size() == 2u && !pool_tree.page(pages_tree[0]).sealed && !pool_tree.page(pages_tree[1]).sealed,
+          "paged_tree_deferred_pages_unsealed_before_gpu_commit");
+
+    const __fp16* xfu_ptr = static_cast<const __fp16*>([x_fu contents]);
+    std::memcpy([x_one contents], xfu_ptr, bd.D * 2u);
+    run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+        use_slabs(enc, kv_tree);
+        br.encode_kv_compact_path(enc, kv_tree, base_pos, P, pt_tree);
+        if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        br.encode_qsa_commit_path(enc, aw, kv_tree, base_pos, P, pt_tree);
+        if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        br.encode_attn(enc, aw, kv_tree, x_one, y_one, 1u, base_pos + P.keep, nil, nil, pt_tree);
+    });
+    std::memcpy([y_fu_t contents], [y_one contents], bd.D * 4u);
+
+    // Post-GPU deferred radix commit (exact mirror of run_chunk in qwen4_forward.mm!).
+    pool_tree.commit_tokens(pages_tree, base_pos, acc_toks, static_cast<int>(P.keep), 0, 0, /*truncate_tail=*/false);
+    check(pool_tree.page(pages_tree[0]).sealed && pool_tree.page(pages_tree[0]).radix_indexed &&
+          !pool_tree.page(pages_tree[1]).sealed && pool_tree.radix_indexed_pages() == 1u,
+          "paged_tree_post_gpu_commit_seals_page0_radix");
+
+    // Second follow-up token at pos 35 (page 1).
+    const int fu_toks[2] = {600, 601};
+    pool_tree.commit_tokens(pages_tree, base_pos + P.keep, &fu_toks[0], 1, 0, 0);
+    std::memcpy([x_one contents], xfu_ptr + bd.D, bd.D * 2u);
+    run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+        use_slabs(enc, kv_tree);
+        br.encode_attn(enc, aw, kv_tree, x_one, y_one, 1u, base_pos + P.keep + 1u, nil, nil, pt_tree);
+    });
+    std::memcpy(static_cast<float*>([y_fu_t contents]) + bd.D, [y_one contents], bd.D * 4u);
+    pool_tree.commit_tokens(pages_tree, base_pos + P.keep + 1, &fu_toks[1], 1, 0, 0);
+
+    // Oracle: sequential M=1 paged Q8 encode_attn along P + [fu0, fu1].
+    const __fp16* xt_ptr = static_cast<const __fp16*>([x_tree contents]);
+    pool_ref.ensure_writable_range(pages_ref, base_pos, P.keep + 2u, cows, no_alloc);
+    sync_pt(pool_ref, pages_ref, pt_ref);
+    for (uint32_t k = 0; k < P.keep; ++k) {
+        std::memcpy([x_one contents], xt_ptr + static_cast<size_t>(P.path[k]) * bd.D, bd.D * 2u);
+        run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+            use_slabs(enc, kv_ref);
+            br.encode_attn(enc, aw, kv_ref, x_one, y_one, 1u, base_pos + k, nil, nil, pt_ref);
+        });
+    }
+    for (uint32_t s = 0; s < 2u; ++s) {
+        std::memcpy([x_one contents], xfu_ptr + static_cast<size_t>(s) * bd.D, bd.D * 2u);
+        run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+            use_slabs(enc, kv_ref);
+            br.encode_attn(enc, aw, kv_ref, x_one, y_one, 1u, base_pos + P.keep + s, nil, nil, pt_ref);
+        });
+        std::memcpy(static_cast<float*>([y_fu_r contents]) + static_cast<size_t>(s) * bd.D, [y_one contents], bd.D * 4u);
+    }
+
+    const double fu_err = max_abs_diff_f32(static_cast<const float*>([y_fu_t contents]),
+                                           static_cast<const float*>([y_fu_r contents]), 2u * bd.D);
+    // Also verify QSA paged bk_slab parity on BOTH page 0 (blocks 0..7) and page 1 (block 8)!
+    const uint32_t p0_t = mi::RadixKvPool::unpack_page_in_slab(pool_tree.packed_id(pages_tree[0]));
+    const uint32_t p1_t = mi::RadixKvPool::unpack_page_in_slab(pool_tree.packed_id(pages_tree[1]));
+    const uint32_t p0_r = mi::RadixKvPool::unpack_page_in_slab(pool_ref.packed_id(pages_ref[0]));
+    const uint32_t p1_r = mi::RadixKvPool::unpack_page_in_slab(pool_ref.packed_id(pages_ref[1]));
+    const float* bkt = static_cast<const float*>([(id<MTLBuffer>)kv_tree.bk_slabs[0] contents]);
+    const float* bkr = static_cast<const float*>([(id<MTLBuffer>)kv_ref.bk_slabs[0] contents]);
+    const double bk_p0_err = max_abs_diff_f32(bkt + static_cast<size_t>(p0_t) * 8u * bd.qsa_dims.ID,
+                                              bkr + static_cast<size_t>(p0_r) * 8u * bd.qsa_dims.ID, 8u * bd.qsa_dims.ID);
+    const double bk_p1_err = max_abs_diff_f32(bkt + static_cast<size_t>(p1_t) * 8u * bd.qsa_dims.ID,
+                                              bkr + static_cast<size_t>(p1_r) * 8u * bd.qsa_dims.ID, 1u * bd.qsa_dims.ID);
+    check(fu_err < 1.5e-2 && bk_p0_err < 1e-4 && bk_p1_err < 1e-4,
+          "paged_tree_cross_page_compact_qsa_commit_and_followup_parity",
+          std::max({fu_err, bk_p0_err, bk_p1_err}));
+
+    // Verify radix prefix lookup hits the sealed page 0 with exact compacted tokens [0..29, 500, 502]!
+    std::vector<int> full_query = pre_toks;
+    full_query.push_back(acc_toks[0]);
+    full_query.push_back(acc_toks[1]);
+    full_query.push_back(acc_toks[2]);
+    std::vector<uint32_t> matched;
+    const size_t n_hit = pool_tree.match_radix_prefix(full_query.data(), full_query.size(), matched);
+    check(n_hit == 1u && matched.size() == 1u && matched[0] == pages_tree[0],
+          "paged_tree_radix_prefix_matches_sealed_compacted_page0");
+}
+
 } // namespace
 
 int main() {
@@ -708,6 +992,7 @@ int main() {
             mi::MetalContext ctx;
             test_gdn_and_attn_trees(ctx);
             test_ple_conv_tree(ctx);
+            test_paged_kv_cross_page_tree_commit(ctx);
         } catch (const std::exception& ex) {
             std::fprintf(stderr, "[FATAL] %s\n", ex.what());
             return 1;

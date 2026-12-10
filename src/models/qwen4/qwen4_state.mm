@@ -38,6 +38,7 @@ void Qwen4Model::Impl::reset_state() {
     mtp.commit_path = {};
     mtp.attn_commit = false;
     mtp.attn_commit_base_pos = 0;
+    mtp.attn_commit_keep = 0;
     mtp.n_seen = mtp.n_high = 0;
     df.kv_len = 0;
     df.ring_valid_from = 0;
@@ -354,6 +355,12 @@ void Qwen4Model::Impl::flush_pending_commit() {
     wait_mtp_step();
     if (!mtp.commit && !mtp.attn_commit) return;
     const bool had_attn = mtp.attn_commit;
+    const int attn_base = static_cast<int>(mtp.attn_commit_base_pos);
+    const int attn_keep = static_cast<int>(mtp.attn_commit_keep);
+    int attn_toks[32] = {};
+    if (had_attn) {
+        for (int i = 0; i < attn_keep && i < 32; ++i) attn_toks[i] = mtp.attn_commit_toks[i];
+    }
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -364,8 +371,12 @@ void Qwen4Model::Impl::flush_pending_commit() {
         MetalContext::check_command_buffer(cb, "qwen4 MTP commit flush");
     }
     if (had_attn) {
+        mtp.attn_commit_keep = 0u;
+        if (attn_keep > 0) {
+            kv_pool.commit_tokens(active_kv_pages, attn_base, attn_toks, attn_keep, 0, 0, /*truncate_tail=*/true);
+        }
         kv_pool.truncate_seq(active_kv_pages, static_cast<size_t>(pos));
-        synced_kv_pt.clear();
+        sync_page_table_gpu(false, static_cast<size_t>(attn_base >> RadixKvPool::PAGE_SHIFT));
         update_kv_cache_bytes();
     }
 }

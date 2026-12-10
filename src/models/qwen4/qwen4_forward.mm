@@ -131,8 +131,15 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     bool has_gdn_flush_path = false;
     bool ple_flush = false;
     // Commit deferred KV compaction & QSA ring/bkeys from a previous tree verify BEFORE any attention layer runs.
-    if (mtp.attn_commit) {
+    // Defer radix-pool commit_tokens / page sealing until after this CB finishes on GPU so compacted KV & bk_slab are live.
+    const bool had_deferred_attn = mtp.attn_commit;
+    const int deferred_attn_base = static_cast<int>(mtp.attn_commit_base_pos);
+    const int deferred_attn_keep = static_cast<int>(mtp.attn_commit_keep);
+    int deferred_attn_toks[32] = {};
+    if (had_deferred_attn) {
+        for (int i = 0; i < deferred_attn_keep && i < 32; ++i) deferred_attn_toks[i] = mtp.attn_commit_toks[i];
         encode_attn_commit(enc);
+        mtp.attn_commit_keep = 0u;
         q4m::barrier(enc);
         cut(kProfCommit);
     }
@@ -422,6 +429,11 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
             }
         }
         if (profiling) prof_ms[(mtp.on || (df.on && !verify && df_cap_n > 0u)) ? kProfMtp : kProfHead] += q4m::cb_gpu_ms(cb);
+    }
+    if (had_deferred_attn && deferred_attn_keep > 0) {
+        kv_pool.commit_tokens(active_kv_pages, deferred_attn_base, deferred_attn_toks, deferred_attn_keep, 0, 0,
+                              /*truncate_tail=*/false);
+        kv_pool.truncate_seq(active_kv_pages, static_cast<size_t>(pos + static_cast<int>(M)));
     }
     mtp_after(last, verify);
     if (dumping) dump_files(tokens, M);
@@ -1297,6 +1309,7 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
         I.flush_df_pending_commit();
         I.df.prefill_keep_from = std::max(0, old_pos + n_tokens - I.df.engine->config().sliding_window);
     }
+    if (I.mtp.attn_commit && n_tokens > 1) I.flush_pending_commit();
     const bool mtp_pend_row = I.mtp.on && (I.mtp.pend == 1 || (I.mtp.pend == 2 && tokens[0] != I.mtp.guess));
     const int mtp_start = mtp_pend_row ? (old_pos - 1) : old_pos;
     OnUnwind on_fail([&]() { I.fail_reset(); });

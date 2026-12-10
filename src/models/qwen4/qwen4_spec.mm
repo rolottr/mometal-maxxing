@@ -850,6 +850,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     int k_tail = 0;
     SuffixBranch hybrid_branch{};
     bool use_tree_verify = false;
+    bool built_tree_plan = false;
     mi::spec::SpecTreePlan tree_plan{};
     q4m::VerifyTree vtree{};
 
@@ -1022,6 +1023,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
                 vtree.parent[i] = tree_plan.parent[i];
             }
             vtree.finalize();
+            built_tree_plan = true;
             use_tree_verify = vtree.is_tree;
             k_df = std::min(df_max_k, tree_plan.n_spine_b1);
         } else {
@@ -1113,7 +1115,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     q4m::VerifyCommitPath cpath{};
     int accepted_toks[q4m::Branches::kVerifyRows] = {};
 
-    if (use_tree_verify) {
+    if (built_tree_plan) {
         const uint32_t* a = static_cast<const uint32_t*>([(id<MTLBuffer>)I.mtp.vargmax contents]);
         const bool has_vc = (!is_greedy && v_margin > 0.0f && I.compactor.ready());
         const LogitCand* all_cands = has_vc ? I.compactor.cands_host() : nullptr;
@@ -1208,7 +1210,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     }
 
     const int bonus_tok = out_tokens.back();
-    if (!use_tree_verify && k_tail > 0 && n > k_df) {
+    if (!built_tree_plan && k_tail > 0 && n > k_df) {
         const int tail_acc = n - k_df;
         I.suffix_cursor = hybrid_branch.best_pos + tail_acc;
         I.suffix_from_sess = hybrid_branch.from_session;
@@ -1238,7 +1240,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         D.dyn.observe(k_df, std::min(n, k_df), D.last_confs);
     }
     if (trace) {
-        if (use_tree_verify) {
+        if (built_tree_plan) {
             std::fprintf(stderr, "[dflash] pos %d M=%u depth=%u accepted %d [tree b1=%d b2=%d cp=%d%s] | draft wall %.3f gpu %.3f | verify wall %.3f gpu %.3f enc %.3f ms\n",
                          old_pos, M, vtree.max_depth, n, tree_plan.n_spine_b1, tree_plan.n_spine_b2, tree_plan.n_copy_nodes,
                          cpath.is_linear ? " lin" : " br", draft_wall_ms, draft_gpu,
@@ -1268,12 +1270,16 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     I.mtp.commit_path = cpath;
     I.mtp.attn_commit = use_tree_verify;
     I.mtp.attn_commit_base_pos = static_cast<uint32_t>(old_pos);
+    I.mtp.attn_commit_keep = use_tree_verify ? keep : 0u;
+    if (use_tree_verify) {
+        for (uint32_t i = 0u; i < keep && i < 32u; ++i) I.mtp.attn_commit_toks[i] = accepted_toks[i];
+    }
     D.pending_commit = static_cast<int>(keep);
     D.pending_pos = old_pos;
     D.pending_path = cpath;
     I.pos += static_cast<int>(keep);
-    I.kv_pool.commit_tokens(I.active_kv_pages, old_pos, accepted_toks, static_cast<int>(keep), 0, 0);
     if (!use_tree_verify) {
+        I.kv_pool.commit_tokens(I.active_kv_pages, old_pos, accepted_toks, static_cast<int>(keep), 0, 0);
         I.kv_pool.truncate_seq(I.active_kv_pages, old_pos + static_cast<int>(keep));
         I.sync_page_table_gpu(false, static_cast<size_t>(old_pos >> RadixKvPool::PAGE_SHIFT));
     }
