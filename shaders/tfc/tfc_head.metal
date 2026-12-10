@@ -1833,17 +1833,18 @@ kernel void tfc_head_q8_mma16_max_impl(
     for (uint g = sg; g < G; g += 8u) {
         const uint gs_idx = is_g32 ? ((g << 1u) + (b >> 1u)) : g;
         uint4 wq0[4];
-        float sc0[4], bi0[4];
+        half2 sb0[4];
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < 4u; ++t) {
             const uint n = min(n0 + 8u * t + fm, N - 1u);
             const ulong w_off = ulong(n) * KW + 16u * g + 4u * b;
             wq0[t] = is_a16 ? tfc_ld_u32x4(W0, w_off, true)
                             : (ALIGN2 ? tfc_ld_u32x4_a2(W0, w_off) : tfc_ld_u32x4(W0, w_off, false));
-            sc0[t] = tfc_bf16f((ALIGN2 || is_a16) ? tfc_ld_u16_a2(S0, ulong(n) * KG_S + gs_idx)
-                                                  : tfc_ld_u16(S0, ulong(n) * KG_S + gs_idx));
-            bi0[t] = tfc_bf16f((ALIGN2 || is_a16) ? tfc_ld_u16_a2(B0, ulong(n) * KG_S + gs_idx)
-                                                  : tfc_ld_u16(B0, ulong(n) * KG_S + gs_idx));
+            const float scf = tfc_bf16f((ALIGN2 || is_a16) ? tfc_ld_u16_a2(S0, ulong(n) * KG_S + gs_idx)
+                                                           : tfc_ld_u16(S0, ulong(n) * KG_S + gs_idx));
+            const float bif = tfc_bf16f((ALIGN2 || is_a16) ? tfc_ld_u16_a2(B0, ulong(n) * KG_S + gs_idx)
+                                                           : tfc_ld_u16(B0, ulong(n) * KG_S + gs_idx));
+            sb0[t] = half2(half(scf), half(bif));
         }
         const uint kx = 64u * g + 16u * sb + 4u * se;
         #pragma clang loop unroll(full)
@@ -1851,22 +1852,21 @@ kernel void tfc_head_q8_mma16_max_impl(
             const uint kxi = kx + 8u * i;
             const half4 a = m0a ? *(const device half4*)(X + ro0a + kxi) : half4(0.0h);
             const half4 c = m1a ? *(const device half4*)(X + ro1a + kxi) : half4(0.0h);
-            const half4 b = m0b ? *(const device half4*)(X + ro0b + kxi) : half4(0.0h);
+            const half4 bv = m0b ? *(const device half4*)(X + ro0b + kxi) : half4(0.0h);
             const half4 d = m1b ? *(const device half4*)(X + ro1b + kxi) : half4(0.0h);
             #pragma clang loop unroll(full)
-            for (uint tt = 0u; tt < 4u; ++tt) {
-                const uint sh = 8u * tt;
-                simdgroup_half8x8 B0, B1;
-                B0.thread_elements()[0] = a[tt]; B0.thread_elements()[1] = c[tt];
-                B1.thread_elements()[0] = b[tt]; B1.thread_elements()[1] = d[tt];
+            for (uint t = 0u; t < 4u; ++t) {
+                const uint w_lo = (i == 0u) ? wq0[t].x : wq0[t].z;
+                const uint w_hi = (i == 0u) ? wq0[t].y : wq0[t].w;
+                const half sc_h = sb0[t].x, bi_h = sb0[t].y;
+                const half4 h0 = fma(half4(as_type<uchar4>(w_lo)), sc_h, bi_h);
+                const half4 h1 = fma(half4(as_type<uchar4>(w_hi)), sc_h, bi_h);
                 #pragma clang loop unroll(full)
-                for (uint t = 0u; t < 4u; ++t) {
-                    const uint w_lo = (i == 0u) ? wq0[t].x : wq0[t].z;
-                    const uint w_hi = (i == 0u) ? wq0[t].y : wq0[t].w;
-                    const float2 sc2 = float2(sc0[t]), bi2 = float2(bi0[t]);
-                    simdgroup_half8x8 A;
-                    const half2 hv = half2(fma(float2(float((w_lo >> sh) & 0xFFu), float((w_hi >> sh) & 0xFFu)), sc2, bi2));
-                    A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
+                for (uint tt = 0u; tt < 4u; ++tt) {
+                    simdgroup_half8x8 A, B0, B1;
+                    A.thread_elements()[0] = h0[tt]; A.thread_elements()[1] = h1[tt];
+                    B0.thread_elements()[0] = a[tt]; B0.thread_elements()[1] = c[tt];
+                    B1.thread_elements()[0] = bv[tt]; B1.thread_elements()[1] = d[tt];
                     simdgroup_multiply_accumulate(C0[t], A, B0, C0[t]);
                     simdgroup_multiply_accumulate(C1[t], A, B1, C1[t]);
                 }
