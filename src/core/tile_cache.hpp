@@ -19,14 +19,15 @@ enum class TileKind : uint32_t {
     TILE288      = 1u, // single Q4_g64 matrix: [N/32][K/64][4] * 288 B
     TILE576      = 2u, // fused (gate, up) pair: [N/32][K/64][4] * 576 B
     TILE320      = 3u, // single Q4_g32 matrix: [N/32][K/64][4] * 320 B (256B nibbles + 64B interleaved sb)
-    BF16_ALIGNED = 4u  // raw row-major 2-D BF16 matrix: N * K * 2 B, page-aligned for 16B vector loads
+    BF16_ALIGNED = 4u, // raw row-major 2-D BF16 matrix: N * K * 2 B, page-aligned for 16B vector loads
+    Q8_HC        = 5u  // affine uint8 g16 320B-superblock HC matrix: [N][K/256] * 320 B (256B uint8 + 64B f16 (scale,bias))
 };
 
 struct TileSpec {
     std::string key;         // lookup key (e.g. "L0.mlp.gu", "L0.mlp.down", "L0.gdn.qkv")
     std::string src_prefix0; // safetensors prefix without ".weight/.scales/.biases"
-    std::string src_prefix1; // second safetensors prefix for TILE576; empty for TILE288
-    uint32_t N = 0;          // out_dim (multiple of 32 for TILE576; padded to 32-row slabs for TILE288)
+    std::string src_prefix1; // second safetensors prefix for TILE576 or optional row-concat for Q8_HC; empty otherwise
+    uint32_t N = 0;          // out_dim (multiple of 32 for TILE576; padded to 32-row slabs for TILE288; total rows for Q8_HC)
     uint32_t K = 0;          // in_dim  (multiple of 64)
     TileKind kind = TileKind::TILE288;
 };
@@ -62,10 +63,16 @@ public:
                                uint32_t N, uint32_t K, uint8_t* dst);
     static void repack_tile320(const uint8_t* w_bytes, const uint8_t* s_bytes, const uint8_t* b_bytes,
                                uint32_t N, uint32_t K, uint8_t* dst);
+    static void repack_q8_hc(const uint8_t* w0_bf16, uint32_t N0,
+                             const uint8_t* w1_bf16, uint32_t N1,
+                             uint32_t K, uint8_t* dst);
 
     static size_t tile_nbytes(uint32_t N, uint32_t K, TileKind kind) noexcept {
         if (kind == TileKind::BF16_ALIGNED) {
             return static_cast<size_t>(N) * static_cast<size_t>(K) * 2ull;
+        }
+        if (kind == TileKind::Q8_HC) {
+            return static_cast<size_t>(N) * (static_cast<size_t>(K) >> 8u) * 320ull;
         }
         const size_t n_slabs = (static_cast<size_t>(N) + 31u) / 32u;
         const size_t n_tiles = n_slabs * 4u * (static_cast<size_t>(K) / 64u);

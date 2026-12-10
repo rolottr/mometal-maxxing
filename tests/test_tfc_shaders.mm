@@ -1178,6 +1178,173 @@ int main() {
                                     }
                                 }
                             }
+                            // Q8_HC Affine uint8_g16 320B-superblock numerical parity: repack_q8_hc (including split w0+w1 row-concat),
+                            // M=1 (tfc_hc_downv_q8_st_m1 + tfc_hc_upv_q8_fap_m1) and
+                            // M={2,5,8} (tfc_hc_downv_q8_m8 + tfc_hc_upv_q8_m8) on both m30 and m31.
+                            {
+                                const size_t dn_q8_c_sz = mi::TileQ4Cache::tile_nbytes(NF, KF, mi::TileKind::Q8_HC);
+                                const size_t dn_q8_f_sz = mi::TileQ4Cache::tile_nbytes(RF, KF, mi::TileKind::Q8_HC);
+                                const size_t up_q8_sz = mi::TileQ4Cache::tile_nbytes(KF, RF, mi::TileKind::Q8_HC);
+                                id<MTLBuffer> b_dn_q8_c = [dev newBufferWithLength:dn_q8_c_sz options:MTLResourceStorageModeShared];
+                                id<MTLBuffer> b_dn_q8_f = [dev newBufferWithLength:dn_q8_f_sz options:MTLResourceStorageModeShared];
+                                id<MTLBuffer> b_up_q8 = [dev newBufferWithLength:up_q8_sz options:MTLResourceStorageModeShared];
+                                // Split wdnf into [RF, KF] + [HCF, KF] to also exercise row-concatenation path.
+                                mi::TileQ4Cache::repack_q8_hc(
+                                    reinterpret_cast<const uint8_t*>(wdnf.w.data()), RF,
+                                    reinterpret_cast<const uint8_t*>(wdnf.w.data() + size_t(RF) * KF), HCF,
+                                    KF, reinterpret_cast<uint8_t*>([b_dn_q8_c contents]));
+                                mi::TileQ4Cache::repack_q8_hc(
+                                    reinterpret_cast<const uint8_t*>(wdnf.w.data()), RF,
+                                    nullptr, 0u,
+                                    KF, reinterpret_cast<uint8_t*>([b_dn_q8_f contents]));
+                                mi::TileQ4Cache::repack_q8_hc(
+                                    reinterpret_cast<const uint8_t*>(wupf.w.data()), KF,
+                                    nullptr, 0u,
+                                    RF, reinterpret_cast<uint8_t*>([b_up_q8 contents]));
+                                // Exact CPU dequantized dot product over 320B-superblock affine uint8_g16 bytes
+                                auto q8_dot = [](const uint8_t* q8, uint32_t /*N_dim*/, uint32_t K_dim, const float* x, uint32_t row) -> double {
+                                    const uint32_t n_sb = K_dim >> 8u;
+                                    const uint8_t* row_p = q8 + static_cast<size_t>(row) * n_sb * 320ull;
+                                    double acc = 0.0;
+                                    for (uint32_t s = 0u; s < n_sb; ++s) {
+                                        const uint8_t* blk = row_p + static_cast<size_t>(s) * 320ull;
+                                        const __fp16* sb_blk = reinterpret_cast<const __fp16*>(blk + 256ull);
+                                        for (uint32_t g = 0u; g < 16u; ++g) {
+                                            const double sc = static_cast<double>(sb_blk[g * 2u + 0u]);
+                                            const double bi = static_cast<double>(sb_blk[g * 2u + 1u]);
+                                            for (uint32_t i = 0u; i < 16u; ++i) {
+                                                acc += (static_cast<double>(blk[g * 16u + i]) * sc + bi) * static_cast<double>(x[s * 256u + g * 16u + i]);
+                                            }
+                                        }
+                                    }
+                                    return acc;
+                                };
+                                const uint8_t* dn_q8_p = reinterpret_cast<const uint8_t*>([b_dn_q8_c contents]);
+                                const uint8_t* up_q8_p = reinterpret_cast<const uint8_t*>([b_up_q8 contents]);
+                                std::vector<float> a1_q8(RF), inj1_q8(HCF), x1_q8(DF);
+                                for (uint32_t n = 0u; n < RF; ++n) a1_q8[n] = float(silu_d(q8_dot(dn_q8_p, NF, KF, no_ref.data(), n) / double(HCF)));
+                                for (uint32_t s = 0u; s < HCF; ++s) inj1_q8[s] = float(2.0 * sig_d(q8_dot(dn_q8_p, NF, KF, no_ref.data(), RF + s) / double(HCF)));
+                                for (uint32_t d = 0u; d < DF; ++d) {
+                                    double sum = 0.0;
+                                    for (uint32_t s = 0u; s < HCF; ++s) sum += sig_d(q8_dot(up_q8_p, KF, RF, a1_q8.data(), s * DF + d)) * double(no_ref[s * DF + d]);
+                                    x1_q8[d] = float(sum / double(HCF));
+                                }
+                                std::vector<float> a8_q8(M_MAX * RF), inj8_q8(M_MAX * HCF), x8_q8(M_MAX * DF);
+                                for (uint32_t m = 0u; m < M_MAX; ++m) {
+                                    for (uint32_t n = 0u; n < RF; ++n) a8_q8[m * RF + n] = float(silu_d(q8_dot(dn_q8_p, NF, KF, no8_ref.data() + m * KF, n) / double(HCF)));
+                                    for (uint32_t s = 0u; s < HCF; ++s) inj8_q8[m * HCF + s] = float(2.0 * sig_d(q8_dot(dn_q8_p, NF, KF, no8_ref.data() + m * KF, RF + s) / double(HCF)));
+                                    for (uint32_t d = 0u; d < DF; ++d) {
+                                        double sum = 0.0;
+                                        for (uint32_t s = 0u; s < HCF; ++s) sum += sig_d(q8_dot(up_q8_p, KF, RF, a8_q8.data() + m * RF, s * DF + d)) * double(no8_ref[m * KF + s * DF + d]);
+                                        x8_q8[m * DF + d] = float(sum / double(HCF));
+                                    }
+                                }
+                                // M=1 Q8 HC on both m30 and m31 libraries
+                                for (int lib_i = 0; lib_i < 2; ++lib_i) {
+                                    id<MTLLibrary> cur_lib = (lib_i == 0) ? hc_lib : hc_lib31;
+                                    const char* cur_dom = (lib_i == 0) ? "test_tfc_q8_m30" : "test_tfc_q8_m31";
+                                    for (bool comb : {true, false}) {
+                                        const uint32_t N_cur = RF + (comb ? HCF : 0u);
+                                        id<MTLBuffer> cur_dn = comb ? b_dn_q8_c : b_dn_q8_f;
+                                        for (bool a16 : {false, true}) {
+                                            id<MTLComputePipelineState> pd = (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+                                                dev, cur_dom, cur_lib, "tfc_hc_downv_q8_st_m1", u32_f,
+                                                {{mi::fc::FC_ALIGNED16, a16}, {mi::fc::FC_ADD_RESIDUAL, comb}});
+                                            id<MTLComputePipelineState> pu = (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+                                                dev, cur_dom, cur_lib, "tfc_hc_upv_q8_fap_m1", u32_f,
+                                                {{mi::fc::FC_ADD_RESIDUAL, comb}});
+                                            EXPECT(pd != nil && pu != nil, "failed q8 hc m1 PSOs (lib=%d)", lib_i);
+                                            std::memset([binjf contents], 0, HCF * 4u);
+                                            std::memset([bxf contents], 0, DF * 2u);
+                                            id<MTLCommandBuffer> cb = [q commandBuffer];
+                                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                                            [enc setComputePipelineState:pd];
+                                            [enc setBuffer:cur_dn offset:0 atIndex:0]; [enc setBuffer:bhf offset:0 atIndex:1];
+                                            [enc setBuffer:wnf.bw offset:0 atIndex:2]; [enc setBuffer:bapf offset:0 atIndex:3];
+                                            [enc setBuffer:brinvf offset:0 atIndex:4]; [enc setBytes:&eps length:4 atIndex:5];
+                                            [enc dispatchThreadgroups:MTLSizeMake((N_cur + 3u) / 4u, HCF, 1) threadsPerThreadgroup:MTLSizeMake((DF >= 2048u ? 4u : 2u) * 32u, 1, 1)];
+                                            [enc setComputePipelineState:pu];
+                                            [enc setBuffer:b_up_q8 offset:0 atIndex:0]; [enc setBuffer:bapf offset:0 atIndex:1];
+                                            [enc setBuffer:bhf offset:0 atIndex:2]; [enc setBuffer:wnf.bw offset:0 atIndex:3];
+                                            [enc setBuffer:brinvf offset:0 atIndex:4]; [enc setBuffer:bxf offset:0 atIndex:5];
+                                            [enc setBuffer:binjf offset:0 atIndex:6];
+                                            [enc dispatchThreadgroups:MTLSizeMake(DF / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                                            const float* ip = reinterpret_cast<const float*>([binjf contents]);
+                                            const __fp16* xp = reinterpret_cast<const __fp16*>([bxf contents]);
+                                            float mei_q8 = 0.0f, mex_q8 = 0.0f, mei_bf = 0.0f, mex_bf = 0.0f;
+                                            if (comb) {
+                                                for (uint32_t s = 0u; s < HCF; ++s) {
+                                                    mei_q8 = std::max(mei_q8, std::fabs(ip[s] - inj1_q8[s]));
+                                                    mei_bf = std::max(mei_bf, std::fabs(ip[s] - inj_ref[s]));
+                                                }
+                                            }
+                                            for (uint32_t d = 0u; d < DF; ++d) {
+                                                mex_q8 = std::max(mex_q8, std::fabs(float(xp[d]) - x1_q8[d]));
+                                                mex_bf = std::max(mex_bf, std::fabs(float(xp[d]) - x_ref[d]));
+                                            }
+                                            EXPECT(mei_q8 < 2e-3f && mex_q8 < 2e-3f && mei_bf < 2e-2f && mex_bf < 2e-2f,
+                                                   "q8_hc m1(lib=%d,comb=%d,a16=%d) vs_q8(inj=%.5f,x=%.5f) vs_bf16(inj=%.5f,x=%.5f)",
+                                                   lib_i, comb ? 1 : 0, a16 ? 1 : 0, mei_q8, mex_q8, mei_bf, mex_bf);
+                                        }
+                                    }
+                                }
+                                // M={2, 5, 8} Q8 HC on both m30 and m31 libraries (2-dispatch down + up)
+                                for (int lib_i = 0; lib_i < 2; ++lib_i) {
+                                    id<MTLLibrary> cur_lib = (lib_i == 0) ? hc_lib : hc_lib31;
+                                    const char* cur_dom = (lib_i == 0) ? "test_tfc_q8_m30" : "test_tfc_q8_m31";
+                                    for (uint32_t m_arg : {2u, 5u, 8u}) {
+                                        for (bool comb : {true, false}) {
+                                            const uint32_t N_cur = RF + (comb ? HCF : 0u);
+                                            id<MTLBuffer> cur_dn = comb ? b_dn_q8_c : b_dn_q8_f;
+                                            for (bool a16 : {false, true}) {
+                                                id<MTLComputePipelineState> pd = (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+                                                    dev, cur_dom, cur_lib, "tfc_hc_downv_q8_m8", u32_f,
+                                                    {{mi::fc::FC_ALIGNED16, a16}, {mi::fc::FC_ADD_RESIDUAL, comb}});
+                                                id<MTLComputePipelineState> pu = (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+                                                    dev, cur_dom, cur_lib, "tfc_hc_upv_q8_m8", u32_f, {});
+                                                EXPECT(pd != nil && pu != nil, "failed q8 hc m8 PSOs (lib=%d)", lib_i);
+                                                std::memset([ba8 contents], 0, M_MAX * RF * 2u);
+                                                std::memset([binj8 contents], 0, M_MAX * HCF * 4u);
+                                                std::memset([bx8 contents], 0, M_MAX * DF * 2u);
+                                                id<MTLCommandBuffer> cb = [q commandBuffer];
+                                                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                                                [enc setComputePipelineState:pd];
+                                                [enc setBuffer:cur_dn offset:0 atIndex:0]; [enc setBuffer:bh8 offset:0 atIndex:1];
+                                                [enc setBuffer:wnf.bw offset:0 atIndex:2]; [enc setBuffer:ba8 offset:0 atIndex:3];
+                                                [enc setBuffer:binj8 offset:0 atIndex:4]; [enc setBuffer:brinv8 offset:0 atIndex:5];
+                                                [enc setBytes:&m_arg length:4 atIndex:6]; [enc setBytes:&eps length:4 atIndex:7];
+                                                [enc dispatchThreadgroups:MTLSizeMake((N_cur + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                                                [enc setComputePipelineState:pu];
+                                                [enc setBuffer:b_up_q8 offset:0 atIndex:0]; [enc setBuffer:ba8 offset:0 atIndex:1];
+                                                [enc setBuffer:bh8 offset:0 atIndex:2]; [enc setBuffer:wnf.bw offset:0 atIndex:3];
+                                                [enc setBuffer:brinv8 offset:0 atIndex:4]; [enc setBuffer:bx8 offset:0 atIndex:5];
+                                                [enc setBytes:&m_arg length:4 atIndex:6];
+                                                [enc dispatchThreadgroups:MTLSizeMake(DF / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(HCF * 32u, 1, 1)];
+                                                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                                                const __fp16* ap = reinterpret_cast<const __fp16*>([ba8 contents]);
+                                                const float* ip = reinterpret_cast<const float*>([binj8 contents]);
+                                                const __fp16* xp = reinterpret_cast<const __fp16*>([bx8 contents]);
+                                                float mea_q8 = 0.0f, mei_q8 = 0.0f, mex_q8 = 0.0f, mei_bf = 0.0f, mex_bf = 0.0f;
+                                                for (uint32_t i = 0u; i < m_arg * RF; ++i) mea_q8 = std::max(mea_q8, std::fabs(float(ap[i]) - a8_q8[i]));
+                                                if (comb) {
+                                                    for (uint32_t i = 0u; i < m_arg * HCF; ++i) {
+                                                        mei_q8 = std::max(mei_q8, std::fabs(ip[i] - inj8_q8[i]));
+                                                        mei_bf = std::max(mei_bf, std::fabs(ip[i] - inj8_ref[i]));
+                                                    }
+                                                }
+                                                for (uint32_t i = 0u; i < m_arg * DF; ++i) {
+                                                    mex_q8 = std::max(mex_q8, std::fabs(float(xp[i]) - x8_q8[i]));
+                                                    mex_bf = std::max(mex_bf, std::fabs(float(xp[i]) - x8_ref[i]));
+                                                }
+                                                EXPECT(mea_q8 < 1e-2f && mei_q8 < 1e-2f && mex_q8 < 1e-2f && mei_bf < 2e-2f && mex_bf < 2e-2f,
+                                                       "q8_hc m8(lib=%d,M=%u,comb=%d,a16=%d) vs_q8(a=%.5f,inj=%.5f,x=%.5f) vs_bf16(inj=%.5f,x=%.5f)",
+                                                       lib_i, m_arg, comb ? 1 : 0, a16 ? 1 : 0, mea_q8, mei_q8, mex_q8, mei_bf, mex_bf);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1535,7 +1702,7 @@ int main() {
                 run_bs_test(8u);
                 run_bs_test(4u);
             }
-            std::printf("test_tfc_shaders: Q4_g32 + BF16 HC + Q8_g32 LM Head / BitScreen / DFlash GPU vs CPU parity OK\n");
+            std::printf("test_tfc_shaders: Q4_g32 + BF16/Q8_HC + Q8_g32 LM Head / BitScreen / DFlash GPU vs CPU parity OK\n");
         }
 
         // 9. Qwen4 Tile320 (Q4_g32) repack + seg4_t320_m8_tn2/tn4 + out_inj_t320_m8_tn1 + tuned MoE (fused top-K) GPU vs CPU parity.

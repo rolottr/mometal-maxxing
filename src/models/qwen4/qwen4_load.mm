@@ -443,6 +443,10 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             if ((q.w.offset % 16u) == 0u) return;
             specs.push_back(TileSpec{key, raw_pfx + pfx, "", q.out, q.in, TileKind::BF16_ALIGNED});
         };
+        auto add_q8_hc = [&](const std::string& key, const std::string& pfx0, const std::string& pfx1, const q4m::Q4W& q) {
+            if (!q.is_bf16() || q.out == 0u || q.in == 0u || (q.in & 255u) != 0u) return;
+            specs.push_back(TileSpec{key, raw_pfx + pfx0, pfx1.empty() ? "" : (raw_pfx + pfx1), q.out, q.in, TileKind::Q8_HC});
+        };
         if (want_t288) {
             add_tile("lm_head", "lm_head", I.lm_head);
             add_tile("final_hc.down", "model.hyper_connection_mixer.input_mix_weight_down", I.final_hc.down);
@@ -451,6 +455,8 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         if (dm.hc_bf16) {
             add_bf16_aligned("final_hc.down.bf16", "model.hyper_connection_mixer.input_mix_weight_down", I.final_hc.down);
             add_bf16_aligned("final_hc.up.bf16",   "model.hyper_connection_mixer.input_mix_weight_up",   I.final_hc.up);
+            add_q8_hc("final_hc.down.q8", "model.hyper_connection_mixer.input_mix_weight_down", "", I.final_hc.down);
+            add_q8_hc("final_hc.up.q8",   "model.hyper_connection_mixer.input_mix_weight_up",   "", I.final_hc.up);
         }
         for (int i = 0; i < n_layers; ++i) {
             const Impl::Layer& L = I.layers[static_cast<size_t>(i)];
@@ -465,12 +471,20 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                 add_tile(kp + ".mhc.up", p + ".mlp_hyper_connection.input_mix_weight_up",  L.mlp_hc.up);
             }
             if (dm.hc_bf16) {
+                const bool ahc_sep = I.store.has(p + ".attn_hyper_connection.block_inject_weight.weight");
+                const bool mhc_sep = I.store.has(p + ".mlp_hyper_connection.block_inject_weight.weight");
                 if (hc_down_fused_on_disk) {
                     add_bf16_aligned(kp + ".ahc.dn.bf16", p + ".attn_hyper_connection.input_mix_weight_down", L.attn_hc.down);
                     add_bf16_aligned(kp + ".mhc.dn.bf16", p + ".mlp_hyper_connection.input_mix_weight_down",  L.mlp_hc.down);
                 }
                 add_bf16_aligned(kp + ".ahc.up.bf16", p + ".attn_hyper_connection.input_mix_weight_up", L.attn_hc.up);
                 add_bf16_aligned(kp + ".mhc.up.bf16", p + ".mlp_hyper_connection.input_mix_weight_up",  L.mlp_hc.up);
+                add_q8_hc(kp + ".ahc.dn.q8", p + ".attn_hyper_connection.input_mix_weight_down",
+                          ahc_sep ? (p + ".attn_hyper_connection.block_inject_weight") : "", L.attn_hc.down);
+                add_q8_hc(kp + ".mhc.dn.q8", p + ".mlp_hyper_connection.input_mix_weight_down",
+                          mhc_sep ? (p + ".mlp_hyper_connection.block_inject_weight") : "", L.mlp_hc.down);
+                add_q8_hc(kp + ".ahc.up.q8", p + ".attn_hyper_connection.input_mix_weight_up", "", L.attn_hc.up);
+                add_q8_hc(kp + ".mhc.up.q8", p + ".mlp_hyper_connection.input_mix_weight_up",  "", L.mlp_hc.up);
             }
             if (L.attn) {
                 add_tile(kp + ".q", p + ".self_attn.q_proj", L.at.q);
@@ -501,6 +515,8 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
             if (dm.hc_bf16) {
                 bind_bf16("final_hc.down.bf16", I.final_hc.down);
                 bind_bf16("final_hc.up.bf16",   I.final_hc.up);
+                bind_t("final_hc.down.q8", I.final_hc.down);
+                bind_t("final_hc.up.q8",   I.final_hc.up);
             }
             for (int i = 0; i < n_layers; ++i) {
                 Impl::Layer& L = I.layers[static_cast<size_t>(i)];
@@ -516,6 +532,10 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                     bind_bf16(kp + ".mhc.dn.bf16", L.mlp_hc.down);
                     bind_bf16(kp + ".ahc.up.bf16", L.attn_hc.up);
                     bind_bf16(kp + ".mhc.up.bf16", L.mlp_hc.up);
+                    bind_t(kp + ".ahc.dn.q8", L.attn_hc.down);
+                    bind_t(kp + ".mhc.dn.q8", L.mlp_hc.down);
+                    bind_t(kp + ".ahc.up.q8", L.attn_hc.up);
+                    bind_t(kp + ".mhc.up.q8", L.mlp_hc.up);
                 }
                 if (L.attn) {
                     bind_t(kp + ".q", L.at.q);
@@ -544,8 +564,9 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                     bind_t(kp + ".out", L.gdn.out);
                 }
             }
-            std::fprintf(stderr, "[qwen4] %s dense cache ready (%.2f GiB mapped, %zu entries)\n",
-                         want_t320 ? "Tile320" : "Tile288",
+            std::fprintf(stderr, "[qwen4] %s%s dense cache ready (%.2f GiB mapped, %zu entries)\n",
+                         want_t320 ? "Tile320" : (want_t288 ? "Tile288" : "HC"),
+                         dm.hc_bf16 ? "+Q8HC" : "",
                          double(I.tile_cache.mapped_bytes()) / double(1ull << 30), specs.size());
         }
     }
@@ -892,9 +913,11 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     ModelInfo& info = I.info;
     info.arch = "qwen4";
     info.model_dir = model_dir;
+    const bool hc_force_bf16 = (std::getenv("MOMETAL_HC_BF16") != nullptr && std::string(std::getenv("MOMETAL_HC_BF16")) == "1");
+    const bool hc_q8_active = dm.hc_bf16 && !hc_force_bf16 && I.final_hc.down.tile.valid() && I.final_hc.up.tile.valid();
     info.quant_desc = "4-bit affine g" + std::to_string(dm.q4_group_size) + " (mlx" +
                       (I.lm_head.bits == 8u ? ", Q8 head" : "") +
-                      (dm.hc_bf16 ? ", BF16 HC" : "") + "), " +
+                      (hc_q8_active ? ", Q8 HC" : (dm.hc_bf16 ? ", BF16 HC" : "")) + "), " +
                       (kv_bits == 16 ? "f16" : ("kv" + std::to_string(kv_bits))) + " KV" +
                       (bd.bkeys_f16 ? "" : " (bk32)");
     if (I.loop.active()) {
