@@ -515,6 +515,8 @@ void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bo
 
     auto should_cancel = [&]() -> bool {
         return st.urgent_requests.load(std::memory_order_acquire) > 0 ||
+               st.gate.decoders() > 0 ||
+               st.lock_waiters.load(std::memory_order_acquire) > 0 ||
                is_client_disconnected(fd, client_keep_alive) ||
                g_shutdown_requested.load(std::memory_order_relaxed);
     };
@@ -832,6 +834,11 @@ bool handle_engine_info(ServerState& st, int fd, const std::string& method, cons
 
 // POST /v1/engine/config: runtime knobs, all-or-nothing. Takes effect at the next request or speculative round.
 bool handle_engine_config(ServerState& st, int fd, const std::string& body, const std::string& cors, bool keep_alive) {
+    if (body.size() > 65536u) {
+        return send_json_response(fd, 413, "Payload Too Large",
+                                  make_openai_error_json("config body exceeds 64 KiB limit", "invalid_request_error"),
+                                  cors, /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
+    }
     engine_api::ConfigResult r = engine_api::apply_config(body, st.slots.size());
     if (r.status != 200) {
         const char* txt = r.status == 409 ? "Conflict" : "Bad Request";
@@ -1261,15 +1268,17 @@ bool GenerationRequest::run_locked() {
     } urgent_guard(st.urgent_requests);
 
     // Lease a sequence slot first (FIFO when all are busy), so concurrent requests keep isolated model state.
+    const auto acquire_cancelled = [&] {
+        return g_shutdown_requested.load(std::memory_order_relaxed) || is_client_disconnected(fd, detect_fin);
+    };
     if (st.n_slots() > 1 || st.slots.size() > 1) {
         const std::vector<int>& hint = pre_tokenized ? pre_prompt_ids : completion_prompt_ids;
         slot = st.slots.acquire(
-            hint, [] { return engine_rt().max_batch.load(std::memory_order_relaxed); },
-            [&] { return g_shutdown_requested.load(std::memory_order_relaxed) || is_client_disconnected(fd, detect_fin); });
-        if (slot < 0) return false;
+            hint, [] { return engine_rt().max_batch.load(std::memory_order_relaxed); }, acquire_cancelled);
     } else {
-        slot = st.slots.acquire({}, [] { return 1; });
+        slot = st.slots.acquire({}, [] { return 1; }, acquire_cancelled);
     }
+    if (slot < 0) return false;
     slot_used = slot;
 
     // infer_mtx serializes all model, vision and state access across connections.
@@ -2995,21 +3004,24 @@ void handle_connection(ServerState& st, int fd, bool allow_keep_alive = false,
         }
 
         if (gen.want_disk_save && gen.conn_ok &&
+            st.slots.leased() == 0 &&
             st.urgent_requests.load(std::memory_order_acquire) == 0 &&
             !g_shutdown_requested.load(std::memory_order_relaxed)) {
             std::unique_lock<std::mutex> dlk(st.infer_mtx, std::try_to_lock);
-            if (dlk.owns_lock()) st.select_slot(gen.slot_used);
             if (dlk.owns_lock() &&
+                st.slots.leased() == 0 &&
                 st.urgent_requests.load(std::memory_order_acquire) == 0 &&
-                !g_shutdown_requested.load(std::memory_order_relaxed) &&
-                static_cast<int>(st.state_tokens.size()) >= st.cfg.min_disk_cache_tokens &&
-                static_cast<int>(st.state_tokens.size()) == st.model.position()) {
-                try {
-                    st.disk_cache.save(st.model, st.state_tokens, st.state_image_hashes,
-                                       /*min_advance_tokens=*/512, /*skip_if_busy=*/true);
-                } catch (const std::exception& ex) {
-                    std::fprintf(stderr, "[mometal] disk cache save failed: %s\n", ex.what());
-                } catch (...) {}
+                !g_shutdown_requested.load(std::memory_order_relaxed)) {
+                st.select_slot(gen.slot_used);
+                if (static_cast<int>(st.state_tokens.size()) >= st.cfg.min_disk_cache_tokens &&
+                    static_cast<int>(st.state_tokens.size()) == st.model.position()) {
+                    try {
+                        st.disk_cache.save(st.model, st.state_tokens, st.state_image_hashes,
+                                           /*min_advance_tokens=*/512, /*skip_if_busy=*/true);
+                    } catch (const std::exception& ex) {
+                        std::fprintf(stderr, "[mometal] disk cache save failed: %s\n", ex.what());
+                    } catch (...) {}
+                }
             }
         }
 
@@ -3189,6 +3201,7 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
         bool completed = false;
         void teardown() {
             g_shutdown_requested.store(true, std::memory_order_relaxed);
+            if (state) state->slots.wake();
             if (srv_fd >= 0) { close(srv_fd); srv_fd = -1; }
             {
                 std::lock_guard<std::mutex> lk(kw->mtx);
@@ -3238,7 +3251,7 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
                     return kw_ctrl->stop || g_shutdown_requested.load(std::memory_order_relaxed);
                 });
                 if (kw_ctrl->stop || g_shutdown_requested.load(std::memory_order_relaxed)) break;
-                if (st->urgent_requests.load(std::memory_order_acquire) > 0) continue;
+                if (st->urgent_requests.load(std::memory_order_acquire) > 0 || st->slots.leased() > 0) continue;
 
                 const int64_t wake_ns = std::chrono::steady_clock::now().time_since_epoch().count();
                 const int64_t wake_end_ns = st->last_req_end_ns.load(std::memory_order_relaxed);
@@ -3252,7 +3265,8 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
                             std::unique_lock<std::mutex> lk(st->infer_mtx, std::try_to_lock);
                             if (lk.owns_lock() &&
                                 !g_shutdown_requested.load(std::memory_order_relaxed) &&
-                                st->urgent_requests.load(std::memory_order_acquire) == 0) {
+                                st->urgent_requests.load(std::memory_order_acquire) == 0 &&
+                                st->slots.leased() == 0) {
                                 last_keep_warm_ns = wake_ns;
                                 try {
                                     st->model.keep_warm();

@@ -127,7 +127,7 @@ struct ServerState {
     std::vector<int>& slot_tokens(int s) { return s == cur_slot ? state_tokens : parked[size_t(s)].tokens; }
 
     ServerState(Model& m, const Tokenizer& t, const ServerConfig& c, std::string mid)
-        : model(m), tok(t), cfg(c), model_id(std::move(mid)), disk_cache(c.cache_dir, c.cache_max_bytes) {
+        : model(m), tok(t), cfg(c), model_id(std::move(mid)), disk_cache(c.cache_dir, c.cache_max_bytes), parked(1) {
         int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
         last_req_end_ns.store(now_ns, std::memory_order_relaxed);
         server_epoch = static_cast<uint64_t>(now_ns) & 0xFFFFFu;
