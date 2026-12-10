@@ -395,6 +395,13 @@ if(BUILD_TESTING)
     target_compile_options(test_v2_invariants PRIVATE -Werror)
     add_test(NAME test_v2_invariants COMMAND test_v2_invariants)
 
+    # Serve scheduler (slot pool, batch gate) and /v1/engine/* JSON: headers only, no model, no GPU.
+    add_executable(test_serve_batch tests/test_serve_batch.cpp)
+    target_include_directories(test_serve_batch PRIVATE ${MOMETAL_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/src/server)
+    mometal_target_defaults(test_serve_batch)
+    target_compile_options(test_serve_batch PRIVATE -Werror)
+    add_test(NAME test_serve_batch COMMAND test_serve_batch)
+
     # Phase 0 v2 GPU & hardware gates: archive stress, AGX occupancy, SIP fallback, zero-swap guard.
     add_executable(test_v2_gpu_gates tests/test_v2_gpu_gates.mm)
     target_link_libraries(test_v2_gpu_gates PRIVATE mometal_core)

@@ -83,6 +83,8 @@ inline void print_usage() {
         "  --no-keep-warm         Disable periodic idle GPU/ANE keep-warm pings in serve mode\n"
         "  --no-nvfp4-act         Inkling: skip NVFP4 activation rounding (faster, slight diff)\n"
         "  --ple-resident         Qwen4: load PLE n-gram tables into owned anonymous RAM via parallel pread (requires >=48 GB RAM; default: off / mmap)\n"
+        "  --max-batch N          serve: concurrent requests with isolated model state, 1..4 (default: 1 = one at a time);\n"
+        "                         their decode steps share batched forward passes when the model supports it\n"
     );
 }
 
@@ -187,6 +189,7 @@ struct CliOptions {
     bool exact_nvfp4_act = true;
     bool enable_pld = true;
     bool ple_resident = false;
+    int max_batch = 1;
     SamplerConfig sc{0.0f, 20, 0.95f, 0.0f, 1.0f, 42};
     // Byte cap of the disk prefix cache, from --max-disk-cache-gb.
     uint64_t cache_max_bytes = 0;
@@ -294,6 +297,7 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
             else if (a == "--raw") raw_prompt = true;
             else if (a == "--no-nvfp4-act") exact_nvfp4_act = false;
             else if (a == "--ple-resident") ple_resident = true;
+            else if (a == "--max-batch") max_batch = parse_strict_int(next(), a);
             else if (model_dir.empty() && !a.empty() && a[0] != '-') {
                 model_dir = a;
             }
@@ -390,6 +394,10 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
     }
     if (ane_rows < 96 || (ane_rows % 16) != 0 || ane_rows > 512) {
         std::fprintf(stderr, "Error: --ane-rows must be a multiple of 16 in 96..512 (got %d). Packs below 96 rows are no longer supported; the default is 256.\n", ane_rows);
+        return false;
+    }
+    if (max_batch < 1 || max_batch > 4) {
+        std::fprintf(stderr, "Error: --max-batch must be in 1..4 (got %d).\n", max_batch);
         return false;
     }
     if (sparse_kv_budget < 0) {

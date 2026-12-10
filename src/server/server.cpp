@@ -1,5 +1,7 @@
 #include "server.hpp"
 #include "api_schemas.hpp"
+#include "engine_api.hpp"
+#include "engine_rt.hpp"
 #include "http_codec.hpp"
 #include "json.hpp"
 #include "prefix_cache.hpp"
@@ -25,6 +27,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <optional>
 #include <poll.h>
 #include <signal.h>
 #include <sstream>
@@ -722,8 +725,23 @@ void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bo
     };
 
     PrewarmOutcome outcome;
+    // A prewarm works on a free sequence slot, never on one a request is decoding in.
+    const std::vector<int> pw_head(pre_prompt_ids.begin(),
+                                   pre_prompt_ids.begin() + std::min<size_t>(pre_prompt_ids.size(), 512));
+    const int pw_slot = st.slots.try_acquire(pw_head, engine_rt().max_batch.load(std::memory_order_relaxed));
+    if (pw_slot < 0) {
+        send_prewarm_ok("preempted", 0, 0, st.cached_position.load(std::memory_order_relaxed));
+        return;
+    }
+    struct PrewarmSlotLease {
+        ServerState& st;
+        int slot;
+        const std::vector<int>& head;
+        ~PrewarmSlotLease() { st.slots.release(slot, head); }
+    } pw_lease{st, pw_slot, pw_head};
     {
         std::unique_lock<std::mutex> infer_lk(st.infer_mtx);
+        st.select_slot(pw_slot);
         struct PrewarmGuards {
             ServerState& st;
             ~PrewarmGuards() {
@@ -790,6 +808,46 @@ bool handle_models(ServerState& st, int fd, const std::string& method, const std
                               /*head_only=*/(method == "HEAD"), /*timeout_ms=*/30000, keep_alive);
 }
 
+engine_api::InfoContext engine_info_context(ServerState& st) {
+    engine_api::InfoContext c;
+    c.info = &st.model.info();
+    c.model_id = st.model_id;
+    c.version = st.cfg.version;
+    c.seq_slots = st.slots.size();
+    c.active = st.slots.leased();
+    c.queued = st.slots.queued();
+    c.uptime_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - st.started_at).count();
+    return c;
+}
+
+// GET or HEAD /v1/engine/info. Reads only atomics and load-time facts: it never waits for infer_mtx.
+bool handle_engine_info(ServerState& st, int fd, const std::string& method, const std::string& cors, bool keep_alive) {
+    if (method != "GET" && method != "HEAD") {
+        return send_json_response(fd, 405, "Method Not Allowed", make_openai_error_json("method not allowed"), cors,
+                                  /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
+    }
+    return send_json_response(fd, 200, "OK", engine_api::build_info(engine_info_context(st)).dump(), cors,
+                              /*head_only=*/(method == "HEAD"), /*timeout_ms=*/30000, keep_alive);
+}
+
+// POST /v1/engine/config: runtime knobs, all-or-nothing. Takes effect at the next request or speculative round.
+bool handle_engine_config(ServerState& st, int fd, const std::string& body, const std::string& cors, bool keep_alive) {
+    engine_api::ConfigResult r = engine_api::apply_config(body, st.slots.size());
+    if (r.status != 200) {
+        const char* txt = r.status == 409 ? "Conflict" : "Bad Request";
+        return send_json_response(fd, r.status, txt, engine_api::error_json(r).dump(), cors,
+                                  /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
+    }
+    if (r.applied.count("max_batch")) st.slots.wake();
+    std::fprintf(stderr, "[engine] config applied: %s\n", Json(r.applied).dump().c_str());
+    Json::Object resp;
+    resp["ok"] = true;
+    resp["applied"] = std::move(r.applied);
+    resp["info"] = engine_api::build_info(engine_info_context(st));
+    return send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), cors,
+                              /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
+}
+
 // POST /v1/messages/count_tokens. Does not take infer_mtx; images are sized from their dimensions, not encoded.
 bool handle_count_tokens(ServerState& st, int fd, std::string& body, const std::string& cors, bool keep_alive) {
     Json req;
@@ -852,6 +910,44 @@ bool handle_count_tokens(ServerState& st, int fd, std::string& body, const std::
 // One generation request: /v1/chat/completions, /v1/completions or /v1/messages.
 // parse() runs before infer_mtx is taken, run_locked() holds it for prefill and decode, and send_response()
 // serializes and sends the result after it is released. Each returns false when the request ends there.
+
+// One coalesced decode step for the requests in `subs` (distinct slots), under infer_mtx: a single batched forward
+// pass when the model supports it, else the slots one after another. Appends each fed token to its slot's token list.
+void run_batch_step(ServerState& st, std::vector<BatchSubmission*>& subs) {
+    const int n = static_cast<int>(subs.size());
+    if (n == 0) return;
+    const int vocab = st.model.info().vocab_size;
+    if (n > 1 && st.model.supports_batched_decode()) {
+        const size_t un = static_cast<size_t>(n);
+        std::vector<int> slots(un), toks(un), am(un, -1);
+        for (int i = 0; i < n; ++i) {
+            slots[size_t(i)] = subs[size_t(i)]->slot;
+            toks[size_t(i)] = subs[size_t(i)]->token;
+        }
+        const float* lg = st.model.forward_batch(slots.data(), toks.data(), n, am.data());
+        if (lg != nullptr) {
+            for (int i = 0; i < n; ++i) {
+                BatchSubmission* s = subs[size_t(i)];
+                st.slot_tokens(s->slot).push_back(s->token);
+                s->out_token = s->pick ? s->pick(lg + size_t(i) * size_t(vocab), vocab) : am[size_t(i)];
+            }
+            st.cached_position.store(st.model.position(), std::memory_order_relaxed);
+            return;
+        }
+    }
+    for (BatchSubmission* s : subs) {
+        st.select_slot(s->slot);
+        st.state_tokens.push_back(s->token);
+        if (s->pick) {
+            const float* lg = st.model.forward(&s->token, 1);
+            s->out_token = s->pick(lg, vocab);
+        } else {
+            s->out_token = st.model.forward_greedy(s->token);
+        }
+        st.cached_position.store(st.model.position(), std::memory_order_relaxed);
+    }
+}
+
 struct GenerationRequest {
     ServerState& st;
     int& fd;
@@ -943,6 +1039,19 @@ struct GenerationRequest {
     enum class AnthBlock { NONE, THINKING, TEXT };
     AnthBlock anth_open_out = AnthBlock::NONE;
     int anth_block_idx_out = 0;
+
+    // Sequence slot leased for this request (--max-batch); -1 until run_locked leases one. The lease ends with the
+    // request; `slot_used` keeps the slot for the disk save that may follow.
+    int slot = -1;
+    int slot_used = 0;
+    std::vector<int> slot_prompt_head;
+    ~GenerationRequest() { release_slot(); }
+    void release_slot() {
+        if (slot >= 0) {
+            st.slots.release(slot, slot_prompt_head);
+            slot = -1;
+        }
+    }
 };
 
 // Parses and validates the request and tokenizes the prompt when no image needs encoding. Runs outside infer_mtx,
@@ -1151,9 +1260,24 @@ bool GenerationRequest::run_locked() {
         ~UrgentWaitGuard() { release(); }
     } urgent_guard(st.urgent_requests);
 
+    // Lease a sequence slot first (FIFO when all are busy), so concurrent requests keep isolated model state.
+    if (st.n_slots() > 1 || st.slots.size() > 1) {
+        const std::vector<int>& hint = pre_tokenized ? pre_prompt_ids : completion_prompt_ids;
+        slot = st.slots.acquire(
+            hint, [] { return engine_rt().max_batch.load(std::memory_order_relaxed); },
+            [&] { return g_shutdown_requested.load(std::memory_order_relaxed) || is_client_disconnected(fd, detect_fin); });
+        if (slot < 0) return false;
+    } else {
+        slot = st.slots.acquire({}, [] { return 1; });
+    }
+    slot_used = slot;
+
     // infer_mtx serializes all model, vision and state access across connections.
+    st.lock_waiters.fetch_add(1, std::memory_order_acq_rel);
     std::unique_lock<std::mutex> infer_lk(st.infer_mtx);
+    st.lock_waiters.fetch_sub(1, std::memory_order_acq_rel);
     urgent_guard.release();
+    st.select_slot(slot);
     struct ReqEndGuard {
         ServerState& st;
         ~ReqEndGuard() {
@@ -1229,6 +1353,8 @@ bool GenerationRequest::run_locked() {
                 const auto& req_image_hashes = img_state.hashes;
                 PrefixRestoreResult pr = restore_prefix_state(st, prompt_ids, req_image_hashes,
                                                               /*allow_exact_match=*/false, model_dirty);
+                slot_prompt_head.assign(prompt_ids.begin(),
+                                        prompt_ids.begin() + std::min<size_t>(prompt_ids.size(), 512));
                 const int start_idx = pr.start_idx;
                 const size_t reused_images = pr.reused_images;
                 const double restore_ms = pr.restore_ms;
@@ -1558,6 +1684,8 @@ bool GenerationRequest::run_locked() {
                         }
                         auto t_first = std::chrono::steady_clock::now();
                         double ttft_ms = std::chrono::duration<double, std::milli>(t_first - t_req).count() + restore_ms + vis_ms;
+                        const double prefill_s = std::chrono::duration<double>(t_first - t_req).count();
+                        const bool req_ane_used = engine_rt().last_prefill_used_ane.load(std::memory_order_relaxed);
 
                         const uint64_t rseq = st.req_seq.fetch_add(1, std::memory_order_relaxed) + 1;
                         std::string req_id = (is_anthropic ? "msg_" : "chatcmpl-") +
@@ -2034,6 +2162,18 @@ bool GenerationRequest::run_locked() {
                         std::vector<int> mtp_batch;
                         const int spec_max_batch = std::max(8, st.model.mtp_depth() + 1);
                         bool aborted_by_shutdown = false;
+                        // Concurrent requests (--max-batch > 1): while another request decodes or waits for the
+                        // model, this one runs one token per round through st.gate, batched with the other slots,
+                        // and does not hold infer_mtx between rounds. Alone, it keeps the speculative path below.
+                        const bool multi_slot = st.n_slots() > 1;
+                        std::optional<BatchGate::DecoderScope> decoder_scope;
+                        if (multi_slot) decoder_scope.emplace(st.gate);
+                        int bpos = st.model.position();   // this slot's position while infer_mtx is not held
+                        int spec_rounds = 0, batch_rounds = 0, peak_batch = 1;
+                        double spec_ms = 0.0;
+                        const BatchGate::RunBatch run_batch = [&srv = st](std::vector<BatchSubmission*>& subs) {
+                            run_batch_step(srv, subs);
+                        };
                         while (keep_going) {
                             if (g_shutdown_requested.load(std::memory_order_relaxed)) {
                                 aborted_by_shutdown = true;
@@ -2054,12 +2194,39 @@ bool GenerationRequest::run_locked() {
                                     last_sse_send = now;
                                 }
                             }
-                            if (st.model.position() >= st.model.info().max_seq_len) {
+                            if ((infer_lk.owns_lock() ? st.model.position() : bpos) >= st.model.info().max_seq_len) {
                                 finish_reason = "length";
                                 break;
                             }
                             sampler.observe(next_tok);
                             const int rem_toks = eff_max_tokens - gen_count;
+                            if (multi_slot && engine_rt().max_batch.load(std::memory_order_relaxed) > 1 &&
+                                (st.gate.decoders() > 1 || st.lock_waiters.load(std::memory_order_acquire) > 0)) {
+                                if (infer_lk.owns_lock()) {
+                                    bpos = st.model.position();
+                                    infer_lk.unlock();
+                                }
+                                BatchSubmission sub;
+                                sub.slot = slot;
+                                sub.token = next_tok;
+                                if (!sampler.is_greedy()) {
+                                    sub.pick = [&sampler](const float* lg, int vocab) { return sampler.sample(lg, vocab); };
+                                }
+                                st.gate.step(sub, st.infer_mtx, engine_rt().max_batch.load(std::memory_order_relaxed),
+                                             std::chrono::microseconds(1500), run_batch);
+                                if (!sub.error.empty()) throw std::runtime_error("batched decode: " + sub.error);
+                                ++bpos;
+                                ++batch_rounds;
+                                peak_batch = std::max(peak_batch, st.gate.last_batch_size());
+                                next_tok = sub.out_token;
+                                bool emitted_n = false;
+                                keep_going = emit_tok(next_tok, emitted_n);
+                                continue;
+                            }
+                            if (!infer_lk.owns_lock()) {
+                                infer_lk.lock();
+                                st.select_slot(slot);
+                            }
                             // Limit a speculative step to the tokens left, so it does not advance model.position()
                             // past max_tokens and leave the model state out of step with state_tokens.
                             const bool allow_spec = is_inkling ? (rem_toks >= spec_max_batch) : (rem_toks >= 2);
@@ -2067,7 +2234,10 @@ bool GenerationRequest::run_locked() {
                                 st.model.set_max_spec_tokens(rem_toks);
                                 mtp_batch.clear();
                                 StepStats ms{};
+                                const auto t_round0 = std::chrono::steady_clock::now();
                                 st.model.forward_mtp_greedy(next_tok, mtp_batch, &ms);
+                                spec_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_round0).count();
+                                ++spec_rounds;
                                 mtp_acc += ms.mtp_accepted;
                                 mtp_dft += ms.mtp_drafted;
                                 pld_hits += ms.pld_hits;
@@ -2091,7 +2261,10 @@ bool GenerationRequest::run_locked() {
                                 st.model.set_max_spec_tokens(rem_toks);
                                 mtp_batch.clear();
                                 StepStats ms{};
+                                const auto t_round0 = std::chrono::steady_clock::now();
                                 st.model.forward_mtp_sampled(next_tok, sampler, mtp_batch, &ms);
+                                spec_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_round0).count();
+                                ++spec_rounds;
                                 mtp_acc += ms.mtp_accepted;
                                 mtp_dft += ms.mtp_drafted;
                                 pld_hits += ms.pld_hits;
@@ -2121,6 +2294,11 @@ bool GenerationRequest::run_locked() {
                                 bool emitted_n = false;
                                 keep_going = emit_tok(next_tok, emitted_n);
                             }
+                        }
+                        decoder_scope.reset();
+                        if (!infer_lk.owns_lock()) {
+                            infer_lk.lock();
+                            st.select_slot(slot);
                         }
                         st.model.set_max_spec_tokens(0);
 
@@ -2171,7 +2349,30 @@ bool GenerationRequest::run_locked() {
                         if (mtp_dft > 0) {
                             std::fprintf(stderr, " spec=%d/%d(%.0f%%,pld=%d)", mtp_acc, mtp_dft, 100.0 * mtp_acc / mtp_dft, pld_hits);
                         }
+                        if (batch_rounds > 0) {
+                            std::fprintf(stderr, " slot=%d batched=%d(peak B=%d)", slot, batch_rounds, peak_batch);
+                        }
                         std::fprintf(stderr, "\n");
+                        {
+                            LastRequestTelemetry tel;
+                            tel.valid = true;
+                            tel.ttft_ms = ttft_ms;
+                            const int prefilled = static_cast<int>(prompt_ids.size()) - start_idx;
+                            tel.prefill_tok_s = (prefill_s > 0.0 && prefilled > 0) ? prefilled / prefill_s : 0.0;
+                            tel.decode_tok_s = dec_tps;
+                            const int rounds = spec_rounds + batch_rounds;
+                            tel.tok_per_round = rounds > 0 ? double(gen_count) / rounds : (gen_count > 0 ? 1.0 : 0.0);
+                            tel.draft_accept_pct = mtp_dft > 0 ? 100.0 * mtp_acc / mtp_dft : -1.0;
+                            tel.verify_ms = spec_rounds > 0 ? spec_ms / spec_rounds : 0.0;
+                            tel.prompt_tokens = static_cast<int>(prompt_ids.size());
+                            tel.cached_tokens = start_idx;
+                            tel.completion_tokens = gen_count;
+                            tel.batch_size = peak_batch;
+                            tel.ane_used = req_ane_used && prefilled > 0;
+                            tel.finished_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::system_clock::now().time_since_epoch()).count();
+                            engine_rt().set_last(tel);
+                        }
 
                         // (d) RAM snapshot of the end-of-turn state (pin_priority=1), before infer_mtx is released
                         if (conn_ok && static_cast<int>(st.state_tokens.size()) == st.model.position()) {
@@ -2221,6 +2422,10 @@ bool GenerationRequest::run_locked() {
             }
         }
     } catch (...) {
+        if (!infer_lk.owns_lock()) {
+            infer_lk.lock();
+            try { st.select_slot(slot); } catch (...) {}
+        }
         if (model_dirty) reset_model_state(st);
         has_deferred_error = true;
         deferred_err_status = 500;
@@ -2663,11 +2868,29 @@ void handle_connection(ServerState& st, int fd, bool allow_keep_alive = false,
             continue;
         }
 
+        if (route == "/v1/engine/info") {
+            const bool no_body = (body_st.content_len == 0 && !body_st.chunked);
+            const bool ka = can_keep_alive && no_body;
+            if (no_body && !body_st.initial_bytes.empty()) {
+                rx_carry = std::move(body_st.initial_bytes);
+            }
+            const bool ok = handle_engine_info(st, fd, method, cors, ka);
+            if (!finish_or_park_keepalive(ok, ka)) return;
+            continue;
+        }
+
+        const bool is_engine_cfg = (method == "POST" && route == "/v1/engine/config");
+        if (route == "/v1/engine/config" && !is_engine_cfg) {
+            send_json_response(fd, 405, "Method Not Allowed", make_openai_error_json("method not allowed"), cors);
+            drain_and_halfclose_on_error(fd);
+            return;
+        }
+
         const bool is_count_tokens = (method == "POST" && route == "/v1/messages/count_tokens");
         const bool is_prewarm = (method == "POST" && (route == "/v1/messages/prewarm" || route == "/v1/prewarm"));
         const bool is_gen = (method == "POST" &&
                              (route == "/v1/chat/completions" || route == "/v1/completions" || route == "/v1/messages"));
-        if (!is_count_tokens && !is_prewarm && !is_gen) {
+        if (!is_count_tokens && !is_prewarm && !is_gen && !is_engine_cfg) {
             send_json_response(fd, 404, "Not Found", make_openai_error_json("not found", "invalid_request_error"), cors);
             drain_and_halfclose_on_error(fd);
             return;
@@ -2690,6 +2913,13 @@ void handle_connection(ServerState& st, int fd, bool allow_keep_alive = false,
                             &body_budget.reserved)) {
             send_read_err(cors);
             return;
+        }
+
+        if (is_engine_cfg) {
+            const bool ok = handle_engine_config(st, fd, body, cors, can_keep_alive);
+            body_budget.release();
+            if (!finish_or_park_keepalive(ok, can_keep_alive)) return;
+            continue;
         }
 
         if (is_count_tokens) {
@@ -2724,14 +2954,19 @@ void handle_connection(ServerState& st, int fd, bool allow_keep_alive = false,
                 if (!finish_or_park_keepalive(true, can_keep_alive)) return;
                 continue;
             }
-            if (!gen.run_locked() || !gen.send_response()) return;
+            if (!gen.run_locked()) return;
+            gen.release_slot();
+            if (!gen.send_response()) return;
         } catch (const std::exception& ex) {
             body_budget.release();
             std::fprintf(stderr, "[mometal] GPU/inference fault on %s: %s (resetting model state)\n",
                          route.c_str(), ex.what());
             {
                 std::lock_guard<std::mutex> lk(st.infer_mtx);
-                try { reset_model_state(st); } catch (...) {}
+                try {
+                    st.select_slot(gen.slot_used);
+                    reset_model_state(st);
+                } catch (...) {}
             }
             // Only send an HTTP 503 response if headers were not already written (never corrupt an open SSE stream).
             if (fd >= 0 && !gen.headers_sent) {
@@ -2763,6 +2998,7 @@ void handle_connection(ServerState& st, int fd, bool allow_keep_alive = false,
             st.urgent_requests.load(std::memory_order_acquire) == 0 &&
             !g_shutdown_requested.load(std::memory_order_relaxed)) {
             std::unique_lock<std::mutex> dlk(st.infer_mtx, std::try_to_lock);
+            if (dlk.owns_lock()) st.select_slot(gen.slot_used);
             if (dlk.owns_lock() &&
                 st.urgent_requests.load(std::memory_order_acquire) == 0 &&
                 !g_shutdown_requested.load(std::memory_order_relaxed) &&
@@ -2884,6 +3120,29 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
     };
     auto worker_gate = std::make_shared<WorkerGate>();
     auto st = std::make_shared<ServerState>(model, tok, cfg, model_id);
+    {
+        const int want = std::clamp(cfg.max_batch, 1, EngineRuntime::kMaxBatch);
+        int got = 1;
+        if (want > 1) {
+            try {
+                got = std::clamp(model.set_seq_slots(want), 1, want);
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "[mometal] --max-batch %d: %s; serving one request at a time\n", want, ex.what());
+                got = 1;
+            }
+            if (got < want) {
+                std::fprintf(stderr, "[mometal] --max-batch %d: the model holds %d sequence slot(s)%s\n", want, got,
+                             model.supports_batched_decode() ? "" : "; decode steps are interleaved, not batched");
+            }
+        }
+        st->init_slots(got);
+        engine_rt().max_batch.store(got);
+        engine_rt().has_max_batch.store(true);
+        if (got > 1) {
+            std::fprintf(stderr, "[mometal] Concurrent requests: %d sequence slots (%s decode)\n", got,
+                         model.supports_batched_decode() ? "batched" : "interleaved");
+        }
+    }
     auto idle_pool = std::make_shared<IdleKeepAlivePool>();
     if (st->disk_cache.enabled()) {
         std::fprintf(stderr, "[mometal] Disk prefix cache enabled: %s (min %d tokens)\n",

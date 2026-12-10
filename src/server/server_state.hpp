@@ -1,14 +1,17 @@
 // ServerState: shared model lock, multimodal image metadata LRU cache, inflight body budget, and prefix cache handle.
 #pragma once
 
+#include "batch_sched.hpp"
 #include "prefix_cache.hpp"
 #include "server.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -84,10 +87,44 @@ struct ServerState {
     std::atomic<int> active_conns{0};
     std::atomic<size_t> inflight_body_bytes{0};
     std::atomic<int> urgent_requests{0};
+    std::atomic<int> lock_waiters{0};   // generation requests blocked on infer_mtx right now (holding a slot)
     std::atomic<int> cached_position{0};
     std::atomic<int64_t> last_req_end_ns{0};
     std::atomic<uint64_t> req_seq{0};
     uint64_t server_epoch = 0;
+    std::chrono::steady_clock::time_point started_at = std::chrono::steady_clock::now();
+
+    // Sequence slots (--max-batch). state_tokens / state_image_hashes above always describe the selected slot
+    // (cur_slot); the other slots' token lists are parked here. All of it is guarded by infer_mtx.
+    struct ParkedSlot {
+        std::vector<int> tokens;
+        std::vector<uint64_t> image_hashes;
+    };
+    std::vector<ParkedSlot> parked;
+    int cur_slot = 0;
+    SlotPool slots{1};
+    BatchGate gate;
+
+    int n_slots() const { return static_cast<int>(parked.size()) > 0 ? static_cast<int>(parked.size()) : 1; }
+    void init_slots(int n) {
+        parked.assign(size_t(std::max(1, n)), {});
+        cur_slot = 0;
+        slots.resize(n_slots());
+    }
+    // Makes `s` the model's live sequence and swaps its token lists into state_tokens. Caller holds infer_mtx.
+    void select_slot(int s) {
+        if (s < 0 || s >= n_slots()) throw std::out_of_range("select_slot: bad slot");
+        if (s == cur_slot) return;
+        parked[size_t(cur_slot)].tokens.swap(state_tokens);
+        parked[size_t(cur_slot)].image_hashes.swap(state_image_hashes);
+        state_tokens.swap(parked[size_t(s)].tokens);
+        state_image_hashes.swap(parked[size_t(s)].image_hashes);
+        model.seq_select(s);
+        cur_slot = s;
+        cached_position.store(model.position(), std::memory_order_relaxed);
+    }
+    // Token list of slot s whether or not it is selected. Caller holds infer_mtx.
+    std::vector<int>& slot_tokens(int s) { return s == cur_slot ? state_tokens : parked[size_t(s)].tokens; }
 
     ServerState(Model& m, const Tokenizer& t, const ServerConfig& c, std::string mid)
         : model(m), tok(t), cfg(c), model_id(std::move(mid)), disk_cache(c.cache_dir, c.cache_max_bytes) {
