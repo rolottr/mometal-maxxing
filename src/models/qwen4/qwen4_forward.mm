@@ -1341,7 +1341,8 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
             const int total_sub = (pair + R - 1) / R;
             const int max_sub = std::max(1, chunk / R);
             const int sA = std::max(1, std::min(max_sub, total_sub / 2));
-            const int MA = (total_sub >= 2 && sA * R < pair) ? std::min(chunk, sA * R) : ((pair + 1) / 2);
+            const int cand_ma = std::min(chunk, sA * R);
+            const int MA = (total_sub >= 2 && cand_ma < pair && pair - cand_ma <= chunk) ? cand_ma : ((pair + 1) / 2);
             const int MB = pair - MA;
             used_ane = true;
             I.run_pair(tokens + done, static_cast<uint32_t>(MA), static_cast<uint32_t>(MB), done + pair == n_tokens, &gpu_ms);
