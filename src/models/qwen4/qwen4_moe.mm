@@ -275,8 +275,8 @@ struct Core {
             }
             // Tier 3: routed weights 16B-aligned (e.g. MoeQuantCache) + shared expert 2B-aligned (donedynamics).
             f_gu1[3] = mk_dec("tfc_q4d_moe_gu_sh1_r1_nsg4_a2", true, true, 0xFFFu, 32 * gu1_nsg);
-            f_dn1[3] = mk_dec(dn1_base + (dec_np1 <= 2u ? "_a2" : ""), true, true, 0x3Fu, 32 * dn1_nsg, true);
-            f_dn[3]  = mk_dec(dn_base  + (dec_np  <= 2u ? "_a2" : ""), true, true, 0x3Fu, 32 * dn_nsg, true);
+            f_dn1[3] = (dec_np1 <= 2u) ? mk_dec(dn1_base + "_a2", true, true, 0x3Fu, 32 * dn1_nsg, true) : f_dn1[1];
+            f_dn[3]  = (dec_np  <= 2u) ? mk_dec(dn_base  + "_a2", true, true, 0x3Fu, 32 * dn_nsg, true) : f_dn[1];
         }
         const size_t R = d.max_rows, K = d.K, slots_n = R * (K + 1);
         max_items = std::max(moe_max_items(shape, d.max_rows, MOE_BM), moe_max_items(shape, d.max_rows, MOE_BMV));

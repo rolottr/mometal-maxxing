@@ -515,10 +515,7 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     //   - Q4_g32: Tile320 (~0.75 GiB) for GDN and Attn dense projections (+ page-aligned BF16 HC and Q8/Q6/Q4_HC)
     const bool want_q6_head = (head_bits_req == 6) && (I.lm_head.bits == 8u || I.lm_head.is_bf16()) && ((I.lm_head.in & 255u) == 0u);
     const bool want_q4_head_target = (head_bits_req == 4) && (I.lm_head.bits == 8u || I.lm_head.is_bf16()) && ((I.lm_head.in & 255u) == 0u);
-    const bool df_enabled_req = (!dflash_dir.empty() && dflash_dir != "off" && dflash_dir != "none");
-    const bool want_q4_head_df = df_enabled_req && (df_bits_req == 4) && !want_q4_head_target &&
-                                 (I.lm_head.bits == 8u || I.lm_head.is_bf16()) && ((I.lm_head.in & 255u) == 0u);
-    const bool want_q4_head = want_q4_head_target || want_q4_head_df;
+    const bool want_q4_head = want_q4_head_target;
     const bool want_t320 = (dm.q4_group_size == 32u);
     const bool want_t288 = (dm.q4_group_size == 64u) && (I.lm_head.bits == 4u && I.lm_head.group_size == 64u);
     const bool allow_tile_cache = (want_t288 || want_t320 || dm.hc_bf16 || want_q6_head || want_q4_head) &&
@@ -1700,7 +1697,7 @@ void Qwen4Model::Impl::init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int voc
     else if (df_head_env != nullptr && std::string(df_head_env) == "auto")
         df.bs_mode = 1;
     else
-        df.bs_mode = (dh.bits == 8u) ? 2 : 1;
+        df.bs_mode = (dh.bits == 8u || dh.group_size == 32u) ? 2 : 1;
     df.bs = bs_eligible && (df.bs_mode != 0) && vocab >= 4096 && H % 64u == 0u && H <= 8192u && P >= 1u && P <= 8u;
     df.normal_vocab = std::min<uint32_t>(static_cast<uint32_t>(vocab), 248000u);
     df.small_vocab = std::min<uint32_t>(98304u, df.normal_vocab);

@@ -2590,8 +2590,8 @@ kernel void tfc_q4d_moe_gu_impl(
     const device half* xr = X + (ulong)m * D;
     float ag[R], au[R];
     MOE_UNROLL for (uint r = 0u; r < R; ++r) { ag[r] = 0.0f; au[r] = 0.0f; }
-    if (!is_g32) {
-        // g64 fast path: 64 weights per lane per iteration (half the scale/bias loads, 8B/16B coalesced Q3/Q2 loads!)
+    if (!is_g32 && moe_routed_bits() != 4u) {
+        // g64 fast path for Q3/Q2/Q2.5: 64 weights per lane per iteration (8B/16B coalesced loads, half scale/bias loads)
         for (uint g = lane; g < G; g += 32u) {
             half4 xv[16];
             float xs = 0.0f;
@@ -2617,7 +2617,7 @@ kernel void tfc_q4d_moe_gu_impl(
         }
     } else {
         for (uint blk = lane; blk < NBLK; blk += 32u) {
-            const uint g = blk;
+            const uint g = is_g32 ? blk : (blk >> 1u);
             half4 xv[8];
             float xs = 0.0f;
             const device half4* xp = (const device half4*)(xr + blk * 32u);
@@ -2761,7 +2761,7 @@ kernel void tfc_q4d_moe_gu_sh1_impl(
         const device uchar* B_U = BU + (ulong)e * ES_r;
         const ulong row_b_g = (ulong)NBLK * (ulong)(ebits_g * 4u);
         const ulong row_b_u = (ulong)NBLK * (ulong)(ebits_u * 4u);
-        if (!r_g32) {
+        if (!r_g32 && moe_routed_bits() != 4u) {
             for (uint g = lane; g < G_r; g += 32u) {
                 half4 xv[16];
                 float xs = 0.0f;
@@ -2784,6 +2784,7 @@ kernel void tfc_q4d_moe_gu_sh1_impl(
             }
         } else {
             for (uint blk = lane; blk < NBLK; blk += 32u) {
+                const uint g = r_g32 ? blk : (blk >> 1u);
                 half4 xv[8];
                 float xs = 0.0f;
                 const device half4* xp = (const device half4*)(X + blk * 32u);
@@ -2795,10 +2796,10 @@ kernel void tfc_q4d_moe_gu_sh1_impl(
                     const ulong o = o0 + r;
                     const float dg  = moe_dot32_bits_t<ALIGN2>(W_G + o * row_b_g + (ulong)blk * (ebits_g * 4u), ebits_g, xv);
                     const float du  = moe_dot32_bits_t<ALIGN2>(W_U + o * row_b_u + (ulong)blk * (ebits_u * 4u), ebits_u, xv);
-                    const float scg = moe_bf_t<ALIGN2>(S_G + (o * G_r + blk) * 2u);
-                    const float big = moe_bf_t<ALIGN2>(B_G + (o * G_r + blk) * 2u);
-                    const float scu = moe_bf_t<ALIGN2>(S_U + (o * G_r + blk) * 2u);
-                    const float biu = moe_bf_t<ALIGN2>(B_U + (o * G_r + blk) * 2u);
+                    const float scg = moe_bf_t<ALIGN2>(S_G + (o * G_r + g) * 2u);
+                    const float big = moe_bf_t<ALIGN2>(B_G + (o * G_r + g) * 2u);
+                    const float scu = moe_bf_t<ALIGN2>(S_U + (o * G_r + g) * 2u);
+                    const float biu = moe_bf_t<ALIGN2>(B_U + (o * G_r + g) * 2u);
                     ag[r] = fma(scg, dg, fma(big, xs, ag[r]));
                     au[r] = fma(scu, du, fma(biu, xs, au[r]));
                 }
