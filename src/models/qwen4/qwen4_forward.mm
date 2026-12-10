@@ -1296,7 +1296,7 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
         return v != nullptr ? std::atoi(v) : 0;
     }();
     const int triple_min = triple_min_env > 0 ? std::max(triple_min_env, 3 * static_cast<int>(q4m::Moe::kRoutedMinRows))
-                                              : 2 * chunk + 1;
+                                              : std::max(3 * static_cast<int>(q4m::Moe::kRoutedMinRows), 3 * (chunk / 2));
     bool used_ane = false;
     // Written for prefill-sized calls only, so decode and verify steps do not clear what the request's prefill did.
     struct NoteAne {
