@@ -434,6 +434,8 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         kv_pool.commit_tokens(active_kv_pages, deferred_attn_base, deferred_attn_toks, deferred_attn_keep, 0, 0,
                               /*truncate_tail=*/false);
         kv_pool.truncate_seq(active_kv_pages, static_cast<size_t>(pos + static_cast<int>(M)));
+        sync_page_table_gpu(false, static_cast<size_t>(deferred_attn_base >> RadixKvPool::PAGE_SHIFT));
+        update_kv_cache_bytes();
     }
     mtp_after(last, verify);
     if (dumping) dump_files(tokens, M);

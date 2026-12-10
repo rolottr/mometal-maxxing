@@ -981,6 +981,121 @@ void test_paged_kv_cross_page_tree_commit(mi::MetalContext& ctx) {
     const size_t n_hit = pool_tree.match_radix_prefix(full_query.data(), full_query.size(), matched);
     check(n_hit == 1u && matched.size() == 1u && matched[0] == pages_tree[0],
           "paged_tree_radix_prefix_matches_sealed_compacted_page0");
+
+    // -------------------------------------------------------------------------
+    // TEST 4b: Shrinking next-round case (need_pages < orig_pages):
+    //   base_pos=29, M=16 ([29..44], 2 pages), accepted path P=[0, 5] (keep=2, pos=31,
+    //   where P[1]=5 sits at slot 34 on page 1 and compacts into slot 30 on page 0),
+    //   followed by next_M=1 at pos=31 (which alone only needs 1 page [0..31]!).
+    //   Mirrors prepare_kv_write's eff_n pinning of max_src until post-GPU truncate_seq(32).
+    // -------------------------------------------------------------------------
+    {
+        q4m::KvCache kv_s{}, kv_sref{};
+        init_paged_kv(kv_s);
+        init_paged_kv(kv_sref);
+
+        mi::RadixKvPool pool_s, pool_sref;
+        pool_s.register_slab(0u, kSlabPages);
+        pool_sref.register_slab(0u, kSlabPages);
+        std::vector<uint32_t> pages_s, pages_sref;
+        id<MTLBuffer> pt_s    = make_shared(dev, 64u * sizeof(uint32_t), keepalive);
+        id<MTLBuffer> pt_sref = make_shared(dev, 64u * sizeof(uint32_t), keepalive);
+
+        constexpr uint32_t bp = 29u;
+        std::vector<int> pre29(bp);
+        for (uint32_t i = 0; i < bp; ++i) pre29[i] = 200 + static_cast<int>(i);
+
+        pool_s.ensure_writable_range(pages_s, 0, bp, cows, no_alloc);
+        pool_sref.ensure_writable_range(pages_sref, 0, bp, cows, no_alloc);
+        sync_pt(pool_s, pages_s, pt_s);
+        sync_pt(pool_sref, pages_sref, pt_sref);
+
+        run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+            use_slabs(enc, kv_s);
+            br.encode_attn(enc, aw, kv_s, x_pre, y_pre, bp, 0u, nil, nil, pt_s);
+        });
+        run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+            use_slabs(enc, kv_sref);
+            br.encode_attn(enc, aw, kv_sref, x_pre, y_pre, bp, 0u, nil, nil, pt_sref);
+        });
+        pool_s.commit_tokens(pages_s, 0, pre29.data(), bp);
+        pool_sref.commit_tokens(pages_sref, 0, pre29.data(), bp);
+
+        // Tree verify [29..44] allocates page 1.
+        pool_s.ensure_writable_range(pages_s, bp, M, cows, no_alloc);
+        sync_pt(pool_s, pages_s, pt_s);
+        run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+            use_slabs(enc, kv_s);
+            br.encode_attn_tree(enc, aw, kv_s, x_tree, y_tree, tree, bp, nil, nil, pt_s);
+        });
+
+        // Accept P = [0, 5] (keep=2 -> pos=31); slot 29+5=34 sits on page 1!
+        q4m::VerifyCommitPath Ps{};
+        Ps.keep = 2;
+        Ps.is_linear = false;
+        Ps.path[0] = 0; Ps.path[1] = 5;
+        const int acc2[2] = {700, 705};
+        const int next_tok = 799;
+        const uint32_t p1_slot = pages_s[1];
+
+        // Next round: pos=31, next_M=1 -> eff_n pins through bp + max_src + 1 = 35 so page 1 is NOT popped!
+        const int next_pos = static_cast<int>(bp + Ps.keep); // 31
+        const int next_M = 1;
+        uint32_t max_src = 0u;
+        for (uint32_t i = 0; i < Ps.keep; ++i) max_src = std::max(max_src, Ps.path[i]);
+        const int eff_n = std::max(next_M, static_cast<int>(bp + max_src + 1u) - next_pos);
+        pool_s.ensure_writable_range(pages_s, next_pos, eff_n, cows, no_alloc);
+        sync_pt(pool_s, pages_s, pt_s);
+        check(pages_s.size() == 2u && pool_s.page(p1_slot).refcnt == 1u && !pool_s.page(pages_s[0]).sealed,
+              "paged_tree_shrink_next_pins_src_page_before_gpu_commit");
+
+        // Single CB: compact [34]->[30] + QSA commit + next-round decode at pos=31!
+        std::memcpy([x_one contents], xfu_ptr, bd.D * 2u);
+        run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+            use_slabs(enc, kv_s);
+            br.encode_kv_compact_path(enc, kv_s, bp, Ps, pt_s);
+            if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            br.encode_qsa_commit_path(enc, aw, kv_s, bp, Ps, pt_s);
+            if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            br.encode_attn(enc, aw, kv_s, x_one, y_one, 1u, static_cast<uint32_t>(next_pos), nil, nil, pt_s);
+        });
+        std::vector<float> y_s_out(bd.D);
+        std::memcpy(y_s_out.data(), [y_one contents], bd.D * 4u);
+
+        // Post-GPU: commit deferred tree tokens (truncate_tail=false), truncate to pos+M=32 (frees page 1!),
+        // then commit next_tok at pos=31 (seals page 0 at 32 tokens!).
+        pool_s.commit_tokens(pages_s, bp, acc2, static_cast<int>(Ps.keep), 0, 0, /*truncate_tail=*/false);
+        pool_s.truncate_seq(pages_s, static_cast<size_t>(next_pos + next_M));
+        pool_s.commit_tokens(pages_s, next_pos, &next_tok, 1, 0, 0, /*truncate_tail=*/true);
+        check(pages_s.size() == 1u && pool_s.page(p1_slot).refcnt == 0u &&
+              pool_s.page(pages_s[0]).sealed && pool_s.page(pages_s[0]).radix_indexed,
+              "paged_tree_shrink_next_frees_p1_and_seals_p0_post_gpu");
+
+        // Oracle: sequential M=1 along P=[0, 5] + next_tok at pos=31.
+        pool_sref.ensure_writable_range(pages_sref, bp, Ps.keep + 1u, cows, no_alloc);
+        sync_pt(pool_sref, pages_sref, pt_sref);
+        for (uint32_t k = 0; k < Ps.keep; ++k) {
+            std::memcpy([x_one contents], xt_ptr + static_cast<size_t>(Ps.path[k]) * bd.D, bd.D * 2u);
+            run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+                use_slabs(enc, kv_sref);
+                br.encode_attn(enc, aw, kv_sref, x_one, y_one, 1u, bp + k, nil, nil, pt_sref);
+            });
+        }
+        std::memcpy([x_one contents], xfu_ptr, bd.D * 2u);
+        run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+            use_slabs(enc, kv_sref);
+            br.encode_attn(enc, aw, kv_sref, x_one, y_one, 1u, static_cast<uint32_t>(next_pos), nil, nil, pt_sref);
+        });
+        const double s_err = max_abs_diff_f32(y_s_out.data(), static_cast<const float*>([y_one contents]), bd.D);
+        const uint32_t p0_s  = mi::RadixKvPool::unpack_page_in_slab(pool_s.packed_id(pages_s[0]));
+        const uint32_t p0_sr = mi::RadixKvPool::unpack_page_in_slab(pool_sref.packed_id(pages_sref[0]));
+        const double s_bk_err = max_abs_diff_f32(
+            static_cast<const float*>([(id<MTLBuffer>)kv_s.bk_slabs[0] contents]) + static_cast<size_t>(p0_s) * 8u * bd.qsa_dims.ID,
+            static_cast<const float*>([(id<MTLBuffer>)kv_sref.bk_slabs[0] contents]) + static_cast<size_t>(p0_sr) * 8u * bd.qsa_dims.ID,
+            8u * bd.qsa_dims.ID);
+        check(s_err < 1.5e-2 && s_bk_err < 1e-4,
+              "paged_tree_shrink_next_followup_and_bk_slab_parity", std::max(s_err, s_bk_err));
+    }
 }
 
 } // namespace
