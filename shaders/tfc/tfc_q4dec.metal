@@ -69,6 +69,19 @@ inline ushort q4d_ld_u16(const device uchar* base, ulong idx) {
     return tfc_ld_u16(base, idx);
 }
 
+template <bool ALIGN2>
+inline uint4 q4d_ld_u32x4_t(const device uchar* base, ulong word_idx) {
+    if (is_function_constant_defined(kQ4dAligned16) && kQ4dAligned16) return tfc_ld_u32x4(base, word_idx, true);
+    if (ALIGN2) return tfc_ld_u32x4_a2(base, word_idx);
+    return tfc_ld_u32x4(base, word_idx, false);
+}
+
+template <bool ALIGN2>
+inline ushort q4d_ld_u16_t(const device uchar* base, ulong idx) {
+    if (ALIGN2 || (is_function_constant_defined(kQ4dAligned16) && kQ4dAligned16)) return tfc_ld_u16_a2(base, idx);
+    return tfc_ld_u16(base, idx);
+}
+
 inline void q4d_rope_regs(thread float (&v)[8], uint rotary_dim, float rope_theta, int pos_val, uint lane) {
     const uint rot = min(rotary_dim, 256u) & ~1u;
     const uint half_rot = rot >> 1u;
@@ -139,7 +152,8 @@ kernel void tfc_q4d_gemv(
     if (lane == 0u) Y[o] = v;
 }
 
-kernel void tfc_q4d_gemv_inj(
+template <bool ALIGN2>
+kernel void tfc_q4d_gemv_inj_impl(
     const device uchar* W0 [[buffer(0)]], const device uchar* S0 [[buffer(1)]], const device uchar* B0 [[buffer(2)]],
     const device half* X [[buffer(3)]], device float* Y [[buffer(4)]],
     device float* H [[buffer(5)]], const device float* INJ [[buffer(6)]],
@@ -158,9 +172,9 @@ kernel void tfc_q4d_gemv_inj(
             const half4 v = xp[j]; xv[j] = v;
             xs += (float(v.x) + float(v.y)) + (float(v.z) + float(v.w));
         }
-        const uint4 uq = q4d_ld_u32x4(W0, (ulong)o * KW + wi);
-        const float sc = tfc_bf16f(q4d_ld_u16(S0, (ulong)o * KG + g));
-        const float bi = tfc_bf16f(q4d_ld_u16(B0, (ulong)o * KG + g));
+        const uint4 uq = q4d_ld_u32x4_t<ALIGN2>(W0, (ulong)o * KW + wi);
+        const float sc = tfc_bf16f(q4d_ld_u16_t<ALIGN2>(S0, (ulong)o * KG + g));
+        const float bi = tfc_bf16f(q4d_ld_u16_t<ALIGN2>(B0, (ulong)o * KG + g));
         acc0 = fma(sc, tfc_dot32_q4_f16_ptr(uq, xv), fma(bi, xs, acc0));
     }
     const float v = simd_sum(acc0);
@@ -170,7 +184,11 @@ kernel void tfc_q4d_gemv_inj(
     }
 }
 
-kernel void tfc_q4d_gemv_rows_inj_m2(
+template [[host_name("tfc_q4d_gemv_inj")]]    kernel void tfc_q4d_gemv_inj_impl<false>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device float*, const device float*, uint3, uint, uint);
+template [[host_name("tfc_q4d_gemv_inj_a2")]] kernel void tfc_q4d_gemv_inj_impl<true>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device float*, const device float*, uint3, uint, uint);
+
+template <bool ALIGN2>
+kernel void tfc_q4d_gemv_rows_inj_m2_impl(
     const device uchar* W0 [[buffer(0)]], const device uchar* S0 [[buffer(1)]], const device uchar* B0 [[buffer(2)]],
     const device half* X [[buffer(3)]], device float* Y [[buffer(4)]], device float* H [[buffer(5)]],
     const device float* INJ [[buffer(6)]], constant TfcQ4dQmmParams& p [[buffer(7)]],
@@ -191,9 +209,9 @@ kernel void tfc_q4d_gemv_rows_inj_m2(
             const half4 v0 = xp0[j]; xv0[j] = v0; xs0 += (float(v0.x) + float(v0.y)) + (float(v0.z) + float(v0.w));
             const half4 v1 = xp1[j]; xv1[j] = v1; xs1 += (float(v1.x) + float(v1.y)) + (float(v1.z) + float(v1.w));
         }
-        const uint4 uq = q4d_ld_u32x4(W0, (ulong)o * KW + wi);
-        const float sc = tfc_bf16f(q4d_ld_u16(S0, (ulong)o * KG + g));
-        const float bi = tfc_bf16f(q4d_ld_u16(B0, (ulong)o * KG + g));
+        const uint4 uq = q4d_ld_u32x4_t<ALIGN2>(W0, (ulong)o * KW + wi);
+        const float sc = tfc_bf16f(q4d_ld_u16_t<ALIGN2>(S0, (ulong)o * KG + g));
+        const float bi = tfc_bf16f(q4d_ld_u16_t<ALIGN2>(B0, (ulong)o * KG + g));
         float d0, d1;
         tfc_dot32_q4_f16_m2(uq, xv0, xv1, d0, d1);
         acc0 = fma(sc, d0, fma(bi, xs0, acc0));
@@ -215,6 +233,9 @@ kernel void tfc_q4d_gemv_rows_inj_m2(
         }
     }
 }
+
+template [[host_name("tfc_q4d_gemv_rows_inj_m2")]]    kernel void tfc_q4d_gemv_rows_inj_m2_impl<false>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device float*, const device float*, constant TfcQ4dQmmParams&, uint3, uint, uint);
+template [[host_name("tfc_q4d_gemv_rows_inj_m2_a2")]] kernel void tfc_q4d_gemv_rows_inj_m2_impl<true>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device float*, const device float*, constant TfcQ4dQmmParams&, uint3, uint, uint);
 
 template <uint MR>
 kernel void tfc_q4d_gemv_rows_inj_impl(
@@ -523,7 +544,8 @@ template [[host_name("tfc_q4d_out_inj_t320_m8_tn1")]] kernel void tfc_q4d_out_in
 // 2. Fused 3/4-Segment Input Projections (M=1 GEMV4, M=2 GEMV4_M2, M=3..8 MMA)
 // ============================================================================
 
-kernel void tfc_q4d_gemv4(
+template <bool ALIGN2>
+kernel void tfc_q4d_gemv4_impl(
     const device uchar* W0 [[buffer(0)]], const device uchar* S0 [[buffer(1)]], const device uchar* B0 [[buffer(2)]],
     const device uchar* W1 [[buffer(3)]], const device uchar* S1 [[buffer(4)]], const device uchar* B1 [[buffer(5)]],
     const device uchar* W2 [[buffer(6)]], const device uchar* S2 [[buffer(7)]], const device uchar* B2 [[buffer(8)]],
@@ -552,16 +574,20 @@ kernel void tfc_q4d_gemv4(
             const half4 v = xp[j]; xv[j] = v;
             xs += (float(v.x) + float(v.y)) + (float(v.z) + float(v.w));
         }
-        const uint4 uq = q4d_ld_u32x4(W, (ulong)o0 * KW + wi);
-        const float sc = tfc_bf16f(q4d_ld_u16(S, (ulong)o0 * KG + g));
-        const float bi = tfc_bf16f(q4d_ld_u16(B, (ulong)o0 * KG + g));
+        const uint4 uq = q4d_ld_u32x4_t<ALIGN2>(W, (ulong)o0 * KW + wi);
+        const float sc = tfc_bf16f(q4d_ld_u16_t<ALIGN2>(S, (ulong)o0 * KG + g));
+        const float bi = tfc_bf16f(q4d_ld_u16_t<ALIGN2>(B, (ulong)o0 * KG + g));
         acc = fma(sc, tfc_dot32_q4_f16_ptr(uq, xv), fma(bi, xs, acc));
     }
     const float v = simd_sum(acc);
     if (lane == 0u) Y[o0] = v;
 }
 
-kernel void tfc_q4d_gemv4_m2(
+template [[host_name("tfc_q4d_gemv4")]]    kernel void tfc_q4d_gemv4_impl<false>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device float*, device float*, device float*, uint, uint, uint);
+template [[host_name("tfc_q4d_gemv4_a2")]] kernel void tfc_q4d_gemv4_impl<true>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device float*, device float*, device float*, uint, uint, uint);
+
+template <bool ALIGN2>
+kernel void tfc_q4d_gemv4_m2_impl(
     const device uchar* W0 [[buffer(0)]], const device uchar* S0 [[buffer(1)]], const device uchar* B0 [[buffer(2)]],
     const device uchar* W1 [[buffer(3)]], const device uchar* S1 [[buffer(4)]], const device uchar* B1 [[buffer(5)]],
     const device uchar* W2 [[buffer(6)]], const device uchar* S2 [[buffer(7)]], const device uchar* B2 [[buffer(8)]],
@@ -592,9 +618,9 @@ kernel void tfc_q4d_gemv4_m2(
             const half4 v0 = xp0[j]; xv0[j] = v0; xs0 += (float(v0.x) + float(v0.y)) + (float(v0.z) + float(v0.w));
             const half4 v1 = xp1[j]; xv1[j] = v1; xs1 += (float(v1.x) + float(v1.y)) + (float(v1.z) + float(v1.w));
         }
-        const uint4 uq = q4d_ld_u32x4(W, (ulong)o0 * KW + wi);
-        const float sc = tfc_bf16f(q4d_ld_u16(S, (ulong)o0 * KG + g));
-        const float bi = tfc_bf16f(q4d_ld_u16(B, (ulong)o0 * KG + g));
+        const uint4 uq = q4d_ld_u32x4_t<ALIGN2>(W, (ulong)o0 * KW + wi);
+        const float sc = tfc_bf16f(q4d_ld_u16_t<ALIGN2>(S, (ulong)o0 * KG + g));
+        const float bi = tfc_bf16f(q4d_ld_u16_t<ALIGN2>(B, (ulong)o0 * KG + g));
         float d0, d1;
         tfc_dot32_q4_f16_m2(uq, xv0, xv1, d0, d1);
         acc0 = fma(sc, d0, fma(bi, xs0, acc0));
@@ -606,6 +632,9 @@ kernel void tfc_q4d_gemv4_m2(
         if (M > 1u) Y[(ulong)Nseg + o0] = v1;
     }
 }
+
+template [[host_name("tfc_q4d_gemv4_m2")]]    kernel void tfc_q4d_gemv4_m2_impl<false>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device float*, device float*, device float*, constant uint&, uint, uint, uint);
+template [[host_name("tfc_q4d_gemv4_m2_a2")]] kernel void tfc_q4d_gemv4_m2_impl<true>(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device float*, device float*, device float*, constant uint&, uint, uint, uint);
 
 template <uint TN>
 kernel void tfc_q4d_seg4_m8_impl(
@@ -1626,12 +1655,13 @@ kernel void tfc_q4d_gdn_core_impl(
     }
 
     float neg_ea = 0.0f, dtb = 0.0f;
-    if (tid == 3u * 128u) { neg_ea = -exp(tfc_bf16f(A_log[hv])); dtb = tfc_bf16f(dt_bias[hv]); }
+    if (tid >= 3u * 128u && tid < 3u * 128u + CHUNK) { neg_ea = -exp(tfc_bf16f(A_log[hv])); dtb = tfc_bf16f(dt_bias[hv]); }
     const float inv_scale = rsqrt(float(p.Dk));
     const float qk_scale = (part == 1u) ? inv_scale : (inv_scale * inv_scale);
 
     for (uint t0_blk = 0u; t0_blk < p.M; t0_blk += CHUNK) {
         const uint mb = min(CHUNK, p.M - t0_blk);
+        const bool is_last_blk = (t0_blk + mb >= p.M);
         if (tid < 3u * 128u) {
             for (uint lt = 0u; lt < mb; ++lt) {
                 const uint t = t0_blk + lt;
@@ -1651,16 +1681,18 @@ kernel void tfc_q4d_gdn_core_impl(
                     if (write_tape) tape_out[(ulong)t * TAPE_ROW + KEY + hv * DV + i] = sv;
                 }
             }
-        } else if (tid == 3u * 128u) {
-            for (uint lt = 0u; lt < mb; ++lt) {
-                const uint t = t0_blk + lt;
-                const float gv = exp(neg_ea * tfc_softplus(a_in[t * HV + hv] + dtb));
-                const float bv = tfc_sigmoid(b_in[t * HV + hv]);
-                s_gb[lt][0] = gv; s_gb[lt][1] = bv;
-                if (write_tape) {
-                    tape_out[(ulong)t * TAPE_ROW + KEY + HV * DV + hv] = gv;
-                    tape_out[(ulong)t * TAPE_ROW + KEY + HV * DV + HV + hv] = bv;
-                }
+            if (write_final && is_last_blk && (part == 2u || hv % GQ == 0u)) {
+                conv_state_out[c] = t0; conv_state_out[C + c] = t1; conv_state_out[2u * C + c] = t2;
+            }
+        } else if (tid < 3u * 128u + mb) {
+            const uint lt = tid - 3u * 128u;
+            const uint t = t0_blk + lt;
+            const float gv = exp(neg_ea * tfc_softplus(a_in[t * HV + hv] + dtb));
+            const float bv = tfc_sigmoid(b_in[t * HV + hv]);
+            s_gb[lt][0] = gv; s_gb[lt][1] = bv;
+            if (write_tape) {
+                tape_out[(ulong)t * TAPE_ROW + KEY + HV * DV + hv] = gv;
+                tape_out[(ulong)t * TAPE_ROW + KEY + HV * DV + HV + hv] = bv;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1714,6 +1746,13 @@ kernel void tfc_q4d_gdn_core_impl(
                 if (lane == 0u) { s_v[lt][dv0] = o0; s_v[lt][dv0 + 1u] = o1; s_v[lt][dv0 + 2u] = o2; s_v[lt][dv0 + 3u] = o3; }
             }
         }
+        // Issue final state_out stores BEFORE final barrier so 31/24 idle SGs flush 2.0 MiB DRAM state in parallel with RMSNorm+gate.
+        if (write_final && is_last_blk) {
+            *((device float4*)(state_out + st_base))           = s0;
+            *((device float4*)(state_out + st_base + DK))      = s1;
+            *((device float4*)(state_out + st_base + 2u * DK)) = s2;
+            *((device float4*)(state_out + st_base + 3u * DK)) = s3;
+        }
         if (p.eps_norm >= 0.0f) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg < mb) {
@@ -1730,17 +1769,7 @@ kernel void tfc_q4d_gdn_core_impl(
                 }
             }
         }
-        if (t0_blk + mb < p.M) threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    if (write_final) {
-        *((device float4*)(state_out + st_base))           = s0;
-        *((device float4*)(state_out + st_base + DK))      = s1;
-        *((device float4*)(state_out + st_base + 2u * DK)) = s2;
-        *((device float4*)(state_out + st_base + 3u * DK)) = s3;
-        if (tid < 3u * 128u && (part == 2u || hv % GQ == 0u)) {
-            conv_state_out[c] = t0; conv_state_out[C + c] = t1; conv_state_out[2u * C + c] = t2;
-        }
+        if (!is_last_blk) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

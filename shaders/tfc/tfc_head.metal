@@ -1299,7 +1299,8 @@ kernel void tfc_df_bs_topk(
 // ============================================================================
 // 5. Q8_AFFINE (g32 / g64) LM Head GEMV + Argmax (M=1) & 8-Row Register-MMA (M=1..8)
 // ============================================================================
-kernel void tfc_head_q8_gemv1_argmax(
+template <bool ALIGN2>
+kernel void tfc_head_q8_gemv1_argmax_impl(
     const device uchar* W0 [[buffer(0)]],
     const device uchar* S0 [[buffer(1)]],
     const device uchar* B0 [[buffer(2)]],
@@ -1334,10 +1335,16 @@ kernel void tfc_head_q8_gemv1_argmax(
             const uint o = o0 + rr;
             if (o < N) {
                 const ulong w_row = ulong(o) * KW;
-                const uint4 qlo = tfc_ld_u32x4(W0, w_row + wi, is_a16);
-                const uint4 qhi = tfc_ld_u32x4(W0, w_row + wi + 4u, is_a16);
-                const float sc = tfc_bf16f(tfc_ld_u16(S0, ulong(o) * KG + g));
-                const float bi = tfc_bf16f(tfc_ld_u16(B0, ulong(o) * KG + g));
+                const uint4 qlo = is_a16 ? tfc_ld_u32x4(W0, w_row + wi, true)
+                                         : (ALIGN2 ? tfc_ld_u32x4_a2(W0, w_row + wi)
+                                                   : tfc_ld_u32x4(W0, w_row + wi, false));
+                const uint4 qhi = is_a16 ? tfc_ld_u32x4(W0, w_row + wi + 4u, true)
+                                         : (ALIGN2 ? tfc_ld_u32x4_a2(W0, w_row + wi + 4u)
+                                                   : tfc_ld_u32x4(W0, w_row + wi + 4u, false));
+                const float sc = tfc_bf16f((ALIGN2 || is_a16) ? tfc_ld_u16_a2(S0, ulong(o) * KG + g)
+                                                              : tfc_ld_u16(S0, ulong(o) * KG + g));
+                const float bi = tfc_bf16f((ALIGN2 || is_a16) ? tfc_ld_u16_a2(B0, ulong(o) * KG + g)
+                                                              : tfc_ld_u16(B0, ulong(o) * KG + g));
                 acc0[rr] = fma(sc, tfc_dot32_q8_f32(qlo, qhi, xf), fma(bi, xs, acc0[rr]));
             }
         }
@@ -1374,7 +1381,11 @@ kernel void tfc_head_q8_gemv1_argmax(
     }
 }
 
-kernel void tfc_head_q8_mma_max(
+template [[host_name("tfc_head_q8_gemv1_argmax")]]    kernel void tfc_head_q8_gemv1_argmax_impl<false>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device TfcHeadArgmaxOut*, constant TfcHeadQmmParams&, uint3, uint, uint);
+template [[host_name("tfc_head_q8_gemv1_argmax_a2")]] kernel void tfc_head_q8_gemv1_argmax_impl<true>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device TfcHeadArgmaxOut*, constant TfcHeadQmmParams&, uint3, uint, uint);
+
+template <bool ALIGN2>
+kernel void tfc_head_q8_mma_max_impl(
     const device uchar* W0 [[buffer(0)]],
     const device uchar* S0 [[buffer(1)]],
     const device uchar* B0 [[buffer(2)]],
@@ -1388,6 +1399,7 @@ kernel void tfc_head_q8_mma_max(
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
     const bool is_g32 = is_function_constant_defined(FC_HEAD_GROUP_SIZE) && (FC_HEAD_GROUP_SIZE == 32u);
+    const bool is_a16 = is_function_constant_defined(FC_HEAD_ALIGNED16) ? FC_HEAD_ALIGNED16 : false;
     const uint N = FC_HEAD_DIM_N, K = FC_HEAD_DIM_K;
     const uint KW = K >> 2u, G = K >> 6u, KG_S = is_g32 ? (K >> 5u) : G;
     threadgroup float red[8][4][65];
@@ -1409,9 +1421,13 @@ kernel void tfc_head_q8_mma_max(
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < 4u; ++t) {
             const uint n = min(n0 + 8u * t + fm, N - 1u);
-            wq0[t] = tfc_ld_u32x4(W0, ulong(n) * KW + 16u * g + 4u * b, FC_HEAD_ALIGNED16);
-            sc0[t] = tfc_bf16f(tfc_ld_u16(S0, ulong(n) * KG_S + gs_idx));
-            bi0[t] = tfc_bf16f(tfc_ld_u16(B0, ulong(n) * KG_S + gs_idx));
+            const ulong w_off = ulong(n) * KW + 16u * g + 4u * b;
+            wq0[t] = is_a16 ? tfc_ld_u32x4(W0, w_off, true)
+                            : (ALIGN2 ? tfc_ld_u32x4_a2(W0, w_off) : tfc_ld_u32x4(W0, w_off, false));
+            sc0[t] = tfc_bf16f((ALIGN2 || is_a16) ? tfc_ld_u16_a2(S0, ulong(n) * KG_S + gs_idx)
+                                                  : tfc_ld_u16(S0, ulong(n) * KG_S + gs_idx));
+            bi0[t] = tfc_bf16f((ALIGN2 || is_a16) ? tfc_ld_u16_a2(B0, ulong(n) * KG_S + gs_idx)
+                                                  : tfc_ld_u16(B0, ulong(n) * KG_S + gs_idx));
         }
         const uint kx = 64u * g + 16u * sb + 4u * se;
         const half4 a0 = m0ok ? *(const device half4*)(xr0 + kx)      : half4(0.0h);
@@ -1480,3 +1496,6 @@ kernel void tfc_head_q8_mma_max(
         }
     }
 }
+
+template [[host_name("tfc_head_q8_mma_max")]]    kernel void tfc_head_q8_mma_max_impl<false>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device TfcHeadArgmaxOut*, constant TfcHeadQmmParams&, uint3, uint3, uint, uint);
+template [[host_name("tfc_head_q8_mma_max_a2")]] kernel void tfc_head_q8_mma_max_impl<true>(const device uchar*, const device uchar*, const device uchar*, const device half*, device float*, device TfcHeadArgmaxOut*, constant TfcHeadQmmParams&, uint3, uint3, uint, uint);

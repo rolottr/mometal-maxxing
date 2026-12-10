@@ -3774,26 +3774,40 @@ kernel void mometal_unified_attn_combine_p2(
     const ulong out_base  = ((ulong)qt * p.num_q_heads + qh) * HEAD_DIM;
 
     if (p.num_splits <= 128u) {
-        threadgroup float sRed4[4];
         threadgroup float sW[128];
+        if (p.num_splits <= 32u) {
+            if (sg == 0u) {
+                const float raw_lse = (lane < p.num_splits) ? Part_LSE[slot_base + lane] : -INFINITY;
+                const float lse = isfinite(raw_lse) ? raw_lse : -INFINITY;
+                const float g_max = simd_max(lse);
+                const float w = (lane < p.num_splits && isfinite(g_max) && isfinite(lse))
+                    ? exp2(lse - g_max) : 0.0f;
+                const float g_sum = simd_sum(w);
+                const float inv_s = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
+                if (lane < p.num_splits) sW[lane] = w * inv_s;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            threadgroup float sRed4[4];
 
-        const float raw_lse = (tid < p.num_splits) ? Part_LSE[slot_base + tid] : -INFINITY;
-        const float lse = isfinite(raw_lse) ? raw_lse : -INFINITY;
-        const float sg_max = simd_max(lse);
-        if (lane == 0u) sRed4[sg] = sg_max;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float g_max = max(max(sRed4[0], sRed4[1]), max(sRed4[2], sRed4[3]));
+            const float raw_lse = (tid < p.num_splits) ? Part_LSE[slot_base + tid] : -INFINITY;
+            const float lse = isfinite(raw_lse) ? raw_lse : -INFINITY;
+            const float sg_max = simd_max(lse);
+            if (lane == 0u) sRed4[sg] = sg_max;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float g_max = max(max(sRed4[0], sRed4[1]), max(sRed4[2], sRed4[3]));
 
-        const float w = (tid < p.num_splits && isfinite(g_max) && isfinite(lse))
-            ? exp2(lse - g_max) : 0.0f;
-        const float sg_sum = simd_sum(w);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0u) sRed4[sg] = sg_sum;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float g_sum = (sRed4[0] + sRed4[1]) + (sRed4[2] + sRed4[3]);
-        const float inv_s = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
-        if (tid < p.num_splits) sW[tid] = w * inv_s;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float w = (tid < p.num_splits && isfinite(g_max) && isfinite(lse))
+                ? exp2(lse - g_max) : 0.0f;
+            const float sg_sum = simd_sum(w);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0u) sRed4[sg] = sg_sum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float g_sum = (sRed4[0] + sRed4[1]) + (sRed4[2] + sRed4[3]);
+            const float inv_s = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
+            if (tid < p.num_splits) sW[tid] = w * inv_s;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
 
         if (HEAD_DIM == 256u) {
             const uint d2 = tid * 2u;

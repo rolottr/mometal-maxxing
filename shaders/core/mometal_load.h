@@ -8,6 +8,10 @@ inline ushort tfc_ld_u16(const device uchar* base, ulong idx) {
     return as_type<ushort>(uchar2(*(const device packed_uchar2*)(base + (idx << 1))));
 }
 
+inline ushort tfc_ld_u16_a2(const device uchar* base, ulong idx) {
+    return *(const device ushort*)(base + (idx << 1));
+}
+
 inline uint tfc_ld_u32(const device uchar* base, ulong idx) {
     return as_type<uint>(uchar4(*(const device packed_uchar4*)(base + (idx << 2))));
 }
@@ -23,6 +27,11 @@ inline uint2 tfc_ld_u32x2(const device uchar* base, ulong word_idx, bool aligned
     );
 }
 
+inline uint2 tfc_ld_u32x2_a2(const device uchar* base, ulong word_idx) {
+    const device uchar* p = base + (word_idx << 2);
+    return as_type<uint2>(ushort4(*(const device packed_ushort4*)p));
+}
+
 inline uint4 tfc_ld_u32x4(const device uchar* base, ulong word_idx, bool aligned16) {
     const device uchar* p = base + (word_idx << 2);
     if (aligned16) {
@@ -34,6 +43,13 @@ inline uint4 tfc_ld_u32x4(const device uchar* base, ulong word_idx, bool aligned
         as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 8u))),
         as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 12u)))
     );
+}
+
+inline uint4 tfc_ld_u32x4_a2(const device uchar* base, ulong word_idx) {
+    const device uchar* p = base + (word_idx << 2);
+    const uint2 lo = as_type<uint2>(ushort4(*(const device packed_ushort4*)(p + 0u)));
+    const uint2 hi = as_type<uint2>(ushort4(*(const device packed_ushort4*)(p + 8u)));
+    return uint4(lo.x, lo.y, hi.x, hi.y);
 }
 
 inline float tfc_bf16f(ushort u) {
