@@ -102,7 +102,7 @@ struct Branches::Impl {
                 const uint32_t chunk = std::min<uint32_t>(16u, M - r0);
                 head_rows_impl(enc, head, x, x_off + size_t(r0) * head.in * 2u,
                                logits, logits_off + size_t(r0) * head.out * 4u,
-                               argmax_out, argmax_off + size_t(r0) * 8u,
+                               argmax_out, argmax_off + size_t(r0) * 4u,
                                chunk, parts_row0 + r0, write_logits);
                 if (r0 + chunk < M) barrier(enc);
             }
@@ -874,7 +874,8 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
         return;
     }
 
-    if (M <= kDecodeRows && ((M <= 2u && I.gdn_in[0] != nil) || (M >= 3u && I.gdn_in_m8[0] != nil))) {
+    const bool gdn_core_ok = (I.gdn_core_512_p1 == nil || M <= 8u);
+    if (M <= kDecodeRows && gdn_core_ok && ((M <= 2u && I.gdn_in[0] != nil) || (M >= 3u && I.gdn_in_m8[0] != nil))) {
         // Fused 1..8 row GDN input projection (qkv + z + a + b in one dispatch), then fused core, then out_proj + inject.
         const uint32_t total_n = d.C() + d.Hv * d.Dv + 2u * d.Hv;
         const bool all_a16 = Impl::q4_a16(w.qkv) && Impl::q4_a16(w.z) && Impl::q4_a16(w.a) && Impl::q4_a16(w.b);
@@ -937,7 +938,7 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
         return;
     }
 
-    if (M > kDecodeRows && flush_keep > 0u && flush_v != nullptr) {
+    if ((M > kDecodeRows || !gdn_core_ok) && flush_keep > 0u && flush_v != nullptr) {
         encode_gdn_commit(enc, w, s, *flush_v, flush_keep, kVerifyRows);
         barrier(enc);
         flush_keep = 0u;
@@ -958,9 +959,9 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
 void Branches::encode_gdn_verify(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, id y, uint32_t M,
                                  GdnVerify& v, id h, id inject, uint32_t flush_keep) {
     const Impl& I = *impl_;
-    // Keep linear M <= kDecodeRows (16) on fused single-dispatch core_m8 (4.51 ms at M=16);
-    // route M > kDecodeRows (17..32) linear verify through Tree-WY M<=32 hardware MMA.
-    if (M > kDecodeRows && M <= kVerifyRows && I.gdn_exec.has_tree_m32()) {
+    // Keep linear M <= 16 on fused single-dispatch core_m8 (4.51 ms at M=16);
+    // route M = 17..32 linear verify through Tree-WY M<=32 hardware MMA.
+    if (M > 16u && M <= kVerifyRows && I.gdn_exec.has_tree_m32()) {
         const VerifyTree lin_tree = VerifyTree::make_linear(M);
         const VerifyCommitPath lin_flush = VerifyCommitPath::make_linear(flush_keep);
         encode_gdn_verify_tree(enc, w, s, x, y, lin_tree, v, h, inject, flush_keep > 0u ? &lin_flush : nullptr);
@@ -1229,7 +1230,7 @@ void Branches::encode_gdn_core(id<MTLComputeCommandEncoder> enc, const GdnWeight
     }
     barrier(enc);
 
-    if (M <= kDecodeRows) {   // one dispatch for the core of all M tokens; the new conv taps go to conv_next
+    if (M <= kDecodeRows && (I.gdn_core_512_p1 == nil || M <= 8u)) {   // one dispatch for the core of all M tokens; the new conv taps go to conv_next
         const bool has_flush = (flush_keep > 0u && flush_v != nullptr);
         const Q4GdnCoreRtHost cp{1e-6f / float(d.Dk), d.eps, d.Dk, d.Dv, M, has_flush ? flush_keep : 0u, 2u, 0u};
         id gdn_pso = (M <= 1u && I.gdn_core_m1 != nil) ? I.gdn_core_m1 : I.gdn_core;
