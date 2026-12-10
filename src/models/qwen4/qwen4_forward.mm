@@ -1349,7 +1349,7 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
     }();
     const int triple_floor = std::max(3 * static_cast<int>(q4m::Moe::kRoutedMinRows),
                                       use_ane ? 3 * I.ane->rows() : 0);
-    const int triple_def = use_ane ? std::max(triple_floor, 6 * I.ane->rows()) : std::max(triple_floor, 3 * (chunk / 2));
+    const int triple_def = std::max(triple_floor, 3 * (chunk / 2));
     const int triple_min = triple_min_env > 0 ? std::max(triple_min_env, triple_floor) : triple_def;
     bool used_ane = false;
     // Written for prefill-sized calls only, so decode and verify steps do not clear what the request's prefill did.
