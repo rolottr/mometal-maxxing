@@ -1535,33 +1535,38 @@ kernel void tfc_gdn_tree_wy_verify_m8_f32(
         S_reg[j].thread_elements()[1] = sv.y;
     }
 
+    threadgroup float sK[8][DK], sQ[8][DK], sT[8][8], sM[8][8];
+    threadgroup float sGamma[8], sBeta[8], sDec[8];
+    threadgroup uint  sEpoch[8], sMask[8];
+
     if (p.flush_keep > 0u) {
         const uint fk = min(p.flush_keep, 32u);
         for (uint fr = 0u; fr < fk; ++fr) {
             const uint node = p.prev_path[fr];
             const ulong tb = (ulong)node * TAPE_ROW;
+            sK[0][tid] = tape_prev[tb + hk * DK + tid];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             const float g = tape_prev[tb + KEY + HV * DV + hv];
             const float beta = tape_prev[tb + KEY + HV * DV + HV + hv];
             const float vv = tape_prev[tb + KEY + hv * DV + dv_r];
-            float kv0[GDN_NJ], kv1[GDN_NJ];
             float d = 0.0f;
             #pragma clang loop unroll(full)
             for (uint j = 0u; j < GDN_NJ; ++j) {
-                const float2 kv = *(const device float2*)(tape_prev + tb + hk * DK + j * 8u + fn);
-                kv0[j] = kv.x;
-                kv1[j] = kv.y;
+                const float k0 = sK[0][j * 8u + fn];
+                const float k1 = sK[0][j * 8u + fn + 1u];
                 S_reg[j].thread_elements()[0] *= g;
                 S_reg[j].thread_elements()[1] *= g;
-                d = fma(S_reg[j].thread_elements()[0], kv.x, fma(S_reg[j].thread_elements()[1], kv.y, d));
+                d = fma(S_reg[j].thread_elements()[0], k0, fma(S_reg[j].thread_elements()[1], k1, d));
             }
             d += simd_shuffle_xor(d, 1u);
             d += simd_shuffle_xor(d, 8u);
             const float del = (vv - d) * beta;
             #pragma clang loop unroll(full)
             for (uint j = 0u; j < GDN_NJ; ++j) {
-                S_reg[j].thread_elements()[0] = fma(kv0[j], del, S_reg[j].thread_elements()[0]);
-                S_reg[j].thread_elements()[1] = fma(kv1[j], del, S_reg[j].thread_elements()[1]);
+                S_reg[j].thread_elements()[0] = fma(sK[0][j * 8u + fn],      del, S_reg[j].thread_elements()[0]);
+                S_reg[j].thread_elements()[1] = fma(sK[0][j * 8u + fn + 1u], del, S_reg[j].thread_elements()[1]);
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < GDN_NJ; ++j) {
@@ -1573,9 +1578,6 @@ kernel void tfc_gdn_tree_wy_verify_m8_f32(
     const uint n_m = min(p.M, 8u);
     if (n_m == 0u) return;
 
-    threadgroup float sK[8][DK], sQ[8][DK], sT[8][8], sM[8][8];
-    threadgroup float sGamma[8], sBeta[8], sDec[8];
-    threadgroup uint  sEpoch[8], sMask[8];
     const uint dk = tid;
     #pragma clang loop unroll(full)
     for (uint t = 0u; t < 8u; ++t) {
@@ -1955,33 +1957,37 @@ kernel void tfc_gdn_tree_wy_verify_impl(
         S_reg[j].thread_elements()[1] = sv.y;
     }
 
+    threadgroup float sBuf[1152];   // 32 * 36 (first BM cols used for transposed loads, first BM rows for stores)
+    threadgroup float sDec[BM];
+
     if (p.flush_keep > 0u) {
         const uint fk = min(p.flush_keep, 32u);
         for (uint fr = 0u; fr < fk; ++fr) {
             const uint node = p.prev_path[fr];
             const ulong tb = (ulong)node * TAPE_ROW;
+            sBuf[tid] = tape_prev[tb + hk * DK + tid];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             const float g = tape_prev[tb + KEY + HV * DV + hv];
             const float beta = tape_prev[tb + KEY + HV * DV + HV + hv];
             const float vv = tape_prev[tb + KEY + hv * DV + dv_r];
-            float kv0[GDN_NJ], kv1[GDN_NJ];
             float d = 0.0f;
             #pragma clang loop unroll(full)
             for (uint j = 0u; j < GDN_NJ; ++j) {
-                const float2 kv = *(const device float2*)(tape_prev + tb + hk * DK + j * 8u + fn);
-                kv0[j] = kv.x;
-                kv1[j] = kv.y;
+                const float k0 = sBuf[j * 8u + fn];
+                const float k1 = sBuf[j * 8u + fn + 1u];
                 S_reg[j].thread_elements()[0] *= g;
                 S_reg[j].thread_elements()[1] *= g;
-                d = fma(S_reg[j].thread_elements()[0], kv.x, fma(S_reg[j].thread_elements()[1], kv.y, d));
+                d = fma(S_reg[j].thread_elements()[0], k0, fma(S_reg[j].thread_elements()[1], k1, d));
             }
             d += simd_shuffle_xor(d, 1u);
             d += simd_shuffle_xor(d, 8u);
             const float del = (vv - d) * beta;
             #pragma clang loop unroll(full)
             for (uint j = 0u; j < GDN_NJ; ++j) {
-                S_reg[j].thread_elements()[0] = fma(kv0[j], del, S_reg[j].thread_elements()[0]);
-                S_reg[j].thread_elements()[1] = fma(kv1[j], del, S_reg[j].thread_elements()[1]);
+                S_reg[j].thread_elements()[0] = fma(sBuf[j * 8u + fn],      del, S_reg[j].thread_elements()[0]);
+                S_reg[j].thread_elements()[1] = fma(sBuf[j * 8u + fn + 1u], del, S_reg[j].thread_elements()[1]);
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < GDN_NJ; ++j) {
@@ -1993,8 +1999,6 @@ kernel void tfc_gdn_tree_wy_verify_impl(
     const uint n_m = min(p.M, BM);
     if (n_m == 0u) return;
 
-    threadgroup float sBuf[1152];   // 32 * 36 (first BM cols used for transposed loads, first BM rows for stores)
-    threadgroup float sDec[BM];
     if (tid < BM) sDec[tid] = decay_in[(ulong)hv * BM + tid];
 
     const uint ld_row = tid >> 2, ld_c8 = (tid & 3u) * 8u;

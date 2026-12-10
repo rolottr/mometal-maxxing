@@ -17,6 +17,7 @@
 #include "qwen4.hpp"
 #include "qwen4_parts.hpp"
 #include "radix_kv.hpp"
+#include "tile_cache.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -49,6 +50,13 @@ uint16_t f32_to_bf16(float x) {
     std::memcpy(&u, &x, 4);
     u = (u + 0x7FFFu + ((u >> 16) & 1u));
     return static_cast<uint16_t>(u >> 16);
+}
+
+uint16_t f32_to_f16(float x) {
+    const _Float16 h = static_cast<_Float16>(x);
+    uint16_t u = 0;
+    std::memcpy(&u, &h, 2);
+    return u;
 }
 
 id<MTLBuffer> make_shared(id<MTLDevice> dev, size_t bytes, std::vector<id<MTLBuffer>>& keepalive) {
@@ -1097,16 +1105,750 @@ void test_paged_kv_cross_page_tree_commit(mi::MetalContext& ctx) {
     }
 }
 
+// =========================================================================
+// MICRO-BENCHMARK (--bench): Real Qwen4-35B-A3B GDN (30L) & QSA (10L) M=1..32
+// =========================================================================
+void bench_gdn_and_qsa(mi::MetalContext& ctx) {
+    id<MTLDevice> dev = (id<MTLDevice>)ctx.device();
+    id<MTLCommandQueue> queue = (id<MTLCommandQueue>)ctx.queue();
+    std::vector<id<MTLBuffer>> keepalive;
+    std::mt19937 rng(424242);
+
+    q4m::BranchDims bd{};
+    bd.D = 2048;
+    bd.Hk = 16;
+    bd.Hv = 32;
+    bd.Dk = 128;
+    bd.Dv = 128;
+    bd.conv_kernel = 4;
+    bd.Hq = 16;
+    bd.Hkv = 2;
+    bd.Dh = 256;
+    bd.rotary_dim = 64;
+    bd.rope_theta = 1e7f;
+    bd.eps = 1e-6f;
+    bd.gate_sigmoid = true;
+    bd.max_rows = 64;
+    bd.kv_capacity = 20480;
+    bd.hc = 4;
+    bd.kv_bits = 8;
+    bd.paged_kv = true;
+    bd.bkeys_f16 = false;
+    bd.qsa = true;
+    bd.q4_group_size = 32;
+    bd.qsa_dims.D = bd.D;
+    bd.qsa_dims.IH = 4;
+    bd.qsa_dims.ID = 128;
+    bd.qsa_dims.compress = 4;
+    bd.qsa_dims.topk = 512;
+    bd.qsa_dims.Hq = bd.Hq;
+    bd.qsa_dims.Hkv = bd.Hkv;
+    bd.qsa_dims.Dh = bd.Dh;
+    bd.qsa_dims.rotary_dim = bd.rotary_dim;
+    bd.qsa_dims.rope_theta = bd.rope_theta;
+    bd.qsa_dims.eps = bd.eps;
+    bd.qsa_dims.max_rows = bd.max_rows;
+    bd.qsa_dims.kv_bits = bd.kv_bits;
+    bd.qsa_dims.paged = true;
+    bd.qsa_dims.bkeys_f16 = bd.bkeys_f16;
+
+    auto make_t320_q4 = [&](uint32_t out, uint32_t in) {
+        q4m::Q4W w = make_rand_q4(dev, out, in, 32u, rng, 0.02f, keepalive);
+        const size_t tbytes = mi::TileQ4Cache::tile_nbytes(out, in, mi::TileKind::TILE320);
+        id<MTLBuffer> tb = [dev newBufferWithLength:tbytes options:MTLResourceStorageModeShared];
+        keepalive.push_back(tb);
+        mi::TileQ4Cache::repack_tile320(
+            w.w.host_ptr, w.s.host_ptr, w.b.host_ptr,
+            out, in, static_cast<uint8_t*>([tb contents]));
+        w.tile.buffer = tb;
+        w.tile.offset = 0;
+        w.tile.nbytes = tbytes;
+        w.tile.dtype = mi::DType::U8;
+        w.tile.host_ptr = static_cast<const uint8_t*>([tb contents]);
+        return w;
+    };
+
+    constexpr int kRot = 6;
+    std::vector<q4m::GdnWeights> gws(kRot);
+    for (int i = 0; i < kRot; ++i) {
+        gws[i].qkv = make_t320_q4(bd.C(), bd.D);
+        gws[i].z   = make_t320_q4(bd.Hv * bd.Dv, bd.D);
+        gws[i].a   = make_t320_q4(bd.Hv, bd.D);
+        gws[i].b   = make_t320_q4(bd.Hv, bd.D);
+        gws[i].out = make_t320_q4(bd.D, bd.Hv * bd.Dv);
+        std::vector<float> cw(bd.C() * 4u, 0.1f), al(bd.Hv, 0.1f), dtb(bd.Hv, 0.0f), nm(bd.Dv, 1.0f);
+        gws[i].conv_w = make_bf16_vec(dev, cw, keepalive);
+        gws[i].A_log = make_bf16_vec(dev, al, keepalive);
+        gws[i].dt_bias = make_bf16_vec(dev, dtb, keepalive);
+        gws[i].norm = make_bf16_vec(dev, nm, keepalive);
+    }
+
+    std::vector<q4m::AttnWeights> aws(kRot);
+    for (int i = 0; i < kRot; ++i) {
+        aws[i].q = make_t320_q4(2u * bd.Hq * bd.Dh, bd.D);
+        aws[i].k = make_t320_q4(bd.Hkv * bd.Dh, bd.D);
+        aws[i].v = make_t320_q4(bd.Hkv * bd.Dh, bd.D);
+        aws[i].o = make_t320_q4(bd.D, bd.Hq * bd.Dh);
+        aws[i].idx.proj = make_t320_q4((bd.qsa_dims.IH + 1u) * bd.qsa_dims.ID, bd.D);
+        aws[i].idx.proj_k = make_t320_q4(bd.qsa_dims.ID, bd.D);
+        std::vector<float> qn(bd.Dh, 1.0f), kn(bd.Dh, 1.0f), iqn(bd.qsa_dims.ID, 1.0f), ikn(bd.qsa_dims.ID, 1.0f);
+        aws[i].q_norm = make_bf16_vec(dev, qn, keepalive);
+        aws[i].k_norm = make_bf16_vec(dev, kn, keepalive);
+        aws[i].idx.q_ln = make_bf16_vec(dev, iqn, keepalive);
+        aws[i].idx.k_ln = make_bf16_vec(dev, ikn, keepalive);
+    }
+
+    std::vector<const q4m::Q4W*> linears = {
+        &gws[0].qkv, &gws[0].z, &gws[0].a, &gws[0].b, &gws[0].out,
+        &aws[0].q, &aws[0].k, &aws[0].v, &aws[0].o, &aws[0].idx.proj, &aws[0].idx.proj_k
+    };
+    q4m::Branches br;
+    br.init(dev, bd, linears, nullptr, ctx.estimated_gpu_cores(), ctx.estimated_bandwidth_gbs(), &ctx);
+
+    std::vector<q4m::GdnState> gss(kRot);
+    std::vector<q4m::GdnVerify> gvs(kRot);
+    for (int i = 0; i < kRot; ++i) {
+        gss[i] = br.new_gdn_state();
+        gvs[i] = br.new_gdn_verify();
+    }
+
+    const uint32_t max_pages = 600u;
+    mi::RadixKvPool pool;
+    pool.register_slab(0u, max_pages);
+    std::vector<uint32_t> pages;
+    std::vector<mi::RadixKvPool::CowCopyOp> cows;
+    auto no_alloc = [](uint32_t, uint32_t) { return false; };
+    pool.ensure_writable_range(pages, 0u, 18432u, cows, no_alloc);
+    id<MTLBuffer> phys_pt = make_shared(dev, max_pages * 4u, keepalive);
+    {
+        uint32_t* pt = static_cast<uint32_t*>([phys_pt contents]);
+        for (size_t i = 0; i < pages.size(); ++i) pt[i] = pool.packed_id(pages[i]);
+    }
+    const size_t slab_kv_sz = static_cast<size_t>(max_pages) * mi::RadixKvPool::PAGE_TOK * bd.Hkv * bd.Dh;
+    const size_t slab_sb_sz = static_cast<size_t>(max_pages) * mi::RadixKvPool::PAGE_TOK * bd.Hkv * (bd.Dh / 64u) * 2u * sizeof(uint16_t);
+    const size_t slab_bk_sz = static_cast<size_t>(max_pages) * (mi::RadixKvPool::PAGE_TOK / bd.qsa_dims.compress) * bd.qsa_dims.ID * sizeof(float);
+    std::vector<q4m::KvCache> kvs(kRot);
+    for (int i = 0; i < kRot; ++i) {
+        auto& c = kvs[i];
+        c = br.new_kv_cache(bd.kv_capacity);
+        c.k_slabs[0]  = make_shared(dev, slab_kv_sz, keepalive);
+        c.v_slabs[0]  = make_shared(dev, slab_kv_sz, keepalive);
+        c.ks_slabs[0] = make_shared(dev, slab_sb_sz, keepalive);
+        c.vs_slabs[0] = make_shared(dev, slab_sb_sz, keepalive);
+        c.bk_slabs[0] = make_shared(dev, slab_bk_sz, keepalive);
+        c.slab_table.k_slab[0]  = [(id<MTLBuffer>)c.k_slabs[0] gpuAddress];
+        c.slab_table.v_slab[0]  = [(id<MTLBuffer>)c.v_slabs[0] gpuAddress];
+        c.slab_table.ks_slab[0] = [(id<MTLBuffer>)c.ks_slabs[0] gpuAddress];
+        c.slab_table.vs_slab[0] = [(id<MTLBuffer>)c.vs_slabs[0] gpuAddress];
+        c.slab_table.bk_slab[0] = [(id<MTLBuffer>)c.bk_slabs[0] gpuAddress];
+        std::memcpy([(id<MTLBuffer>)c.buf_slab_table contents], &c.slab_table, sizeof(q4m::Q4KvSlabTableHost));
+        if (ctx.supports_residency_set()) {
+            ctx.add_resident_allocations({c.k_slabs[0], c.v_slabs[0], c.ks_slabs[0], c.vs_slabs[0], c.bk_slabs[0]},
+                                         /*commit_now=*/true);
+        }
+    }
+
+    id<MTLBuffer> x_buf = make_shared(dev, 32u * bd.D * 2u, keepalive);
+    id<MTLBuffer> y_buf = make_shared(dev, 32u * bd.D * 4u, keepalive);
+    id<MTLBuffer> h_buf = make_shared(dev, 32u * bd.hc * bd.D * 4u, keepalive);
+    id<MTLBuffer> inj_buf = make_shared(dev, 32u * bd.hc * 4u, keepalive);
+
+    auto measure_gpu_ms = [&](int warmup, int iters, const std::function<void(id<MTLComputeCommandEncoder>)>& fn) -> double {
+        for (int w = 0; w < warmup; ++w) {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            fn(enc);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+        double best = 1e9;
+        for (int r = 0; r < iters; ++r) {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            fn(enc);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            double ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0;
+            if (ms < best) best = ms;
+        }
+        return best;
+    };
+
+    auto use_slabs = [&](id<MTLComputeCommandEncoder> enc, const q4m::KvCache& kc) {
+        if (ctx.supports_residency_set()) return;
+        __unsafe_unretained id<MTLResource> res[5] = {
+            (id<MTLBuffer>)kc.k_slabs[0], (id<MTLBuffer>)kc.v_slabs[0],
+            (id<MTLBuffer>)kc.ks_slabs[0], (id<MTLBuffer>)kc.vs_slabs[0], (id<MTLBuffer>)kc.bk_slabs[0]
+        };
+        [enc useResources:res count:5 usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+    };
+
+    std::printf("\n=== GDN 30-Layer DRAM-Realistic Micro-Benchmark ===\n");
+    for (uint32_t M : {1u, 8u, 16u, 24u, 32u}) {
+        const uint32_t fl = (M == 1u) ? 0u : ((M <= 8u) ? 4u : 15u);
+        const double lin_f0 = measure_gpu_ms(2, 5, [&](id<MTLComputeCommandEncoder> enc) {
+            for (int l = 0; l < 30; ++l) {
+                const int idx = l % kRot;
+                br.encode_gdn(enc, gws[idx], gss[idx], x_buf, y_buf, M, h_buf, inj_buf,
+                              &gvs[idx], 0u, nullptr);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+        });
+        const double lin_fl = measure_gpu_ms(2, 5, [&](id<MTLComputeCommandEncoder> enc) {
+            for (int l = 0; l < 30; ++l) {
+                const int idx = l % kRot;
+                br.encode_gdn(enc, gws[idx], gss[idx], x_buf, y_buf, M, h_buf, inj_buf,
+                              &gvs[idx], fl, &gvs[idx]);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+        });
+        const double t_core_lin = (M <= 16u) ? measure_gpu_ms(2, 5, [&](id<MTLComputeCommandEncoder> enc) {
+            for (int l = 0; l < 30; ++l) {
+                const int idx = l % kRot;
+                br.encode_gdn_core(enc, gws[idx], gss[idx], x_buf, M, /*z_ready=*/true, 0u, nullptr);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+        }) : 0.0;
+        const double t_commit15 = (M == 16u) ? measure_gpu_ms(2, 5, [&](id<MTLComputeCommandEncoder> enc) {
+            for (int l = 0; l < 30; ++l) {
+                const int idx = l % kRot;
+                br.encode_gdn_commit(enc, gws[idx], gss[idx], gvs[idx], 15u, 16u);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+        }) : 0.0;
+        double tree_ms = 0.0;
+        if (M >= 4u) {
+            q4m::VerifyTree tr = q4m::VerifyTree::make_linear(M);
+            tr.parent[M - 1u] = 0;
+            tr.finalize();
+            q4m::VerifyCommitPath cp = q4m::VerifyCommitPath::make_linear(std::min(fl, 8u));
+            tree_ms = measure_gpu_ms(2, 5, [&](id<MTLComputeCommandEncoder> enc) {
+                for (int l = 0; l < 30; ++l) {
+                    const int idx = l % kRot;
+                    br.encode_gdn_verify_tree(enc, gws[idx], gss[idx], x_buf, y_buf, tr, gvs[idx],
+                                              h_buf, inj_buf, fl > 0u ? &cp : nullptr);
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+            });
+        }
+        std::printf("  GDN M=%2u | lin(fl=0)=%5.2f | lin(fl=%2u)=%5.2f | tree=%5.2f | core_only=%5.2f | commit15=%4.2f ms\n",
+                    M, lin_f0, fl, lin_fl, tree_ms, t_core_lin, t_commit15);
+    }
+
+    std::printf("\n=== QSA Attention 10-Layer Breakdown (pos=512 dense, pos=2560/16384 sparse) ===\n");
+    for (uint32_t pos : {512u, 2560u, 16384u}) {
+        const char* tag = (pos < 2048u) ? "dense " : "sparse";
+        for (uint32_t M : {8u, 16u, 24u, 32u}) {
+            const double lin_ms = measure_gpu_ms(2, 5, [&](id<MTLComputeCommandEncoder> enc) {
+                for (int l = 0; l < 10; ++l) {
+                    const int idx = l % kRot;
+                    use_slabs(enc, kvs[idx]);
+                    br.encode_attn(enc, aws[idx], kvs[idx], x_buf, y_buf, M, pos, h_buf, inj_buf, phys_pt);
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+            });
+            const double t_score = (pos >= 2048u) ? measure_gpu_ms(2, 5, [&](id<MTLComputeCommandEncoder> enc) {
+                for (int l = 0; l < 10; ++l) {
+                    const int idx = l % kRot;
+                    use_slabs(enc, kvs[idx]);
+                    br.qsa().encode_select(enc, kvs[idx].idx, M, pos, 1, phys_pt);
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+            }) : 0.0;
+            const double t_topk = (pos >= 2048u) ? measure_gpu_ms(2, 5, [&](id<MTLComputeCommandEncoder> enc) {
+                for (int l = 0; l < 10; ++l) {
+                    const int idx = l % kRot;
+                    use_slabs(enc, kvs[idx]);
+                    br.qsa().encode_select(enc, kvs[idx].idx, M, pos, 2, phys_pt);
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+            }) : 0.0;
+            const double t_qsa_attn = (pos >= 2048u) ? measure_gpu_ms(2, 5, [&](id<MTLComputeCommandEncoder> enc) {
+                for (int l = 0; l < 10; ++l) {
+                    const int idx = l % kRot;
+                    use_slabs(enc, kvs[idx]);
+                    br.qsa().encode_attn(enc, br.proj_buf(true, 0), kvs[idx].buf_slab_table, phys_pt, br.proj_buf(false, 1),
+                                         br.core_out(), br.proj_buf(true, 1), M, pos, 1u);
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+            }) : 0.0;
+            std::printf("  QSA pos=%5u (%s) M=%2u | total=%4.2f | score=%4.2f | topk=%4.2f | qsa_attn(s=1)=%4.2f ms\n",
+                        pos, tag, M, lin_ms, t_score, t_topk, t_qsa_attn);
+        }
+    }
+    std::printf("\n=== Exact Per-Kernel Breakdown: GDN (30L) & QSA (10L, pos=2560 sparse) ===\n");
+    {
+        id<MTLLibrary> q4d_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_q4dec_m30.metallib");
+        auto mk_pso = [&](const char* name, const std::vector<std::pair<uint32_t, uint32_t>>& u32s,
+                          const std::vector<std::pair<uint32_t, bool>>& bs = {}) -> id<MTLComputePipelineState> {
+            MTLFunctionConstantValues* fc = [[MTLFunctionConstantValues alloc] init];
+            for (auto& kv : u32s) { uint32_t v = kv.second; [fc setConstantValue:&v type:MTLDataTypeUInt atIndex:kv.first]; }
+            for (auto& kv : bs)   { bool v = kv.second;     [fc setConstantValue:&v type:MTLDataTypeBool atIndex:kv.first]; }
+            NSError* err = nil;
+            id<MTLFunction> fn = [q4d_lib newFunctionWithName:[NSString stringWithUTF8String:name] constantValues:fc error:&err];
+            if (!fn) return nil;
+            MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+            desc.computeFunction = fn;
+            desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+            return [dev newComputePipelineStateWithDescriptor:desc options:0 reflection:nil error:&err];
+        };
+        const uint32_t gdn_tot_n = bd.C() + bd.Hv * bd.Dv + 2u * bd.Hv;
+        auto p_in8      = mk_pso("tfc_q4d_seg4_t320_m8_tn2",      {{mi::fc::FC_DIM_K, bd.D}, {mi::fc::FC_SEG_N0, bd.C()}, {mi::fc::FC_SEG_N1, bd.Hv*bd.Dv}, {mi::fc::FC_SEG_N2, bd.Hv}, {mi::fc::FC_SEG_N3, bd.Hv}});
+        auto p_in16_k8  = mk_pso("tfc_q4d_seg4_t320_m16_tn2",     {{mi::fc::FC_DIM_K, bd.D}, {mi::fc::FC_SEG_N0, bd.C()}, {mi::fc::FC_SEG_N1, bd.Hv*bd.Dv}, {mi::fc::FC_SEG_N2, bd.Hv}, {mi::fc::FC_SEG_N3, bd.Hv}});
+        auto p_in24_k8  = mk_pso("tfc_q4d_seg4_t320_m24_tn2_ks8", {{mi::fc::FC_DIM_K, bd.D}, {mi::fc::FC_SEG_N0, bd.C()}, {mi::fc::FC_SEG_N1, bd.Hv*bd.Dv}, {mi::fc::FC_SEG_N2, bd.Hv}, {mi::fc::FC_SEG_N3, bd.Hv}});
+        auto p_out8_1   = mk_pso("tfc_q4d_out_inj_t320_m8_tn1",      {{mi::fc::FC_DIM_N, bd.D}, {mi::fc::FC_DIM_K, bd.Hv*bd.Dv}, {mi::fc::FC_HC_BRANCHES, bd.hc}});
+        auto p_out16_k8 = mk_pso("tfc_q4d_out_inj_t320_m16_tn2_ks8", {{mi::fc::FC_DIM_N, bd.D}, {mi::fc::FC_DIM_K, bd.Hv*bd.Dv}, {mi::fc::FC_HC_BRANCHES, bd.hc}});
+        auto p_out24_k8 = mk_pso("tfc_q4d_out_inj_t320_m24_tn2_ks8", {{mi::fc::FC_DIM_N, bd.D}, {mi::fc::FC_DIM_K, bd.Hv*bd.Dv}, {mi::fc::FC_HC_BRANCHES, bd.hc}});
+        id<MTLBuffer> tmp_a = make_shared(dev, 32u * bd.Hv * 4u, keepalive);
+        id<MTLBuffer> tmp_b = make_shared(dev, 32u * bd.Hv * 4u, keepalive);
+        struct Qp { uint32_t M, N, K, pad; };
+        auto bench_in = [&](id<MTLComputePipelineState> pso, uint32_t M, uint32_t bm, uint32_t tg) -> double {
+            if (!pso) return -1.0;
+            return measure_gpu_ms(2, 5, [&](id<MTLComputeCommandEncoder> enc) {
+                Qp qp{M, gdn_tot_n, bd.D, 0u};
+                [enc setComputePipelineState:pso];
+                for (int l = 0; l < 30; ++l) {
+                    const int idx = l % kRot;
+                    bind_buffers(enc, {gws[idx].qkv.tile, gws[idx].z.tile, gws[idx].a.tile, gws[idx].b.tile,
+                                       x_buf, gvs[idx].qkv[0], br.proj_buf(false, 1), tmp_a, tmp_b});
+                    [enc setBytes:&qp length:sizeof(qp) atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake(gdn_tot_n / 16u, (M + bm - 1u) / bm, 1)
+                        threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+            });
+        };
+        auto bench_out = [&](id<MTLComputePipelineState> pso, uint32_t M, uint32_t bn, uint32_t bm, uint32_t tg = 128u) -> double {
+            if (!pso) return -1.0;
+            return measure_gpu_ms(2, 5, [&](id<MTLComputeCommandEncoder> enc) {
+                Qp qp{M, bd.D, bd.Hv * bd.Dv, 0u};
+                [enc setComputePipelineState:pso];
+                for (int l = 0; l < 30; ++l) {
+                    const int idx = l % kRot;
+                    bind_buffers(enc, {gws[idx].out.tile, br.core_out(), y_buf, h_buf, inj_buf});
+                    [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(bd.D / bn, (M + bm - 1u) / bm, 1)
+                        threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+            });
+        };
+        std::printf("  GDN30 in  M= 8: %.2f | M=16: %.2f | M=24: %.2f | M=32: %.2f ms\n",
+                    bench_in(p_in8, 8u, 8u, 256u), bench_in(p_in16_k8, 16u, 16u, 256u),
+                    bench_in(p_in24_k8, 24u, 24u, 256u), bench_in(p_in16_k8, 32u, 16u, 256u));
+        std::printf("  GDN30 out M= 8: %.2f | M=16: %.2f | M=24: %.2f | M=32: %.2f ms\n",
+                    bench_out(p_out8_1, 8u, 8u, 8u, 128u), bench_out(p_out16_k8, 16u, 16u, 16u, 256u),
+                    bench_out(p_out24_k8, 24u, 16u, 24u, 256u), bench_out(p_out16_k8, 32u, 16u, 16u, 256u));
+        auto p_cm16 = mk_pso("tfc_q4d_gdn_core_m16", {{mi::fc::FC_GDN_HK, bd.Hk}, {mi::fc::FC_GDN_HV, bd.Hv}}, {{mi::fc::FC_GATE_SIGMOID, true}});
+        struct CoreRt { float eps_qk, eps_norm; uint32_t Dk, Dv, M, flush_keep, flags, pad; };
+        for (uint32_t M : {8u, 16u, 24u, 32u}) {
+            CoreRt cp0{1e-6f / float(bd.Dk), bd.eps, bd.Dk, bd.Dv, M, 0u, 1u, 0u};
+            CoreRt cp15{1e-6f / float(bd.Dk), bd.eps, bd.Dk, bd.Dv, M, (M <= 8u ? 4u : 15u), 1u, 0u};
+            auto run_c = [&](const CoreRt& cp) -> double {
+                return measure_gpu_ms(2, 5, [&](id<MTLComputeCommandEncoder> enc) {
+                    [enc setComputePipelineState:p_cm16];
+                    for (int l = 0; l < 30; ++l) {
+                        const int idx = l % kRot;
+                        bind_buffers(enc, {gvs[idx].qkv[0], gws[idx].conv_w, gss[idx].conv, gss[idx].conv_next,
+                                           tmp_a, tmp_b, gws[idx].A_log, gws[idx].dt_bias, gss[idx].ssm,
+                                           br.proj_buf(false, 1), gws[idx].norm, br.core_out()});
+                        [enc setBytes:&cp length:sizeof(cp) atIndex:12];
+                        bind_buffers(enc, {gss[idx].ssm, gvs[idx].qkv[1], gvs[idx].tape[1], gvs[idx].tape[0]}, 13);
+                        [enc dispatchThreadgroups:MTLSizeMake(bd.Hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    }
+                });
+            };
+            std::printf("  GDN30 core_m16 M=%2u | fl=0: %.2f | fl=%2u: %.2f ms\n", M, run_c(cp0), cp15.flush_keep, run_c(cp15));
+        }
+        id<MTLBuffer> tmp_parto = make_shared(dev, 32768u * bd.Dh * 2u, keepalive);
+        id<MTLBuffer> tmp_lse   = make_shared(dev, 32768u * 4u, keepalive);
+        for (uint32_t M : {8u, 16u, 24u, 32u}) {
+            const uint32_t pos = 2560u;
+            measure_gpu_ms(1, 1, [&](id<MTLComputeCommandEncoder> enc) {
+                use_slabs(enc, kvs[0]);
+                br.qsa().encode_select(enc, kvs[0].idx, M, pos, 3, phys_pt);
+            });
+            auto bench_qsa = [&](uint32_t sp) -> double {
+                return measure_gpu_ms(2, 5, [&](id<MTLComputeCommandEncoder> enc) {
+                    for (int l = 0; l < 10; ++l) {
+                        const int idx = l % kRot;
+                        use_slabs(enc, kvs[idx]);
+                        br.qsa().encode_attn(enc, br.proj_buf(true, 0), kvs[idx].buf_slab_table, phys_pt, br.proj_buf(false, 1),
+                                             sp == 1u ? br.core_out() : tmp_parto, tmp_lse, M, pos, sp);
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    }
+                });
+            };
+            std::printf("  QSA10 attn M=%2u | s4=%.2f | s10=%.2f ms\n", M, bench_qsa(4u), bench_qsa(10u));
+        }
+    }
+}
+
+void test_wave3_gdn_qsa_parity(mi::MetalContext& ctx) {
+    id<MTLDevice> dev = (id<MTLDevice>)ctx.device();
+    id<MTLCommandQueue> queue = (id<MTLCommandQueue>)ctx.queue();
+    std::vector<id<MTLBuffer>> keepalive;
+    std::mt19937 rng(777333);
+
+    q4m::BranchDims bd{};
+    bd.D = 512;
+    bd.Hk = 4;
+    bd.Hv = 8;
+    bd.Dk = 128;
+    bd.Dv = 128;
+    bd.conv_kernel = 4;
+    bd.Hq = 16;
+    bd.Hkv = 2;
+    bd.Dh = 256;
+    bd.rotary_dim = 64;
+    bd.rope_theta = 1e7f;
+    bd.eps = 1e-6f;
+    bd.gate_sigmoid = true;
+    bd.max_rows = 64;
+    bd.kv_capacity = 4096;
+    bd.hc = 4;
+    bd.kv_bits = 8;
+    bd.paged_kv = true;
+    bd.bkeys_f16 = false;
+    bd.qsa = true;
+    bd.q4_group_size = 32;
+    bd.qsa_dims.D = bd.D;
+    bd.qsa_dims.IH = 4;
+    bd.qsa_dims.ID = 128;
+    bd.qsa_dims.compress = 4;
+    bd.qsa_dims.topk = 64;   // triggers sparse QSA at pos >= 260 (fast!)
+    bd.qsa_dims.Hq = bd.Hq;
+    bd.qsa_dims.Hkv = bd.Hkv;
+    bd.qsa_dims.Dh = bd.Dh;
+    bd.qsa_dims.rotary_dim = bd.rotary_dim;
+    bd.qsa_dims.rope_theta = bd.rope_theta;
+    bd.qsa_dims.eps = bd.eps;
+    bd.qsa_dims.max_rows = bd.max_rows;
+    bd.qsa_dims.kv_bits = bd.kv_bits;
+    bd.qsa_dims.paged = true;
+    bd.qsa_dims.bkeys_f16 = false;
+
+    auto make_t320_q4 = [&](uint32_t out, uint32_t in) {
+        q4m::Q4W w = make_rand_q4(dev, out, in, 32u, rng, 0.03f, keepalive);
+        const size_t tbytes = mi::TileQ4Cache::tile_nbytes(out, in, mi::TileKind::TILE320);
+        id<MTLBuffer> tb = [dev newBufferWithLength:tbytes options:MTLResourceStorageModeShared];
+        keepalive.push_back(tb);
+        mi::TileQ4Cache::repack_tile320(w.w.host_ptr, w.s.host_ptr, w.b.host_ptr,
+                                        out, in, static_cast<uint8_t*>([tb contents]));
+        w.tile.buffer = tb;
+        w.tile.offset = 0;
+        w.tile.nbytes = tbytes;
+        w.tile.dtype = mi::DType::U8;
+        w.tile.host_ptr = static_cast<const uint8_t*>([tb contents]);
+        return w;
+    };
+
+    q4m::GdnWeights gw;
+    gw.qkv = make_t320_q4(bd.C(), bd.D);
+    gw.z   = make_t320_q4(bd.Hv * bd.Dv, bd.D);
+    gw.a   = make_t320_q4(bd.Hv, bd.D);
+    gw.b   = make_t320_q4(bd.Hv, bd.D);
+    gw.out = make_t320_q4(bd.D, bd.Hv * bd.Dv);
+    std::uniform_real_distribution<float> u(-0.25f, 0.25f);
+    std::vector<float> cw(bd.C() * 4u), al(bd.Hv), dtb(bd.Hv), nm(bd.Dv, 1.0f);
+    for (float& x : cw) x = u(rng);
+    for (float& x : al) x = 0.2f + u(rng);
+    for (float& x : dtb) x = u(rng);
+    gw.conv_w = make_bf16_vec(dev, cw, keepalive);
+    gw.A_log = make_bf16_vec(dev, al, keepalive);
+    gw.dt_bias = make_bf16_vec(dev, dtb, keepalive);
+    gw.norm = make_bf16_vec(dev, nm, keepalive);
+
+    q4m::AttnWeights aw;
+    aw.q = make_t320_q4(2u * bd.Hq * bd.Dh, bd.D);
+    aw.k = make_t320_q4(bd.Hkv * bd.Dh, bd.D);
+    aw.v = make_t320_q4(bd.Hkv * bd.Dh, bd.D);
+    aw.o = make_t320_q4(bd.D, bd.Hq * bd.Dh);
+    aw.idx.proj = make_t320_q4((bd.qsa_dims.IH + 1u) * bd.qsa_dims.ID, bd.D);
+    aw.idx.proj_k = make_t320_q4(bd.qsa_dims.ID, bd.D);
+    std::vector<float> qn(bd.Dh, 1.0f), kn(bd.Dh, 1.0f), iqn(bd.qsa_dims.ID, 1.0f), ikn(bd.qsa_dims.ID, 1.0f);
+    aw.q_norm = make_bf16_vec(dev, qn, keepalive);
+    aw.k_norm = make_bf16_vec(dev, kn, keepalive);
+    aw.idx.q_ln = make_bf16_vec(dev, iqn, keepalive);
+    aw.idx.k_ln = make_bf16_vec(dev, ikn, keepalive);
+
+    std::vector<const q4m::Q4W*> linears = {
+        &gw.qkv, &gw.z, &gw.a, &gw.b, &gw.out,
+        &aw.q, &aw.k, &aw.v, &aw.o, &aw.idx.proj, &aw.idx.proj_k
+    };
+    q4m::Branches br;
+    br.init(dev, bd, linears, nullptr, ctx.estimated_gpu_cores(), ctx.estimated_bandwidth_gbs(), &ctx);
+
+    // 1. GDN dv4 linear verify M=8, 16, 24, 32 with flush_keep=0 and 12 vs M=1 oracle!
+    {
+        std::vector<uint16_t> x_all(48u * bd.D);
+        for (auto& h : x_all) h = f32_to_f16(u(rng));
+        std::vector<float> inj_all(48u * bd.hc, 0.25f);
+        id<MTLBuffer> xb = make_shared(dev, 48u * bd.D * 2u, keepalive);
+        id<MTLBuffer> yb = make_shared(dev, 48u * bd.D * 4u, keepalive);
+        id<MTLBuffer> hb = make_shared(dev, 48u * bd.hc * bd.D * 4u, keepalive);
+        id<MTLBuffer> ib = make_shared(dev, 48u * bd.hc * 4u, keepalive);
+        std::memcpy([ib contents], inj_all.data(), inj_all.size() * 4u);
+
+        for (uint32_t M : {8u, 16u, 24u, 32u}) {
+            q4m::GdnState gs_ref = br.new_gdn_state();
+            q4m::GdnState gs_dv4 = br.new_gdn_state();
+            q4m::GdnVerify gv_dv4 = br.new_gdn_verify();
+            // Round 1: M_pre = 16 linear verify, commit keep = 12 fused into Round 2 (M rows)!
+            const uint32_t M_pre = 16u, keep = 12u;
+            std::vector<float> y_ref(M * bd.D, 0.0f);
+            // Reference: M=1 sequential for keep + M tokens.
+            for (uint32_t t = 0u; t < keep + M; ++t) {
+                std::memcpy([xb contents], x_all.data() + size_t(t) * bd.D, bd.D * 2u);
+                std::memset([hb contents], 0, bd.hc * bd.D * 4u);
+                run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+                    br.encode_gdn(enc, gw, gs_ref, xb, yb, 1u, hb, ib, nullptr, 0u, nullptr);
+                });
+                if (t >= keep) {
+                    std::memcpy(y_ref.data() + size_t(t - keep) * bd.D, [yb contents], bd.D * 4u);
+                }
+            }
+            // dv4 path: verify M_pre=16 (fl=0), then verify M (fl=keep=12), then commit M!
+            std::memcpy([xb contents], x_all.data(), size_t(M_pre) * bd.D * 2u);
+            std::memset([hb contents], 0, size_t(M_pre) * bd.hc * bd.D * 4u);
+            run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+                br.encode_gdn(enc, gw, gs_dv4, xb, yb, M_pre, hb, ib, &gv_dv4, 0u, nullptr);
+            });
+            std::memcpy([xb contents], x_all.data() + size_t(keep) * bd.D, size_t(M) * bd.D * 2u);
+            std::memset([hb contents], 0, size_t(M) * bd.hc * bd.D * 4u);
+            run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+                br.encode_gdn(enc, gw, gs_dv4, xb, yb, M, hb, ib, &gv_dv4, keep, &gv_dv4);
+            });
+            const double y_err = max_abs_diff_f32(y_ref.data(), static_cast<const float*>([yb contents]), size_t(M) * bd.D);
+            run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+                br.encode_gdn_commit(enc, gw, gs_dv4, gv_dv4, M, M);
+            });
+            const double ssm_err = max_abs_diff_f32(
+                static_cast<const float*>([(id<MTLBuffer>)gs_ref.ssm contents]),
+                static_cast<const float*>([(id<MTLBuffer>)gs_dv4.ssm contents]),
+                size_t(bd.Hv) * bd.Dv * bd.Dk);
+            const double conv_err = max_abs_diff_f32(
+                static_cast<const float*>([(id<MTLBuffer>)gs_ref.conv contents]),
+                static_cast<const float*>([(id<MTLBuffer>)gs_dv4.conv contents]),
+                size_t(bd.conv_kernel - 1u) * bd.C());
+            check(y_err < 2e-2 && ssm_err < 2e-3 && conv_err < 2e-3,
+                  ("wave3_gdn_m16_t320_m" + std::to_string(M) + "_flush12_parity").c_str(),
+                  std::max({y_err, ssm_err, conv_err}));
+        }
+    }
+
+    // 1b. Q4_g64 Tile288 M=16, 24, 32 (seg4_t288_m16 + out_inj_t288_m16) parity vs M=1 oracle!
+    {
+        q4m::BranchDims bd64 = bd;
+        bd64.q4_group_size = 64u;
+        auto make_t288_q4 = [&](uint32_t out, uint32_t in) {
+            q4m::Q4W w = make_rand_q4(dev, out, in, 64u, rng, 0.03f, keepalive);
+            const size_t tbytes = mi::TileQ4Cache::tile_nbytes(out, in, mi::TileKind::TILE288);
+            id<MTLBuffer> tb = [dev newBufferWithLength:tbytes options:MTLResourceStorageModeShared];
+            keepalive.push_back(tb);
+            mi::TileQ4Cache::repack_tile288(w.w.host_ptr, w.s.host_ptr, w.b.host_ptr,
+                                            out, in, static_cast<uint8_t*>([tb contents]));
+            w.tile.buffer = tb;
+            w.tile.offset = 0;
+            w.tile.nbytes = tbytes;
+            w.tile.dtype = mi::DType::U8;
+            w.tile.host_ptr = static_cast<const uint8_t*>([tb contents]);
+            return w;
+        };
+        q4m::GdnWeights gw64 = gw;
+        gw64.qkv = make_t288_q4(bd64.C(), bd64.D);
+        gw64.z   = make_t288_q4(bd64.Hv * bd64.Dv, bd64.D);
+        gw64.a   = make_t288_q4(bd64.Hv, bd64.D);
+        gw64.b   = make_t288_q4(bd64.Hv, bd64.D);
+        gw64.out = make_t288_q4(bd64.D, bd64.Hv * bd64.Dv);
+        std::vector<const q4m::Q4W*> l64 = {&gw64.qkv, &gw64.z, &gw64.a, &gw64.b, &gw64.out};
+        q4m::Branches br64;
+        br64.init(dev, bd64, l64, nullptr, ctx.estimated_gpu_cores(), ctx.estimated_bandwidth_gbs(), &ctx);
+
+        std::vector<uint16_t> x64(32u * bd64.D);
+        for (auto& h : x64) h = f32_to_f16(u(rng));
+        std::vector<float> inj64(32u * bd64.hc, 0.25f);
+        id<MTLBuffer> xb = make_shared(dev, 32u * bd64.D * 2u, keepalive);
+        id<MTLBuffer> yb = make_shared(dev, 32u * bd64.D * 4u, keepalive);
+        id<MTLBuffer> hb = make_shared(dev, 32u * bd64.hc * bd64.D * 4u, keepalive);
+        id<MTLBuffer> ib = make_shared(dev, 32u * bd64.hc * 4u, keepalive);
+        std::memcpy([ib contents], inj64.data(), inj64.size() * 4u);
+
+        for (uint32_t M : {16u, 24u, 32u}) {
+            q4m::GdnState gs_ref = br64.new_gdn_state();
+            q4m::GdnState gs_t288 = br64.new_gdn_state();
+            q4m::GdnVerify gv_t288 = br64.new_gdn_verify();
+            std::vector<float> y_ref(M * bd64.D, 0.0f), h_ref(M * bd64.hc * bd64.D, 0.0f);
+            for (uint32_t t = 0u; t < M; ++t) {
+                std::memcpy([xb contents], x64.data() + size_t(t) * bd64.D, bd64.D * 2u);
+                std::memset([hb contents], 0, bd64.hc * bd64.D * 4u);
+                run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+                    br64.encode_gdn(enc, gw64, gs_ref, xb, yb, 1u, hb, ib, nullptr, 0u, nullptr);
+                });
+                std::memcpy(y_ref.data() + size_t(t) * bd64.D, [yb contents], bd64.D * 4u);
+                std::memcpy(h_ref.data() + size_t(t) * bd64.hc * bd64.D, [hb contents], bd64.hc * bd64.D * 4u);
+            }
+            std::memcpy([xb contents], x64.data(), size_t(M) * bd64.D * 2u);
+            std::memset([hb contents], 0, size_t(M) * bd64.hc * bd64.D * 4u);
+            run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+                br64.encode_gdn(enc, gw64, gs_t288, xb, yb, M, hb, ib, &gv_t288, 0u, nullptr);
+            });
+            const double y_err = max_abs_diff_f32(y_ref.data(), static_cast<const float*>([yb contents]), size_t(M) * bd64.D);
+            const double h_err = max_abs_diff_f32(h_ref.data(), static_cast<const float*>([hb contents]), size_t(M) * bd64.hc * bd64.D);
+            check(y_err < 2e-2 && h_err < 2e-2,
+                  ("wave3_gdn_t288_m" + std::to_string(M) + "_parity").c_str(), std::max(y_err, h_err));
+        }
+    }
+
+    // 2. QSA union4 linear & tree sparse parity at pos=320 (topk=64 -> 80+ blocks, sparse!) vs M=1 oracle!
+    {
+        const uint32_t max_pages = 32u;
+        mi::RadixKvPool pool_ref, pool_u4;
+        pool_ref.register_slab(0u, max_pages);
+        pool_u4.register_slab(0u, max_pages);
+        std::vector<uint32_t> pages_ref, pages_u4;
+        std::vector<mi::RadixKvPool::CowCopyOp> cows;
+        auto no_alloc = [](uint32_t, uint32_t) { return false; };
+        pool_ref.ensure_writable_range(pages_ref, 0u, 512u, cows, no_alloc);
+        pool_u4.ensure_writable_range(pages_u4, 0u, 512u, cows, no_alloc);
+        id<MTLBuffer> pt_ref = make_shared(dev, max_pages * 4u, keepalive);
+        id<MTLBuffer> pt_u4  = make_shared(dev, max_pages * 4u, keepalive);
+        for (size_t i = 0; i < pages_ref.size(); ++i) {
+            static_cast<uint32_t*>([pt_ref contents])[i] = pool_ref.packed_id(pages_ref[i]);
+            static_cast<uint32_t*>([pt_u4 contents])[i]  = pool_u4.packed_id(pages_u4[i]);
+        }
+        auto alloc_kv = [&]() {
+            q4m::KvCache c = br.new_kv_cache(bd.kv_capacity);
+            const size_t kv_sz = size_t(max_pages) * 32u * bd.Hkv * bd.Dh;
+            const size_t sb_sz = size_t(max_pages) * 32u * bd.Hkv * 4u * 4u;
+            const size_t bk_sz = size_t(max_pages) * 8u * bd.qsa_dims.ID * 4u;
+            c.k_slabs[0]  = make_shared(dev, kv_sz, keepalive);
+            c.v_slabs[0]  = make_shared(dev, kv_sz, keepalive);
+            c.ks_slabs[0] = make_shared(dev, sb_sz, keepalive);
+            c.vs_slabs[0] = make_shared(dev, sb_sz, keepalive);
+            c.bk_slabs[0] = make_shared(dev, bk_sz, keepalive);
+            c.slab_table.k_slab[0]  = [(id<MTLBuffer>)c.k_slabs[0] gpuAddress];
+            c.slab_table.v_slab[0]  = [(id<MTLBuffer>)c.v_slabs[0] gpuAddress];
+            c.slab_table.ks_slab[0] = [(id<MTLBuffer>)c.ks_slabs[0] gpuAddress];
+            c.slab_table.vs_slab[0] = [(id<MTLBuffer>)c.vs_slabs[0] gpuAddress];
+            c.slab_table.bk_slab[0] = [(id<MTLBuffer>)c.bk_slabs[0] gpuAddress];
+            std::memcpy([(id<MTLBuffer>)c.buf_slab_table contents], &c.slab_table, sizeof(q4m::Q4KvSlabTableHost));
+            if (ctx.supports_residency_set()) {
+                ctx.add_resident_allocations({c.k_slabs[0], c.v_slabs[0], c.ks_slabs[0], c.vs_slabs[0], c.bk_slabs[0]}, true);
+            }
+            return c;
+        };
+        q4m::KvCache kv_ref = alloc_kv();
+        q4m::KvCache kv_u4  = alloc_kv();
+        auto use_s = [&](id<MTLComputeCommandEncoder> enc, const q4m::KvCache& kc) {
+            if (ctx.supports_residency_set()) return;
+            __unsafe_unretained id<MTLResource> res[5] = {
+                (id<MTLBuffer>)kc.k_slabs[0], (id<MTLBuffer>)kc.v_slabs[0],
+                (id<MTLBuffer>)kc.ks_slabs[0], (id<MTLBuffer>)kc.vs_slabs[0], (id<MTLBuffer>)kc.bk_slabs[0]
+            };
+            [enc useResources:res count:5 usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+        };
+
+        const uint32_t pre_pos = 318u; // crosses block boundary at 320!
+        std::vector<uint16_t> x_pre(pre_pos * bd.D);
+        for (auto& h : x_pre) h = f32_to_f16(u(rng));
+        id<MTLBuffer> x_pre_b = make_shared(dev, size_t(pre_pos) * bd.D * 2u, keepalive);
+        id<MTLBuffer> y_pre_b = make_shared(dev, size_t(pre_pos) * bd.D * 4u, keepalive);
+        std::memcpy([x_pre_b contents], x_pre.data(), x_pre.size() * 2u);
+        for (uint32_t p0 = 0u; p0 < pre_pos; p0 += 64u) {
+            const uint32_t chunk = std::min(64u, pre_pos - p0);
+            id<MTLBuffer> xc = make_shared(dev, size_t(chunk) * bd.D * 2u, keepalive);
+            std::memcpy([xc contents], x_pre.data() + size_t(p0) * bd.D, size_t(chunk) * bd.D * 2u);
+            run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+                use_s(enc, kv_ref);
+                br.encode_attn(enc, aw, kv_ref, xc, y_pre_b, chunk, p0, nil, nil, pt_ref);
+            });
+            run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+                use_s(enc, kv_u4);
+                br.encode_attn(enc, aw, kv_u4, xc, y_pre_b, chunk, p0, nil, nil, pt_u4);
+            });
+        }
+
+        // Linear sparse M=16 at pos=318: union4 vs M=1 sequential oracle
+        const uint32_t M_lin = 16u;
+        std::vector<uint16_t> x_lin(M_lin * bd.D);
+        for (auto& h : x_lin) h = f32_to_f16(u(rng));
+        id<MTLBuffer> xl = make_shared(dev, size_t(M_lin) * bd.D * 2u, keepalive);
+        id<MTLBuffer> yl = make_shared(dev, size_t(M_lin) * bd.D * 4u, keepalive);
+        id<MTLBuffer> x1 = make_shared(dev, bd.D * 2u, keepalive);
+        id<MTLBuffer> y1 = make_shared(dev, bd.D * 4u, keepalive);
+        std::memcpy([xl contents], x_lin.data(), x_lin.size() * 2u);
+        run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+            use_s(enc, kv_u4);
+            br.encode_attn(enc, aw, kv_u4, xl, yl, M_lin, pre_pos, nil, nil, pt_u4);
+        });
+        std::vector<float> y_lin_ref(M_lin * bd.D);
+        for (uint32_t t = 0u; t < M_lin; ++t) {
+            std::memcpy([x1 contents], x_lin.data() + size_t(t) * bd.D, bd.D * 2u);
+            run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+                use_s(enc, kv_ref);
+                br.encode_attn(enc, aw, kv_ref, x1, y1, 1u, pre_pos + t, nil, nil, pt_ref);
+            });
+            std::memcpy(y_lin_ref.data() + size_t(t) * bd.D, [y1 contents], bd.D * 4u);
+        }
+        const double qsa_lin_err = max_abs_diff_f32(y_lin_ref.data(), static_cast<const float*>([yl contents]), size_t(M_lin) * bd.D);
+        check(qsa_lin_err < 2e-2, "wave3_qsa_wave_splits_linear_m16_sparse_parity", qsa_lin_err);
+
+        // Tree sparse M=16 (branching, crossing block boundary) at pos=318+16=334: union4_tree vs M=1 oracle!
+        const uint32_t t_pos = pre_pos + M_lin;
+        q4m::VerifyTree tr;
+        tr.n_nodes = 16u;
+        // Root 0, spine 0->1->2->3->4->5->6->7, alt branch 0->8->9->10, branch 2->11->12->13, branch 4->14->15
+        const int pars[16] = {-1, 0, 1, 2, 3, 4, 5, 6, 0, 8, 9, 2, 11, 12, 4, 14};
+        for (uint32_t i = 0u; i < 16u; ++i) tr.parent[i] = pars[i];
+        tr.finalize();
+        std::vector<uint16_t> x_tr(16u * bd.D);
+        for (auto& h : x_tr) h = f32_to_f16(u(rng));
+        std::memcpy([xl contents], x_tr.data(), x_tr.size() * 2u);
+        run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+            use_s(enc, kv_u4);
+            br.encode_attn_tree(enc, aw, kv_u4, xl, yl, tr, t_pos, nil, nil, pt_u4);
+        });
+        const float* y_tr_out = static_cast<const float*>([yl contents]);
+        // Check a deep alt branch P = [0, 1, 2, 11, 12, 13] against sequential M=1 oracle!
+        const uint32_t branch[] = {0u, 1u, 2u, 11u, 12u, 13u};
+        double max_tr_err = 0.0;
+        for (uint32_t d_i = 0u; d_i < 6u; ++d_i) {
+            const uint32_t node = branch[d_i];
+            std::memcpy([x1 contents], x_tr.data() + size_t(node) * bd.D, bd.D * 2u);
+            run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
+                use_s(enc, kv_ref);
+                br.encode_attn(enc, aw, kv_ref, x1, y1, 1u, t_pos + d_i, nil, nil, pt_ref);
+            });
+            const double err = max_abs_diff_f32(y_tr_out + size_t(node) * bd.D, static_cast<const float*>([y1 contents]), bd.D);
+            max_tr_err = std::max(max_tr_err, err);
+        }
+        check(max_tr_err < 2e-2, "wave3_qsa_wave_splits_tree_m16_sparse_parity", max_tr_err);
+    }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     @autoreleasepool {
+        bool do_bench = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+        }
         std::printf("=== Qwen4 Tree-Structured Verification GPU Tests ===\n");
         try {
             mi::MetalContext ctx;
+            if (do_bench) {
+                bench_gdn_and_qsa(ctx);
+                return 0;
+            }
             test_gdn_and_attn_trees(ctx);
             test_ple_conv_tree(ctx);
             test_paged_kv_cross_page_tree_commit(ctx);
+            test_wave3_gdn_qsa_parity(ctx);
         } catch (const std::exception& ex) {
             std::fprintf(stderr, "[FATAL] %s\n", ex.what());
             return 1;

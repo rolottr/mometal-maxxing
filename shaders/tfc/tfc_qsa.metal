@@ -532,7 +532,7 @@ inline void tfc_qsa_unpack_kv(
     const device uchar* K_cache,
     const device uchar* V_cache,
     const device TfcQ4KvSlabTableRO* slabs,
-    bool ok, uint tok, uint sidx, ulong kv_row,
+    bool ok, uint tok, uint sidx, uint kv_row,
     uint kv_h, uint g, uint b,
     thread half2 (&dst)[8]
 ) {
@@ -551,7 +551,7 @@ inline void tfc_qsa_unpack_kv(
         dst[6] = as_type<half2>(u1.z); dst[7] = as_type<half2>(u1.w);
     } else if (FC_QSA_KV_BITS == 16u) {
         const device uchar* slab = is_k ? slabs->k_slab[sidx] : slabs->v_slab[sidx];
-        const device uint4* hp = (const device uint4*)(slab + kv_row * 512ul + g * 128u + b * 32u);
+        const device uint4* hp = (const device uint4*)(slab + ulong(kv_row) * 512ul + g * 128u + b * 32u);
         const uint4 u0 = hp[0], u1 = hp[1];
         dst[0] = as_type<half2>(u0.x); dst[1] = as_type<half2>(u0.y);
         dst[2] = as_type<half2>(u0.z); dst[3] = as_type<half2>(u0.w);
@@ -560,9 +560,9 @@ inline void tfc_qsa_unpack_kv(
     } else if (FC_QSA_KV_BITS == 8u) {
         const device uchar* slab = is_k ? slabs->k_slab[sidx] : slabs->v_slab[sidx];
         const device half2* ss   = is_k ? slabs->ks_slab[sidx] : slabs->vs_slab[sidx];
-        const half2 sb = ss[kv_row * 4ul + g];
+        const half2 sb = ss[ulong(kv_row) * 4ul + g];
         const half2 hs = half2(sb.x), hb = half2(sb.y);
-        const uint4 u = *(const device uint4*)(slab + kv_row * 256ul + g * 64u + b * 16u);
+        const uint4 u = *(const device uint4*)(slab + ulong(kv_row) * 256ul + g * 64u + b * 16u);
         const uchar4 c0 = as_type<uchar4>(u.x), c1 = as_type<uchar4>(u.y);
         const uchar4 c2 = as_type<uchar4>(u.z), c3 = as_type<uchar4>(u.w);
         dst[0] = fma(half2(c0.x, c0.y), hs, hb); dst[1] = fma(half2(c0.z, c0.w), hs, hb);
@@ -572,9 +572,9 @@ inline void tfc_qsa_unpack_kv(
     } else {
         const device uchar* slab = is_k ? slabs->k_slab[sidx] : slabs->v_slab[sidx];
         const device half2* ss   = is_k ? slabs->ks_slab[sidx] : slabs->vs_slab[sidx];
-        const half2 sb = ss[kv_row * 4ul + g];
+        const half2 sb = ss[ulong(kv_row) * 4ul + g];
         const half2 hs = half2(sb.x), hb = half2(sb.y);
-        const uint4 u = *(const device uint4*)(slab + kv_row * 128ul + g * 32u + (b & 1u) * 16u);
+        const uint4 u = *(const device uint4*)(slab + ulong(kv_row) * 128ul + g * 32u + (b & 1u) * 16u);
         const bool hi = (b >= 2u);
         const uchar4 c0 = hi ? (as_type<uchar4>(u.x) >> uchar4(4u)) : (as_type<uchar4>(u.x) & uchar4(0x0Fu));
         const uchar4 c1 = hi ? (as_type<uchar4>(u.y) >> uchar4(4u)) : (as_type<uchar4>(u.y) & uchar4(0x0Fu));
@@ -667,16 +667,14 @@ kernel void tfc_qsa_attn_impl(
     threadgroup float* sRed3 = sRed + 3u * (8u * RSTR);
 
     for (uint vt = v_start; vt < v_end; ++vt) {
-        bool  ok_k[NK8];
-        uint  tok_k[NK8], sidx_k[NK8];
-        ulong kv_row_k[NK8];
+        bool ok_k[NK8];
+        uint tok_k[NK8], sidx_k[NK8], kv_row_k[NK8];
         #pragma clang loop unroll(full)
         for (uint ki = 0u; ki < NK8; ++ki) {
             const uint kr = ki * 8u + fm;
             const uint li = vt * BPT + (kr / CR);
             bool ok = false;
-            uint tokv = 0u, sidx = 0u;
-            ulong kv_row = 0ul;
+            uint tokv = 0u, sidx = 0u, kv_row = 0u;
             if (li < n_list) {
                 const uint t = list[li] * CR + (kr % CR);
                 if (t <= q_pos) {
@@ -684,7 +682,7 @@ kernel void tfc_qsa_attn_impl(
                     if (FC_QSA_PAGED) {
                         const uint entry = phys_pt[t >> 5u];
                         sidx = kv_slab_idx(entry);
-                        kv_row = (ulong(entry & 0xFFFFu) * HKV + kv_h) * 32ul + (t & 31u);
+                        kv_row = ((entry & 0xFFFFu) * HKV + kv_h) * 32u + (t & 31u);
                     } else {
                         tokv = t;
                     }
@@ -717,24 +715,18 @@ kernel void tfc_qsa_attn_impl(
             my_sRed[(fn + 1u) * RSTR + 8u + fm] = S1.thread_elements()[1];
         } else {
             #pragma clang loop unroll(full)
-            for (uint ki = 0u; ki < NK8; ki += 2u) {
-                half2 kf0[8], kf1[8];
-                tfc_qsa_unpack_kv(true, K_cache, V_cache, slabs, ok_k[ki],      tok_k[ki],      sidx_k[ki],      kv_row_k[ki],      kv_h, g, b, kf0);
-                tfc_qsa_unpack_kv(true, K_cache, V_cache, slabs, ok_k[ki + 1u], tok_k[ki + 1u], sidx_k[ki + 1u], kv_row_k[ki + 1u], kv_h, g, b, kf1);
+            for (uint ki = 0u; ki < NK8; ++ki) {
+                half2 kf[8];
+                tfc_qsa_unpack_kv(true, K_cache, V_cache, slabs, ok_k[ki], tok_k[ki], sidx_k[ki], kv_row_k[ki], kv_h, g, b, kf);
                 simdgroup_float8x8 S0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                simdgroup_float8x8 S1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 #pragma clang loop unroll(full)
                 for (uint di = 0u; di < 8u; ++di) {
-                    simdgroup_half8x8 K0, K1;
-                    K0.thread_elements()[0] = kf0[di].x; K0.thread_elements()[1] = kf0[di].y;
-                    K1.thread_elements()[0] = kf1[di].x; K1.thread_elements()[1] = kf1[di].y;
+                    simdgroup_half8x8 K0;
+                    K0.thread_elements()[0] = kf[di].x; K0.thread_elements()[1] = kf[di].y;
                     simdgroup_multiply_accumulate(S0, K0, Q_perm[di], S0);
-                    simdgroup_multiply_accumulate(S1, K1, Q_perm[di], S1);
                 }
-                my_sRed[(fn + 0u) * RSTR + (ki + 0u) * 8u + fm] = S0.thread_elements()[0];
-                my_sRed[(fn + 1u) * RSTR + (ki + 0u) * 8u + fm] = S0.thread_elements()[1];
-                my_sRed[(fn + 0u) * RSTR + (ki + 1u) * 8u + fm] = S1.thread_elements()[0];
-                my_sRed[(fn + 1u) * RSTR + (ki + 1u) * 8u + fm] = S1.thread_elements()[1];
+                my_sRed[(fn + 0u) * RSTR + ki * 8u + fm] = S0.thread_elements()[0];
+                my_sRed[(fn + 1u) * RSTR + ki * 8u + fm] = S0.thread_elements()[1];
             }
         }
 
@@ -1222,16 +1214,14 @@ kernel void tfc_qsa_attn_tree_bk16(
     threadgroup float* sRed3 = sRed + 3u * (8u * RSTR);
 
     for (uint vt = v_start; vt < v_end; ++vt) {
-        bool  ok_k[NK8];
-        uint  tok_k[NK8], sidx_k[NK8];
-        ulong kv_row_k[NK8];
+        bool ok_k[NK8];
+        uint tok_k[NK8], sidx_k[NK8], kv_row_k[NK8];
         #pragma clang loop unroll(full)
         for (uint ki = 0u; ki < NK8; ++ki) {
             const uint kr = ki * 8u + fm;
             const uint li = vt * BPT + (kr / CR);
             bool ok = false;
-            uint tokv = 0u, sidx = 0u;
-            ulong kv_row = 0ul;
+            uint tokv = 0u, sidx = 0u, kv_row = 0u;
             if (li < n_list) {
                 const uint t = list[li] * CR + (kr % CR);
                 if (t <= q_pos) {
@@ -1242,7 +1232,7 @@ kernel void tfc_qsa_attn_tree_bk16(
                     if (FC_QSA_PAGED) {
                         const uint entry = phys_pt[kv_tok >> 5u];
                         sidx = kv_slab_idx(entry);
-                        kv_row = (ulong(entry & 0xFFFFu) * HKV + kv_h) * 32ul + (kv_tok & 31u);
+                        kv_row = ((entry & 0xFFFFu) * HKV + kv_h) * 32u + (kv_tok & 31u);
                     } else {
                         tokv = kv_tok;
                     }

@@ -355,7 +355,7 @@ void Qsa::encode_attn(id<MTLComputeCommandEncoder> enc, id q, id k_cache, id v_c
     const Impl& I = *impl_;
     QsaParams p = I.params(M, pos);
     p.num_splits = std::max(1u, splits);
-    [enc setComputePipelineState:(M > 8u && p.num_splits == 1u ? I.attn32 : I.attn)];
+    [enc setComputePipelineState:(M > 8u && p.num_splits == 1u && I.attn32 != nil ? I.attn32 : I.attn)];
     bind_buffers(enc, {q, k_cache, v_cache, I.sel, I.cnt, gate, out, part_lse});
     [enc setBytes:&p length:sizeof(p) atIndex:8];
     [enc dispatchThreadgroups:MTLSizeMake(M, I.d.Hkv, p.num_splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
