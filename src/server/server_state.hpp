@@ -115,11 +115,11 @@ struct ServerState {
     void select_slot(int s) {
         if (s < 0 || s >= n_slots()) throw std::out_of_range("select_slot: bad slot");
         if (s == cur_slot) return;
+        model.seq_select(s);
         parked[size_t(cur_slot)].tokens.swap(state_tokens);
         parked[size_t(cur_slot)].image_hashes.swap(state_image_hashes);
         state_tokens.swap(parked[size_t(s)].tokens);
         state_image_hashes.swap(parked[size_t(s)].image_hashes);
-        model.seq_select(s);
         cur_slot = s;
         cached_position.store(model.position(), std::memory_order_relaxed);
     }

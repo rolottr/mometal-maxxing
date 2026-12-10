@@ -1295,8 +1295,10 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
         const char* v = std::getenv("MOMETAL_QWEN4_ANE_TRIPLE_MIN");
         return v != nullptr ? std::atoi(v) : 0;
     }();
-    const int triple_min = triple_min_env > 0 ? std::max(triple_min_env, 3 * static_cast<int>(q4m::Moe::kRoutedMinRows))
-                                              : std::max(3 * static_cast<int>(q4m::Moe::kRoutedMinRows), 3 * (chunk / 2));
+    const int triple_floor = std::max(3 * static_cast<int>(q4m::Moe::kRoutedMinRows),
+                                      use_ane ? 3 * I.ane->rows() : 0);
+    const int triple_min = triple_min_env > 0 ? std::max(triple_min_env, triple_floor)
+                                              : std::max(triple_floor, 3 * (chunk / 2));
     bool used_ane = false;
     // Written for prefill-sized calls only, so decode and verify steps do not clear what the request's prefill did.
     struct NoteAne {
@@ -1320,8 +1322,8 @@ const float* Qwen4Model::forward(const int* tokens, int n_tokens, int* out_argma
             const int max_c = std::min(chunk, max_sub * R);
             const int triple = std::min(rem, 3 * max_c);
             const int total_sub = (triple + R - 1) / R;
-            const int s0 = std::min(max_sub, (total_sub + 2) / 3);
-            const int s1 = std::min(max_sub, (total_sub - s0 + 1) / 2);
+            const int s0 = std::max(1, std::min(max_sub, (total_sub + 2) / 3));
+            const int s1 = std::max(1, std::min(max_sub, (total_sub - s0 + 1) / 2));
             const int M0 = std::min(max_c, std::min(triple - 2, s0 * R));
             const int M1 = std::min(max_c, std::min(triple - M0 - 1, s1 * R));
             const int M2 = triple - M0 - M1;

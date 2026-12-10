@@ -1050,7 +1050,7 @@ struct GenerationRequest {
     // Sequence slot leased for this request (--max-batch); -1 until run_locked leases one. The lease ends with the
     // request; `slot_used` keeps the slot for the disk save that may follow.
     int slot = -1;
-    int slot_used = 0;
+    int slot_used = -1;
     std::vector<int> slot_prompt_head;
     ~GenerationRequest() { release_slot(); }
     void release_slot() {
@@ -2968,14 +2968,15 @@ void handle_connection(ServerState& st, int fd, bool allow_keep_alive = false,
             if (!gen.send_response()) return;
         } catch (const std::exception& ex) {
             body_budget.release();
-            std::fprintf(stderr, "[mometal] GPU/inference fault on %s: %s (resetting model state)\n",
-                         route.c_str(), ex.what());
-            {
+            std::fprintf(stderr, "[mometal] GPU/inference fault on %s: %s%s\n",
+                         route.c_str(), ex.what(), gen.slot >= 0 ? " (resetting slot state)" : "");
+            if (gen.slot >= 0) {
                 std::lock_guard<std::mutex> lk(st.infer_mtx);
                 try {
-                    st.select_slot(gen.slot_used);
+                    st.select_slot(gen.slot);
                     reset_model_state(st);
                 } catch (...) {}
+                gen.release_slot();
             }
             // Only send an HTTP 503 response if headers were not already written (never corrupt an open SSE stream).
             if (fd >= 0 && !gen.headers_sent) {
@@ -3003,7 +3004,7 @@ void handle_connection(ServerState& st, int fd, bool allow_keep_alive = false,
             parked_or_closed = true;
         }
 
-        if (gen.want_disk_save && gen.conn_ok &&
+        if (gen.want_disk_save && gen.conn_ok && gen.slot_used >= 0 &&
             st.slots.leased() == 0 &&
             st.urgent_requests.load(std::memory_order_acquire) == 0 &&
             !g_shutdown_requested.load(std::memory_order_relaxed)) {
