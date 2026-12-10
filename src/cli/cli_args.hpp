@@ -1,6 +1,7 @@
 // CLI flag definitions, usage printer, strict numeric parsers, and argument validator.
 #pragma once
 
+#include "engine_rt.hpp"
 #include "model_spec.hpp"
 #include "runtime.hpp"
 #include "sampler.hpp"
@@ -69,6 +70,7 @@ inline void print_usage() {
         "  --ane-models DIR       ANE MLP directory: auto|off|<dir> (default: auto; falls back to GPU-only)\n"
         "  --ane-tag TAG          ANE model tag (e.g. hf4, lut4, nf4; default: auto per chip gen)\n"
         "  --ane-rows N           ANE MLP batch rows per dispatch: multiple of 16 in 96..512 (default: 256)\n"
+        "  --ane-prefill on|off   Qwen4: run prefill projections on the loaded ANE packs (default: on; runtime toggle, packs stay loaded)\n"
         "  --ane-layout MODE      ANE MLP tensor layout: conv4d|linear2d (default: conv4d for build-ane; alias: --ane-conv4d / --ane-linear2d)\n"
         "  --ane-share            Enable single-copy ANE-Share (default: on; auto-builds .mlmodelc natively in C++ if missing)\n"
         "  --no-ane-share         Disable single-copy ANE-Share and use SIP-safe CoreML ANE prefill (auto-enabled on >=36GB Macs when SIP is on; use --ane-models off for pure GPU)\n"
@@ -85,6 +87,8 @@ inline void print_usage() {
         "  --ple-resident         Qwen4: load PLE n-gram tables into owned anonymous RAM via parallel pread (requires >=48 GB RAM; default: off / mmap)\n"
         "  --hc-bits N            Qwen4 HyperConnection mixer precision: 16|8|6|4 (default: 8 on BF16 HC)\n"
         "  --moe-bits MODE        Qwen4 routed MoE expert precision: auto|4|4g64|3|2.5 (default: auto)\n"
+        "  --max-batch N          serve: concurrent requests with isolated model state, 1..4 (default: 1 = one at a time);\n"
+        "                         their decode steps share batched forward passes when the model supports it\n"
     );
 }
 
@@ -160,6 +164,7 @@ struct CliOptions {
     bool ane_conv4d_explicit = false;
     int ane_workers = 0; // 0 = auto: hardware_concurrency clamped to 4..12, at most 4 for large layers
     bool ane_mse_clip = true;
+    bool ane_prefill = true;   // --ane-prefill: written to engine_rt().ane_prefill_enabled
     std::string cache_dir;
     std::string model_name;
     std::string cors_origin;
@@ -191,6 +196,7 @@ struct CliOptions {
     bool ple_resident = false;
     int hc_bits = 0; // 0 = auto (8 on BF16 HC), else 16|8|6|4
     std::string moe_bits = "auto"; // auto|4|4g64|3|2.5
+    int max_batch = 1;
     SamplerConfig sc{0.0f, 20, 0.95f, 0.0f, 1.0f, 42};
     // Byte cap of the disk prefix cache, from --max-disk-cache-gb.
     uint64_t cache_max_bytes = 0;
@@ -269,6 +275,13 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
             else if (a == "--no-pld") enable_pld = false;
             else if (a == "--ane-models") ane_models_dir = next();
             else if (a == "--ane-tag") ane_tag = next();
+            else if (a == "--ane-prefill") {
+                const std::string v = next();
+                if (v == "on" || v == "1" || v == "true") ane_prefill = true;
+                else if (v == "off" || v == "0" || v == "false") ane_prefill = false;
+                else throw std::runtime_error("Invalid --ane-prefill (expected on or off): " + v);
+                engine_rt().ane_prefill_enabled.store(ane_prefill);
+            }
             else if (a == "--ane-rows") { ane_rows = parse_strict_int(next(), a); ane_rows_explicit = true; }
             else if (a == "--ane-layout") {
                 std::string lay = next();
@@ -300,6 +313,7 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
             else if (a == "--ple-resident") ple_resident = true;
             else if (a == "--hc-bits") hc_bits = parse_strict_int(next(), a);
             else if (a == "--moe-bits") moe_bits = next();
+            else if (a == "--max-batch") max_batch = parse_strict_int(next(), a);
             else if (model_dir.empty() && !a.empty() && a[0] != '-') {
                 model_dir = a;
             }
@@ -404,6 +418,10 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
     }
     if (ane_rows < 96 || (ane_rows % 16) != 0 || ane_rows > 512) {
         std::fprintf(stderr, "Error: --ane-rows must be a multiple of 16 in 96..512 (got %d). Packs below 96 rows are no longer supported; the default is 256.\n", ane_rows);
+        return false;
+    }
+    if (max_batch < 1 || max_batch > 4) {
+        std::fprintf(stderr, "Error: --max-batch must be in 1..4 (got %d).\n", max_batch);
         return false;
     }
     if (sparse_kv_budget < 0) {

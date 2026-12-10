@@ -106,6 +106,22 @@ public:
         }
     }
 
+    // Exchanges the session arena (tokens, tables, dedup signatures, compaction epoch) with other's; the repo arenas stay.
+    // A model with several sequences parks the session of each sequence that is not selected in its own SuffixCache.
+    void swap_session(SuffixCache& other) noexcept {
+        std::swap(indexed_prefixes_, other.indexed_prefixes_);
+        std::swap(indexed_prefix_count_, other.indexed_prefix_count_);
+        std::swap(indexed_prefix_cursor_, other.indexed_prefix_cursor_);
+        std::swap(indexed_blocks_, other.indexed_blocks_);
+        std::swap(indexed_block_count_, other.indexed_block_count_);
+        std::swap(indexed_block_cursor_, other.indexed_block_cursor_);
+        std::swap(compact_epoch_, other.compact_epoch_);
+        std::swap(last_compact_drop_, other.last_compact_drop_);
+        sess_tokens_.swap(other.sess_tokens_);
+        sess_tbl3_.swap(other.sess_tbl3_);
+        sess_tbl6_.swap(other.sess_tbl6_);
+    }
+
     // Clear the session arena while keeping the repo arena (--suffix-dir) intact.
     void clear_session() {
         if (sess_tokens_.empty()) return;

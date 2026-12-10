@@ -356,7 +356,16 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
         const uint32_t ch_bg[q4m::AneProj::PLANES] = {
             dm.D, bd.C() + bd.Hv * bd.Dv, 2u * bd.Hq * bd.Dh + 2u * bd.Hkv * bd.Dh, dm.D, out_in};
         const int max_chunk_bg = static_cast<int>(dm.max_rows);
-        ane_thread = std::thread([dev, ane_cfg, is_attn, ch_bg, max_chunk_bg, &ane_bg, &ane_fmt_bg, &ane_err_bg]() {
+        // MOMETAL_QWEN4_ANE_PACKS (A/B and parity triage): comma list of the pack families to run on the ANE, of "in"
+        // (always), "out" and "sh"; default all of them.
+        bool want_out_bg = true, want_sh_bg = true;
+        if (const char* pk = std::getenv("MOMETAL_QWEN4_ANE_PACKS"); pk != nullptr && *pk != 0) {
+            const std::string s = std::string(",") + pk + ",";
+            want_out_bg = s.find(",out,") != std::string::npos;
+            want_sh_bg = s.find(",sh,") != std::string::npos;
+        }
+        ane_thread = std::thread([dev, ane_cfg, is_attn, ch_bg, max_chunk_bg, want_out_bg, want_sh_bg, &ane_bg, &ane_fmt_bg,
+                                  &ane_err_bg]() {
             @autoreleasepool {
                 try {
                     std::string fmt = ane_cfg.format;
@@ -366,7 +375,8 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                     }
                     if (fmt.empty()) throw std::runtime_error("no L0_in_<format>.mlmodelc in " + ane_cfg.dir);
                     ane_fmt_bg = fmt;
-                    ane_bg = std::make_unique<q4m::AneProj>(dev, ane_cfg.dir, fmt, is_attn, ch_bg, max_chunk_bg, ane_cfg.verified);
+                    ane_bg = std::make_unique<q4m::AneProj>(dev, ane_cfg.dir, fmt, is_attn, ch_bg, max_chunk_bg, ane_cfg.verified,
+                                                            want_sh_bg, want_out_bg);
                 } catch (const std::exception& e) {
                     ane_err_bg = e.what();
                     ane_bg.reset();
@@ -905,10 +915,26 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
                          n_packs, ane_fmt_bg.c_str(), I.ane->rows(), I.ane->has_sh() ? ", sh" : "",
                          I.ane->has_out() ? ", out" : "", I.loop.active() ? ", loop-aware" : "",
                          ane_cfg.dir.c_str(), I.ane->load_ms());
+            mi::EngineRuntime& rt = mi::engine_rt();
+            rt.ane_rows.store(I.ane->rows());
+            rt.ane_bytes.store(static_cast<int64_t>(I.ane->bytes()));
+            rt.set_ane_dir(ane_cfg.dir);
+            rt.ane_loaded.store(true);
         } else {
             std::fprintf(stderr, "[qwen4] ANE prefill unavailable (%s); running on the GPU only\n", ane_err_bg.c_str());
             I.ane.reset();
+            mi::EngineRuntime& rt = mi::engine_rt();
+            rt.ane_loaded.store(false);
+            rt.ane_rows.store(0);
+            rt.ane_bytes.store(0);
+            rt.set_ane_dir("");
         }
+    } else {
+        mi::EngineRuntime& rt = mi::engine_rt();
+        rt.ane_loaded.store(false);
+        rt.ane_rows.store(0);
+        rt.ane_bytes.store(0);
+        rt.set_ane_dir("");
     }
     reset();
     {

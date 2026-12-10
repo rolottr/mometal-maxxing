@@ -275,6 +275,21 @@ public:
     void get_host_state(std::vector<int64_t>& hist, bool& valid) const;
     void set_host_state(const std::vector<int64_t>& hist, bool valid);
 
+    // Multi-sequence: the live sequence's state (n-gram history, conv state, verify marks) is the one every call above
+    // uses; another sequence parks its own in a Seq. swap_seq exchanges the two (no copies). new_seq: a reset() sequence
+    // with its own conv-state buffers (seq_buffers lists them).
+    struct Seq;
+    struct SeqDeleter { void operator()(Seq* s) const; };
+    using SeqPtr = std::unique_ptr<Seq, SeqDeleter>;
+    SeqPtr new_seq(id<MTLDevice> dev) const;
+    void swap_seq(Seq& s);
+    static std::vector<id> seq_buffers(const Seq& s);
+    // Batched decode: row r of the M rows is the next token of sequence seqs[r] (nullptr: the live one; the sequences are
+    // distinct). prepare_rows hashes each row against its own sequence's history; encode_rows runs the projections and
+    // gate once over the M rows and the conv per row against its own sequence's conv state. No pending keep allowed.
+    void prepare_rows(const int* tokens, uint32_t M, Seq* const* seqs);
+    void encode_rows(id<MTLComputeCommandEncoder> enc, id h, uint32_t M, Seq* const* seqs);
+
 private:
     struct Impl;   // defined in the part's .mm; the header stays fixed
     std::unique_ptr<Impl> impl_;

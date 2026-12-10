@@ -17,6 +17,7 @@
 #include "metal_arena.hpp"
 #include "metal_bind.hpp"
 #include "mtl4_bridge.hpp"
+#include "engine_rt.hpp"
 #include "mometal_fc.h"
 #include "prefix_cache.hpp"
 #include "spec_engine.hpp"
@@ -164,6 +165,12 @@ struct Qwen4Model::Impl {
         mtl4.shutdown();
         kv_pool.release_pages(active_kv_pages);
         mtp_pool.release_pages(mtp_kv_pages);
+        for (auto& sl : seq_slots_) {
+            if (!sl) continue;
+            kv_pool.release_pages(sl->active_kv_pages);
+            mtp_pool.release_pages(sl->mtp_kv_pages);
+        }
+        seq_slots_.clear();
         if (ctx.supports_residency_set()) {
             std::vector<id> all_dead;
             all_dead.reserve(res_allocs.size() + resident_slab_bufs.size());
@@ -617,6 +624,51 @@ struct Qwen4Model::Impl {
     void reset_state();       // reset() past the wait for a draft step
     void fail_reset();        // after a call failed part-way: reset(), ignoring a failed draft step
     double run_mtp_rows(uint32_t h_row0, uint32_t rows, const int* next_tokens);
+    // ---- Multi-sequence slots & batched decode (qwen4_batch.mm).
+    // While slot s == cur_slot is selected, its state lives in Impl's fields above and seq_slots_[s] is an empty shell;
+    // every other slot parks its per-sequence state here. Pending speculative commits are flushed on slot switch so
+    // parked slots hold no uncommitted verify/capture state.
+    struct SeqSlot {
+        int pos = 0;
+        std::vector<q4m::GdnState> gdn;
+        std::vector<id> qsa_rings;
+        std::vector<q4m::Ple::SeqPtr> ple_seqs;
+        std::vector<uint32_t> active_kv_pages, synced_kv_pt;
+        id buf_kv_pt = nil;
+        std::vector<uint32_t> mtp_kv_pages, synced_mtp_pt;
+        id buf_mtp_pt = nil;
+        id mtp_qsa_ring = nil;
+        id mtp_hlast = nil, mtp_hpend = nil;
+        int mtp_pend = 0, mtp_guess = -1, mtp_d1 = -1;
+        float mtp_c1 = 1.0f;
+        uint64_t mtp_n_seen = 0, mtp_n_high = 0;
+        std::vector<id> df_k_cache, df_v_cache;
+        int df_kv_len = 0, df_ring_valid_from = 0;
+        uint64_t df_n_seen = 0, df_n_high = 0;
+        mi::spec::SuffixStreamState df_suffix_stream;
+        mi::spec::DynHorizon df_dyn;
+        float df_last_confs[8] = {};
+        bool df_last_have_confs = false;
+        SuffixCache suffix_sess;
+        std::vector<int> token_history;
+        int32_t suffix_cursor = -1;
+        bool suffix_from_sess = true;
+        int suffix_streak = 0;
+        int suffix_stale_steps = 0;
+        uint64_t suffix_compact_epoch = 0;
+    };
+    int cur_slot = 0;
+    std::vector<std::unique_ptr<SeqSlot>> seq_slots_;   // empty when single-slot (slot 0 live in Impl)
+    id batch_logits = nil, batch_argmax = nil;
+    int num_seq_slots() const noexcept { return seq_slots_.empty() ? 1 : static_cast<int>(seq_slots_.size()); }
+    std::unique_ptr<SeqSlot> make_seq_slot(bool empty_shell);
+    void swap_live_with(SeqSlot& s);
+    void select_slot(int slot);
+    void wait_snapshot_blits();
+    void register_extra_buffers(const std::vector<id>& bufs);
+    void unregister_extra_buffers(const std::vector<id>& bufs);
+    std::vector<id> collect_slot_buffers(const SeqSlot& s) const;
+
     // The last draft's probability under the softmax over its rescored BitScreen candidates (1 with the Q4 head).
     float draft_conf() const {
         if (!mtp.bs || !mtp.bs_head.ready()) return 1.0f;

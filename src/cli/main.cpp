@@ -1,6 +1,7 @@
 // Pure C++20 CLI entry point (zero ObjC++ / zero Metal headers).
 
 #include "cli.hpp"
+#include "engine_rt.hpp"
 #include "ane_builder.hpp"
 #include "ane_policy.hpp"
 #include "json.hpp"
@@ -410,6 +411,16 @@ int Cli::serve() {
     srv_cfg.cors_origin = cors_origin;
     srv_cfg.api_key = api_key;
     srv_cfg.default_effort = effort;
+    srv_cfg.max_batch = max_batch;
+    srv_cfg.version = std::string(mometal_version()) + " (" + mometal_git_hash() + ")";
+    {
+        EngineRuntime& rt = engine_rt();
+        rt.kv_bits.store(kv_bits);
+        rt.ple_resident.store(ple_resident);
+        if (loop_opt.depth > 0) rt.loop_depth.store(loop_opt.depth);
+        rt.set_drafter(model->has_dflash() ? "dflash" : (model->has_mtp() ? "mtp" : "off"));
+        rt.weight_bytes.store(static_cast<int64_t>(model->info().mapped_weight_bytes));
+    }
     run_http_server(*model, tok, srv_cfg);
     return 0;
 }

@@ -37,7 +37,7 @@ public:
 
     // Encode P2 split-KV reduction (out = combine(split_o, split_lse) * sigmoid(z_gate)).
     void encode_combine(id enc, id split_o, id split_lse, id z_gate, id out_buf,
-                        const UnifiedAttnParams& up) const;
+                        const UnifiedAttnParams& up, size_t z_gate_off = 0, size_t out_off = 0) const;
 
     // Encode 2D FlashDecoding P1 (+ automatic barrier & P2 combine when up.num_splits > 1).
     void encode_2d_with_combine(id enc, id q_buf, id kv0, id kv1, id k_sb, id v_sb,
