@@ -618,9 +618,9 @@ void test_moe_quant_gpu(id<MTLDevice> dev, id<MTLCommandQueue> q) {
         }
         check(worst_rel <= 3e-3, (std::string("moe_encode_m1_to_96_") + tc.name).c_str(), worst_rel);
 
-        // Also test encode_inject for M=1, 4, 8, 16 (fused decode + HC inject epilogue!)
+        // Also test encode_inject for M=1, 4, 8, 16, 24, 32 (fused decode + grouped MoE + HC inject epilogue!)
         double worst_inj = 0.0;
-        for (uint32_t M : {1u, 4u, 8u, 16u}) {
+        for (uint32_t M : {1u, 4u, 8u, 16u, 24u, 32u}) {
             std::memcpy([b_h contents], h_init.data(), size_t(M) * HC * D * 4);
             std::memset([b_y contents], 0, size_t(M) * D * 4);
             bool used = false;

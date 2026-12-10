@@ -1813,14 +1813,15 @@ kernel void tfc_head_q8_mma16_max_impl(
     const uint KW = K >> 2u, G = K >> 6u, KG_S = is_g32 ? (K >> 5u) : G;
     threadgroup float red[8][4][65];
     const uint n0 = tgid.x * 32u;
+    const uint m_base = tgid.y * 16u;
     const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
     const uint b = fn >> 1u, sb = fm >> 1u, se = fm & 1u;
-    const bool m0a = fn < p.M, m1a = (fn + 1u) < p.M;
-    const bool m0b = (8u + fn) < p.M, m1b = (8u + fn + 1u) < p.M;
-    const ulong ro0a = ulong(m0a ? fn : 0u) * K;
-    const ulong ro1a = ulong(m1a ? (fn + 1u) : 0u) * K;
-    const ulong ro0b = ulong(m0b ? (8u + fn) : 0u) * K;
-    const ulong ro1b = ulong(m1b ? (8u + fn + 1u) : 0u) * K;
+    const bool m0a = (m_base + fn) < p.M, m1a = (m_base + fn + 1u) < p.M;
+    const bool m0b = (m_base + 8u + fn) < p.M, m1b = (m_base + 8u + fn + 1u) < p.M;
+    const ulong ro0a = ulong(m0a ? (m_base + fn) : 0u) * K;
+    const ulong ro1a = ulong(m1a ? (m_base + fn + 1u) : 0u) * K;
+    const ulong ro0b = ulong(m0b ? (m_base + 8u + fn) : 0u) * K;
+    const ulong ro1b = ulong(m1b ? (m_base + 8u + fn + 1u) : 0u) * K;
 
     simdgroup_float8x8 C0[4], C1[4];
     #pragma clang loop unroll(full)
@@ -1882,7 +1883,7 @@ kernel void tfc_head_q8_mma16_max_impl(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint m = h * 8u + sg;
+        const uint m = m_base + h * 8u + sg;
         if (m < p.M) {
             const uint t = lane >> 3u, r = lane & 7u, gn = n0 + lane;
             float best_v = -INFINITY;

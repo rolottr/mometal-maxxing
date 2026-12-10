@@ -382,9 +382,13 @@ struct Core {
         if (M < 4u || d.E > 256u || (d.E % 32u) != 0u || (d.D % 64u) != 0u || d.I != d.SI) return false;
         if (d.I < 128u || d.I > 1024u || (d.I & (d.I - 1u)) != 0u) return false;
         if (((M * d.K) & 3u) != 0u || (M * d.K) > 512u) return false;
-        if (w.gate.is_lowbit_moe() || w.up.is_lowbit_moe() || w.down.is_lowbit_moe()) return false;
-        if (w.gate.group_size != d.q4_group_size || w.up.group_size != d.q4_group_size ||
-            w.down.group_size != d.q4_group_size || w.sh_down.group_size != d.q4_group_size) return false;
+        const uint32_t r_bits = (d.moe_bits != 0u) ? d.moe_bits : 4u;
+        const uint32_t r_gs = (d.moe_group_size != 0u) ? d.moe_group_size : d.q4_group_size;
+        if (r_bits != 4u && r_bits != 3u) return false;
+        if (w.gate.expert_meta.valid() || w.up.expert_meta.valid() || w.down.expert_meta.valid()) return false;
+        if (w.gate.bits != r_bits || w.up.bits != r_bits || w.down.bits != r_bits || w.sh_down.bits != 4u) return false;
+        if (w.gate.group_size != r_gs || w.up.group_size != r_gs ||
+            w.down.group_size != r_gs || w.sh_down.group_size != d.q4_group_size) return false;
         if (force_grouped >= 0) return force_grouped != 0;
         if (const char* env = std::getenv("MOMETAL_MOE_BATCHED")) {
             if (std::string(env) == "per-slot") return false;

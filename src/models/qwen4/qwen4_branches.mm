@@ -100,9 +100,10 @@ struct Branches::Impl {
         const bool use_sb = head.tile.valid() && ((head.bits == 6u && head.tile_bits == 6u) ||
                                                   (head.bits == 4u && head.tile_bits == 4u));
         const bool use_q4_g32 = (!use_sb && head.bits == 4u && head.group_size == 32u);
+        const bool use_q8_m16 = (!use_sb && head.bits == 8u && head_mma16 != nil);
         const bool use_t288 = (!use_sb && M >= 2u && M <= 8u && head.tile.valid() && head.bits == 4u && head.group_size == 64u && head_t288_max != nil);
-        const bool use_mma32 = (!use_sb && M >= 17u && M <= 32u && head_mma32 != nil);
-        const bool use_mma16 = (!use_mma32 && M >= 9u && M <= ((use_sb || use_q4_g32) ? 32u : 16u) && head_mma16 != nil);
+        const bool use_mma32 = (!use_sb && !use_q8_m16 && M >= 17u && M <= 32u && head_mma32 != nil);
+        const bool use_mma16 = (!use_mma32 && M >= 9u && M <= ((use_sb || use_q4_g32 || use_q8_m16) ? 32u : 16u) && head_mma16 != nil);
         const bool use_mma8 = use_t288 || (!use_mma32 && !use_mma16 && M >= 2u && M <= 8u && head_mma8 != nil);
         const bool use_mma = use_mma32 || use_mma16 || use_mma8;
         const uint32_t n_tg = use_mma32 ? ceil_div(head.out, 16u) : (use_mma ? ceil_div(head.out, 32u) : ceil_div(head.out, 8u));
