@@ -363,6 +363,7 @@ void Qwen4Model::Impl::flush_pending_commit() {
 void Qwen4Model::Impl::update_kv_cache_bytes() {
     const uint32_t main_cap = kv_pool.total_token_capacity();
     const uint32_t mtp_cap = mtp.on ? mtp_pool.total_token_capacity() : 0u;
+    const size_t n_slots = static_cast<size_t>(std::max(1, num_seq_slots()));
     size_t df_kv = 0;
     if (df.on && df.engine) {
         const DFlashConfig& c = df.engine->config();
@@ -370,7 +371,7 @@ void Qwen4Model::Impl::update_kv_cache_bytes() {
                 static_cast<size_t>(c.sliding_window) * static_cast<size_t>(c.head_dim) * sizeof(uint16_t);
     }
     info.kv_cache_bytes = kv.size() * q4m::Branches::kv_bytes(bd, main_cap) +
-                          (mtp.on ? q4m::Branches::kv_bytes(bd, mtp_cap) : 0u) + df_kv + gdn_state_bytes;
+                          (mtp.on ? q4m::Branches::kv_bytes(bd, mtp_cap) : 0u) + n_slots * (df_kv + gdn_state_bytes);
 }
 
 void Qwen4Model::Impl::copy_ring_tails_out(uint32_t n_pos, std::vector<float>& out) const {
