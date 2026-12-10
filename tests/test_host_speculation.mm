@@ -2267,7 +2267,7 @@ bool test_lossless_tree_verify_builder_copy32_and_ple_hash() {
         auto no_off_spine = [](int, int, DraftDist&) { return false; };
 
         const auto p_hi = spec::build_entropy_tree(
-            42, b1_hi.data(), 7, b2_hi.data(), 7, extra_branch, 4, 0.72f,
+            42, b1_hi.data(), 7, b2_hi.data(), 7, extra_branch, 4, 0.85f,
             /*max_nodes=*/24, /*is_greedy=*/true, dyn, /*dyn_prune=*/true, /*extra_draft_rho=*/0.0f, no_off_spine);
         const auto p_lo = spec::build_entropy_tree(
             42, b1_lo.data(), 7, nullptr, 0, nullptr, 0, 0.0f,

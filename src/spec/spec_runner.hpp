@@ -338,7 +338,8 @@ inline SpecTreePlan build_entropy_tree(
     const DynHorizon& dyn,
     bool dyn_prune,
     float extra_draft_rho,
-    OffSpineScoreFn&& score_off_spine_child)
+    OffSpineScoreFn&& score_off_spine_child,
+    int decode_cap = 32)
 {
     SpecTreePlan plan{};
     const int budget = std::clamp(max_nodes, 2, SpecTreePlan::kMaxNodes);
@@ -399,7 +400,7 @@ inline SpecTreePlan build_entropy_tree(
         }
 
         // Off-spine alternative branches at high-entropy / low-confidence nodes (deterministic delta proposals).
-        if (max_branch >= 2 && n_cand >= 2 && parent_surv >= 0.08f) {
+        if (max_branch >= 2 && child_depth <= 4 && n_cand >= 2 && parent_surv >= 0.14f && primary_conf < 0.78f) {
             int added = 0;
             const float rem_mass = std::max(1e-4f, 1.0f - primary_conf);
             float rem_surv = parent_surv * std::max(0.0f, 1.0f - p0);
@@ -407,12 +408,12 @@ inline SpecTreePlan build_entropy_tree(
                 const int alt_tok = static_cast<int>(dd.cands[k].id);
                 if (alt_tok == primary_tok || has_child_tok(parent_idx, alt_tok)) continue;
                 const float raw_q = std::clamp(dd.cands[k].val, 0.0f, 1.0f);
-                const float min_q = (added == 0) ? 0.08f : 0.14f;
+                const float min_q = (added == 0) ? 0.14f : 0.20f;
                 if (raw_q < min_q) continue;
-                if (added == 1 && primary_conf >= 0.65f) continue;
+                if (added == 1 && primary_conf >= 0.58f) continue;
                 const float cond = std::clamp(raw_q / rem_mass, 0.05f, 0.85f);
                 const float alt_surv = rem_surv * cond * 0.85f;
-                if (alt_surv < 0.03f) continue;
+                if (alt_surv < 0.05f) continue;
                 Cand c{};
                 c.parent_idx = parent_idx;
                 c.tok = alt_tok;
@@ -451,9 +452,11 @@ inline SpecTreePlan build_entropy_tree(
     bool on_b1_spine[SpecTreePlan::kMaxNodes] = {};
     on_b1_spine[0] = true;
 
-    // Track per-prefix expected accepted tokens for Bayes-optimal dynamic pruning.
+    // Track per-prefix expected accepted tokens & whether prefix has any fork for Bayes-optimal dynamic pruning.
     float exp_tok_prefix[SpecTreePlan::kMaxNodes + 1] = {};
+    bool  has_fork_prefix[SpecTreePlan::kMaxNodes + 1] = {};
     exp_tok_prefix[1] = 1.0f;
+    has_fork_prefix[1] = false;
 
     while (plan.n_nodes < budget && !pq.empty()) {
         // Pick highest-score candidate (ties broken by shallower depth, then primary spine).
@@ -482,6 +485,7 @@ inline SpecTreePlan build_entropy_tree(
         if (chosen.has_dist) plan.node_dist[nid] = chosen.dist;
         child_toks[chosen.parent_idx][child_cnt[chosen.parent_idx]++] = chosen.tok;
         exp_tok_prefix[plan.n_nodes] = exp_tok_prefix[plan.n_nodes - 1] + chosen.surv;
+        has_fork_prefix[plan.n_nodes] = has_fork_prefix[plan.n_nodes - 1] || (chosen.parent_idx != nid - 1);
 
         if (chosen.is_copy) {
             ++plan.n_copy_nodes;
@@ -531,7 +535,8 @@ inline SpecTreePlan build_entropy_tree(
         int best_m = 2;
         float best_rate = -1.0f;
         for (int m = 2; m <= plan.n_nodes; ++m) {
-            const float rate = exp_tok_prefix[m] / (rho + dyn.scale_m32(m));
+            const float tree_oh = has_fork_prefix[m] ? 0.035f : 0.0f;
+            const float rate = exp_tok_prefix[m] / (rho + tree_oh + dyn.scale_m32_cap(m, decode_cap));
             if (rate > best_rate) {
                 best_rate = rate;
                 best_m = m;

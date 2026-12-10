@@ -509,6 +509,8 @@ struct Qwen4Model::Impl {
         bool last_have_confs = false;
         std::vector<DraftDist> hybrid_dds;
         std::vector<int> hybrid_q_hist;
+        std::vector<LogitCand> b1_cands_buf;
+        std::vector<uint16_t> b1_sel_h_buf;
         std::vector<float> mask_embed;   // cached dequantized embedding of c.mask_token_id [H]
     } df;
 

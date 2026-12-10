@@ -112,9 +112,12 @@ void GdnExec::init(id dev_id, const GdnExecConfig& cfg) {
             }
         }
         if (cfg.need_tree_m32 && cfg.state_f32 && cfg.Dv == 128u) {
-            pso_tree_prework_m32_   = make("tfc_gdn_tree_prework_m32", gdn_u32, {}, 0xC2u, true);
-            pso_tree_wy_factor_m32_ = make("tfc_gdn_tree_wy_factor_m32", gdn_u32, {}, 0x0u, true);
-            pso_tree_wy_verify_m32_ = make("tfc_gdn_tree_wy_verify_m32", gdn_u32, {}, 0x0u, true);
+            pso_tree_prework_m32_      = make("tfc_gdn_tree_prework_m32", gdn_u32, {}, 0xC2u, true);
+            pso_tree_wy_verify_m8_f32_ = make("tfc_gdn_tree_wy_verify_m8_f32", gdn_u32, {}, 0x0u, true);
+            pso_tree_wy_factor_m16_    = make("tfc_gdn_tree_wy_factor_m16", gdn_u32, {}, 0x0u, true);
+            pso_tree_wy_verify_m16_    = make("tfc_gdn_tree_wy_verify_m16", gdn_u32, {}, 0x0u, true);
+            pso_tree_wy_factor_m32_    = make("tfc_gdn_tree_wy_factor_m32", gdn_u32, {}, 0x0u, true);
+            pso_tree_wy_verify_m32_    = make("tfc_gdn_tree_wy_verify_m32", gdn_u32, {}, 0x0u, true);
         }
     }
 }
@@ -208,7 +211,7 @@ void GdnExec::encode_tree_prework_m32(id enc_id, id qkv_in, const TensorView& co
                                       id a_in, id b_in, const TensorView& A_log, const TensorView& dt_bias,
                                       id qkv_prev, id tape_out, id q_out, const GdnTreeM32RtHost& rt) const {
     id<MTLComputeCommandEncoder> enc = enc_id;
-    const uint32_t m_grid = std::max(1u, rt.M);
+    const uint32_t m_grid = ceil_div(std::max(1u, rt.M), 4u);
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_tree_prework_m32_];
     bind_buffers(enc, {qkv_in, conv_w, conv_state_in, conv_state_out, a_in, b_in, A_log, dt_bias,
                        qkv_prev, tape_out, q_out});
@@ -217,11 +220,22 @@ void GdnExec::encode_tree_prework_m32(id enc_id, id qkv_in, const TensorView& co
         threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
 }
 
+void GdnExec::encode_tree_wy_verify_m8_f32(id enc_id, id q_in, id tape_in, id state_in, id y_out, id state_out,
+                                           id tape_prev, const GdnTreeM32RtHost& rt) const {
+    id<MTLComputeCommandEncoder> enc = enc_id;
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_tree_wy_verify_m8_f32_];
+    bind_buffers(enc, {q_in, tape_in, state_in, y_out, state_out, tape_prev});
+    [enc setBytes:&rt length:sizeof(rt) atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(cfg_.Dv, 32u), cfg_.Hv, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
 void GdnExec::encode_tree_wy_factor_m32(id enc_id, id q_in, id tape_in, id w_buf, size_t w_off, id u_buf, size_t u_off,
                                         id m_buf, size_t m_off, id decay_buf, size_t decay_off,
                                         const GdnTreeM32RtHost& rt) const {
     id<MTLComputeCommandEncoder> enc = enc_id;
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_tree_wy_factor_m32_];
+    id pso = (rt.M <= 16u) ? pso_tree_wy_factor_m16_ : pso_tree_wy_factor_m32_;
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
     bind_buffers(enc, {q_in, tape_in, {w_buf, w_off}, {u_buf, u_off}, {m_buf, m_off}, {decay_buf, decay_off}});
     [enc setBytes:&rt length:sizeof(rt) atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(cfg_.Hv, 1, 1)
@@ -233,7 +247,8 @@ void GdnExec::encode_tree_wy_verify_m32(id enc_id, id q_in, id w_buf, size_t w_o
                                         id state_in, id y_out, id state_out, id tape_prev,
                                         const GdnTreeM32RtHost& rt) const {
     id<MTLComputeCommandEncoder> enc = enc_id;
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_tree_wy_verify_m32_];
+    id pso = (rt.M <= 16u) ? pso_tree_wy_verify_m16_ : pso_tree_wy_verify_m32_;
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
     bind_buffers(enc, {q_in, {w_buf, w_off}, {u_buf, u_off}, {m_buf, m_off}, {decay_buf, decay_off},
                        state_in, y_out, state_out, tape_prev});
     [enc setBytes:&rt length:sizeof(rt) atIndex:9];

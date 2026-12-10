@@ -80,10 +80,12 @@ public:
                            const TensorView& norm_w, id out_f16,
                            uint32_t M, float eps, bool use_f16 = false) const;
 
-    // Tree-WY M<=32 encoders (FP32 state, Qwen4): reads s.ssm ONCE across 128 TGs, hardware MMA.
+    // Tree-WY M<=32 encoders (FP32 state, Qwen4): M<=8 single-dispatch fused, M<=16 BM=16, M<=32 BM=32.
     void encode_tree_prework_m32(id enc, id qkv_in, const TensorView& conv_w, id conv_state_in, id conv_state_out,
                                  id a_in, id b_in, const TensorView& A_log, const TensorView& dt_bias,
                                  id qkv_prev, id tape_out, id q_out, const GdnTreeM32RtHost& rt) const;
+    void encode_tree_wy_verify_m8_f32(id enc, id q_in, id tape_in, id state_in, id y_out, id state_out,
+                                      id tape_prev, const GdnTreeM32RtHost& rt) const;
     void encode_tree_wy_factor_m32(id enc, id q_in, id tape_in, id w_buf, size_t w_off, id u_buf, size_t u_off,
                                    id m_buf, size_t m_off, id decay_buf, size_t decay_off,
                                    const GdnTreeM32RtHost& rt) const;
@@ -92,7 +94,9 @@ public:
                                    id state_in, id y_out, id state_out, id tape_prev,
                                    const GdnTreeM32RtHost& rt) const;
     bool has_tree_m32() const noexcept {
-        return pso_tree_prework_m32_ != nil && pso_tree_wy_factor_m32_ != nil && pso_tree_wy_verify_m32_ != nil;
+        return pso_tree_prework_m32_ != nil && pso_tree_wy_verify_m8_f32_ != nil &&
+               pso_tree_wy_factor_m16_ != nil && pso_tree_wy_verify_m16_ != nil &&
+               pso_tree_wy_factor_m32_ != nil && pso_tree_wy_verify_m32_ != nil;
     }
 
     // Direct PSO accessors for specialized callers (e.g. Tree-WY commit or custom scratch paths).
@@ -119,9 +123,12 @@ private:
     id pso_wy_factor_      = nil;
     id pso_wy_rec_         = nil;
     id pso_tree_wy_commit_ = nil;
-    id pso_tree_prework_m32_   = nil;
-    id pso_tree_wy_factor_m32_ = nil;
-    id pso_tree_wy_verify_m32_ = nil;
+    id pso_tree_prework_m32_     = nil;
+    id pso_tree_wy_verify_m8_f32_= nil;
+    id pso_tree_wy_factor_m16_   = nil;
+    id pso_tree_wy_verify_m16_   = nil;
+    id pso_tree_wy_factor_m32_   = nil;
+    id pso_tree_wy_verify_m32_   = nil;
 };
 
 } // namespace mi::blocks

@@ -743,19 +743,23 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         one_step(stats);
         return;
     }
+    const int fused_cap = static_cast<int>(q4m::Branches::kDecodeRows);
     const bool allow_tree = (rt_mode == mi::SpecMode::Auto || rt_mode == mi::SpecMode::Tree16 || rt_mode == mi::SpecMode::Tree24) &&
                             D.engine->has_gpu_codebooks() && (spec_cap_k >= 2);
     const int tree_budget = [&]() -> int {
         if (!allow_tree) return 0;
-        const int mode_cap = (rt_mode == mi::SpecMode::Tree16) ? 16 : 24;
+        const int mode_cap = (rt_mode == mi::SpecMode::Tree16)
+            ? 16
+            : ((rt_mode == mi::SpecMode::Tree24) ? 24 : std::min(24, fused_cap));
         return std::min(spec_cap_k + 1, mode_cap);
     }();
     const int pld_mode_cap_k = [&]() -> int {
         if (rt_mode == mi::SpecMode::Chain8) return std::min(spec_cap_k, 15);
         if (rt_mode == mi::SpecMode::Tree16) return std::min(spec_cap_k, 15);
         if (rt_mode == mi::SpecMode::Tree24) return std::min(spec_cap_k, 23);
-        // Auto and Copy32 widen ContextCopy V2 up to M=32 (kMaxPldK = 31)!
-        return std::min(spec_cap_k, mi::spec::ContextCopyV2Policy::kMaxPldK);
+        if (rt_mode == mi::SpecMode::Copy32) return std::min(spec_cap_k, mi::spec::ContextCopyV2Policy::kMaxPldK);
+        // Auto stays inside the fused kDecodeRows envelope (16 today, auto-widens to 32 when kDecodeRows==32).
+        return std::min({spec_cap_k, mi::spec::ContextCopyV2Policy::kMaxPldK, fused_cap - 1});
     }();
 
     OnUnwind on_fail([&]() { I.fail_reset(); });
@@ -944,15 +948,16 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         D.last_have_confs = have_confs;
 
         if (allow_tree && have_confs && tree_budget >= 3) {
-            // Snapshot Block 1 topk_cands and sel_h before any optional Block 2 draft overwrites them!
+            // Snapshot Block 1 topk_cands and sel_h into reusable buffers before any optional Block 2 draft overwrites them.
             const size_t k_cnt = static_cast<size_t>(P) * static_cast<size_t>(D.sel_top_k);
             const size_t h_cnt = static_cast<size_t>(P) * static_cast<size_t>(c.selector_rank);
-            std::vector<LogitCand> b1_cands(k_cnt);
-            std::vector<uint16_t> b1_sel_h(h_cnt);
-            std::memcpy(b1_cands.data(), [(id<MTLBuffer>)D.buf_topk_out contents], k_cnt * sizeof(LogitCand));
-            std::memcpy(b1_sel_h.data(), [(id<MTLBuffer>)D.buf_sel_h contents], h_cnt * sizeof(uint16_t));
+            D.b1_cands_buf.resize(k_cnt);
+            D.b1_sel_h_buf.resize(h_cnt);
+            std::memcpy(D.b1_cands_buf.data(), [(id<MTLBuffer>)D.buf_topk_out contents], k_cnt * sizeof(LogitCand));
+            std::memcpy(D.b1_sel_h_buf.data(), [(id<MTLBuffer>)D.buf_sel_h contents], h_cnt * sizeof(uint16_t));
 
-            // Optional 2-block chained DFlash 2 spine extension (depth 14-15) when spine confidence is high!
+            // Optional 2-block chained DFlash 2 spine extension (depth 14-15) only when Block 1 survival is high (>= 0.45)
+            // so we never pay the extra Block 2 draft cost on uncertain rounds.
             DraftDist b2_dists[8];
             int b2_len = 0;
             float extra_draft_rho = 0.0f;
@@ -963,7 +968,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
                 if (is_eos(vt[static_cast<size_t>(j + 1)])) { b1_has_eos = true; break; }
             }
             if (rt_chain_blocks >= 2 && !b1_has_eos && df_max_k == P && tree_budget >= 12 &&
-                s_b1_all >= 0.25f && (old_pos + P + P) < I.ctx_limit) {
+                s_b1_all >= 0.45f && (old_pos + P + P) < I.ctx_limit) {
                 const int b2_anchor = vt[static_cast<size_t>(P)];
                 run_df_step_cb(old_pos + P, b2_anchor, /*commit_pending=*/false);
                 const DraftDist* dds2 = static_cast<const DraftDist*>([(id<MTLBuffer>)D.buf_draft_dists contents]);
@@ -1001,7 +1006,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
             auto score_off_spine = [&](int pos_idx, int par_tok, DraftDist& out_dd) -> bool {
                 if (pos_idx < 0 || pos_idx >= df_max_k) return false;
                 D.engine->score_position_for_parent(
-                    pos_idx, par_tok, b1_cands.data(), b1_sel_h.data(), out_dd,
+                    pos_idx, par_tok, D.b1_cands_buf.data(), D.b1_sel_h_buf.data(), out_dd,
                     !is_greedy, sc.temperature, sc.top_k, sc.top_p, sc.repeat_penalty, sc.presence_penalty,
                     &anchor_token, 1, seen_ptr, seen_len, static_cast<int>(D.sel_top_k));
                 return out_dd.count > 0u;
@@ -1013,7 +1018,7 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
                 b2_len > 0 ? b2_dists : nullptr, b2_len,
                 copy_ptr, copy_len, copy_p,
                 tree_budget, is_greedy, D.dyn, rt_dyn_horizon, extra_draft_rho,
-                score_off_spine);
+                score_off_spine, fused_cap);
 
             // Populate Qwen4 VerifyTree & token array.
             vt.resize(static_cast<size_t>(tree_plan.n_nodes));

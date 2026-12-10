@@ -291,7 +291,7 @@ void test_gdn_and_attn_trees(mi::MetalContext& ctx) {
         id<MTLBuffer> x_one = make_shared(dev, bd.D * 2u, keepalive);
         id<MTLBuffer> y_one = make_shared(dev, bd.D * 4u, keepalive);
 
-        for (uint32_t M : {16u, 24u}) {
+        for (uint32_t M : {8u, 16u, 24u}) {
             const q4m::VerifyTree tree = make_branching_tree(M);
             id<MTLBuffer> x_tree = make_shared(dev, M * bd.D * 2u, keepalive);
             id<MTLBuffer> y_tree = make_shared(dev, M * bd.D * 4u, keepalive);
@@ -313,7 +313,7 @@ void test_gdn_and_attn_trees(mi::MetalContext& ctx) {
                 static_cast<const float*>([(id<MTLBuffer>)s_tree.ssm contents]),
                 static_cast<const float*>([(id<MTLBuffer>)s_base.ssm contents]), ssm_bytes / 4u);
             check(conv_pollute == 0.0 && ssm_pollute == 0.0,
-                  M == 16u ? "gdn_tree_m16_zero_state_pollution" : "gdn_tree_m24_zero_state_pollution",
+                  M == 8u ? "gdn_tree_m8_zero_state_pollution" : (M == 16u ? "gdn_tree_m16_zero_state_pollution" : "gdn_tree_m24_zero_state_pollution"),
                   std::max(conv_pollute, ssm_pollute));
 
             // 1b. Verify EVERY node u matches sequential M=1 along root-to-u path.
@@ -335,12 +335,12 @@ void test_gdn_and_attn_trees(mi::MetalContext& ctx) {
                 max_node_err = std::max(max_node_err, err);
             }
             check(max_node_err < 2e-3,
-                  M == 16u ? "gdn_tree_m16_all_nodes_vs_seq_m1" : "gdn_tree_m24_all_nodes_vs_seq_m1",
+                  M == 8u ? "gdn_tree_m8_all_nodes_vs_seq_m1" : (M == 16u ? "gdn_tree_m16_all_nodes_vs_seq_m1" : "gdn_tree_m24_all_nodes_vs_seq_m1"),
                   max_node_err);
 
-            // 1c. Standalone non-linear path commit P = [0, 2, 6, 11] + follow-up M=1 decode.
+            // 1c. Standalone non-linear path commit P = [0, 2, 6] (M=8) or [0, 2, 6, 11] (M>=16) + follow-up M=1 decode.
             q4m::VerifyCommitPath P{};
-            P.keep = 4;
+            P.keep = (M == 8u) ? 3u : 4u;
             P.is_linear = false;
             P.path[0] = 0; P.path[1] = 2; P.path[2] = 6; P.path[3] = 11;
 
@@ -374,11 +374,11 @@ void test_gdn_and_attn_trees(mi::MetalContext& ctx) {
             const double next_ssm_err = max_abs_diff_f32(static_cast<const float*>([(id<MTLBuffer>)s_tree.ssm contents]),
                                                          static_cast<const float*>([(id<MTLBuffer>)s_ref.ssm contents]), ssm_bytes / 4u);
             check(next_y_err < 2e-3 && next_conv_err < 1e-3 && next_ssm_err < 2e-3,
-                  M == 16u ? "gdn_tree_m16_standalone_commit_path_rollback" : "gdn_tree_m24_standalone_commit_path_rollback",
+                  M == 8u ? "gdn_tree_m8_standalone_commit_path_rollback" : (M == 16u ? "gdn_tree_m16_standalone_commit_path_rollback" : "gdn_tree_m24_standalone_commit_path_rollback"),
                   std::max({next_y_err, next_conv_err, next_ssm_err}));
 
-            // 1d. Fused deferred commit on next round's encode_gdn_verify_tree(..., &P)!
-            if (M == 16u) {
+            // 1d. Fused deferred commit on next round's encode_gdn_verify_tree(..., &P) for BOTH M=8 (m8_f32) and M=16 (m16)!
+            if (M == 8u || M == 16u) {
                 q4m::GdnState s_fused = br.new_gdn_state();
                 q4m::GdnVerify gv_fused = br.new_gdn_verify();
                 clone_gdn(s_base, s_fused);
@@ -388,11 +388,11 @@ void test_gdn_and_attn_trees(mi::MetalContext& ctx) {
                     br.encode_gdn_verify_tree(enc, gw, s_fused, x_tree, y_tree, tree, gv_fused);
                 });
 
-                // Round 2: another branching tree, fusing deferred commit of P = [0, 2, 6, 11]!
-                const q4m::VerifyTree tree2 = make_branching_tree(16u);
-                id<MTLBuffer> x_tree2 = make_shared(dev, 16u * bd.D * 2u, keepalive);
-                id<MTLBuffer> y_tree2 = make_shared(dev, 16u * bd.D * 4u, keepalive);
-                fill_half_rows(x_tree2, 16u);
+                // Round 2: another branching tree, fusing deferred commit of P!
+                const q4m::VerifyTree tree2 = make_branching_tree(M);
+                id<MTLBuffer> x_tree2 = make_shared(dev, M * bd.D * 2u, keepalive);
+                id<MTLBuffer> y_tree2 = make_shared(dev, M * bd.D * 4u, keepalive);
+                fill_half_rows(x_tree2, M);
 
                 run_cb(queue, [&](id<MTLComputeCommandEncoder> enc) {
                     br.encode_gdn_verify_tree(enc, gw, s_fused, x_tree2, y_tree2, tree2, gv_fused, nil, nil, &P);
@@ -407,7 +407,6 @@ void test_gdn_and_attn_trees(mi::MetalContext& ctx) {
                         br.encode_gdn(enc, gw, s_after_P, x_one, y_one, 1u);
                     });
                 }
-                // After Round 2, s_fused persistent state must equal s_after_P (committed P, zero pollution from tree2)!
                 const double fused_state_err = std::max(
                     max_abs_diff_f32(static_cast<const float*>([(id<MTLBuffer>)s_fused.conv contents]),
                                      static_cast<const float*>([(id<MTLBuffer>)s_after_P.conv contents]), conv_bytes / 4u),
@@ -417,7 +416,7 @@ void test_gdn_and_attn_trees(mi::MetalContext& ctx) {
                 double max_r2_err = 0.0;
                 const __fp16* xt2_ptr = static_cast<const __fp16*>([x_tree2 contents]);
                 const float*  yt2_ptr = static_cast<const float*>([y_tree2 contents]);
-                for (uint32_t u = 0; u < 16u; ++u) {
+                for (uint32_t u = 0; u < M; ++u) {
                     clone_gdn(s_after_P, s_ref);
                     for (uint32_t d = 0; d <= tree2.depth[u]; ++d) {
                         const uint32_t anc = tree2.anc_at_depth[u * 32u + d];
@@ -431,7 +430,7 @@ void test_gdn_and_attn_trees(mi::MetalContext& ctx) {
                     max_r2_err = std::max(max_r2_err, err);
                 }
                 check(fused_state_err < 2e-3 && max_r2_err < 2e-3,
-                      "gdn_tree_m16_fused_deferred_commit_next_round",
+                      M == 8u ? "gdn_tree_m8_fused_deferred_commit_next_round" : "gdn_tree_m16_fused_deferred_commit_next_round",
                       std::max(fused_state_err, max_r2_err));
             }
         }

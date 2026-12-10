@@ -144,7 +144,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         cut(kProfCommit);
     }
     if (mtp.commit) {
-        const bool tree_gdn_path = is_tree || (verify && M >= 9u && M <= q4m::Branches::kVerifyRows);
+        const bool tree_gdn_path = is_tree || (verify && M > q4m::Branches::kDecodeRows && M <= q4m::Branches::kVerifyRows);
         const bool can_fuse_gdn = tree_gdn_path || (small && mtp.commit_path.is_linear);
         if (can_fuse_gdn) {
             gdn_flush_keep = mtp.keep;

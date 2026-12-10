@@ -818,8 +818,9 @@ void Branches::encode_gdn(id<MTLComputeCommandEncoder> enc, const GdnWeights& w,
 void Branches::encode_gdn_verify(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, id y, uint32_t M,
                                  GdnVerify& v, id h, id inject, uint32_t flush_keep) {
     const Impl& I = *impl_;
-    // For M >= 9 (e.g. M=9..32 linear verify / ContextCopy V2), route through Tree-WY M<=32 hardware MMA!
-    if (M >= 9u && M <= kVerifyRows && I.gdn_exec.has_tree_m32()) {
+    // Keep linear M <= kDecodeRows (16) on fused single-dispatch core_m8 (4.51 ms at M=16);
+    // route M > kDecodeRows (17..32) linear verify through Tree-WY M<=32 hardware MMA.
+    if (M > kDecodeRows && M <= kVerifyRows && I.gdn_exec.has_tree_m32()) {
         const VerifyTree lin_tree = VerifyTree::make_linear(M);
         const VerifyCommitPath lin_flush = VerifyCommitPath::make_linear(flush_keep);
         encode_gdn_verify_tree(enc, w, s, x, y, lin_tree, v, h, inject, flush_keep > 0u ? &lin_flush : nullptr);
@@ -1050,14 +1051,20 @@ void Branches::encode_gdn_verify_tree(id<MTLComputeCommandEncoder> enc, const Gd
     if (flush_path != nullptr) {
         for (uint32_t i = 0u; i < flush_path->keep && i < 32u; ++i) rt.prev_path[i] = flush_path->path[i];
     }
-    const size_t w_bytes = size_t(d.Hv) * 32u * d.Dk * sizeof(float);
     I.gdn_exec.encode_tree_prework_m32(enc, qkv_dst, w.conv_w, s.conv, s.conv_next, I.a, I.b, w.A_log, w.dt_bias,
                                        rt.flush_keep > 0u ? v.qkv[prev_bank] : I.dummy, v.tape[next_bank], I.q, rt);
     barrier(enc);
-    I.gdn_exec.encode_tree_wy_factor_m32(enc, I.q, v.tape[next_bank], I.qkv, 0u, I.qkv, w_bytes, I.gn, 0u, I.wy_decay, 0u, rt);
-    barrier(enc);
-    I.gdn_exec.encode_tree_wy_verify_m32(enc, I.q, I.qkv, 0u, I.qkv, w_bytes, I.gn, 0u, I.wy_decay, 0u,
-                                         s.ssm, I.yg, s.ssm, rt.flush_keep > 0u ? v.tape[prev_bank] : I.dummy, rt);
+    if (M <= 8u) {
+        I.gdn_exec.encode_tree_wy_verify_m8_f32(enc, I.q, v.tape[next_bank], s.ssm, I.yg, s.ssm,
+                                                rt.flush_keep > 0u ? v.tape[prev_bank] : I.dummy, rt);
+    } else {
+        const uint32_t bm = (M <= 16u) ? 16u : 32u;
+        const size_t w_bytes = size_t(d.Hv) * bm * d.Dk * sizeof(float);
+        I.gdn_exec.encode_tree_wy_factor_m32(enc, I.q, v.tape[next_bank], I.qkv, 0u, I.qkv, w_bytes, I.gn, 0u, I.wy_decay, 0u, rt);
+        barrier(enc);
+        I.gdn_exec.encode_tree_wy_verify_m32(enc, I.q, I.qkv, 0u, I.qkv, w_bytes, I.gn, 0u, I.wy_decay, 0u,
+                                             s.ssm, I.yg, s.ssm, rt.flush_keep > 0u ? v.tape[prev_bank] : I.dummy, rt);
+    }
     barrier(enc);
     I.gdn_exec.encode_gated_norm(enc, I.yg, 0u, I.z, w.norm, I.gn, M, d.eps, /*use_f16=*/false);
     if (rt.flush_keep > 0u) std::swap(s.conv, s.conv_next);
@@ -1561,12 +1568,9 @@ void Branches::encode_attn_sparse(id<MTLComputeCommandEncoder> enc, const KvCach
     I.qsa.encode_select(enc, c.idx, M, pos, 3, phys_pt);
     barrier(enc);
     // Each token reads at most topk + 1 blocks; one threadgroup per (token, KV head) and split.
-    // Saturate all GPU cores when M * Hkv < 2 * gpu_cores (e.g. M=16, Hkv=2 on 40-core M4 Max -> splits=2).
     const QsaDims& qd = I.qsa.dims();
-    uint32_t splits = choose_splits((qd.topk + 1u) * qd.compress, M, d.Hq, d.Hkv, d.Dh, I.gpu_cores, I.bw_gbs, kMaxSplitSlots,
-                                    d.Hq / d.Hkv, d.kv_bits);
-    const uint32_t max_sp_ws = std::max(1u, kMaxSplitSlots / std::max(1u, M * d.Hq));
-    if (M * d.Hkv < 2u * I.gpu_cores && splits == 1u && max_sp_ws >= 2u) splits = 2u;
+    const uint32_t splits = choose_splits((qd.topk + 1u) * qd.compress, M, d.Hq, d.Hkv, d.Dh, I.gpu_cores, I.bw_gbs, kMaxSplitSlots,
+                                          d.Hq / d.Hkv, d.kv_bits);
     id kv0 = d.paged_kv ? c.buf_slab_table : c.k;
     id kv1 = d.paged_kv ? phys_pt : c.v;
     I.qsa.encode_attn(enc, aq, kv0, kv1, gate, splits == 1u ? ao : I.split_o, splits == 1u ? I.dummy : I.split_lse, M, pos, splits);
