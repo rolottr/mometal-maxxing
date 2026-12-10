@@ -146,7 +146,7 @@ struct DFlashPipelines {
 
 class DFlashEngine {
 public:
-    DFlashEngine(MetalContext& ctx, const std::string& dflash_dir);
+    DFlashEngine(MetalContext& ctx, const std::string& dflash_dir, int dflash_bits = 0);
     ~DFlashEngine();
 
     DFlashEngine(const DFlashEngine&) = delete;

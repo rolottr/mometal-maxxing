@@ -470,6 +470,8 @@ struct Qwen4Model::Impl {
         static constexpr uint32_t kMaxSplitSlots = 8192u;
         static constexpr uint32_t kCtxChunk = 256u;
         bool on = false;
+        int bits_req = 0;  // 0 = auto, 8 = Q8 draft head, 4 = OLS Q4 + Q4_g32 draft head
+        q4m::Q4W lm_head;  // optional dedicated draft LM head (e.g. Q4_g32 while target lm_head stays Q8_g32)
         std::unique_ptr<DFlashEngine> engine;
         uint32_t sel_top_k = 16u, fc_sk = 2u, down_sk = 2u, cap_rows = 0u;
         int kv_len = 0, ring_valid_from = 0, pending_commit = 0, pending_pos = 0, prefill_keep_from = 0;
@@ -534,7 +536,7 @@ struct Qwen4Model::Impl {
     void encode_edit(id<MTLComputeCommandEncoder> enc, int32_t slot, float scale, id y_buf, id h_buf, id inj_buf, uint32_t M) const;
 
     mi::spec::LogitCompactor compactor;
-    void load_dflash(const std::string& model_dir, const std::string& dflash_dir);
+    void load_dflash(const std::string& model_dir, const std::string& dflash_dir, int dflash_bits = 0);
     void init_dflash_runtime(id<MTLDevice> dev, int n_gdn, int vocab);
     void init_verify_compact(int vocab);
     const float* read_private_vlogits_row(uint32_t row) const {

@@ -871,9 +871,85 @@ bool validate_q4_cache_header(const DFlashQ4CacheHeader& h,
            h.source_meta_hash == exp_source_meta_hash;
 }
 
+void quantize_generic_row_q4_g64_ols(const uint8_t* src_row, DType dtype, uint32_t K,
+                                     uint32_t* dst_w, uint16_t* dst_s, uint16_t* dst_b) {
+    if ((K & 63u) != 0u) return;
+    const uint32_t num_groups = K >> 6;
+    for (uint32_t g = 0; g < num_groups; ++g) {
+        float vals[64];
+        float lo = std::numeric_limits<float>::infinity();
+        float hi = -std::numeric_limits<float>::infinity();
+        float wm = 0.0f;
+        const uint32_t base = g << 6;
+        for (uint32_t i = 0; i < 64u; ++i) {
+            float x = 0.0f;
+            if (dtype == DType::BF16) x = bf16_bits_to_f32(load_u16_unaligned(src_row + (base + i) * 2u));
+            else if (dtype == DType::F16) x = f16_bits_to_f32(load_u16_unaligned(src_row + (base + i) * 2u));
+            else x = load_f32_unaligned(src_row + (base + i) * 4u);
+            if (!std::isfinite(x)) x = 0.0f;
+            vals[i] = x;
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+            wm += x;
+        }
+        wm *= (1.0f / 64.0f);
+        uint16_t s_bf = f32_to_bf16_rne((hi > lo) ? ((hi - lo) * (1.0f / 15.0f)) : 0.0f);
+        uint16_t b_bf = f32_to_bf16_rne(lo);
+        float sc = bf16_bits_to_f32(s_bf), bi = bf16_bits_to_f32(b_bf);
+        uint8_t q[64];
+        auto assign_q = [&](float sc_v, float bi_v) {
+            const float inv = (sc_v >= kDFlashMinQ4Scale) ? (1.0f / sc_v) : 0.0f;
+            for (uint32_t i = 0; i < 64u; ++i) {
+                const long qi = std::lrintf((vals[i] - bi_v) * inv);
+                q[i] = static_cast<uint8_t>(std::clamp<long>(qi, 0L, 15L));
+            }
+        };
+        assign_q(sc, bi);
+        if (std::isfinite(sc) && sc >= kDFlashMinQ4Scale) {
+            for (int it = 0; it < 2; ++it) {
+                float qm = 0.0f;
+                for (uint32_t i = 0; i < 64u; ++i) qm += static_cast<float>(q[i]);
+                qm *= (1.0f / 64.0f);
+                float num = 0.0f, den = 0.0f;
+                for (uint32_t i = 0; i < 64u; ++i) {
+                    const float qd = static_cast<float>(q[i]) - qm;
+                    num += qd * (vals[i] - wm);
+                    den += qd * qd;
+                }
+                if (den <= 0.0f) break;
+                const float sc_opt = num / den;
+                const float bi_opt = wm - sc_opt * qm;
+                const uint16_t sc_c = f32_to_bf16_rne(sc_opt);
+                const uint16_t bi_c = f32_to_bf16_rne(bi_opt);
+                const float sc_cf = bf16_bits_to_f32(sc_c);
+                const float bi_cf = bf16_bits_to_f32(bi_c);
+                if (!std::isfinite(sc_cf) || sc_cf < kDFlashMinQ4Scale || !std::isfinite(bi_cf)) break;
+                s_bf = sc_c; b_bf = bi_c;
+                sc = sc_cf; bi = bi_cf;
+                assign_q(sc, bi);
+            }
+        }
+        uint32_t* gw = dst_w + (static_cast<size_t>(g) << 3);
+        if (!std::isfinite(sc) || sc < kDFlashMinQ4Scale) {
+            dst_s[g] = 0u;
+            dst_b[g] = std::isfinite(bi) ? b_bf : 0u;
+            std::memset(gw, 0, 8u * sizeof(uint32_t));
+            continue;
+        }
+        dst_s[g] = s_bf;
+        dst_b[g] = b_bf;
+        for (uint32_t w = 0; w < 8u; ++w) {
+            uint32_t packed = 0u;
+            for (uint32_t i = 0; i < 8u; ++i) packed |= static_cast<uint32_t>(q[w * 8u + i]) << (4u * i);
+            gw[w] = packed;
+        }
+    }
+}
+
 } // namespace
 
-DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
+DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir, int dflash_bits) {
+    const bool use_ols_q4 = (dflash_bits == 4);
     auto t0 = std::chrono::steady_clock::now();
 
     try {
@@ -1779,7 +1855,9 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
             const uint32_t total_job_count = static_cast<uint32_t>(q4_jobs.size() + tile_jobs.size());
             const size_t cache_file_bytes = kDFlashQ4CacheHeaderBytes + q4_cursor;
             const std::string cache_dir  = dflash_q4_cache_dir();
-            const uint64_t cache_fp = tile_mlp ? (fingerprint_ ^ 0x54494C4551343238ull) : fingerprint_;
+            if (use_ols_q4) layout_hash = fnv1a_update(layout_hash, "OLS_Q4_V1", 9);
+            const uint64_t cache_fp = (tile_mlp ? (fingerprint_ ^ 0x54494C4551343238ull) : fingerprint_)
+                                    ^ (use_ols_q4 ? 0x4F4C535134563100ull : 0ull);
             const std::string cache_path = cache_dir.empty() ? std::string() : dflash_q4_cache_path(cache_dir, cache_fp);
             id<MTLDevice> dev = (id<MTLDevice>)ctx.device();
 
@@ -1886,14 +1964,25 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
                                 const uint32_t w_stride = K >> 3;
                                 const uint32_t g_stride = K >> 6;
                                 for (uint32_t r = sl.row0; r < sl.row1; ++r) {
-                                    quantize_generic_row_q4_g64(
-                                        src_base + static_cast<size_t>(r) * src_row_bytes,
-                                        j.src->dtype,
-                                        K,
-                                        w_base + static_cast<size_t>(r) * w_stride,
-                                        s_base + static_cast<size_t>(r) * g_stride,
-                                        b_base + static_cast<size_t>(r) * g_stride
-                                    );
+                                    if (use_ols_q4) {
+                                        quantize_generic_row_q4_g64_ols(
+                                            src_base + static_cast<size_t>(r) * src_row_bytes,
+                                            j.src->dtype,
+                                            K,
+                                            w_base + static_cast<size_t>(r) * w_stride,
+                                            s_base + static_cast<size_t>(r) * g_stride,
+                                            b_base + static_cast<size_t>(r) * g_stride
+                                        );
+                                    } else {
+                                        quantize_generic_row_q4_g64(
+                                            src_base + static_cast<size_t>(r) * src_row_bytes,
+                                            j.src->dtype,
+                                            K,
+                                            w_base + static_cast<size_t>(r) * w_stride,
+                                            s_base + static_cast<size_t>(r) * g_stride,
+                                            b_base + static_cast<size_t>(r) * g_stride
+                                        );
+                                    }
                                 }
                             }
                         });

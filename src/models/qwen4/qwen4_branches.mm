@@ -94,14 +94,22 @@ struct Branches::Impl {
         if ((head_max == nil && head_mma8 == nil && head_rows_m[0] == nil) || head.out != head_n || head.in != head_k)
             throw std::runtime_error("qwen4: the LM head kernels were not generated for this weight");
         if (parts_row0 + M > kVerifyRows) throw std::runtime_error("qwen4: LM head rows past the argmax scratch");
-        const bool use_t288 = (M >= 2u && M <= 8u && head.tile.valid() && head.bits == 4u && head.group_size == 64u && head_t288_max != nil);
+        const bool use_q6 = (head.bits == 6u && head.tile.valid());
+        const bool use_t288 = (!use_q6 && M >= 2u && M <= 8u && head.tile.valid() && head.bits == 4u && head.group_size == 64u && head_t288_max != nil);
         const bool use_mma16 = (M >= 9u && M <= 16u && head_mma16 != nil);
         const bool use_mma8 = use_t288 || (M >= 2u && M <= 8u && head_mma8 != nil);
         const bool use_mma = use_mma16 || use_mma8;
         const uint32_t n_tg = use_mma ? ceil_div(head.out, 32u) : ceil_div(head.out, 8u);
         const size_t parts_off = size_t(parts_row0) * ceil_div(head.out, 8u) * 8u;   // ArgmaxOut is 8 bytes
         const QmmParams qp{M, head.out, head.in, write_logits ? 0u : 1u};
-        if (use_t288) {
+        if (use_q6) {
+            id pso = use_mma16 ? head_mma16 : (use_mma8 ? head_mma8 : head_max);
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
+            bind_buffers(enc, {head.tile, {x, x_off}, {logits, logits_off}, {parts, parts_off}});
+            [enc setBytes:&qp length:sizeof(qp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1)
+                threadsPerThreadgroup:use_mma ? MTLSizeMake(256, 1, 1) : MTLSizeMake(32, 4, 1)];
+        } else if (use_t288) {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)head_t288_max];
             bind_buffers(enc, {head.tile, {x, x_off}, {logits, logits_off}, {parts, parts_off}});
             [enc setBytes:&qp length:sizeof(qp) atIndex:4];
@@ -382,7 +390,18 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
                 {mi::fc::FC_DIM_N, head->out}, {mi::fc::FC_DIM_K, head->in}
             };
             if (head->group_size != 64u) head_u32.emplace_back(mi::fc::FC_GROUP_SIZE, head->group_size);
-            if (head->bits == 8u) {
+            if (head->bits == 6u && head->tile.valid()) {
+                I.head_max = make_tfc_pipeline(
+                    dev, tfc_head_lib, "tfc_head_q6_gemv1_argmax", head_u32, {}, 0x1u, true);
+                if (head->in % 256u == 0u) {
+                    I.head_mma8 = make_tfc_pipeline(
+                        dev, tfc_head_lib, "tfc_head_q6_mma_max", head_u32, {}, 0x1u, true);
+                    I.head_mma16 = make_tfc_pipeline(
+                        dev, tfc_head_lib, "tfc_head_q6_mma16_max", head_u32, {}, 0x1u, true);
+                    if (I.head_mma16 != nil && [(id<MTLComputePipelineState>)I.head_mma16 maxTotalThreadsPerThreadgroup] < 256u)
+                        I.head_mma16 = nil;
+                }
+            } else if (head->bits == 8u) {
                 I.head_max = make_tfc_pipeline(
                     dev, tfc_head_lib, head_a2 ? "tfc_head_q8_gemv1_argmax_a2" : "tfc_head_q8_gemv1_argmax", head_u32,
                     {{mi::fc::FC_ALIGNED16, head_a16}}, 0x7u, true);
@@ -1492,8 +1511,13 @@ void Branches::encode_head_argmax(id<MTLComputeCommandEncoder> enc, const Q4W& h
     const uint32_t n_tg = ceil_div(head.out, 8u);
     const QmmParams qp{1u, head.out, head.in, skip_logits ? 1u : 0u};   // add_residual=1 skips writing [V] shared logits
     [enc setComputePipelineState:(id<MTLComputePipelineState>)I.head_max];
-    bind_buffers(enc, {head.w, head.s, head.b, {x, x_off}, {logits, logits_off}, I.parts});
-    [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+    if (head.bits == 6u && head.tile.valid()) {
+        bind_buffers(enc, {head.tile, {x, x_off}, {logits, logits_off}, I.parts});
+        [enc setBytes:&qp length:sizeof(qp) atIndex:4];
+    } else {
+        bind_buffers(enc, {head.w, head.s, head.b, {x, x_off}, {logits, logits_off}, I.parts});
+        [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+    }
     [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     barrier(enc);
     [enc setComputePipelineState:(id<MTLComputePipelineState>)I.argmax2];

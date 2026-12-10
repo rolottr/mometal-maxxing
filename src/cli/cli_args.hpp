@@ -87,6 +87,8 @@ inline void print_usage() {
         "  --ple-resident         Qwen4: load PLE n-gram tables into owned anonymous RAM via parallel pread (requires >=48 GB RAM; default: off / mmap)\n"
         "  --hc-bits N            Qwen4 HyperConnection mixer precision: 16|8|6|4 (default: 8 on BF16 HC)\n"
         "  --moe-bits MODE        Qwen4 routed MoE expert precision: auto|4|4g64|3|2.5 (default: auto)\n"
+        "  --head-bits N          Qwen4 LM head precision: 8|6|4 (default: native / 8)\n"
+        "  --dflash-bits MODE     Qwen4 DFlash 2 drafter precision: auto|8|4 (default: auto)\n"
         "  --max-batch N          serve: concurrent requests with isolated model state, 1..4 (default: 1 = one at a time);\n"
         "                         their decode steps share batched forward passes when the model supports it\n"
     );
@@ -196,6 +198,8 @@ struct CliOptions {
     bool ple_resident = false;
     int hc_bits = 0; // 0 = auto (8 on BF16 HC), else 16|8|6|4
     std::string moe_bits = "auto"; // auto|4|4g64|3|2.5
+    int head_bits = 0; // 0 = auto (native), else 8|6|4
+    std::string dflash_bits = "auto"; // auto|8|4
     int max_batch = 1;
     SamplerConfig sc{0.0f, 20, 0.95f, 0.0f, 1.0f, 42};
     // Byte cap of the disk prefix cache, from --max-disk-cache-gb.
@@ -313,6 +317,8 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
             else if (a == "--ple-resident") ple_resident = true;
             else if (a == "--hc-bits") hc_bits = parse_strict_int(next(), a);
             else if (a == "--moe-bits") moe_bits = next();
+            else if (a == "--head-bits") head_bits = parse_strict_int(next(), a);
+            else if (a == "--dflash-bits") dflash_bits = next();
             else if (a == "--max-batch") max_batch = parse_strict_int(next(), a);
             else if (model_dir.empty() && !a.empty() && a[0] != '-') {
                 model_dir = a;
@@ -394,6 +400,14 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
     }
     if (moe_bits != "auto" && moe_bits != "4" && moe_bits != "4g64" && moe_bits != "3" && moe_bits != "2.5") {
         std::fprintf(stderr, "Error: --moe-bits must be auto, 4, 4g64, 3, or 2.5 (got \"%s\").\n", moe_bits.c_str());
+        return false;
+    }
+    if (head_bits != 0 && head_bits != 8 && head_bits != 6 && head_bits != 4) {
+        std::fprintf(stderr, "Error: --head-bits must be 8, 6, or 4 (got %d).\n", head_bits);
+        return false;
+    }
+    if (dflash_bits != "auto" && dflash_bits != "8" && dflash_bits != "4") {
+        std::fprintf(stderr, "Error: --dflash-bits must be auto, 8, or 4 (got \"%s\").\n", dflash_bits.c_str());
         return false;
     }
     if (port < 1 || port > 65535) {

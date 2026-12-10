@@ -114,8 +114,8 @@ struct Core {
     Dims d;
     MoeShape shape;
     id<MTLComputePipelineState> pso[MOE_COUNT] = {};
-    id<MTLComputePipelineState> f_router1[3] = {}, f_gu[3] = {}, f_dn[3] = {};  // M=1..16 decode (f_gu: M=5..16 fused-topk R=2, NSG=4) [0=a1, 1=a2, 2=a16]
-    id<MTLComputePipelineState> f_gu1[3] = {}, f_dn1[3] = {};                   // M=1 tuned decode (fused sh_gate/up + top-K) [0=a1, 1=a2, 2=a16]
+    id<MTLComputePipelineState> f_router1[3] = {}, f_gu[3] = {}, f_dn[4] = {};  // M=1..16 decode [0=a1, 1=a2, 2=a16, 3=routed_a16+sh_a2]
+    id<MTLComputePipelineState> f_gu1[4] = {}, f_dn1[4] = {};                   // M=1 tuned decode (fused sh_gate/up + top-K) [0..3]
     id<MTLComputePipelineState> f_gu_small[3] = {};                             // M=2..4 fused-topk gate/up (R=1, NSG=8) [0=a1, 1=a2, 2=a16]
     // M = 2..16 multi-row router + shared-expert gate/up, specialized for MR in {2, 3, 4, 8, 16}.
     static constexpr uint32_t kRouterMBuckets = 5;
@@ -273,6 +273,10 @@ struct Core {
                     if (p16.maxTotalThreadsPerThreadgroup >= 256u) f_router_nb_m16[tier] = p16;
                 }
             }
+            // Tier 3: routed weights 16B-aligned (e.g. MoeQuantCache) + shared expert 2B-aligned (donedynamics).
+            f_gu1[3] = mk_dec("tfc_q4d_moe_gu_sh1_r1_nsg4_a2", true, true, 0xFFFu, 32 * gu1_nsg);
+            f_dn1[3] = mk_dec(dn1_base + (dec_np1 <= 2u ? "_a2" : ""), true, true, 0x3Fu, 32 * dn1_nsg, true);
+            f_dn[3]  = mk_dec(dn_base  + (dec_np  <= 2u ? "_a2" : ""), true, true, 0x3Fu, 32 * dn_nsg, true);
         }
         const size_t R = d.max_rows, K = d.K, slots_n = R * (K + 1);
         max_items = std::max(moe_max_items(shape, d.max_rows, MOE_BM), moe_max_items(shape, d.max_rows, MOE_BMV));
@@ -590,11 +594,15 @@ struct Core {
         const int r_tier  = (a16({&w.router}) && q4_a16({&w.sh_router, &w.sh_gate, &w.sh_up})) ? 2
                           : ((((w.router.offset & 1u) == 0u) && q4_a2({&w.sh_router, &w.sh_gate, &w.sh_up})) ? 1 : 0);
         const int gu_tier = q4_tier({&w.gate, &w.up});
-        const int dn_tier = q4_tier({&w.down, &w.sh_down});
+        const int dn_tier = q4_a16({&w.down, &w.sh_down}) ? 2
+                          : ((q4_a16({&w.down}) && q4_a2({&w.sh_down})) ? 3
+                          : (q4_a2({&w.down, &w.sh_down}) ? 1 : 0));
         if (M == 1u) {
             const int r1_tier = (a16({&w.router}) && q4_a16({&w.sh_router})) ? 2
                               : ((((w.router.offset & 1u) == 0u) && q4_a2({&w.sh_router})) ? 1 : 0);
-            const int gu1_tier = q4_tier({&w.gate, &w.up, &w.sh_gate, &w.sh_up});
+            const int gu1_tier = q4_a16({&w.gate, &w.up, &w.sh_gate, &w.sh_up}) ? 2
+                               : ((q4_a16({&w.gate, &w.up}) && q4_a2({&w.sh_gate, &w.sh_up})) ? 3
+                               : (q4_a2({&w.gate, &w.up, &w.sh_gate, &w.sh_up}) ? 1 : 0));
             [enc setComputePipelineState:f_router1[r1_tier]];
             bind_buffers(enc, {w.router, x, logits, w.sh_router.w, w.sh_router.s, w.sh_router.b, sg});
             bind_buffers(enc, {w.sh_gate.w, w.sh_gate.s, w.sh_gate.b, w.sh_up.w, w.sh_up.s, w.sh_up.b, mid}, 8);

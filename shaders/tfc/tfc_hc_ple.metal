@@ -3081,16 +3081,14 @@ inline constexpr ulong hc_qhc_sb_bytes() {
     return (BITS == 8u) ? 320ul : ((BITS == 6u) ? 256ul : 192ul);
 }
 
-inline float4 hc_q6_4f(uint lo16, uint hi8) {
-    const uint4 lo = (uint4(lo16) >> uint4(0u, 4u, 8u, 12u)) & 0xFu;
-    const uint4 hi = ((uint4(hi8) >> uint4(0u, 2u, 4u, 6u)) & 0x3u) << 4u;
-    return float4(lo | hi);
-}
-
-inline half4 hc_q6_4h(uint lo16, uint hi8, half sc, half bi) {
-    const uint4 lo = (uint4(lo16) >> uint4(0u, 4u, 8u, 12u)) & 0xFu;
-    const uint4 hi = ((uint4(hi8) >> uint4(0u, 2u, 4u, 6u)) & 0x3u) << 4u;
-    return fma(half4(lo | hi), sc, bi);
+inline void hc_q6_u8h(uint lo, uint hi, thread half4& h0, thread half4& h1) {
+    const half2 c1024 = half2(1024.0h);
+    const half2 p0 = as_type<half2>(( lo         & 0x000F000Fu) | ((hi << 4u) & 0x00300030u) | 0x64006400u) - c1024;
+    const half2 p1 = as_type<half2>(((lo >> 4u)  & 0x000F000Fu) | ((hi << 2u) & 0x00300030u) | 0x64006400u) - c1024;
+    const half2 p2 = as_type<half2>(((lo >> 8u)  & 0x000F000Fu) | ( hi        & 0x00300030u) | 0x64006400u) - c1024;
+    const half2 p3 = as_type<half2>(((lo >> 12u) & 0x000F000Fu) | ((hi >> 2u) & 0x00300030u) | 0x64006400u) - c1024;
+    h0 = half4(p0.x, p1.x, p2.x, p3.x);
+    h1 = half4(p0.y, p1.y, p2.y, p3.y);
 }
 
 template <uint BITS>
@@ -3102,11 +3100,14 @@ inline float hc_qhc_dot16(const device uchar* bp, uint q, float4 x0, float4 x1, 
         const float d1 = dot(float4(as_type<uchar4>(wq.z)), x2) + dot(float4(as_type<uchar4>(wq.w)), x3);
         return fma(float(sb.x), d0 + d1, float(sb.y) * xs);
     } else if (BITS == 6u) {
-        const uint2 lo4 = *(const device uint2*)(bp + q * 8u);
-        const uint  hi2 = *(const device uint*)(bp + 128u + q * 4u);
-        const half2 sb  = *(const device half2*)(bp + 192u + q * 4u);
-        const float d0 = dot(hc_q6_4f(lo4.x, hi2), x0) + dot(hc_q6_4f(lo4.x >> 16u, hi2 >> 8u), x1);
-        const float d1 = dot(hc_q6_4f(lo4.y, hi2 >> 16u), x2) + dot(hc_q6_4f(lo4.y >> 16u, hi2 >> 24u), x3);
+        // Single 128-bit uint4 load per 16-weight group (lo0, lo1, hi2_paired, half2(sc, bi))
+        const uint4 v = *(const device uint4*)(bp + q * 16u);
+        const half2 sb = as_type<half2>(v.w);
+        half4 h0, h1, h2, h3;
+        hc_q6_u8h(v.x, v.z,       h0, h1);
+        hc_q6_u8h(v.y, v.z >> 8u, h2, h3);
+        const float d0 = dot(float4(h0), x0) + dot(float4(h1), x1);
+        const float d1 = dot(float4(h2), x2) + dot(float4(h3), x3);
         return fma(float(sb.x), d0 + d1, float(sb.y) * xs);
     } else {
         const uint2 lo4 = *(const device uint2*)(bp + q * 8u);
@@ -3131,13 +3132,14 @@ inline void hc_qhc_dequant16(const device uchar* bp, uint q, thread half4& h0, t
         h2 = fma(half4(as_type<uchar4>(wq.z)), sc_h, bi_h);
         h3 = fma(half4(as_type<uchar4>(wq.w)), sc_h, bi_h);
     } else if (BITS == 6u) {
-        const uint2 lo4 = *(const device uint2*)(bp + q * 8u);
-        const uint  hi2 = *(const device uint*)(bp + 128u + q * 4u);
-        const half2 sb  = *(const device half2*)(bp + 192u + q * 4u);
-        h0 = hc_q6_4h(lo4.x,         hi2,         sb.x, sb.y);
-        h1 = hc_q6_4h(lo4.x >> 16u,  hi2 >> 8u,   sb.x, sb.y);
-        h2 = hc_q6_4h(lo4.y,         hi2 >> 16u,  sb.x, sb.y);
-        h3 = hc_q6_4h(lo4.y >> 16u,  hi2 >> 24u,  sb.x, sb.y);
+        const uint4 v = *(const device uint4*)(bp + q * 16u);
+        const half2 sb = as_type<half2>(v.w);
+        hc_q6_u8h(v.x, v.z,       h0, h1);
+        hc_q6_u8h(v.y, v.z >> 8u, h2, h3);
+        h0 = fma(h0, sb.x, sb.y);
+        h1 = fma(h1, sb.x, sb.y);
+        h2 = fma(h2, sb.x, sb.y);
+        h3 = fma(h3, sb.x, sb.y);
     } else {
         const uint2 lo4 = *(const device uint2*)(bp + q * 8u);
         const half2 sb  = *(const device half2*)(bp + 128u + q * 4u);
