@@ -1,5 +1,36 @@
 # Qwen4 on M4 Max
 
+## Qwen4-35B-A3B on M4 Max · 64 GB
+
+**265.57 tok/s with DFlash 2 · 848.69 tok/s copying code · 2,861 tok/s processing a 16K prompt**
+
+The largest latency gains came from reusing context and batching requests. Reusing a cached prefix cut the wait for the first token on an 18K follow-up **from 9.48 s to 412 ms (23×)**. With four concurrent requests, the longest wait for a first token fell from **3.64 s to 302 ms**.
+
+### Throughput
+
+| Workload | Earlier tok/s | Later tok/s | Gain |
+|---|---:|---:|---:|
+| Raw decode, first g32 build → current default | [127.51](bench/results/comparison/) | [142.32](bench/results/comparison/) | **+11.6%** |
+| DFlash 2, first g32 build → current default | [227.98](bench/results/comparison/) | [265.57](bench/results/comparison/) | **+16.5%** |
+| Raw decode, first g32 build → lower-precision Q3 experts | [127.51](bench/results/comparison/) | [168.53](bench/results/w3_final/g64full_q3_hc4_h4_m1.log) | **+32.2%** |
+| High reasoning effort, presence penalty 1.5 | [133.7](bench/results/stress_mometal_donedynamics_inco_df2.json) | [174.6](bench/results/w3_final_stress.json) | **+30.6%** |
+| Code editing, 1,536 output tokens | [310.3](bench/results/stress_mometal_donedynamics_inco_df2.json) | [377.9](bench/results/w3_final_stress.json) | **+21.8%** |
+| Copy-32, 1,200 output tokens, 99.6% draft acceptance | [546.89](bench/results/w1_tree/summary.log#L74) | [848.69](bench/results/w3_final/summary.log#L59) | **+55.2%** |
+| 16K prefill, GPU only → Neural Engine + GPU | [1,946.6](bench/results/w1_ane_batch/bench_16k_ane_off.log) | [2,861.3](bench/results/w1_ane_batch/bench_16k_ane_on.log) | **+47.0%** |
+
+### Latency
+
+| Measurement | Earlier | Later | Improvement |
+|---|---:|---:|---:|
+| 18K follow-up, time to first token | [9,480.8 ms](bench/results/stress_mometal_donedynamics_inco_df2.json) | [411.8 ms](bench/results/w3_final_stress.json) | **23.0× faster** |
+| 18K cold prompt, time to first token | [9,739.8 ms](bench/results/stress_mometal_donedynamics_inco_df2.json) | [6,517.5 ms](bench/results/w3_final_stress.json) | **1.49× faster** |
+| Four concurrent requests, longest wait for a first token, serial → batched | [3,641.2 ms](bench/results/w1_ane_batch/summary.log#L155) | [302.0 ms](bench/results/w3_final/summary.log#L164) | **12.1× faster** |
+| GPU time to verify 32 tokens | [56.31 ms](bench/results/w1_tree/summary.log#L105) | [35.99 ms](bench/results/w3_final/summary.log#L62) | **36.1% less time** |
+
+**How to read the numbers.** The first two throughput rows compare three-run medians within this fork. The default changes the hyper-connection mixers from BF16 to Q8. Keeping BF16 gave **+5.3% raw** and **+3.5% with DFlash 2**. The remaining rows compare individual runs across development stages or settings. Q3 trades precision for speed. Code-edit prompts grew from 4,272 to 5,482 tokens, and the long prompts varied by about 250 tokens.
+
+**Why raw decode improved less.** [Hardware profiling](bench/results/roofline_baseline.md) put single-token decode at 79.5% of measured memory bandwidth. The expert gate and up projections and the output head each reached about 96%. That left less room to accelerate individual tokens. Copy-32 verifies many proposed tokens together, while the [cached follow-up](bench/results/w3_final/serve_8089.log#L28-L29) reused 17,408 of 18,056 prompt tokens from RAM.
+
 This directory contains the benchmark tools, run logs and local chat UI for [mometal-maxxing](https://github.com/rolottr/mometal-maxxing). The engine is a fork of [tinjakr/mometal](https://github.com/tinjakr/mometal).
 
 [Raw comparison logs](bench/results/comparison)
