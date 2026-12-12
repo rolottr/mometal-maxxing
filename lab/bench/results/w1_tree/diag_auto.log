@@ -1,0 +1,105 @@
+[qwen4] normalized mlx-vlm layout (prefix=language_model., fused_hc=80, folded_norms=124, deq_gates=40, q4_sh_gates=0)
+[tile-cache] Active MAP_SHARED cache: 1.15 GiB (362 entries, 1 MTLBuffer)
+[qwen4] Tile320+Q8HC dense cache ready (1.15 GiB mapped, 362 entries)
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=2048, Hq=16/2, D=128, rank=256, topk=16) | Q4=154.7 MiB (disk-cache MAP_SHARED hit) + F16=1.2 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 14.6 ms (12 threads)
+[qwen4] DFlash 2 loaded from /Users/dev/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe: 5 layers, block=8, causal=1, top_k=16, taps=[19,23,27,31,35]
+[qwen4] tfc: 12 linear shapes, scratch 241.0/265.2 MiB, specialized in 19 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=2048, causal=1, topk=16) in 1.7 ms
+[qwen4] DFlash 2 draft head: BitScreen over 247808 (+33 special) rows, adaptive 98304 (+33 special) rows while <= 1/64 tokens past them
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 51.8 GB)
+[mometal] Model: qwen4 | 4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV | layers=40 visits=0 | weights=21.61 GB (mmap) | cache=0.10 GB | load=550.5 ms
+[dflash] pos 512 M=3 depth=2 accepted 2 [tree b1=7 b2=0 cp=0 lin] | draft wall 4.501 gpu 0.880 | verify wall 9.607 gpu 9.457 enc 0.562 ms
+[dflash] pos 515 M=7 depth=6 accepted 6 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.147 gpu 0.943 | verify wall 12.179 gpu 12.005 enc 0.416 ms
+[dflash] pos 522 M=7 depth=6 accepted 5 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.112 gpu 0.951 | verify wall 12.158 gpu 11.956 enc 0.292 ms
+[dflash] pos 528 M=7 depth=6 accepted 6 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.121 gpu 0.950 | verify wall 13.399 gpu 13.218 enc 1.652 ms
+[dflash] pos 535 M=7 depth=6 accepted 6 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.119 gpu 0.948 | verify wall 12.245 gpu 12.086 enc 0.227 ms
+[dflash] pos 542 M=8 depth=4 accepted 2 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.150 gpu 0.960 | verify wall 13.924 gpu 13.093 enc 0.777 ms
+[dflash] pos 545 M=6 depth=5 accepted 4 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.116 gpu 0.949 | verify wall 11.681 gpu 11.487 enc 0.480 ms
+[dflash] pos 550 M=7 depth=6 accepted 4 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.092 gpu 0.946 | verify wall 12.177 gpu 12.011 enc 0.249 ms
+[dflash] pos 555 M=6 depth=5 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.100 gpu 0.946 | verify wall 11.642 gpu 11.468 enc 0.193 ms
+[dflash] pos 557 M=6 depth=5 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.104 gpu 0.947 | verify wall 11.235 gpu 11.085 enc 0.520 ms
+[dflash] pos 559 M=5 depth=3 accepted 3 [tree b1=7 b2=0 cp=0 br] | draft wall 1.107 gpu 0.955 | verify wall 11.794 gpu 11.257 enc 0.472 ms
+[dflash] pos 563 M=7 depth=6 accepted 6 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.118 gpu 0.955 | verify wall 11.936 gpu 11.773 enc 0.270 ms
+[dflash] pos 570 M=4 depth=3 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.110 gpu 0.948 | verify wall 10.415 gpu 10.217 enc 0.335 ms
+[dflash] pos 571 M=3 depth=2 accepted 2 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.093 gpu 0.938 | verify wall 9.186 gpu 9.046 enc 0.236 ms
+[dflash] pos 574 M=4 depth=3 accepted 1 [tree b1=6 b2=0 cp=0 lin] | draft wall 1.114 gpu 0.949 | verify wall 10.439 gpu 10.263 enc 0.653 ms
+[dflash] pos 576 M=2 depth=1 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.112 gpu 0.948 | verify wall 8.860 gpu 8.716 enc 0.501 ms
+[dflash] pos 577 M=2 depth=1 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.101 gpu 0.936 | verify wall 8.757 gpu 8.616 enc 0.393 ms
+[dflash] pos 578 M=3 depth=2 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.099 gpu 0.939 | verify wall 9.702 gpu 9.563 enc 0.490 ms
+[dflash] pos 580 M=3 depth=2 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.111 gpu 0.948 | verify wall 9.493 gpu 9.348 enc 0.440 ms
+[dflash] pos 582 M=8 depth=6 accepted 2 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.266 gpu 0.950 | verify wall 13.902 gpu 13.305 enc 0.534 ms
+[dflash] pos 585 M=3 depth=2 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.118 gpu 0.948 | verify wall 9.896 gpu 9.754 enc 0.480 ms
+[dflash] pos 587 M=5 depth=4 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.116 gpu 0.949 | verify wall 11.160 gpu 11.017 enc 0.573 ms
+[dflash] pos 588 M=4 depth=3 accepted 3 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.103 gpu 0.939 | verify wall 10.311 gpu 10.185 enc 0.570 ms
+[dflash] pos 592 M=6 depth=4 accepted 1 [tree b1=7 b2=0 cp=0 br] | draft wall 1.243 gpu 0.951 | verify wall 13.029 gpu 12.431 enc 0.536 ms
+[dflash] pos 594 M=8 depth=7 accepted 7 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.108 gpu 0.951 | verify wall 13.068 gpu 12.884 enc 0.473 ms
+[dflash] pos 602 M=7 depth=6 accepted 6 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.104 gpu 0.948 | verify wall 12.005 gpu 11.832 enc 0.239 ms
+[dflash] pos 609 k 15 accepted 2 [pld] | draft wall 0.001 gpu 0.000 | verify wall 21.392 gpu 21.207 enc 0.206 ms
+[dflash] pos 612 M=8 depth=4 accepted 3 [tree b1=7 b2=0 cp=0 br] | draft wall 1.128 gpu 0.948 | verify wall 13.635 gpu 12.880 enc 0.695 ms
+[dflash] pos 616 M=5 depth=3 accepted 1 [tree b1=6 b2=0 cp=0 lin] | draft wall 1.150 gpu 0.957 | verify wall 11.970 gpu 11.294 enc 0.609 ms
+[dflash] pos 618 M=8 depth=6 accepted 6 [tree b1=7 b2=0 cp=0 br] | draft wall 1.111 gpu 0.949 | verify wall 13.838 gpu 13.245 enc 0.528 ms
+[dflash] pos 625 M=8 depth=4 accepted 0 [tree b1=4 b2=0 cp=0 lin] | draft wall 1.156 gpu 0.950 | verify wall 14.015 gpu 13.314 enc 0.646 ms
+[dflash] pos 626 M=6 depth=5 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.091 gpu 0.940 | verify wall 11.597 gpu 11.448 enc 0.444 ms
+[dflash] pos 628 M=3 depth=2 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.124 gpu 0.952 | verify wall 9.984 gpu 9.862 enc 0.783 ms
+[dflash] pos 629 M=3 depth=2 accepted 2 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.085 gpu 0.936 | verify wall 9.868 gpu 9.559 enc 0.827 ms
+[dflash] pos 632 M=2 depth=1 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.091 gpu 0.945 | verify wall 8.650 gpu 8.551 enc 0.410 ms
+[dflash] pos 633 M=8 depth=7 accepted 4 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.101 gpu 0.967 | verify wall 13.056 gpu 12.829 enc 0.574 ms
+[dflash] pos 638 M=8 depth=5 accepted 5 [tree b1=7 b2=0 cp=0 br] | draft wall 1.122 gpu 0.979 | verify wall 13.459 gpu 12.941 enc 0.488 ms
+[dflash] pos 644 M=5 depth=4 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.128 gpu 0.989 | verify wall 10.858 gpu 10.720 enc 0.566 ms
+[dflash] pos 645 M=5 depth=4 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.101 gpu 0.970 | verify wall 10.727 gpu 10.626 enc 0.416 ms
+[dflash] pos 646 M=5 depth=4 accepted 4 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.089 gpu 0.968 | verify wall 11.327 gpu 11.194 enc 0.465 ms
+[dflash] pos 651 M=5 depth=4 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.125 gpu 0.982 | verify wall 10.828 gpu 10.670 enc 0.382 ms
+[dflash] pos 653 M=5 depth=4 accepted 2 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.137 gpu 0.980 | verify wall 10.666 gpu 10.498 enc 0.449 ms
+[dflash] pos 656 M=3 depth=2 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.145 gpu 0.982 | verify wall 9.438 gpu 9.294 enc 0.428 ms
+[dflash] pos 657 M=8 depth=5 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.120 gpu 0.969 | verify wall 13.485 gpu 12.893 enc 0.544 ms
+[dflash] pos 658 M=4 depth=3 accepted 2 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.109 gpu 0.969 | verify wall 10.319 gpu 10.167 enc 0.472 ms
+[dflash] pos 661 M=7 depth=4 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.166 gpu 0.982 | verify wall 13.779 gpu 12.907 enc 0.810 ms
+[dflash] pos 663 M=5 depth=2 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.656 gpu 0.980 | verify wall 12.023 gpu 11.265 enc 0.692 ms
+[dflash] pos 664 M=3 depth=2 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.131 gpu 0.967 | verify wall 9.558 gpu 9.413 enc 0.505 ms
+[dflash] pos 665 M=3 depth=2 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.141 gpu 0.965 | verify wall 9.400 gpu 9.244 enc 0.464 ms
+[dflash] pos 667 M=3 depth=2 accepted 2 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.140 gpu 0.980 | verify wall 9.613 gpu 9.473 enc 0.444 ms
+[dflash] pos 670 M=5 depth=2 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.137 gpu 0.981 | verify wall 11.883 gpu 10.996 enc 0.835 ms
+[dflash] pos 671 M=3 depth=2 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.392 gpu 0.968 | verify wall 9.585 gpu 9.454 enc 0.545 ms
+[dflash] pos 672 M=7 depth=4 accepted 3 [tree b1=4 b2=0 cp=0 br] | draft wall 1.109 gpu 0.967 | verify wall 13.308 gpu 12.636 enc 0.600 ms
+[dflash] pos 676 M=8 depth=7 accepted 7 [tree b1=7 b2=7 cp=0 lin] | draft wall 2.198 gpu 1.896 | verify wall 12.737 gpu 12.545 enc 0.278 ms
+[dflash] pos 684 k 7 accepted 7 [pld] | draft wall 0.002 gpu 0.000 | verify wall 12.864 gpu 12.678 enc 0.183 ms
+[dflash] pos 692 k 15 accepted 0 [pld] | draft wall 0.001 gpu 0.000 | verify wall 21.393 gpu 21.204 enc 0.214 ms
+[dflash] pos 693 M=6 depth=5 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.140 gpu 0.971 | verify wall 12.992 gpu 12.074 enc 1.792 ms
+[dflash] pos 694 M=6 depth=3 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.300 gpu 0.969 | verify wall 12.507 gpu 11.851 enc 0.585 ms
+[dflash] pos 695 M=6 depth=3 accepted 1 [tree b1=6 b2=0 cp=0 lin] | draft wall 1.141 gpu 0.970 | verify wall 12.695 gpu 11.902 enc 0.726 ms
+[dflash] pos 697 M=8 depth=3 accepted 0 [tree b1=4 b2=0 cp=0 lin] | draft wall 1.151 gpu 0.978 | verify wall 13.651 gpu 12.950 enc 0.636 ms
+[dflash] pos 698 M=8 depth=4 accepted 1 [tree b1=5 b2=0 cp=0 br] | draft wall 1.142 gpu 0.972 | verify wall 14.008 gpu 13.035 enc 0.906 ms
+[dflash] pos 700 M=4 depth=3 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.129 gpu 0.980 | verify wall 10.423 gpu 10.267 enc 0.505 ms
+[dflash] pos 701 M=3 depth=2 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.123 gpu 0.968 | verify wall 9.258 gpu 9.123 enc 0.380 ms
+[dflash] pos 703 M=3 depth=2 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.148 gpu 0.986 | verify wall 10.072 gpu 9.655 enc 0.747 ms
+[dflash] pos 705 M=4 depth=3 accepted 3 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.142 gpu 0.982 | verify wall 10.824 gpu 10.398 enc 0.855 ms
+[dflash] pos 709 M=6 depth=5 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.133 gpu 0.981 | verify wall 12.210 gpu 11.765 enc 0.798 ms
+[dflash] pos 711 M=8 depth=5 accepted 5 [tree b1=7 b2=0 cp=0 br] | draft wall 1.128 gpu 0.981 | verify wall 13.955 gpu 13.045 enc 0.836 ms
+[dflash] pos 717 k 7 accepted 0 [pld] | draft wall 0.002 gpu 0.000 | verify wall 12.879 gpu 12.690 enc 0.323 ms
+[dflash] pos 718 M=8 depth=5 accepted 5 [tree b1=7 b2=0 cp=0 br] | draft wall 1.137 gpu 0.968 | verify wall 13.948 gpu 13.051 enc 0.844 ms
+[dflash] pos 724 M=8 depth=4 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.161 gpu 0.986 | verify wall 14.433 gpu 13.512 enc 0.851 ms
+[dflash] pos 726 M=7 depth=5 accepted 2 [tree b1=6 b2=0 cp=0 br] | draft wall 1.463 gpu 0.985 | verify wall 13.437 gpu 12.792 enc 0.584 ms
+[dflash] pos 729 M=4 depth=3 accepted 2 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.145 gpu 0.984 | verify wall 10.430 gpu 10.283 enc 0.360 ms
+[dflash] pos 732 M=4 depth=3 accepted 2 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.129 gpu 0.978 | verify wall 10.255 gpu 9.960 enc 0.560 ms
+[dflash] pos 735 M=5 depth=4 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.125 gpu 0.984 | verify wall 11.319 gpu 11.184 enc 0.526 ms
+[dflash] pos 736 M=8 depth=4 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.283 gpu 0.972 | verify wall 13.656 gpu 12.964 enc 0.619 ms
+[dflash] pos 738 M=6 depth=4 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.321 gpu 0.983 | verify wall 12.796 gpu 12.192 enc 0.532 ms
+[dflash] pos 739 M=3 depth=2 accepted 2 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.125 gpu 0.967 | verify wall 9.526 gpu 9.379 enc 0.354 ms
+[dflash] pos 742 M=7 depth=6 accepted 4 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.130 gpu 0.980 | verify wall 12.108 gpu 11.968 enc 0.417 ms
+[dflash] pos 747 M=5 depth=4 accepted 3 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.142 gpu 0.978 | verify wall 11.103 gpu 10.789 enc 0.616 ms
+[dflash] pos 751 M=6 depth=3 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.164 gpu 0.983 | verify wall 12.552 gpu 11.787 enc 0.704 ms
+[dflash] pos 753 M=2 depth=1 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.140 gpu 0.983 | verify wall 8.829 gpu 8.677 enc 0.461 ms
+[dflash] pos 754 M=5 depth=2 accepted 0 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.139 gpu 0.973 | verify wall 11.832 gpu 11.114 enc 0.646 ms
+[dflash] pos 755 M=3 depth=2 accepted 1 [tree b1=7 b2=0 cp=0 lin] | draft wall 1.128 gpu 0.973 | verify wall 9.451 gpu 9.309 enc 0.460 ms
+[dflash] pos 757 M=3 depth=2 accepted 0 [tree b1=6 b2=0 cp=0 lin] | draft wall 1.131 gpu 0.982 | verify wall 9.741 gpu 9.603 enc 0.485 ms
+[dflash] pos 758 M=3 depth=2 accepted 2 [tree b1=1 b2=0 cp=0 lin] | draft wall 1.281 gpu 0.970 | verify wall 9.627 gpu 9.489 enc 0.452 ms
+[dflash] pos 761 M=7 depth=4 accepted 1 [tree b1=1 b2=0 cp=0 lin] | draft wall 1.128 gpu 0.978 | verify wall 12.841 gpu 12.351 enc 0.427 ms
+[dflash] pos 763 M=5 depth=4 accepted 2 [tree b1=3 b2=0 cp=0 lin] | draft wall 1.131 gpu 0.978 | verify wall 11.040 gpu 10.877 enc 0.455 ms
+[dflash] pos 766 k 1 accepted 0 | draft wall 1.130 gpu 0.981 | verify wall 8.836 gpu 8.704 enc 0.436 ms
+Benchmark (qwen4, 4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV)
+  Prompt:  512 tok (realistic)
+  Memory:  weights=21.61 GB (mmap) | cache+spec=0.10 GB
+  Load:    550.5 ms
+  Prefill: 512 tok in 312.5 ms (1638.6 tok/s)
+  Decode:  256 tok in 1142.0 ms (224.17 tok/s | avg 4.46 ms/tok | min 7.02 ms/rnd | max 21.21 ms/rnd)
+  Spec:    accepted=167/404 (41.3%) | 2.88 tok/round (89 rounds)

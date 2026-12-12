@@ -1,0 +1,17 @@
+[qwen4] normalized mlx-vlm layout (prefix=language_model., fused_hc=80, folded_norms=124, deq_gates=40, q4_sh_gates=0)
+[tile-cache] Active MAP_SHARED cache: 1.07 GiB (382 entries, 1 MTLBuffer)
+[qwen4] Tile320+Q4HC dense cache ready (1.07 GiB mapped, 382 entries)
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=2048, Hq=16/2, D=128, rank=256, topk=16) | Q4=154.7 MiB (disk-cache MAP_SHARED hit) + F16=1.2 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 18.9 ms (12 threads)
+[qwen4] DFlash 2 loaded from /Users/dev/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe: 5 layers, block=8, causal=1, top_k=16, taps=[19,23,27,31,35]
+[qwen4] tfc: 6 linear shapes, scratch 241.0/265.2 MiB, specialized in 19 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=2048, causal=1, topk=16) in 2.0 ms
+[qwen4] DFlash 2 draft head: BitScreen over 247808 (+33 special) rows, adaptive 98304 (+33 special) rows while <= 1/64 tokens past them
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 51.8 GB)
+[mometal] Model: qwen4 | 4-bit affine g32 (mlx, Q4_g64 MoE, Q8 head, Q4 HC), kv8 KV | layers=40 visits=0 | weights=19.72 GB (mmap) | cache=0.10 GB | load=642.7 ms
+Benchmark (qwen4, 4-bit affine g32 (mlx, Q4_g64 MoE, Q8 head, Q4 HC), kv8 KV)
+  Prompt:  512 tok (realistic)
+  Memory:  weights=19.72 GB (mmap) | cache+spec=0.10 GB
+  Load:    642.7 ms
+  Prefill: 512 tok in 315.8 ms (1621.3 tok/s)
+  Decode:  512 tok in 2102.9 ms (243.48 tok/s | avg 4.11 ms/tok | min 8.80 ms/rnd | max 23.42 ms/rnd)
+  Spec:    accepted=332/594 (55.9%) | 2.84 tok/round (180 rounds)

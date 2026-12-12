@@ -1,0 +1,128 @@
+=== SWAP START ===
+total = 15360.00M  used = 14437.12M  free = 922.88M  (encrypted)
+=== 1. CTEST ===
+ 1/26 Test  #1: test_host_core ...................   Passed    1.62 sec
+ 2/26 Test  #2: test_host_speculation ............   Passed    3.28 sec
+ 3/26 Test  #3: test_v2_invariants ...............   Passed    0.27 sec
+ 4/26 Test  #4: test_serve_batch .................   Passed    0.35 sec
+ 5/26 Test  #5: test_v2_gpu_gates ................***Failed    1.71 sec
+[FAIL] embedded_metallibs_present_and_under_5mb
+[FAIL] embedded_tfc_ops_m30_present
+[FAIL] embedded_common_m30_present
+[FAIL] embedded_tfc_head_m30_present
+[vision] Failed to open local image (Not a directory)
+[vision] Failed to open local image (Too many levels of symbolic links)
+ 6/26 Test  #6: test_tfc_shaders .................   Passed    4.60 sec
+ 7/26 Test  #7: test_kernels_core ................   Passed    0.20 sec
+ 8/26 Test  #8: test_kernels_parity ..............   Passed    0.36 sec
+ 9/26 Test  #9: test_qwen4_hc ....................***Skipped   0.00 sec
+10/26 Test #10: test_qwen4_moe ...................***Skipped   0.00 sec
+11/26 Test #11: test_qwen4_ple ...................***Skipped   0.00 sec
+12/26 Test #12: test_qwen4_layers ................***Skipped   0.00 sec
+13/26 Test #13: test_qwen4_ane ...................***Skipped   0.00 sec
+14/26 Test #14: test_qwen4_ple_synthetic .........   Passed    0.71 sec
+15/26 Test #15: test_quant_max ...................   Passed   15.58 sec
+16/26 Test #16: test_qwen4_model_turns ...........***Skipped   0.00 sec
+17/26 Test #17: test_qwen4_model_pairs ...........***Skipped   0.00 sec
+18/26 Test #18: test_qwen4_model_mtphead .........***Skipped   0.00 sec
+19/26 Test #19: test_qwen4_model_abort ...........***Skipped   0.00 sec
+20/26 Test #20: test_qwen4_model_cache ...........***Skipped   0.00 sec
+21/26 Test #21: test_qwen4_qsa ...................   Passed   17.00 sec
+22/26 Test #22: test_qwen4_qsa_layer .............***Skipped   0.00 sec
+23/26 Test #23: test_qwen4_loop ..................   Passed    0.76 sec
+24/26 Test #24: test_qwen4_batch .................   Passed    4.70 sec
+25/26 Test #25: test_e2e_synthetic ...............***Failed    2.42 sec
+  [FAIL] /Users/dev/projects/rolottr/qwen4-m4-maxxing/vendor/mometal/tests/test_e2e_synthetic.mm:1816: Runtime edit + DFlash2 + PLD greedy diverged (pld=2)
+[FAIL] 9. Qwen4 DFlash 2 + PLD parity, seen-mask penalty forwarding, and verify_linear_block
+26/26 Test #26: python_syntax ....................   Passed    0.07 sec
+92% tests passed, 2 tests failed out of 26
+	  9 - test_qwen4_hc (Skipped)
+	 10 - test_qwen4_moe (Skipped)
+	 11 - test_qwen4_ple (Skipped)
+	 12 - test_qwen4_layers (Skipped)
+	 13 - test_qwen4_ane (Skipped)
+	 16 - test_qwen4_model_turns (Skipped)
+	 17 - test_qwen4_model_pairs (Skipped)
+	 18 - test_qwen4_model_mtphead (Skipped)
+	 19 - test_qwen4_model_abort (Skipped)
+	 20 - test_qwen4_model_cache (Skipped)
+	 22 - test_qwen4_qsa_layer (Skipped)
+	  5 - test_v2_gpu_gates (Failed)
+	 25 - test_e2e_synthetic (Failed)
+=== 2. LOSSLESS TARGET PPL + DFLASH-BITS 4 vs AUTO (Q4_g32 + Q8_HC + Q8_HEAD) ===
+  [ppl512 h8 df4] {"passages":1,"scored_tokens":128,"mean_nll":0.182962,"ppl":1.2008,"elapsed_s":1.32,"mean_kl":6.028e-04,"median_kl":2.158e-05,"top1_agree_pct":99.22,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [g32 T=0 df=auto]     Decode:  512 tok in 2036.0 ms (251.47 tok/s | avg 3.98 ms/tok | min 9.51 ms/rnd | max 21.95 ms/rnd) |   Spec:    accepted=352/627 (56.1%) | 3.20 tok/round (160 rounds)
+  [g32 T=0.7 df=auto]   Decode:  512 tok in 6632.0 ms (77.20 tok/s | avg 12.95 ms/tok | min 9.73 ms/rnd | max 80.26 ms/rnd) |   Spec:    accepted=337/738 (45.7%) | 2.93 tok/round (175 rounds)
+  [g32 T=0 df=4]     Decode:  512 tok in 2045.2 ms (250.34 tok/s | avg 3.99 ms/tok | min 9.32 ms/rnd | max 22.09 ms/rnd) |   Spec:    accepted=340/571 (59.5%) | 2.98 tok/round (172 rounds)
+  [g32 T=0.7 df=4]   Decode:  512 tok in 2547.2 ms (201.01 tok/s | avg 4.97 ms/tok | min 7.10 ms/rnd | max 21.03 ms/rnd) |   Spec:    accepted=306/686 (44.6%) | 2.49 tok/round (206 rounds)
+  [df draft ms compare auto vs 4]
+== /Users/dev/projects/rolottr/qwen4-m4-maxxing/bench/results/w2_quant/g32_t0_dfauto.log
+  M= 4 df  n= 16 acc=1.69 draft_wall=1.204 draft_gpu=0.973 verify_wall=11.051 verify_gpu=10.777 enc=0.813 host_gap=0.273
+  M= 8 df  n= 11 acc=5.73 draft_wall=1.188 draft_gpu=0.971 verify_wall=13.518 verify_gpu=13.317 enc=0.646 host_gap=0.201
+  M= 8 hyb n=  3 acc=2.67 draft_wall=1.222 draft_gpu=0.977 verify_wall=12.921 verify_gpu=12.698 enc=0.416 host_gap=0.223
+  M= 8 pld n=  2 acc=0.00 draft_wall=0.002 draft_gpu=0.000 verify_wall=12.756 verify_gpu=12.513 enc=0.344 host_gap=0.243
+== /Users/dev/projects/rolottr/qwen4-m4-maxxing/bench/results/w2_quant/g32_t0_df4.log
+  M= 4 df  n= 17 acc=1.94 draft_wall=1.318 draft_gpu=1.152 verify_wall=10.483 verify_gpu=10.318 enc=0.569 host_gap=0.165
+  M= 8 df  n= 16 acc=5.81 draft_wall=1.311 draft_gpu=1.154 verify_wall=13.024 verify_gpu=12.842 enc=0.510 host_gap=0.182
+  M= 8 pld n=  3 acc=2.33 draft_wall=0.001 draft_gpu=0.000 verify_wall=12.660 verify_gpu=12.491 enc=0.257 host_gap=0.168
+=== 3. HEAD & HC SWEEP ON Q4_g64_cal + REDESIGNED Q3 / Q2.5 ===
+--- PRESET: g64_hc6_h8_df4 (hc=6 moe=auto head=8 df=4) ---
+  [ppl512] {"passages":1,"scored_tokens":128,"mean_nll":0.188417,"ppl":1.2073,"elapsed_s":7.85,"mean_kl":8.758e-03,"median_kl":1.444e-04,"top1_agree_pct":96.09,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [ppl16k] {"passages":1,"scored_tokens":128,"mean_nll":0.548359,"ppl":1.7304,"elapsed_s":10.72,"mean_kl":1.548e-02,"median_kl":7.537e-04,"top1_agree_pct":96.88,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [M1]       Decode:  512 tok in 10488.7 ms (48.81 tok/s | avg 20.49 ms/tok | min 6.60 ms/rnd | max 378.78 ms/rnd)
+  [DF]       Decode:  512 tok in 2138.9 ms (239.38 tok/s | avg 4.18 ms/tok | min 9.28 ms/rnd | max 21.36 ms/rnd) |   Spec:    accepted=343/722 (47.5%) | 3.03 tok/round (169 rounds)
+  [Copy16] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1056.4 ms (1926.3 tok/s) | decode: 1200 tok in 1638.5 ms (731.78 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+--- PRESET: g64_hc6_h6_df4 (hc=6 moe=auto head=6 df=4) ---
+  [ppl512] {"passages":1,"scored_tokens":128,"mean_nll":0.188638,"ppl":1.2076,"elapsed_s":1.56,"mean_kl":8.762e-03,"median_kl":1.480e-04,"top1_agree_pct":96.09,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [ppl16k] {"passages":1,"scored_tokens":128,"mean_nll":0.549539,"ppl":1.7325,"elapsed_s":9.47,"mean_kl":1.590e-02,"median_kl":6.904e-04,"top1_agree_pct":96.88,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [M1]       Decode:  512 tok in 3394.1 ms (150.85 tok/s | avg 6.63 ms/tok | min 6.37 ms/rnd | max 6.83 ms/rnd)
+  [DF]       Decode:  512 tok in 2130.9 ms (240.27 tok/s | avg 4.16 ms/tok | min 9.01 ms/rnd | max 20.26 ms/rnd) |   Spec:    accepted=331/636 (52.0%) | 2.83 tok/round (181 rounds)
+  [Copy16] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1039.1 ms (1958.4 tok/s) | decode: 1200 tok in 1620.4 ms (739.94 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+--- PRESET: g64_hc4_h6_df4 (hc=4 moe=auto head=6 df=4) ---
+  [ppl512] {"passages":1,"scored_tokens":128,"mean_nll":0.195734,"ppl":1.2162,"elapsed_s":1.23,"mean_kl":9.876e-03,"median_kl":2.199e-04,"top1_agree_pct":96.88,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [ppl16k] {"passages":1,"scored_tokens":128,"mean_nll":0.562684,"ppl":1.7554,"elapsed_s":9.43,"mean_kl":2.105e-02,"median_kl":1.095e-03,"top1_agree_pct":96.09,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [M1]       Decode:  512 tok in 3341.5 ms (153.22 tok/s | avg 6.53 ms/tok | min 6.19 ms/rnd | max 8.62 ms/rnd)
+  [DF]       Decode:  512 tok in 1959.8 ms (261.24 tok/s | avg 3.83 ms/tok | min 8.88 ms/rnd | max 21.05 ms/rnd) |   Spec:    accepted=342/611 (56.0%) | 3.01 tok/round (170 rounds)
+  [Copy16] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1037.6 ms (1961.2 tok/s) | decode: 1200 tok in 1619.7 ms (740.25 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+--- PRESET: g64_hc4_h4_df4 (hc=4 moe=auto head=4 df=4) ---
+  [ppl512] {"passages":1,"scored_tokens":128,"mean_nll":0.201192,"ppl":1.2229,"elapsed_s":1.20,"mean_kl":1.277e-02,"median_kl":2.884e-04,"top1_agree_pct":96.09,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [ppl16k] {"passages":1,"scored_tokens":128,"mean_nll":0.568981,"ppl":1.7665,"elapsed_s":9.43,"mean_kl":2.289e-02,"median_kl":1.530e-03,"top1_agree_pct":96.88,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [M1]       Decode:  512 tok in 3186.0 ms (160.70 tok/s | avg 6.22 ms/tok | min 5.92 ms/rnd | max 8.13 ms/rnd)
+  [DF]       Decode:  512 tok in 2128.0 ms (240.60 tok/s | avg 4.16 ms/tok | min 8.62 ms/rnd | max 19.96 ms/rnd) |   Spec:    accepted=319/624 (51.1%) | 2.65 tok/round (193 rounds)
+  [Copy16] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1032.6 ms (1970.7 tok/s) | decode: 1200 tok in 1610.9 ms (744.33 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+--- PRESET: q3_hc6_h6_df4 (hc=6 moe=3 head=6 df=4) ---
+  [ppl512] {"passages":1,"scored_tokens":128,"mean_nll":0.183554,"ppl":1.2015,"elapsed_s":7.10,"mean_kl":2.245e-02,"median_kl":4.777e-04,"top1_agree_pct":97.66,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [ppl16k] {"passages":1,"scored_tokens":128,"mean_nll":0.597589,"ppl":1.8177,"elapsed_s":10.34,"mean_kl":5.956e-02,"median_kl":4.406e-03,"top1_agree_pct":92.97,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [M1]       Decode:  512 tok in 3381.5 ms (151.41 tok/s | avg 6.60 ms/tok | min 6.19 ms/rnd | max 7.64 ms/rnd)
+  [DF]       Decode:  512 tok in 2153.1 ms (237.80 tok/s | avg 4.21 ms/tok | min 8.83 ms/rnd | max 16.56 ms/rnd) |   Spec:    accepted=325/579 (56.1%) | 2.74 tok/round (187 rounds)
+  [Copy16] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1045.3 ms (1946.9 tok/s) | decode: 1200 tok in 1601.3 ms (748.75 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+--- PRESET: q25_hc4_h4_df4 (hc=4 moe=2.5 head=4 df=4) ---
+  [ppl512] {"passages":1,"scored_tokens":128,"mean_nll":0.268677,"ppl":1.3082,"elapsed_s":5.42,"mean_kl":5.499e-02,"median_kl":1.503e-03,"top1_agree_pct":93.75,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [ppl16k] {"passages":1,"scored_tokens":128,"mean_nll":0.628662,"ppl":1.8751,"elapsed_s":9.42,"mean_kl":1.124e-01,"median_kl":8.035e-03,"top1_agree_pct":94.53,"ref_top1_in_top5_pct":98.44,"argmax_in_ref_top5_pct":97.66}
+  [M1]       Decode:  512 tok in 3229.1 ms (158.56 tok/s | avg 6.31 ms/tok | min 5.92 ms/rnd | max 7.81 ms/rnd)
+  [DF]       Decode:  512 tok in 1970.2 ms (259.88 tok/s | avg 3.85 ms/tok | min 8.65 ms/rnd | max 22.83 ms/rnd) |   Spec:    accepted=346/631 (54.8%) | 3.08 tok/round (166 rounds)
+  [Copy16] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1041.0 ms (1954.9 tok/s) | decode: 1200 tok in 1698.9 ms (705.75 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+=== 4. STAGE ROOFLINE PROFILE (v11 Q6_HC, Q6/Q4 head, v2 Q3 & Q2.5 MoE) ===
+  [prof g64_hc6_h6]
+fwd    M= 1 n=127 ple=0.040 hc mix=1.490 gdn=1.897 attn=0.688 moe=1.956 head=0.912 sum=6.988
+verify M= 7 n=  1 commit=0.130 ple=0.050 hc mix=2.050 gdn=2.900 attn=1.300 moe=5.970 head=0.930 sum=13.330
+verify M= 8 n=  3 commit=0.063 ple=0.053 hc mix=2.003 gdn=2.740 attn=1.250 moe=6.460 head=0.933 sum=13.513
+verify M=16 n= 21 commit=0.124 ple=0.080 hc mix=2.647 gdn=4.568 attn=2.100 moe=11.102 head=1.290 sum=21.917
+  [prof g64_hc4_h4]
+fwd    M= 1 n=127 ple=0.041 hc mix=1.220 gdn=1.856 attn=0.694 moe=1.955 head=0.654 sum=6.424
+verify M= 7 n=  1 commit=0.120 ple=0.050 hc mix=1.870 gdn=2.890 attn=1.290 moe=5.910 head=0.730 sum=12.860
+verify M= 8 n=  3 commit=0.067 tile=0.003 ple=0.057 hc mix=1.823 gdn=2.750 attn=1.263 moe=6.450 head=0.730 sum=13.143
+verify M=16 n= 21 commit=0.122 ple=0.080 hc mix=2.580 gdn=4.546 attn=2.103 moe=11.094 head=1.280 sum=21.805
+  [prof q3_hc6_h6]
+fwd    M= 1 n=127 ple=0.040 hc mix=1.512 gdn=1.838 attn=0.686 moe=1.772 head=0.915 sum=6.766
+verify M= 7 n=  1 commit=0.130 ple=0.050 hc mix=2.030 gdn=2.850 attn=1.260 moe=5.440 head=0.940 sum=12.690
+verify M= 8 n=  3 commit=0.067 ple=0.057 hc mix=2.017 gdn=2.720 attn=1.260 moe=5.937 head=0.937 sum=12.993
+verify M=16 n= 21 commit=0.124 ple=0.081 hc mix=2.619 gdn=4.547 attn=2.094 moe=10.827 head=1.291 sum=21.584
+  [prof q25_hc4_h4]
+fwd    M= 1 n=127 ple=0.041 hc mix=1.268 gdn=1.898 attn=0.685 moe=1.942 head=0.654 sum=6.492
+verify M= 7 n=  1 commit=0.130 ple=0.060 hc mix=1.810 gdn=2.930 attn=1.320 moe=6.100 head=0.730 sum=13.080
+verify M= 8 n=  3 commit=0.063 ple=0.050 hc mix=1.720 gdn=2.720 attn=1.253 moe=6.750 head=0.730 sum=13.300
+verify M=16 n= 21 commit=0.125 ple=0.080 hc mix=2.607 gdn=4.570 attn=2.110 moe=12.251 head=1.280 sum=23.024
+=== SWAP END ===
+total = 15360.00M  used = 14429.12M  free = 930.88M  (encrypted)
+W2_QUANT_GATE_DONE

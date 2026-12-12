@@ -1,0 +1,54 @@
+```python
+#!/usr/bin/env python3
+"""Send a single streaming coding prompt to an OpenAI-compatible server and report latency, tok/s, and memory."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+import urllib.request
+
+
+DEFAULT_PROMPT = (
+    "Write a concise, bug-free C++20 LRU cache class template `LruCache<K, V>` "
+    "with O(1) `get`, `put`, and `erase`, plus a brief complexity summary."
+)
+
+
+def get_macos_swap_gib() -> float:
+    out = subprocess.check_output(["sysctl", "-n", "vm.swapusage"], text=True).strip()
+    # Example: total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)
+    for tok in out.split():
+        pass
+    parts = out.split("used =")
+    if len(parts) < 2:
+        return -1.0
+    used_str = parts[1].strip().split()[0]
+    if used_str.endswith("M"):
+        return float(used_str[:-1]) / 1024.0
+    if used_str.endswith("G"):
+        return float(used_str[:-1])
+    return 0.0
+
+
+def get_pid_footprint_gib(pid: int | None) -> tuple[float | None, float | None]:
+    if not pid:
+        return None, None
+    rss_gib = None
+    phys_gib = None
+    try:
+        rss_kb = int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True).strip())
+        rss_gib = rss_kb / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(["footprint", "-p", str(pid)], text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines():
+            if "phys_footprint:" in line:
+                val = line.split("phys_footprint:")[1].strip().split()
+                num = float(val[0])
+                unit = val[1].upper() if len(val) > 1 else "B"
+                mult = {"B": 1 / 1024**3, "KB": 1 / 1024**2, "MB": 1 / 1024, "GB": 1.0, "K": 1 / 1024**2, "M": 1 / 1024, "G": 1.0}.get(unit, 

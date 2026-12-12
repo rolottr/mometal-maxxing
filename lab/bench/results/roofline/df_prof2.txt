@@ -1,0 +1,179 @@
+[qwen4] normalized mlx-vlm layout (prefix=language_model., fused_hc=80, folded_norms=124, deq_gates=40, q4_sh_gates=0)
+[tile-cache] Active MAP_SHARED cache: 1.15 GiB (362 entries, 1 MTLBuffer)
+[qwen4] Tile320+Q8HC dense cache ready (1.15 GiB mapped, 362 entries)
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=2048, Hq=16/2, D=128, rank=256, topk=16) | Q4=154.7 MiB (disk-cache MAP_SHARED hit) + F16=1.2 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 13.5 ms (12 threads)
+[qwen4] DFlash 2 loaded from /Users/dev/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe: 5 layers, block=8, causal=1, top_k=16, taps=[19,23,27,31,35]
+[qwen4] tfc: 12 linear shapes, scratch 241.0/265.2 MiB, specialized in 18 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=2048, causal=1, topk=16) in 1.7 ms
+[qwen4] DFlash 2 draft head: BitScreen over 247808 (+33 special) rows, adaptive 98304 (+33 special) rows while <= 1/64 tokens past them
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 51.8 GB)
+[mometal] Model: qwen4 | 4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV | layers=40 visits=0 | weights=21.61 GB (mmap) | cache=0.10 GB | load=527.5 ms
+[qwen4 profile] 1 tokens, GPU ms: commit 0.00 tile 0.01 ple 0.07 loop 0.00 hc mix 1.96 gdn 2.43 attn 0.75 hc inject 0.00 moe 2.68 head 1.24 mtp 0.08 | sum 9.21
+[qwen4 profile] 512 tokens, GPU ms: commit 0.00 tile 0.03 ple 3.34 loop 0.00 hc mix 36.47 gdn 102.41 attn 25.27 hc inject 0.00 moe 155.00 head 1.24 mtp 2.56 | sum 326.32
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.69 gdn 2.24 attn 0.84 hc inject 0.00 moe 3.72 head 1.18 mtp 0.00 | sum 9.75
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 1.74 gdn 2.29 attn 0.82 hc inject 0.00 moe 3.36 head 1.20 mtp 0.00 | sum 9.49
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 1.79 gdn 2.49 attn 1.01 hc inject 0.00 moe 6.56 head 1.16 mtp 0.00 | sum 13.09
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.73 gdn 2.38 attn 0.82 hc inject 0.00 moe 3.57 head 1.17 mtp 0.00 | sum 9.75
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.86 gdn 2.51 attn 1.00 hc inject 0.00 moe 5.78 head 1.16 mtp 0.00 | sum 12.37
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.86 gdn 2.61 attn 1.03 hc inject 0.00 moe 5.25 head 1.18 mtp 0.00 | sum 11.99
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.85 gdn 2.52 attn 1.00 hc inject 0.00 moe 5.29 head 1.16 mtp 0.00 | sum 11.89
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.79 gdn 2.46 attn 0.99 hc inject 0.00 moe 5.31 head 1.19 mtp 0.00 | sum 11.79
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 1.74 gdn 2.35 attn 0.83 hc inject 0.00 moe 3.67 head 1.18 mtp 0.00 | sum 9.84
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 1.73 gdn 2.29 attn 0.82 hc inject 0.00 moe 3.62 head 1.19 mtp 0.00 | sum 9.72
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.79 gdn 2.47 attn 0.98 hc inject 0.00 moe 6.22 head 1.19 mtp 0.00 | sum 12.72
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.88 gdn 2.59 attn 1.04 hc inject 0.00 moe 4.66 head 1.16 mtp 0.00 | sum 11.38
+[qwen4 profile verify] M=8, GPU ms: commit 0.06 tile 0.00 ple 0.06 loop 0.00 hc mix 1.96 gdn 2.61 attn 1.07 hc inject 0.00 moe 6.07 head 1.18 mtp 0.00 | sum 13.02
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.83 gdn 2.38 attn 0.86 hc inject 0.00 moe 3.51 head 1.21 mtp 0.00 | sum 9.88
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 1.77 gdn 2.36 attn 0.88 hc inject 0.00 moe 4.31 head 1.20 mtp 0.00 | sum 10.62
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.79 gdn 2.49 attn 1.04 hc inject 0.00 moe 4.89 head 1.19 mtp 0.00 | sum 11.46
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.77 gdn 2.37 attn 0.85 hc inject 0.00 moe 2.92 head 1.22 mtp 0.00 | sum 9.20
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.76 gdn 2.33 attn 0.86 hc inject 0.00 moe 2.97 head 1.16 mtp 0.00 | sum 9.14
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 1.82 gdn 2.49 attn 0.91 hc inject 0.00 moe 3.13 head 1.19 mtp 0.00 | sum 9.62
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.89 gdn 2.69 attn 1.14 hc inject 0.00 moe 5.00 head 1.18 mtp 0.00 | sum 11.97
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 2.06 gdn 2.89 attn 1.25 hc inject 0.00 moe 5.36 head 1.18 mtp 0.00 | sum 12.80
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.09 gdn 2.88 attn 1.06 hc inject 0.00 moe 3.98 head 1.19 mtp 0.00 | sum 11.29
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.13 loop 0.00 hc mix 2.09 gdn 3.02 attn 1.14 hc inject 0.00 moe 5.08 head 1.17 mtp 0.00 | sum 12.63
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 2.15 gdn 3.04 attn 1.14 hc inject 0.00 moe 3.25 head 1.24 mtp 0.00 | sum 10.88
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 2.33 gdn 3.61 attn 1.40 hc inject 0.00 moe 8.00 head 1.21 mtp 0.00 | sum 16.62
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.43 gdn 3.66 attn 1.40 hc inject 0.00 moe 5.77 head 1.29 mtp 0.00 | sum 14.69
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.16 loop 0.00 hc mix 2.64 gdn 4.06 attn 1.53 hc inject 0.00 moe 6.55 head 1.39 mtp 0.00 | sum 16.34
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.88 gdn 4.55 attn 1.78 hc inject 0.00 moe 10.34 head 1.51 mtp 0.00 | sum 21.15
+[qwen4 profile verify] M=16, GPU ms: commit 0.00 tile 0.01 ple 0.15 loop 0.00 hc mix 4.70 gdn 7.98 attn 2.58 hc inject 0.00 moe 21.07 head 2.01 mtp 0.00 | sum 38.49
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.14 gdn 3.10 attn 1.05 hc inject 0.00 moe 3.01 head 1.22 mtp 0.00 | sum 10.61
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 1.77 gdn 2.40 attn 0.91 hc inject 0.00 moe 4.01 head 1.17 mtp 0.00 | sum 10.36
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 2.51 gdn 4.16 attn 1.61 hc inject 0.00 moe 9.39 head 1.51 mtp 0.00 | sum 19.24
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.68 gdn 4.51 attn 1.76 hc inject 0.00 moe 10.19 head 1.51 mtp 0.00 | sum 20.77
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.59 gdn 4.29 attn 1.53 hc inject 0.00 moe 5.48 head 1.48 mtp 0.00 | sum 15.51
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.11 loop 0.00 hc mix 2.57 gdn 3.88 attn 1.44 hc inject 0.00 moe 4.02 head 1.47 mtp 0.00 | sum 13.49
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.16 loop 0.00 hc mix 2.57 gdn 3.86 attn 1.47 hc inject 0.00 moe 4.05 head 1.47 mtp 0.00 | sum 13.58
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.01 ple 0.14 loop 0.00 hc mix 2.59 gdn 4.10 attn 1.53 hc inject 0.00 moe 5.46 head 1.48 mtp 0.00 | sum 15.31
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.69 gdn 4.59 attn 1.81 hc inject 0.00 moe 11.35 head 1.52 mtp 0.00 | sum 22.04
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.64 gdn 4.46 attn 1.80 hc inject 0.00 moe 7.75 head 1.50 mtp 0.00 | sum 18.25
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.15 loop 0.00 hc mix 2.92 gdn 4.39 attn 1.59 hc inject 0.00 moe 5.74 head 1.54 mtp 0.00 | sum 16.34
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.11 loop 0.00 hc mix 2.80 gdn 3.97 attn 1.49 hc inject 0.00 moe 4.30 head 1.47 mtp 0.00 | sum 14.13
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.01 ple 0.10 loop 0.00 hc mix 2.75 gdn 4.43 attn 1.87 hc inject 0.00 moe 9.05 head 1.50 mtp 0.00 | sum 19.70
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.68 gdn 4.63 attn 1.76 hc inject 0.00 moe 10.12 head 1.51 mtp 0.00 | sum 20.79
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.71 gdn 4.49 attn 1.75 hc inject 0.00 moe 10.21 head 1.51 mtp 0.00 | sum 20.77
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.64 gdn 4.50 attn 1.74 hc inject 0.00 moe 7.75 head 1.50 mtp 0.00 | sum 18.22
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.01 ple 0.17 loop 0.00 hc mix 2.66 gdn 4.35 attn 1.73 hc inject 0.00 moe 6.77 head 1.48 mtp 0.00 | sum 17.16
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.59 gdn 4.21 attn 1.56 hc inject 0.00 moe 5.47 head 1.47 mtp 0.00 | sum 15.46
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.67 gdn 3.97 attn 1.45 hc inject 0.00 moe 4.15 head 1.47 mtp 0.00 | sum 13.81
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.82 gdn 4.49 attn 1.81 hc inject 0.00 moe 9.11 head 1.51 mtp 0.00 | sum 19.84
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.75 gdn 4.12 attn 1.51 hc inject 0.00 moe 4.13 head 1.49 mtp 0.00 | sum 14.10
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.98 gdn 4.58 attn 1.83 hc inject 0.00 moe 10.52 head 1.51 mtp 0.00 | sum 21.53
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.01 ple 0.10 loop 0.00 hc mix 3.03 gdn 4.77 attn 1.85 hc inject 0.00 moe 11.64 head 1.52 mtp 0.00 | sum 22.91
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.12 loop 0.00 hc mix 3.01 gdn 4.79 attn 1.82 hc inject 0.00 moe 10.51 head 1.52 mtp 0.00 | sum 21.77
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.01 ple 0.14 loop 0.00 hc mix 2.83 gdn 4.41 attn 1.64 hc inject 0.00 moe 5.70 head 1.50 mtp 0.00 | sum 16.23
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 3.03 gdn 4.44 attn 1.90 hc inject 0.00 moe 7.96 head 1.53 mtp 0.00 | sum 18.95
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 3.13 gdn 4.75 attn 1.92 hc inject 0.00 moe 11.62 head 1.54 mtp 0.00 | sum 23.07
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.11 loop 0.00 hc mix 2.52 gdn 3.50 attn 1.32 hc inject 0.00 moe 3.62 head 1.22 mtp 0.00 | sum 12.29
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.97 gdn 2.60 attn 1.00 hc inject 0.00 moe 3.10 head 1.17 mtp 0.00 | sum 9.93
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.84 gdn 2.38 attn 0.91 hc inject 0.00 moe 3.59 head 1.16 mtp 0.00 | sum 9.96
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.81 gdn 2.33 attn 0.89 hc inject 0.00 moe 2.91 head 1.16 mtp 0.00 | sum 9.16
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.90 gdn 2.45 attn 0.93 hc inject 0.00 moe 3.37 head 1.15 mtp 0.00 | sum 9.88
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.85 gdn 2.50 attn 1.08 hc inject 0.00 moe 5.06 head 1.15 mtp 0.00 | sum 11.70
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.89 gdn 2.45 attn 0.91 hc inject 0.00 moe 3.61 head 1.16 mtp 0.00 | sum 10.10
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.88 gdn 2.41 attn 0.91 hc inject 0.00 moe 3.57 head 1.17 mtp 0.00 | sum 10.01
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.92 gdn 2.55 attn 1.03 hc inject 0.00 moe 6.21 head 1.16 mtp 0.00 | sum 12.92
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.98 gdn 2.69 attn 1.07 hc inject 0.00 moe 6.72 head 1.17 mtp 0.00 | sum 13.69
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.82 gdn 2.53 attn 1.03 hc inject 0.00 moe 4.68 head 1.16 mtp 0.00 | sum 11.27
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.11 loop 0.00 hc mix 2.09 gdn 2.87 attn 1.18 hc inject 0.00 moe 4.57 head 1.20 mtp 0.00 | sum 12.02
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 2.48 gdn 3.66 attn 1.52 hc inject 0.00 moe 6.58 head 1.20 mtp 0.00 | sum 15.52
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 2.16 gdn 3.12 attn 1.20 hc inject 0.00 moe 7.43 head 1.16 mtp 0.00 | sum 15.13
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.83 gdn 2.61 attn 1.05 hc inject 0.00 moe 5.23 head 1.18 mtp 0.00 | sum 11.95
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.79 gdn 2.40 attn 1.01 hc inject 0.00 moe 5.40 head 1.16 mtp 0.00 | sum 11.83
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.83 gdn 2.40 attn 1.01 hc inject 0.00 moe 4.74 head 1.18 mtp 0.00 | sum 11.21
+[qwen4 profile verify] M=16, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 2.74 gdn 4.28 attn 1.50 hc inject 0.00 moe 11.27 head 1.41 mtp 0.00 | sum 21.28
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 1.80 gdn 2.71 attn 1.06 hc inject 0.00 moe 4.05 head 1.15 mtp 0.00 | sum 10.88
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 1.84 gdn 2.43 attn 1.02 hc inject 0.00 moe 4.29 head 1.19 mtp 0.00 | sum 10.87
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.87 gdn 2.49 attn 1.07 hc inject 0.00 moe 5.00 head 1.22 mtp 0.00 | sum 11.69
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.92 gdn 2.63 attn 1.07 hc inject 0.00 moe 5.42 head 1.17 mtp 0.00 | sum 12.27
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.89 gdn 2.40 attn 0.92 hc inject 0.00 moe 3.66 head 1.16 mtp 0.00 | sum 10.11
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.90 gdn 2.55 attn 1.07 hc inject 0.00 moe 5.29 head 1.16 mtp 0.00 | sum 12.04
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.90 gdn 2.51 attn 0.93 hc inject 0.00 moe 3.80 head 1.16 mtp 0.00 | sum 10.37
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 1.83 gdn 2.44 attn 1.03 hc inject 0.00 moe 4.30 head 1.16 mtp 0.00 | sum 10.85
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.87 gdn 2.33 attn 0.87 hc inject 0.00 moe 3.01 head 1.16 mtp 0.00 | sum 9.30
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.88 gdn 2.36 attn 0.88 hc inject 0.00 moe 2.97 head 1.16 mtp 0.00 | sum 9.31
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.85 gdn 2.30 attn 0.85 hc inject 0.00 moe 2.77 head 1.17 mtp 0.00 | sum 9.00
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.78 gdn 2.26 attn 0.85 hc inject 0.00 moe 3.00 head 1.16 mtp 0.00 | sum 9.11
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.91 gdn 2.69 attn 1.10 hc inject 0.00 moe 6.52 head 1.20 mtp 0.00 | sum 13.48
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.01 ple 0.06 loop 0.00 hc mix 2.37 gdn 3.76 attn 1.44 hc inject 0.00 moe 8.17 head 1.32 mtp 0.00 | sum 17.13
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.76 gdn 4.03 attn 1.57 hc inject 0.00 moe 4.34 head 1.47 mtp 0.00 | sum 14.26
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.70 gdn 4.41 attn 1.79 hc inject 0.00 moe 9.03 head 1.50 mtp 0.00 | sum 19.53
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.18 loop 0.00 hc mix 2.67 gdn 4.26 attn 1.73 hc inject 0.00 moe 6.82 head 1.32 mtp 0.00 | sum 16.99
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 2.07 gdn 3.29 attn 1.29 hc inject 0.00 moe 7.40 head 1.16 mtp 0.00 | sum 15.30
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.79 gdn 2.46 attn 0.92 hc inject 0.00 moe 3.43 head 1.16 mtp 0.00 | sum 9.83
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 1.80 gdn 2.39 attn 1.01 hc inject 0.00 moe 4.29 head 1.16 mtp 0.00 | sum 10.75
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.79 gdn 2.33 attn 0.85 hc inject 0.00 moe 2.88 head 1.17 mtp 0.00 | sum 9.09
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.92 gdn 2.55 attn 1.09 hc inject 0.00 moe 5.92 head 1.16 mtp 0.00 | sum 12.70
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.88 gdn 2.47 attn 1.05 hc inject 0.00 moe 5.51 head 1.17 mtp 0.00 | sum 12.13
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.82 gdn 2.30 attn 0.89 hc inject 0.00 moe 2.79 head 1.19 mtp 0.00 | sum 9.06
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.89 gdn 2.67 attn 1.08 hc inject 0.00 moe 6.97 head 1.15 mtp 0.00 | sum 13.82
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.96 gdn 2.75 attn 1.07 hc inject 0.00 moe 6.39 head 1.18 mtp 0.00 | sum 13.41
+[qwen4 profile verify] M=16, GPU ms: commit 0.07 tile 0.00 ple 0.08 loop 0.00 hc mix 2.80 gdn 4.40 attn 1.58 hc inject 0.00 moe 11.42 head 1.41 mtp 0.00 | sum 21.77
+[qwen4 profile verify] M=16, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 2.78 gdn 4.26 attn 1.58 hc inject 0.00 moe 11.46 head 1.41 mtp 0.00 | sum 21.57
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 2.07 gdn 2.82 attn 1.11 hc inject 0.00 moe 6.06 head 1.19 mtp 0.00 | sum 13.30
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 2.11 gdn 3.10 attn 1.13 hc inject 0.00 moe 3.18 head 1.16 mtp 0.00 | sum 10.76
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 2.26 gdn 3.18 attn 1.28 hc inject 0.00 moe 5.54 head 1.18 mtp 0.00 | sum 13.51
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.93 gdn 2.63 attn 1.10 hc inject 0.00 moe 4.78 head 1.16 mtp 0.00 | sum 11.66
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.88 gdn 2.40 attn 1.03 hc inject 0.00 moe 3.64 head 1.16 mtp 0.00 | sum 10.19
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.91 gdn 2.62 attn 1.05 hc inject 0.00 moe 5.77 head 1.15 mtp 0.00 | sum 12.57
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.89 gdn 2.52 attn 1.05 hc inject 0.00 moe 5.27 head 1.17 mtp 0.00 | sum 11.95
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.96 gdn 2.64 attn 1.06 hc inject 0.00 moe 6.72 head 1.17 mtp 0.00 | sum 13.62
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.88 gdn 2.47 attn 0.91 hc inject 0.00 moe 2.97 head 1.16 mtp 0.00 | sum 9.46
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.80 gdn 2.40 attn 1.01 hc inject 0.00 moe 4.81 head 1.17 mtp 0.00 | sum 11.26
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.01 ple 0.06 loop 0.00 hc mix 1.93 gdn 2.66 attn 1.07 hc inject 0.00 moe 6.47 head 1.17 mtp 0.00 | sum 13.37
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.01 ple 0.05 loop 0.00 hc mix 1.99 gdn 2.74 attn 1.10 hc inject 0.00 moe 6.27 head 1.17 mtp 0.00 | sum 13.32
+[qwen4 profile verify] M=8, GPU ms: commit 0.07 tile 0.00 ple 0.06 loop 0.00 hc mix 1.96 gdn 2.64 attn 1.09 hc inject 0.00 moe 6.19 head 1.16 mtp 0.00 | sum 13.17
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.01 ple 0.10 loop 0.00 hc mix 1.89 gdn 2.45 attn 1.04 hc inject 0.00 moe 4.18 head 1.16 mtp 0.00 | sum 10.82
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 1.86 gdn 2.47 attn 1.07 hc inject 0.00 moe 4.10 head 1.16 mtp 0.00 | sum 10.76
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.86 gdn 2.42 attn 1.09 hc inject 0.00 moe 3.68 head 1.17 mtp 0.00 | sum 10.30
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.89 gdn 2.42 attn 1.10 hc inject 0.00 moe 3.45 head 1.17 mtp 0.00 | sum 10.10
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.91 gdn 2.53 attn 1.08 hc inject 0.00 moe 4.98 head 1.15 mtp 0.00 | sum 11.70
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.78 gdn 2.35 attn 0.93 hc inject 0.00 moe 2.94 head 1.15 mtp 0.00 | sum 9.21
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.89 gdn 2.55 attn 1.06 hc inject 0.00 moe 5.37 head 1.15 mtp 0.00 | sum 12.08
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.96 gdn 2.63 attn 1.06 hc inject 0.00 moe 6.21 head 1.16 mtp 0.00 | sum 13.08
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.96 gdn 2.70 attn 1.07 hc inject 0.00 moe 6.79 head 1.17 mtp 0.00 | sum 13.76
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.94 gdn 2.69 attn 1.06 hc inject 0.00 moe 6.25 head 1.17 mtp 0.00 | sum 13.17
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 1.86 gdn 2.49 attn 1.03 hc inject 0.00 moe 4.08 head 1.16 mtp 0.00 | sum 10.72
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.87 gdn 2.48 attn 1.07 hc inject 0.00 moe 3.51 head 1.16 mtp 0.00 | sum 10.17
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.83 gdn 2.39 attn 1.04 hc inject 0.00 moe 3.54 head 1.16 mtp 0.00 | sum 10.03
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.90 gdn 2.59 attn 1.10 hc inject 0.00 moe 4.80 head 1.17 mtp 0.00 | sum 11.63
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 2.24 gdn 3.19 attn 1.33 hc inject 0.00 moe 5.63 head 1.18 mtp 0.00 | sum 13.64
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 1.89 gdn 2.60 attn 1.10 hc inject 0.00 moe 3.51 head 1.15 mtp 0.00 | sum 10.35
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.89 gdn 2.63 attn 1.07 hc inject 0.00 moe 6.32 head 1.16 mtp 0.00 | sum 13.13
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.81 gdn 2.35 attn 0.92 hc inject 0.00 moe 2.89 head 1.17 mtp 0.00 | sum 9.21
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.87 gdn 2.39 attn 1.08 hc inject 0.00 moe 3.42 head 1.16 mtp 0.00 | sum 10.00
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.87 gdn 2.32 attn 0.91 hc inject 0.00 moe 3.02 head 1.16 mtp 0.00 | sum 9.35
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.94 gdn 2.55 attn 1.09 hc inject 0.00 moe 6.18 head 1.17 mtp 0.00 | sum 12.99
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 1.83 gdn 2.42 attn 1.03 hc inject 0.00 moe 4.06 head 1.15 mtp 0.00 | sum 10.60
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.86 gdn 2.28 attn 0.92 hc inject 0.00 moe 2.95 head 1.18 mtp 0.00 | sum 9.26
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.85 gdn 2.37 attn 0.90 hc inject 0.00 moe 2.86 head 1.16 mtp 0.00 | sum 9.20
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 2.16 gdn 2.96 attn 1.34 hc inject 0.00 moe 4.11 head 1.20 mtp 0.00 | sum 11.86
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 2.26 gdn 3.28 attn 1.34 hc inject 0.00 moe 7.23 head 1.16 mtp 0.00 | sum 15.35
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 1.91 gdn 2.55 attn 1.09 hc inject 0.00 moe 3.60 head 1.16 mtp 0.00 | sum 10.40
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.88 gdn 2.32 attn 0.91 hc inject 0.00 moe 3.12 head 1.15 mtp 0.00 | sum 9.44
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.88 gdn 2.40 attn 1.09 hc inject 0.00 moe 3.50 head 1.15 mtp 0.00 | sum 10.10
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.82 gdn 2.33 attn 0.91 hc inject 0.00 moe 2.94 head 1.16 mtp 0.00 | sum 9.23
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.91 gdn 2.54 attn 1.05 hc inject 0.00 moe 6.16 head 1.15 mtp 0.00 | sum 12.87
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.84 gdn 2.48 attn 1.04 hc inject 0.00 moe 5.25 head 1.16 mtp 0.00 | sum 11.84
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.90 gdn 2.52 attn 1.04 hc inject 0.00 moe 4.93 head 1.17 mtp 0.00 | sum 11.63
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.88 gdn 2.40 attn 1.03 hc inject 0.00 moe 3.63 head 1.16 mtp 0.00 | sum 10.18
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.88 gdn 2.61 attn 1.06 hc inject 0.00 moe 6.35 head 1.21 mtp 0.00 | sum 13.16
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 2.00 gdn 2.96 attn 1.20 hc inject 0.00 moe 5.84 head 1.17 mtp 0.00 | sum 13.23
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 2.09 gdn 2.89 attn 1.20 hc inject 0.00 moe 6.62 head 1.22 mtp 0.00 | sum 14.09
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 2.35 gdn 3.83 attn 1.53 hc inject 0.00 moe 8.74 head 1.51 mtp 0.00 | sum 18.05
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.71 gdn 4.52 attn 1.83 hc inject 0.00 moe 11.34 head 1.52 mtp 0.00 | sum 22.03
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.17 loop 0.00 hc mix 2.64 gdn 4.44 attn 1.75 hc inject 0.00 moe 6.74 head 1.48 mtp 0.00 | sum 17.23
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.60 gdn 4.21 attn 1.78 hc inject 0.00 moe 5.45 head 1.48 mtp 0.00 | sum 15.66
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.62 gdn 4.18 attn 1.78 hc inject 0.00 moe 5.50 head 1.48 mtp 0.00 | sum 15.69
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.69 gdn 4.44 attn 1.80 hc inject 0.00 moe 10.12 head 1.51 mtp 0.00 | sum 20.66
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.66 gdn 4.49 attn 1.78 hc inject 0.00 moe 7.72 head 1.49 mtp 0.00 | sum 18.24
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.61 gdn 4.14 attn 1.80 hc inject 0.00 moe 5.48 head 1.48 mtp 0.00 | sum 15.65
+Benchmark (qwen4, 4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV)
+  Prompt:  512 tok (realistic)
+  Memory:  weights=21.61 GB (mmap) | cache+spec=0.10 GB
+  Load:    527.5 ms
+  Prefill: 512 tok in 326.3 ms (1569.0 tok/s)
+  Decode:  512 tok in 5763.7 ms (88.83 tok/s | avg 11.26 ms/tok | min 10.06 ms/rnd | max 40.21 ms/rnd)
+  Spec:    accepted=352/627 (56.1%) | 3.20 tok/round (160 rounds)

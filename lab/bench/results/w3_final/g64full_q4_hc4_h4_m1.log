@@ -1,0 +1,12 @@
+[qwen4] normalized mlx-vlm layout (prefix=language_model., fused_hc=80, folded_norms=124, deq_gates=40, q4_sh_gates=40)
+[tile-cache] Active MAP_SHARED cache: 1.23 GiB (367 entries, 1 MTLBuffer)
+[qwen4] Tile288+Q4HC dense cache ready (1.23 GiB mapped, 367 entries)
+[qwen4] tfc: 12 linear shapes, scratch 241.0/265.2 MiB, specialized in 726 ms
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 51.8 GB)
+[mometal] Model: qwen4 | 4-bit affine g64 (mlx, Q4_g32 head, Q4 HC), kv8 KV | layers=40 visits=0 | weights=19.78 GB (mmap) | cache=0.09 GB | load=11727.7 ms
+Benchmark (qwen4, 4-bit affine g64 (mlx, Q4_g32 head, Q4 HC), kv8 KV)
+  Prompt:  512 tok (realistic)
+  Memory:  weights=19.78 GB (mmap) | cache+spec=0.09 GB
+  Load:    11727.7 ms
+  Prefill: 512 tok in 317.4 ms (1613.3 tok/s)
+  Decode:  512 tok in 3249.4 ms (157.57 tok/s | avg 6.35 ms/tok | min 5.74 ms/rnd | max 6.97 ms/rnd)

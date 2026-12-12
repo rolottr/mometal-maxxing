@@ -1,0 +1,175 @@
+=== UNIFIED HEAD=efa4b46 | SWAP START ===
+total = 15360.00M  used = 14538.44M  free = 821.56M  (encrypted)
+=== 1. CTEST ===
+ 1/27 Test  #1: test_host_core ...................   Passed    1.49 sec
+ 2/27 Test  #2: test_host_speculation ............   Passed    3.67 sec
+ 3/27 Test  #3: test_v2_invariants ...............   Passed    0.26 sec
+ 4/27 Test  #4: test_serve_batch .................   Passed    0.37 sec
+ 5/27 Test  #5: test_v2_gpu_gates ................***Failed    1.14 sec
+[FAIL] embedded_metallibs_present_and_under_5mb
+[FAIL] embedded_tfc_ops_m30_present
+[FAIL] embedded_common_m30_present
+[FAIL] embedded_tfc_head_m30_present
+[vision] Failed to open local image (Not a directory)
+[vision] Failed to open local image (Too many levels of symbolic links)
+ 6/27 Test  #6: test_tfc_shaders .................   Passed    3.38 sec
+ 7/27 Test  #7: test_kernels_core ................   Passed    0.19 sec
+ 8/27 Test  #8: test_kernels_parity ..............   Passed    0.39 sec
+ 9/27 Test  #9: test_qwen4_hc ....................***Skipped   0.00 sec
+10/27 Test #10: test_qwen4_moe ...................***Skipped   0.00 sec
+11/27 Test #11: test_qwen4_ple ...................***Skipped   0.00 sec
+12/27 Test #12: test_qwen4_layers ................***Skipped   0.00 sec
+13/27 Test #13: test_qwen4_ane ...................***Skipped   0.00 sec
+14/27 Test #14: test_qwen4_ple_synthetic .........   Passed    0.82 sec
+15/27 Test #15: test_quant_max ...................   Passed   16.54 sec
+16/27 Test #16: test_qwen4_model_turns ...........***Skipped   0.00 sec
+17/27 Test #17: test_qwen4_model_pairs ...........***Skipped   0.00 sec
+18/27 Test #18: test_qwen4_model_mtphead .........***Skipped   0.00 sec
+19/27 Test #19: test_qwen4_model_abort ...........***Skipped   0.00 sec
+20/27 Test #20: test_qwen4_model_cache ...........***Skipped   0.00 sec
+21/27 Test #21: test_qwen4_qsa ...................   Passed   18.45 sec
+22/27 Test #22: test_qwen4_qsa_layer .............***Skipped   0.00 sec
+23/27 Test #23: test_qwen4_loop ..................   Passed    0.83 sec
+24/27 Test #24: test_qwen4_batch .................   Passed    5.00 sec
+25/27 Test #25: test_qwen4_tree ..................   Passed    0.41 sec
+26/27 Test #26: test_e2e_synthetic ...............   Passed    1.50 sec
+27/27 Test #27: python_syntax ....................   Passed    0.07 sec
+96% tests passed, 1 tests failed out of 27
+	  9 - test_qwen4_hc (Skipped)
+	 10 - test_qwen4_moe (Skipped)
+	 11 - test_qwen4_ple (Skipped)
+	 12 - test_qwen4_layers (Skipped)
+	 13 - test_qwen4_ane (Skipped)
+	 16 - test_qwen4_model_turns (Skipped)
+	 17 - test_qwen4_model_pairs (Skipped)
+	 18 - test_qwen4_model_mtphead (Skipped)
+	 19 - test_qwen4_model_abort (Skipped)
+	 20 - test_qwen4_model_cache (Skipped)
+	 22 - test_qwen4_qsa_layer (Skipped)
+	  5 - test_v2_gpu_gates (Failed)
+=== 2. QUANT W2 FIX VERIFICATION (--dflash-bits 4 BitScreen + g64_hc6_h6 + q3_hc6_h6) ===
+  [ppl512 h8 df4] {"passages":1,"scored_tokens":128,"mean_nll":0.182962,"ppl":1.2008,"elapsed_s":4.12,"mean_kl":6.028e-04,"median_kl":2.158e-05,"top1_agree_pct":99.22,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [g32 T=0 df=auto]     Decode:  512 tok in 2064.1 ms (248.05 tok/s | avg 4.03 ms/tok | min 9.63 ms/rnd | max 22.24 ms/rnd) |   Spec:    accepted=352/627 (56.1%) | 3.20 tok/round (160 rounds)
+[qwen4] DFlash 2 draft head: BitScreen over 247808 (+33 special) rows, adaptive 98304 (+33 special) rows while <= 1/64 tokens past them
+  [g32 T=0.7 df=auto]   Decode:  512 tok in 2119.4 ms (241.58 tok/s | avg 4.14 ms/tok | min 9.47 ms/rnd | max 21.90 ms/rnd) |   Spec:    accepted=357/692 (51.6%) | 3.30 tok/round (155 rounds)
+  [g32 T=0 df=4]     Decode:  512 tok in 1961.8 ms (260.99 tok/s | avg 3.83 ms/tok | min 9.42 ms/rnd | max 22.24 ms/rnd) |   Spec:    accepted=352/596 (59.1%) | 3.20 tok/round (160 rounds)
+[qwen4] DFlash 2 draft head: BitScreen over 247808 (+33 special) rows, adaptive 98304 (+33 special) rows while <= 1/64 tokens past them
+  [g32 T=0.7 df=4]   Decode:  512 tok in 2203.1 ms (232.40 tok/s | avg 4.30 ms/tok | min 9.62 ms/rnd | max 21.54 ms/rnd) |   Spec:    accepted=340/678 (50.1%) | 2.98 tok/round (172 rounds)
+== /Users/dev/projects/rolottr/qwen4-m4-maxxing/bench/results/w2_unified/g32_t0_dfauto.log
+  M= 4 df  n= 16 acc=1.69 draft_wall=1.168 draft_gpu=0.980 verify_wall=11.200 verify_gpu=10.901 enc=1.126 host_gap=0.299
+  M= 8 df  n= 11 acc=5.73 draft_wall=1.294 draft_gpu=1.060 verify_wall=13.586 verify_gpu=13.387 enc=0.903 host_gap=0.199
+  M= 8 hyb n=  3 acc=2.67 draft_wall=1.173 draft_gpu=0.980 verify_wall=12.891 verify_gpu=12.736 enc=0.490 host_gap=0.155
+  M= 8 pld n=  2 acc=0.00 draft_wall=0.002 draft_gpu=0.000 verify_wall=12.547 verify_gpu=12.394 enc=0.340 host_gap=0.153
+== /Users/dev/projects/rolottr/qwen4-m4-maxxing/bench/results/w2_unified/g32_t0_df4.log
+  M= 4 df  n= 23 acc=1.70 draft_wall=1.157 draft_gpu=0.975 verify_wall=10.578 verify_gpu=10.377 enc=0.524 host_gap=0.201
+  M= 8 df  n= 15 acc=4.80 draft_wall=1.242 draft_gpu=1.034 verify_wall=13.235 verify_gpu=12.975 enc=0.579 host_gap=0.260
+  M= 8 hyb n=  1 acc=1.00 draft_wall=1.157 draft_gpu=0.992 verify_wall=12.591 verify_gpu=12.465 enc=0.333 host_gap=0.126
+  M= 8 pld n=  3 acc=1.67 draft_wall=0.002 draft_gpu=0.000 verify_wall=13.197 verify_gpu=12.992 enc=0.302 host_gap=0.206
+  [g64_hc6_h6_df4 M1]       Decode:  512 tok in 3629.6 ms (141.06 tok/s | avg 7.09 ms/tok | min 6.37 ms/rnd | max 7.89 ms/rnd)
+  [g64_hc6_h6_df4 DF]       Decode:  512 tok in 2078.8 ms (246.30 tok/s | avg 4.06 ms/tok | min 7.20 ms/rnd | max 15.20 ms/rnd) |   Spec:    accepted=341/640 (53.3%) | 2.99 tok/round (171 rounds)
+  [g64_hc6_h6_df4 Copy16] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1042.3 ms (1952.5 tok/s) | decode: 1200 tok in 1666.1 ms (719.65 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+  [q3_hc6_h6_df4 M1]       Decode:  512 tok in 9404.0 ms (54.44 tok/s | avg 18.37 ms/tok | min 6.63 ms/rnd | max 184.75 ms/rnd)
+  [q3_hc6_h6_df4 DF]       Decode:  512 tok in 2068.6 ms (247.51 tok/s | avg 4.04 ms/tok | min 8.64 ms/rnd | max 14.44 ms/rnd) |   Spec:    accepted=334/595 (56.1%) | 2.88 tok/round (178 rounds)
+  [q3_hc6_h6_df4 Copy16] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1058.9 ms (1921.8 tok/s) | decode: 1200 tok in 1629.5 ms (735.83 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+=== 3. START LIVE :8089 UNIFIED SERVER + SMOKE + STRESS + B=4 ===
+{"object":"engine.info","version":"0.1.0 (efa4b46)","model_name":"donedynamics/Qwen4-35B-A3B-MLX-4bit","model_path":"/Users/dev/projects/rolottr/qwen4-m4-maxxing/models/donedynamics-qwen4-mlx-4bit","arch":"qwen4","quant_desc":"4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV","bpw":5,"moe_bits":"4","hc_bits":8,"kv_bits":8,"ane_loaded":true,"ane_prefill_enabled":true,"ane_enabled":true,"ane_rows":256,"ane_dir":"/Users/dev/projects/rolottr/qwen4-m4-maxxing/models/donedynamics-ane-f16-r256","metal_runner":"mtl4","moe_batched":"grouped","ple_resident":false,"spec_mode":"auto","drafter":"dflash","max
+# LRU Cache in C++20
+
+## Implementation
+
+```cpp
+#include <list>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <cstddef>
+
+template <typename K, typename V>
+class LruCache {
+public:
+    using Key   = K;
+    using Value = V;
+
+    explicit LruCache(std::size_t capacity) : capacity_(capacity) {}
+
+    // Returns a copy of the value if found; promotes the key to most-recently-used.
+    std::optional<V> get(const K& key) {
+        auto it = map_.find(key);
+        if (it == map_.end())
+            return std::nullopt;
+
+        // Move the accessed node to the front (most-recently-used position).
+        order_.splice(order_.begin(), order_, it->second);
+        return it->second->second;
+    }
+
+    // Inserts or updates a key-value pair; evicts the least-recently-used
+    // entry if the cache exceeds its capacity.
+    void put(const K& key, const V& value) {
+        auto it = map_.find(key);
+        if (it != map_.end()) {
+            // Key already exists — update value and promote to front.
+            it->second->second = value;
+            order_.splice(order_.begin(), order_, it->second);
+            return;
+        }
+
+        // Evict least-recently-used entry if at capacity.
+        if (order_.size() >= capacity_) {
+            map_.erase(order_.back().first);
+            order_.pop_back();
+        }
+
+        // Insert at front (most-recently-used position).
+        order_.emplace_front(key, value);
+        map_[key] = order_.begin();
+    }
+
+    // Removes a key from the cache. Returns true if the key was found.
+    bool erase(const K& key) {
+        auto it = map_.find(key);
+        if (it == map_.end())
+            return false;
+
+        order_.erase(it->second);
+        map_.erase(it);
+        return true;
+    }
+
+    std::size_t size() const noexcept { return map_.size(); }
+    std::size_t capacity() const noexcept { return capacity_; }
+   
+
+=== Smoke Prompt Metrics ===
+Prompt tokens     : 67
+Completion tokens : 512
+TTFT              : 185.3 ms
+Decode speed      : 320.2 tok/s  (e2e 287.4 tok/s, 1.78 s total)
+macOS swap used   : 14.190 GiB
+Saved metrics to bench/results/w2_unified_smoke.json
+[1a_high_reason_pp15     ] ctx=   76 (cache=    0) | out=2048 (length) | TTFT=  131.5ms | prefill=   0.0 | decode=177.3 tok/s | 1.00 tok/step (0.0% acc) | dSwap=+0.000GiB
+[1b_high_reason_pp0      ] ctx=   76 (cache=    0) | out=2048 (length) | TTFT=  124.0ms | prefill=   0.0 | decode=188.3 tok/s | 1.00 tok/step (0.0% acc) | dSwap=+0.000GiB
+[2_prose_sampled_pp15    ] ctx=   64 (cache=    0) | out= 900 (length) | TTFT=  106.5ms | prefill=   0.0 | decode=146.7 tok/s | 1.00 tok/step (0.0% acc) | dSwap=-0.016GiB
+[3_code_edit_2k          ] ctx= 5482 (cache=    0) | out=1536 (length) | TTFT= 2605.8ms | prefill=   0.0 | decode=329.1 tok/s | 1.00 tok/step (0.0% acc) | dSwap=+0.000GiB
+[4_16k_cold_prefill      ] ctx=18080 (cache=    0) | out=1024 (length) | TTFT= 7489.0ms | prefill=   0.0 | decode=190.8 tok/s | 1.00 tok/step (0.0% acc) | dSwap=-0.008GiB
+[5_16k_warm_cache_hit    ] ctx=18056 (cache=    0) | out= 678 (stop) | TTFT= 6947.5ms | prefill=   0.0 | decode=211.7 tok/s | 1.00 tok/step (0.0% acc) | dSwap=+0.000GiB
+
+Engine phys_footprint after 16k run: 3.95 GiB
+Saved results to bench/results/w2_unified_stress.json
+[req] prefill prompt=67 (cached=0[none], new=67, tools=0, stream=1, api=openai)...
+[req] prompt=67 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=512 tools=0 ttft=162.6ms decode=320.2 tok/s spec=399/588(68%,pld=5)
+[req] prefill prompt=76 (cached=0[none], new=76, tools=0, stream=1, api=openai)...
+[req] prompt=76 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=2048 tools=0 ttft=125.2ms decode=177.3 tok/s spec=1107/2744(40%,pld=0)
+[req] prefill prompt=76 (cached=0[none], new=76, tools=0, stream=1, api=openai)...
+[req] prompt=76 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=2048 tools=0 ttft=121.9ms decode=188.4 tok/s spec=1158/2829(41%,pld=5)
+[req] prefill prompt=64 (cached=0[none], new=64, tools=0, stream=1, api=openai)...
+[req] prompt=64 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=900 tools=0 ttft=105.1ms decode=146.8 tok/s spec=371/1055(35%,pld=0)
+[req] prefill prompt=5482 (cached=0[none], new=5482, tools=0, stream=1, api=openai)...
+[req] prompt=5482 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1536 tools=0 ttft=2600.1ms decode=329.3 tok/s spec=1209/1805(67%,pld=63)
+[req] prefill prompt=18080 (cached=0[none], new=18080, tools=0, stream=1, api=openai)...
+[req] prompt=18080 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1024 tools=0 ttft=7485.4ms decode=190.9 tok/s spec=617/1505(41%,pld=13)
+[req] prefill prompt=18056 (cached=0[none], new=18056, tools=0, stream=1, api=openai)...
+[req] prompt=18056 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=678 tools=0 ttft=6942.0ms decode=211.7 tok/s spec=443/949(47%,pld=3)
+=== SWAP END ===
+total = 15360.00M  used = 14506.44M  free = 853.56M  (encrypted)
+W2_UNIFIED_GATE_DONE

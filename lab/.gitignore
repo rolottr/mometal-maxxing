@@ -1,0 +1,22 @@
+# Downloaded vendor engines, binaries, and build outputs
+vendor/
+build/
+*.o
+*.metallib
+*.air
+
+# Model weights, caches, and large binary artifacts
+models/
+bench/ref_bf16_top128.bin
+bench/router_trace*.bin
+bench/results/*.bin
+bench/results/*.csv
+*.gguf
+*.safetensors
+*.mlmodelc/
+
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

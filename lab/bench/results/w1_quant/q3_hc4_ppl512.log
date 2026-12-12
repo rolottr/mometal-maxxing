@@ -1,0 +1,11 @@
+[moe-quant] Active MAP_SHARED q3g64 cache: 13.12 GiB (3.50 bpw, 120 matrices, 1 MTLBuffer)
+[qwen4] normalized mlx-vlm layout (prefix=language_model., fused_hc=80, folded_norms=124, deq_gates=40, q4_sh_gates=0)
+[tile-cache] Building 0.99 GiB lane-interleaved Q4 cache (362 entries) -> /Users/dev/.cache/mometal/tileq4_qhc_95a5f6d16bbba8af.bin ...
+[tile-cache] Built 0.99 GiB cache in 1.06s (1.00 GB/s)
+[tile-cache] Active MAP_SHARED cache: 0.99 GiB (362 entries, 1 MTLBuffer)
+[qwen4] Tile320+Q4HC dense cache ready (0.99 GiB mapped, 362 entries)
+[qwen4] tfc: 12 linear shapes, scratch 241.0/265.2 MiB, specialized in 14 ms
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 51.8 GB)
+[mometal] Model: qwen4 | 4-bit affine g32 (mlx, Q3_g64 MoE, Q8 head, Q4 HC), kv8 KV | layers=40 visits=0 | weights=2.83 GB (mmap) | cache=0.09 GB | load=1584.7 ms
+[eval-ppl] passage 1/1 done | running ppl=1.1980
+{"passages":1,"scored_tokens":128,"mean_nll":0.180650,"ppl":1.1980,"elapsed_s":1.28,"mean_kl":2.252e-02,"median_kl":4.066e-04,"top1_agree_pct":98.44,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}

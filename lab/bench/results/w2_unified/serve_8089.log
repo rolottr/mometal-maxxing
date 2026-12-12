@@ -1,0 +1,32 @@
+[qwen4] normalized mlx-vlm layout (prefix=language_model., fused_hc=80, folded_norms=124, deq_gates=40, q4_sh_gates=0)
+[tile-cache] Active MAP_SHARED cache: 1.15 GiB (362 entries, 1 MTLBuffer)
+[qwen4] Tile320+Q8HC dense cache ready (1.15 GiB mapped, 362 entries)
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=2048, Hq=16/2, D=128, rank=256, topk=16) | Q4=154.7 MiB (disk-cache MAP_SHARED hit) + F16=1.2 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 233.3 ms (12 threads)
+[qwen4] DFlash 2 loaded from /Users/dev/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe: 5 layers, block=8, causal=1, top_k=16, taps=[19,23,27,31,35]
+[qwen4] tfc: 12 linear shapes, scratch 241.0/265.2 MiB, specialized in 133 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=2048, causal=1, topk=16) in 7.1 ms
+[qwen4] ANE prefill: 120 packs (f16, 256 rows, sh, out) from /Users/dev/projects/rolottr/qwen4-m4-maxxing/models/donedynamics-ane-f16-r256, loaded in 3013 ms
+[qwen4] DFlash 2 draft head: BitScreen over 247808 (+33 special) rows, adaptive 98304 (+33 special) rows while <= 1/64 tokens past them
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 51.8 GB)
+[mometal] Model: qwen4 | 4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV | layers=40 visits=0 | weights=21.61 GB (mmap) | cache=0.10 GB | load=4941.2 ms
+[mometal] Tokenizer loaded (248077 tokens) in 0.0 ms (overlapped)
+[mometal] GPU warmup complete in 38.6 ms
+[mometal] Serving donedynamics/Qwen4-35B-A3B-MLX-4bit (qwen4) on http://127.0.0.1:8089
+[mometal] Concurrent requests: 4 sequence slots (batched decode)
+[req] prefill prompt=67 (cached=0[none], new=67, tools=0, stream=1, api=openai)...
+[req] prompt=67 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=512 tools=0 ttft=162.6ms decode=320.2 tok/s spec=399/588(68%,pld=5)
+[req] prefill prompt=76 (cached=0[none], new=76, tools=0, stream=1, api=openai)...
+[req] prompt=76 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=2048 tools=0 ttft=125.2ms decode=177.3 tok/s spec=1107/2744(40%,pld=0)
+[req] prefill prompt=76 (cached=0[none], new=76, tools=0, stream=1, api=openai)...
+[req] prompt=76 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=2048 tools=0 ttft=121.9ms decode=188.4 tok/s spec=1158/2829(41%,pld=5)
+[req] prefill prompt=64 (cached=0[none], new=64, tools=0, stream=1, api=openai)...
+[req] prompt=64 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=900 tools=0 ttft=105.1ms decode=146.8 tok/s spec=371/1055(35%,pld=0)
+[req] prefill prompt=5482 (cached=0[none], new=5482, tools=0, stream=1, api=openai)...
+[req] prompt=5482 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1536 tools=0 ttft=2600.1ms decode=329.3 tok/s spec=1209/1805(67%,pld=63)
+[req] prefill prompt=18080 (cached=0[none], new=18080, tools=0, stream=1, api=openai)...
+[req] prompt=18080 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1024 tools=0 ttft=7485.4ms decode=190.9 tok/s spec=617/1505(41%,pld=13)
+[req] prefill prompt=18056 (cached=0[none], new=18056, tools=0, stream=1, api=openai)...
+[req] prompt=18056 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=678 tools=0 ttft=6942.0ms decode=211.7 tok/s spec=443/949(47%,pld=3)
+
+[mometal] Shutting down gracefully (0 active connection(s))...
+[mometal] Shutdown complete.

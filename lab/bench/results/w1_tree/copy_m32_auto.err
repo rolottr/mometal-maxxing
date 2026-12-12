@@ -1,0 +1,91 @@
+[qwen4] normalized mlx-vlm layout (prefix=language_model., fused_hc=80, folded_norms=124, deq_gates=40, q4_sh_gates=0)
+[tile-cache] Active MAP_SHARED cache: 1.15 GiB (362 entries, 1 MTLBuffer)
+[qwen4] Tile320+Q8HC dense cache ready (1.15 GiB mapped, 362 entries)
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=2048, Hq=16/2, D=128, rank=256, topk=16) | Q4=154.7 MiB (disk-cache MAP_SHARED hit) + F16=1.2 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 15.0 ms (12 threads)
+[qwen4] DFlash 2 loaded from /Users/dev/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe: 5 layers, block=8, causal=1, top_k=16, taps=[19,23,27,31,35]
+[qwen4] tfc: 12 linear shapes, scratch 241.0/265.2 MiB, specialized in 23 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=2048, causal=1, topk=16) in 2.1 ms
+[qwen4] DFlash 2 draft head: BitScreen over 247808 (+33 special) rows, adaptive 98304 (+33 special) rows while <= 1/64 tokens past them
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 51.8 GB)
+[mometal] Model: qwen4 | 4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV | layers=40 visits=0 | weights=21.61 GB (mmap) | cache=0.10 GB | load=736.3 ms
+[mometal] Tokenizer loaded (248077 tokens) in 0.0 ms (overlapped)
+[dflash] pos 2035 k 7 accepted 7 | draft wall 11.240 gpu 1.023 | verify wall 15.084 gpu 14.771 enc 2.137 ms
+[dflash] pos 2043 k 7 accepted 7 [pld] | draft wall 0.004 gpu 0.000 | verify wall 16.868 gpu 15.710 enc 2.124 ms
+[dflash] pos 2051 k 15 accepted 15 [pld] | draft wall 0.008 gpu 0.000 | verify wall 30.377 gpu 29.993 enc 8.854 ms
+[dflash] pos 2067 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 28.854 gpu 24.240 enc 2.939 ms
+[dflash] pos 2083 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 23.193 gpu 22.537 enc 1.588 ms
+[dflash] pos 2099 k 15 accepted 15 [pld] | draft wall 0.152 gpu 0.000 | verify wall 22.859 gpu 22.506 enc 0.844 ms
+[dflash] pos 2115 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 22.897 gpu 22.618 enc 0.584 ms
+[dflash] pos 2131 k 15 accepted 15 [pld] | draft wall 0.003 gpu 0.000 | verify wall 22.936 gpu 22.686 enc 0.730 ms
+[dflash] pos 2147 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 23.215 gpu 22.966 enc 0.540 ms
+[dflash] pos 2163 k 7 accepted 7 [pld] | draft wall 0.001 gpu 0.000 | verify wall 14.672 gpu 14.460 enc 0.427 ms
+[dflash] pos 2171 k 15 accepted 15 [pld] | draft wall 0.004 gpu 0.000 | verify wall 22.630 gpu 22.384 enc 0.752 ms
+[dflash] pos 2187 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 23.098 gpu 22.868 enc 0.626 ms
+[dflash] pos 2203 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 23.373 gpu 22.524 enc 0.957 ms
+[dflash] pos 2219 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 23.092 gpu 22.822 enc 0.417 ms
+[dflash] pos 2235 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 23.374 gpu 23.094 enc 1.439 ms
+[dflash] pos 2251 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 22.972 gpu 22.641 enc 0.885 ms
+[dflash] pos 2267 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.636 gpu 22.320 enc 0.873 ms
+[dflash] pos 2283 k 15 accepted 15 [pld] | draft wall 0.003 gpu 0.000 | verify wall 22.929 gpu 22.603 enc 0.957 ms
+[dflash] pos 2299 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 23.322 gpu 22.600 enc 1.182 ms
+[dflash] pos 2315 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 23.412 gpu 22.644 enc 1.591 ms
+[dflash] pos 2331 k 15 accepted 15 [pld] | draft wall 0.031 gpu 0.000 | verify wall 24.733 gpu 23.050 enc 3.392 ms
+[dflash] pos 2347 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 24.574 gpu 23.623 enc 2.207 ms
+[dflash] pos 2363 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 23.370 gpu 23.172 enc 1.510 ms
+[dflash] pos 2379 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 23.769 gpu 22.624 enc 1.721 ms
+[dflash] pos 2395 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 24.090 gpu 22.554 enc 2.347 ms
+[dflash] pos 2411 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 23.162 gpu 22.766 enc 1.045 ms
+[dflash] pos 2427 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 22.860 gpu 22.599 enc 0.842 ms
+[dflash] pos 2443 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 23.216 gpu 22.528 enc 1.278 ms
+[dflash] pos 2459 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 24.084 gpu 23.659 enc 1.885 ms
+[dflash] pos 2475 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 24.216 gpu 22.952 enc 2.302 ms
+[dflash] pos 2491 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 23.611 gpu 23.388 enc 1.409 ms
+[dflash] pos 2507 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 23.924 gpu 22.820 enc 2.192 ms
+[dflash] pos 2523 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 24.125 gpu 23.130 enc 2.036 ms
+[dflash] pos 2539 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 24.254 gpu 23.309 enc 2.016 ms
+[dflash] pos 2555 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 23.158 gpu 22.877 enc 1.040 ms
+[dflash] pos 2571 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 22.598 gpu 22.376 enc 0.862 ms
+[dflash] pos 2587 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.923 gpu 22.555 enc 1.305 ms
+[dflash] pos 2603 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.561 gpu 22.313 enc 0.860 ms
+[dflash] pos 2619 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 23.177 gpu 22.661 enc 0.911 ms
+[dflash] pos 2635 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.856 gpu 22.525 enc 0.646 ms
+[dflash] pos 2651 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.676 gpu 22.475 enc 0.335 ms
+[dflash] pos 2667 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.867 gpu 22.484 enc 0.966 ms
+[dflash] pos 2683 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 23.603 gpu 23.039 enc 1.512 ms
+[dflash] pos 2699 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 23.491 gpu 22.349 enc 1.570 ms
+[dflash] pos 2715 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.626 gpu 22.276 enc 0.715 ms
+[dflash] pos 2731 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 23.357 gpu 22.280 enc 1.817 ms
+[dflash] pos 2747 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.966 gpu 22.483 enc 0.817 ms
+[dflash] pos 2763 k 15 accepted 11 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.960 gpu 22.725 enc 0.697 ms
+[dflash] pos 2775 k 7 accepted 7 | draft wall 4.420 gpu 2.145 | verify wall 43.247 gpu 43.018 enc 29.076 ms
+[dflash] pos 2783 k 15 accepted 15 [pld] | draft wall 0.006 gpu 0.000 | verify wall 23.970 gpu 22.913 enc 2.155 ms
+[dflash] pos 2799 k 15 accepted 15 [pld] | draft wall 0.003 gpu 0.000 | verify wall 23.085 gpu 22.818 enc 0.734 ms
+[dflash] pos 2815 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 23.272 gpu 22.565 enc 0.998 ms
+[dflash] pos 2831 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.662 gpu 22.407 enc 0.572 ms
+[dflash] pos 2847 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 23.487 gpu 23.090 enc 1.838 ms
+[dflash] pos 2863 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.703 gpu 22.322 enc 0.647 ms
+[dflash] pos 2879 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.497 gpu 22.208 enc 0.768 ms
+[dflash] pos 2895 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.893 gpu 22.524 enc 1.062 ms
+[dflash] pos 2911 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 22.368 gpu 22.161 enc 0.772 ms
+[dflash] pos 2927 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.664 gpu 22.478 enc 0.598 ms
+[dflash] pos 2943 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.796 gpu 22.372 enc 0.767 ms
+[dflash] pos 2959 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.765 gpu 22.533 enc 0.736 ms
+[dflash] pos 2975 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 23.364 gpu 22.641 enc 1.212 ms
+[dflash] pos 2991 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 22.852 gpu 22.422 enc 1.039 ms
+[dflash] pos 3007 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.875 gpu 22.289 enc 0.931 ms
+[dflash] pos 3023 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.731 gpu 22.480 enc 0.754 ms
+[dflash] pos 3039 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 23.097 gpu 22.883 enc 0.661 ms
+[dflash] pos 3055 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 23.422 gpu 22.395 enc 1.472 ms
+[dflash] pos 3071 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.317 gpu 22.094 enc 0.719 ms
+[dflash] pos 3087 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.286 gpu 22.075 enc 0.705 ms
+[dflash] pos 3103 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.784 gpu 22.358 enc 0.975 ms
+[dflash] pos 3119 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.628 gpu 22.192 enc 0.878 ms
+[dflash] pos 3135 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.651 gpu 22.150 enc 1.000 ms
+[dflash] pos 3151 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.591 gpu 22.373 enc 0.539 ms
+[dflash] pos 3167 k 15 accepted 15 [pld] | draft wall 0.002 gpu 0.000 | verify wall 22.813 gpu 22.586 enc 0.509 ms
+[dflash] pos 3183 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.770 gpu 22.537 enc 0.859 ms
+[dflash] pos 3199 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 23.625 gpu 23.214 enc 1.426 ms
+[dflash] pos 3215 k 15 accepted 15 [pld] | draft wall 0.007 gpu 0.000 | verify wall 23.918 gpu 23.625 enc 1.950 ms
+[dflash] pos 3231 k 2 accepted 2 [pld] | draft wall 0.001 gpu 0.000 | verify wall 11.714 gpu 11.471 enc 0.782 ms
+
+[stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1052.4 ms (1933.7 tok/s) | decode: 1200 tok in 1890.4 ms (634.26 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)

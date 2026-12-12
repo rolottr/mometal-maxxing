@@ -1,0 +1,188 @@
+{
+  "T0_B1": {
+    "mode": "T0",
+    "B": 1,
+    "wall_s": 1.111,
+    "total_toks": 256,
+    "agg_e2e_tok_s": 230.3,
+    "agg_dec_tok_s": 248.5,
+    "streams": [
+      {
+        "idx": 0,
+        "toks": 256,
+        "ttft_ms": 79.5,
+        "dec_s": 1.03,
+        "wall_s": 1.109,
+        "chars": 995,
+        "head": "The user wants a C++20 lock-free SPSC ring buffer with acquire/release"
+      }
+    ]
+  },
+  "T0_B2": {
+    "mode": "T0",
+    "B": 2,
+    "wall_s": 1.88,
+    "total_toks": 512,
+    "agg_e2e_tok_s": 272.3,
+    "agg_dec_tok_s": 293.9,
+    "streams": [
+      {
+        "idx": 0,
+        "toks": 256,
+        "ttft_ms": 69.7,
+        "dec_s": 1.739,
+        "wall_s": 1.808,
+        "chars": 967,
+        "head": "The user wants a C++20 lock-free SPSC ring buffer with acquire/release"
+      },
+      {
+        "idx": 1,
+        "toks": 256,
+        "ttft_ms": 137.9,
+        "dec_s": 1.742,
+        "wall_s": 1.879,
+        "chars": 1115,
+        "head": "The user wants a Python asyncio rate limiter using token bucket with b"
+      }
+    ]
+  },
+  "T0_B4": {
+    "mode": "T0",
+    "B": 4,
+    "wall_s": 3.056,
+    "total_toks": 1024,
+    "agg_e2e_tok_s": 335.1,
+    "agg_dec_tok_s": 344.2,
+    "streams": [
+      {
+        "idx": 0,
+        "toks": 256,
+        "ttft_ms": 218.5,
+        "dec_s": 2.74,
+        "wall_s": 2.958,
+        "chars": 1006,
+        "head": "The user wants a C++20 lock-free SPSC ring buffer with acquire/release"
+      },
+      {
+        "idx": 1,
+        "toks": 256,
+        "ttft_ms": 155.2,
+        "dec_s": 2.9,
+        "wall_s": 3.055,
+        "chars": 1114,
+        "head": "The user wants a Python asyncio rate limiter using token bucket with b"
+      },
+      {
+        "idx": 2,
+        "toks": 256,
+        "ttft_ms": 279.4,
+        "dec_s": 2.776,
+        "wall_s": 3.055,
+        "chars": 1054,
+        "head": "The user wants a Rust B-tree node split implementation with clear inva"
+      },
+      {
+        "idx": 3,
+        "toks": 256,
+        "ttft_ms": 80.1,
+        "dec_s": 2.975,
+        "wall_s": 3.055,
+        "chars": 1192,
+        "head": "The user wants a Metal compute kernel for Blelloch scan (work-efficien"
+      }
+    ]
+  },
+  "T07_pp15_B1": {
+    "mode": "T07_pp15",
+    "B": 1,
+    "wall_s": 1.215,
+    "total_toks": 256,
+    "agg_e2e_tok_s": 210.8,
+    "agg_dec_tok_s": 225.7,
+    "streams": [
+      {
+        "idx": 0,
+        "toks": 256,
+        "ttft_ms": 80.3,
+        "dec_s": 1.134,
+        "wall_s": 1.214,
+        "chars": 987,
+        "head": "The user wants a C++20 lock-free SPSC ring buffer with acquire/release"
+      }
+    ]
+  },
+  "T07_pp15_B2": {
+    "mode": "T07_pp15",
+    "B": 2,
+    "wall_s": 2.163,
+    "total_toks": 512,
+    "agg_e2e_tok_s": 236.7,
+    "agg_dec_tok_s": 244.7,
+    "streams": [
+      {
+        "idx": 0,
+        "toks": 256,
+        "ttft_ms": 140.1,
+        "dec_s": 1.923,
+        "wall_s": 2.063,
+        "chars": 1008,
+        "head": "The user wants a C++20 lock-free SPSC ring buffer with acquire/release"
+      },
+      {
+        "idx": 1,
+        "toks": 256,
+        "ttft_ms": 70.0,
+        "dec_s": 2.092,
+        "wall_s": 2.162,
+        "chars": 1118,
+        "head": "The user wants an asyncio rate limiter with token bucket, burst suppor"
+      }
+    ]
+  },
+  "T07_pp15_B4": {
+    "mode": "T07_pp15",
+    "B": 4,
+    "wall_s": 4.462,
+    "total_toks": 1024,
+    "agg_e2e_tok_s": 229.5,
+    "agg_dec_tok_s": 240.3,
+    "streams": [
+      {
+        "idx": 0,
+        "toks": 256,
+        "ttft_ms": 69.1,
+        "dec_s": 3.524,
+        "wall_s": 3.593,
+        "chars": 1016,
+        "head": "The user wants a C++20 lock-free SPSC ring buffer with acquire/release"
+      },
+      {
+        "idx": 1,
+        "toks": 256,
+        "ttft_ms": 199.1,
+        "dec_s": 4.261,
+        "wall_s": 4.461,
+        "chars": 1176,
+        "head": "The user wants an asyncio token bucket rate limiter with burst support"
+      },
+      {
+        "idx": 2,
+        "toks": 256,
+        "ttft_ms": 259.3,
+        "dec_s": 4.065,
+        "wall_s": 4.324,
+        "chars": 1082,
+        "head": "The user wants a Rust B-tree node split implementation with clear inva"
+      },
+      {
+        "idx": 3,
+        "toks": 256,
+        "ttft_ms": 139.3,
+        "dec_s": 4.23,
+        "wall_s": 4.369,
+        "chars": 1132,
+        "head": "The user wants a Metal compute kernel implementing Blelloch scan (up-s"
+      }
+    ]
+  }
+}

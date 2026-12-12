@@ -1,0 +1,243 @@
+=== SWAP START ===
+total = 15360.00M  used = 14469.12M  free = 890.88M  (encrypted)
+=== 1. CTEST + MTL3 test_qwen4_batch + test_qwen4_ane_packs ===
+ 1/26 Test  #1: test_host_core ...................   Passed    1.62 sec
+ 2/26 Test  #2: test_host_speculation ............   Passed    3.31 sec
+ 3/26 Test  #3: test_v2_invariants ...............   Passed    0.25 sec
+ 4/26 Test  #4: test_serve_batch .................   Passed    0.37 sec
+ 5/26 Test  #5: test_v2_gpu_gates ................***Failed    1.08 sec
+[FAIL] embedded_metallibs_present_and_under_5mb
+[FAIL] embedded_tfc_ops_m30_present
+[FAIL] embedded_common_m30_present
+[FAIL] embedded_tfc_head_m30_present
+[vision] Failed to open local image (Not a directory)
+[vision] Failed to open local image (Too many levels of symbolic links)
+ 6/26 Test  #6: test_tfc_shaders .................   Passed    4.57 sec
+ 7/26 Test  #7: test_kernels_core ................   Passed    0.17 sec
+ 8/26 Test  #8: test_kernels_parity ..............   Passed    0.34 sec
+ 9/26 Test  #9: test_qwen4_hc ....................***Skipped   0.00 sec
+10/26 Test #10: test_qwen4_moe ...................***Skipped   0.00 sec
+11/26 Test #11: test_qwen4_ple ...................***Skipped   0.00 sec
+12/26 Test #12: test_qwen4_layers ................***Skipped   0.00 sec
+13/26 Test #13: test_qwen4_ane ...................***Skipped   0.00 sec
+14/26 Test #14: test_qwen4_ple_synthetic .........   Passed    0.71 sec
+15/26 Test #15: test_quant_max ...................   Passed   12.82 sec
+16/26 Test #16: test_qwen4_model_turns ...........***Skipped   0.00 sec
+17/26 Test #17: test_qwen4_model_pairs ...........***Skipped   0.00 sec
+18/26 Test #18: test_qwen4_model_mtphead .........***Skipped   0.00 sec
+19/26 Test #19: test_qwen4_model_abort ...........***Skipped   0.00 sec
+20/26 Test #20: test_qwen4_model_cache ...........***Skipped   0.00 sec
+21/26 Test #21: test_qwen4_qsa ...................   Passed   17.86 sec
+22/26 Test #22: test_qwen4_qsa_layer .............***Skipped   0.00 sec
+23/26 Test #23: test_qwen4_loop ..................   Passed    0.77 sec
+24/26 Test #24: test_qwen4_batch .................   Passed    6.32 sec
+25/26 Test #25: test_e2e_synthetic ...............   Passed    5.46 sec
+26/26 Test #26: python_syntax ....................   Passed    0.06 sec
+96% tests passed, 1 tests failed out of 26
+	  9 - test_qwen4_hc (Skipped)
+	 10 - test_qwen4_moe (Skipped)
+	 11 - test_qwen4_ple (Skipped)
+	 12 - test_qwen4_layers (Skipped)
+	 13 - test_qwen4_ane (Skipped)
+	 16 - test_qwen4_model_turns (Skipped)
+	 17 - test_qwen4_model_pairs (Skipped)
+	 18 - test_qwen4_model_mtphead (Skipped)
+	 19 - test_qwen4_model_abort (Skipped)
+	 20 - test_qwen4_model_cache (Skipped)
+	 22 - test_qwen4_qsa_layer (Skipped)
+	  5 - test_v2_gpu_gates (Failed)
+[test_qwen4_batch MTL3]   [PASS] test_batch_zero_crosstalk_bit_exact (row0+dense vs row1+sparse partner, worst_diff=0.00e+00)  === test_qwen4_batch: 6 passed, 0 failed === 
+[test_qwen4_ane_packs] ok   safety: non-monotonic submit rejected ok   safety: abandon() skipped stale pack without touching IOSurface (usable=1) ok   safety: gpu_completion_hook unblocked GPU wait in 0.1 ms (err recorded=1) ok   safety: post-abandon recovery L0_out rel L2 3.60e-04 test_qwen4_ane_packs: passed 
+=== 2. 16K COLD PREFILL (ANE ON vs OFF, run_triple tail) + EVAL-PPL ===
+[qwen4] ANE prefill: 120 packs (f16, 256 rows, sh, out) from /Users/dev/projects/rolottr/qwen4-m4-maxxing/models/donedynamics-ane-f16-r256, loaded in 935 ms
+[qwen4 ane profile] 2048+2048+2048 tok: span 2131.5 ms | gpu_active 2877.1 (A 948.6 B 1919.0) | gaps 180.3 (A 2.5 B 177.8)
+[qwen4 ane profile] 2048+2048+2048 tok: span 2104.2 ms | gpu_active 3010.5 (A 1025.0 B 1980.0) | gaps 119.6 (A 8.3 B 111.3)
+[qwen4 ane profile] 1536+1280+1280 tok: span 1490.4 ms | gpu_active 2025.5 (A 656.9 B 1363.6) | gaps 98.9 (A 5.3 B 93.6)
+  Prefill: 16384 tok in 5726.1 ms (2861.3 tok/s)
+  Decode:  8 tok in 68.6 ms (116.54 tok/s | avg 8.58 ms/tok | min 7.11 ms/rnd | max 9.17 ms/rnd)
+[qwen4] ANE prefill: 120 packs (f16, 256 rows, sh, out) from /Users/dev/projects/rolottr/qwen4-m4-maxxing/models/donedynamics-ane-f16-r256, loaded in 426 ms
+  Prefill: 16384 tok in 8416.5 ms (1946.6 tok/s)
+  Decode:  8 tok in 62.4 ms (128.13 tok/s | avg 7.80 ms/tok | min 7.12 ms/rnd | max 7.93 ms/rnd)
+[eval-ppl 512 GPU] {"passages":1,"scored_tokens":128,"mean_nll":0.182962,"ppl":1.2008,"elapsed_s":1.29,"mean_kl":6.028e-04,"median_kl":2.158e-05,"top1_agree_pct":99.22,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+[eval-ppl 16k ANE] {"passages":1,"scored_tokens":128,"mean_nll":0.528113,"ppl":1.6957,"elapsed_s":7.33,"mean_kl":3.120e-03,"median_kl":1.848e-04,"top1_agree_pct":99.22,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+=== 3. HTTP ENGINE API + B=1 SMOKE & STRESS (--max-batch 1) ===
+{"object":"engine.info","version":"0.1.0 (2bd8943)","model_name":"donedynamics/Qwen4-35B-A3B-MLX-4bit","model_path":"/Users/dev/projects/rolottr/qwen4-m4-maxxing/models/donedynamics-qwen4-mlx-4bit","arch":"qwen4","quant_desc":"4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV","bpw":5,"moe_bits":"4","hc_bits":8,"kv_bits":8,"ane_loaded":true,"ane_prefill_enabled":true,"ane_enabled":true,"ane_rows":256,"ane_dir":"/Users/dev/projects/rolottr/qwen4-m4-maxxing/models/donedynamics-ane-f16-r256","metal_ru
+[POST ane_prefill_enabled=false] {"ok":true,"applied":{"ane_prefill_enabled":false},"info":{"object":"engine.info","version":"0.1.0 (2bd8943)","model_name":"donedynamics/Qwen4-35B-A3B-MLX-4bit","model_path":"/Users/dev/projects/rolottr/qwen4-m4-maxxing/
+[POST ane_prefill_enabled=true]  {"ok":true,"applied":{"ane_prefill_enabled":true},"info":{"object":"engine.info","version":"0.1.0 (2bd8943)","model_name":"donedynamics/Qwen4-35B-A3B-MLX-4bit","model_path":"/Users/dev/projects/rolottr/qwen4-m4-maxxing/m
+[POST reload_required 409] 409
+[POST bad_param 400]       400
+# LRU Cache in C++20
+
+## Implementation
+
+```cpp
+#include <list>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <cstddef>
+
+template <typename K, typename V>
+class LruCache {
+public:
+    using Key   = K;
+    using Value = V;
+
+    explicit LruCache(std::size_t capacity) : capacity_(capacity) {}
+
+    // Returns a copy of the value if found; promotes the key to most-recently-used.
+    std::optional<V> get(const K& key) {
+        auto it = map_.find(key);
+        if (it == map_.end())
+            return std::nullopt;
+
+        // Move the accessed node to the front (most-recently-used position).
+        order_.splice(order_.begin(), order_, it->second);
+        return it->second->second;
+    }
+
+    // Inserts or updates a key-value pair; evicts the least-recently-used
+    // entry if the cache exceeds its capacity.
+    void put(const K& key, const V& value) {
+        auto it = map_.find(key);
+        if (it != map_.end()) {
+            // Key already exists — update value and promote to front.
+            it->second->second = value;
+            order_.splice(order_.begin(), order_, it->second);
+            return;
+        }
+
+        // Evict least-recently-used entry if at capacity.
+        if (order_.size() >= capacity_) {
+            map_.erase(order_.back().first);
+            order_.pop_back();
+        }
+
+        // Insert at front (most-recently-used position).
+        order_.emplace_front(key, value);
+        map_[key] = order_.begin();
+    }
+
+    // Removes a key from the cache. Returns true if the key was found.
+    bool erase(const K& key) {
+        auto it = map_.find(key);
+        if (it == map_.end())
+            return false;
+
+        order_.erase(it->second);
+        map_.erase(it);
+        return true;
+    }
+
+    std::size_t size() const noexcept { return map_.size(); }
+    std::size_t capacity() const noexcept { return capacity_; }
+   
+
+=== Smoke Prompt Metrics ===
+Prompt tokens     : 67
+Completion tokens : 512
+TTFT              : 130.2 ms
+Decode speed      : 344.1 tok/s  (e2e 317.0 tok/s, 1.62 s total)
+macOS swap used   : 14.130 GiB
+Saved metrics to bench/results/w1_ane_b1_smoke.json
+[1a_high_reason_pp15     ] ctx=   76 (cache=    0) | out=2048 (length) | TTFT=  119.2ms | prefill=   0.0 | decode=186.6 tok/s | 1.00 tok/step (0.0% acc) | dSwap=+0.000GiB
+[1b_high_reason_pp0      ] ctx=   76 (cache=    0) | out=2048 (length) | TTFT=  115.2ms | prefill=   0.0 | decode=206.6 tok/s | 1.00 tok/step (0.0% acc) | dSwap=+0.000GiB
+[2_prose_sampled_pp15    ] ctx=   64 (cache=    0) | out= 900 (length) | TTFT=   93.6ms | prefill=   0.0 | decode=156.4 tok/s | 1.00 tok/step (0.0% acc) | dSwap=+0.000GiB
+[3_code_edit_2k          ] ctx= 5134 (cache=    0) | out=1536 (length) | TTFT= 2425.6ms | prefill=   0.0 | decode=370.1 tok/s | 1.00 tok/step (0.0% acc) | dSwap=+0.000GiB
+[4_16k_cold_prefill      ] ctx=18060 (cache=    0) | out=1024 (length) | TTFT= 8024.6ms | prefill=   0.0 | decode=183.1 tok/s | 1.00 tok/step (0.0% acc) | dSwap=+0.000GiB
+[5_16k_warm_cache_hit    ] ctx=18036 (cache=    0) | out= 590 (stop) | TTFT=  804.8ms | prefill=   0.0 | decode=210.5 tok/s | 1.00 tok/step (0.0% acc) | dSwap=+0.000GiB
+
+Engine phys_footprint after 16k run: 3.20 GiB
+Saved results to bench/results/w1_ane_b1_stress.json
+=== 4. CONCURRENCY B=1,2,4 (--max-batch 1 vs --max-batch 4) ===
+  [mb1 B=1] toks=0 wall=1.08s agg_e2e=0.0 tok/s agg_dec=0.0 tok/s ttft=[78.4]
+  [mb1 B=2] toks=0 wall=2.46s agg_e2e=0.0 tok/s agg_dec=0.0 tok/s ttft=[1469.9, 69.6]
+  [mb1 B=4] toks=0 wall=4.78s agg_e2e=0.0 tok/s agg_dec=0.0 tok/s ttft=[64.7, 1114.6, 2467.8, 3641.2]
+# LRU Cache in C++20
+
+## Implementation
+
+```cpp
+#include <list>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <cstddef>
+
+template <typename K, typename V>
+class LruCache {
+public:
+    using Key   = K;
+    using Value = V;
+
+    explicit LruCache(std::size_t capacity) : capacity_(capacity) {}
+
+    // Returns a copy of the value if found; promotes the key to most-recently-used.
+    std::optional<V> get(const K& key) {
+        auto it = map_.find(key);
+        if (it == map_.end())
+            return std::nullopt;
+
+        // Move the accessed node to the front (most-recently-used position).
+        order_.splice(order_.begin(), order_, it->second);
+        return it->second->second;
+    }
+
+    // Inserts or updates a key-value pair; evicts the least-recently-used
+    // entry if the cache exceeds its capacity.
+    void put(const K& key, const V& value) {
+        auto it = map_.find(key);
+        if (it != map_.end()) {
+            // Key already exists — update value and promote to front.
+            it->second->second = value;
+            order_.splice(order_.begin(), order_, it->second);
+            return;
+        }
+
+        // Evict least-recently-used entry if at capacity.
+        if (order_.size() >= capacity_) {
+            map_.erase(order_.back().first);
+            order_.pop_back();
+        }
+
+        // Insert at front (most-recently-used position).
+        order_.emplace_front(key, value);
+        map_[key] = order_.begin();
+    }
+
+    // Removes a key from the cache. Returns true if the key was found.
+    bool erase(const K& key) {
+        auto it = map_.find(key);
+        if (it == map_.end())
+            return false;
+
+        order_.erase(it->second);
+        map_.erase(it);
+        return true;
+    }
+
+    std::size_t size() const noexcept { return map_.size(); }
+    std::size_t capacity() const noexcept { return capacity_; }
+   
+
+=== Smoke Prompt Metrics ===
+Prompt tokens     : 67
+Completion tokens : 512
+TTFT              : 126.1 ms
+Decode speed      : 347.6 tok/s  (e2e 320.8 tok/s, 1.60 s total)
+macOS swap used   : 14.130 GiB
+Saved metrics to bench/results/w1_ane_b4_smoke.json
+  [mb4 B=1] toks=0 wall=1.07s agg_e2e=0.0 tok/s agg_dec=0.0 tok/s ttft=[69.3]
+  [mb4 B=2] toks=0 wall=2.50s agg_e2e=0.0 tok/s agg_dec=0.0 tok/s ttft=[65.9, 173.2]
+  [mb4 B=4] toks=0 wall=3.36s agg_e2e=0.0 tok/s agg_dec=0.0 tok/s ttft=[277.9, 144.1, 70.6, 206.7]
+[gate_b1_2k_t0         ] B=1 ctx~   2485 (cache~     0) | out= 512 | wall=  3.49s | TTFT med=   1102ms max=   1102ms | agg_decode= 214.8 tok/s (per-stream med 214.4) | fp=3.25GiB dSwap=+0.000GiB
+[gate_b1_16k_t0        ] B=1 ctx~  18960 (cache~     0) | out= 512 | wall= 10.84s | TTFT med=   8554ms max=   8554ms | agg_decode= 224.4 tok/s (per-stream med 224.0) | fp=3.51GiB dSwap=+0.000GiB
+--> Phase 0 B=1 T=0 coding geo-mean (ctx=2k & 16k): 219.15 tok/s
+
+[conc_b4_16k_shared    ] B=4 ctx~  18823 (cache~     0) | out=1446 | wall= 10.63s | TTFT med=   2855ms max=   4541ms | agg_decode= 153.3 tok/s (per-stream med  62.1) | fp=3.69GiB dSwap=+0.000GiB
+[conc_b8_16k_shared    ] B=8 ctx~  18641 (cache~     0) | out=3421 | wall= 18.95s | TTFT med=   6070ms max=  13042ms | agg_decode= 180.7 tok/s (per-stream med  57.8) | fp=3.77GiB dSwap=+0.000GiB
+[conc_b8_16k_distinct  ] B=8 ctx~  16540 (cache~     0) | out=4096 | wall= 73.07s | TTFT med=  37621ms max=  66098ms | agg_decode=  63.1 tok/s (per-stream med  24.1) | fp=4.8GiB dSwap=+0.000GiB
+Saved results to bench/results/w1_ane_b4_conc.json
+=== SWAP END ===
+total = 15360.00M  used = 14469.12M  free = 890.88M  (encrypted)
+ANE_BATCH_GATE_DONE

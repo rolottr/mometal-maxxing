@@ -1,0 +1,179 @@
+[qwen4] normalized mlx-vlm layout (prefix=language_model., fused_hc=80, folded_norms=124, deq_gates=40, q4_sh_gates=0)
+[tile-cache] Active MAP_SHARED cache: 1.15 GiB (362 entries, 1 MTLBuffer)
+[qwen4] Tile320+Q8HC dense cache ready (1.15 GiB mapped, 362 entries)
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=2048, Hq=16/2, D=128, rank=256, topk=16) | Q4=154.7 MiB (disk-cache MAP_SHARED hit) + F16=1.2 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 13.9 ms (12 threads)
+[qwen4] DFlash 2 loaded from /Users/dev/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe: 5 layers, block=8, causal=1, top_k=16, taps=[19,23,27,31,35]
+[qwen4] tfc: 12 linear shapes, scratch 241.0/265.2 MiB, specialized in 17 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=2048, causal=1, topk=16) in 1.7 ms
+[qwen4] DFlash 2 draft head: BitScreen over 247808 (+33 special) rows, adaptive 98304 (+33 special) rows while <= 1/64 tokens past them
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 51.8 GB)
+[mometal] Model: qwen4 | 4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV | layers=40 visits=0 | weights=21.61 GB (mmap) | cache=0.10 GB | load=504.3 ms
+[qwen4 profile] 1 tokens, GPU ms: commit 0.00 tile 0.01 ple 0.07 loop 0.00 hc mix 2.11 gdn 2.43 attn 0.76 hc inject 0.00 moe 2.80 head 1.25 mtp 0.08 | sum 9.51 | uniq 8.00 | moe_router 0.369 moe_gu 1.436
+[qwen4 profile] 512 tokens, GPU ms: commit 0.00 tile 0.03 ple 3.34 loop 0.00 hc mix 35.60 gdn 99.96 attn 25.36 hc inject 0.00 moe 153.35 head 1.24 mtp 2.61 | sum 321.50 | uniq 0.00 | moe_router 0.000 moe_gu 0.000
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 1.73 gdn 2.31 attn 0.85 hc inject 0.00 moe 3.71 head 1.15 mtp 0.00 | sum 9.83 | uniq 17.55 | moe_router 0.403 moe_gu 2.069
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.83 gdn 2.43 attn 0.88 hc inject 0.00 moe 3.37 head 1.15 mtp 0.00 | sum 9.74 | uniq 14.72 | moe_router 0.407 moe_gu 1.837
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.93 gdn 2.62 attn 1.05 hc inject 0.00 moe 6.63 head 1.15 mtp 0.00 | sum 13.46 | uniq 33.08 | moe_router 0.417 moe_gu 3.920
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.80 gdn 2.45 attn 0.84 hc inject 0.00 moe 3.60 head 1.20 mtp 0.00 | sum 9.97 | uniq 16.48 | moe_router 0.406 moe_gu 1.992
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.92 gdn 2.52 attn 1.04 hc inject 0.00 moe 5.76 head 1.17 mtp 0.00 | sum 12.48 | uniq 27.12 | moe_router 0.409 moe_gu 3.333
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.79 gdn 2.53 attn 1.01 hc inject 0.00 moe 5.24 head 1.17 mtp 0.00 | sum 11.80 | uniq 24.62 | moe_router 0.404 moe_gu 3.007
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.82 gdn 2.57 attn 1.02 hc inject 0.00 moe 5.24 head 1.16 mtp 0.00 | sum 11.87 | uniq 24.68 | moe_router 0.402 moe_gu 3.010
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.86 gdn 2.56 attn 1.03 hc inject 0.00 moe 5.28 head 1.17 mtp 0.00 | sum 11.96 | uniq 24.88 | moe_router 0.405 moe_gu 3.033
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.82 gdn 2.47 attn 0.88 hc inject 0.00 moe 3.63 head 1.18 mtp 0.00 | sum 10.06 | uniq 16.88 | moe_router 0.404 moe_gu 2.015
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 1.79 gdn 2.37 attn 0.85 hc inject 0.00 moe 3.68 head 1.19 mtp 0.00 | sum 9.96 | uniq 17.15 | moe_router 0.405 moe_gu 2.052
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.95 gdn 2.63 attn 1.04 hc inject 0.00 moe 6.30 head 1.15 mtp 0.00 | sum 13.14 | uniq 28.23 | moe_router 0.410 moe_gu 3.652
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.88 gdn 2.66 attn 1.07 hc inject 0.00 moe 4.69 head 1.18 mtp 0.00 | sum 11.54 | uniq 21.50 | moe_router 0.411 moe_gu 2.653
+[qwen4 profile verify] M=8, GPU ms: commit 0.07 tile 0.00 ple 0.06 loop 0.00 hc mix 1.82 gdn 2.63 attn 1.03 hc inject 0.00 moe 6.33 head 1.18 mtp 0.00 | sum 13.13 | uniq 19.85 | moe_router 0.421 moe_gu 3.627
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.76 gdn 2.41 attn 0.88 hc inject 0.00 moe 3.60 head 1.17 mtp 0.00 | sum 9.90 | uniq 15.72 | moe_router 0.420 moe_gu 1.971
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.11 loop 0.00 hc mix 1.79 gdn 2.48 attn 0.93 hc inject 0.00 moe 4.42 head 1.17 mtp 0.00 | sum 10.91 | uniq 20.52 | moe_router 0.425 moe_gu 2.503
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.75 gdn 2.40 attn 0.99 hc inject 0.00 moe 4.79 head 1.18 mtp 0.00 | sum 11.17 | uniq 22.43 | moe_router 0.409 moe_gu 2.735
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.79 gdn 2.42 attn 0.86 hc inject 0.00 moe 2.97 head 1.22 mtp 0.00 | sum 9.32 | uniq 12.47 | moe_router 0.363 moe_gu 1.581
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.80 gdn 2.46 attn 0.91 hc inject 0.00 moe 3.02 head 1.23 mtp 0.00 | sum 9.48 | uniq 12.68 | moe_router 0.362 moe_gu 1.609
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 1.86 gdn 2.59 attn 0.95 hc inject 0.00 moe 3.22 head 1.19 mtp 0.00 | sum 9.88 | uniq 13.75 | moe_router 0.373 moe_gu 1.727
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.93 gdn 2.91 attn 1.25 hc inject 0.00 moe 5.44 head 1.18 mtp 0.00 | sum 12.77 | uniq 20.77 | moe_router 0.473 moe_gu 3.016
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 2.00 gdn 3.08 attn 1.30 hc inject 0.00 moe 5.78 head 1.21 mtp 0.00 | sum 13.46 | uniq 23.60 | moe_router 0.491 moe_gu 3.219
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.11 loop 0.00 hc mix 2.18 gdn 3.38 attn 1.23 hc inject 0.00 moe 4.53 head 1.25 mtp 0.00 | sum 12.69 | uniq 16.80 | moe_router 0.540 moe_gu 2.456
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.42 gdn 3.70 attn 1.41 hc inject 0.00 moe 5.95 head 1.30 mtp 0.00 | sum 14.92 | uniq 22.82 | moe_router 0.575 moe_gu 3.339
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.62 gdn 3.93 attn 1.46 hc inject 0.00 moe 4.05 head 1.47 mtp 0.00 | sum 13.63 | uniq 12.00 | moe_router 0.498 moe_gu 2.135
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.82 gdn 4.55 attn 1.78 hc inject 0.00 moe 10.19 head 1.51 mtp 0.00 | sum 20.94 | uniq 28.77 | moe_router 0.672 moe_gu 5.797
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.18 loop 0.00 hc mix 2.23 gdn 3.37 attn 1.26 hc inject 0.00 moe 5.31 head 1.19 mtp 0.00 | sum 13.54 | uniq 19.15 | moe_router 0.528 moe_gu 2.981
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.11 loop 0.00 hc mix 1.79 gdn 2.47 attn 0.93 hc inject 0.00 moe 4.50 head 1.15 mtp 0.00 | sum 10.95 | uniq 21.48 | moe_router 0.412 moe_gu 2.571
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.82 gdn 2.48 attn 0.99 hc inject 0.00 moe 6.36 head 1.16 mtp 0.00 | sum 12.88 | uniq 32.92 | moe_router 0.406 moe_gu 3.785
+[qwen4 profile verify] M=16, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 2.78 gdn 4.34 attn 1.45 hc inject 0.00 moe 11.22 head 1.41 mtp 0.00 | sum 21.28 | uniq 43.05 | moe_router 0.586 moe_gu 6.587
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.75 gdn 2.53 attn 0.84 hc inject 0.00 moe 2.67 head 1.21 mtp 0.00 | sum 9.07 | uniq 10.95 | moe_router 0.350 moe_gu 1.408
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 1.81 gdn 2.41 attn 0.92 hc inject 0.00 moe 3.93 head 1.22 mtp 0.00 | sum 10.39 | uniq 16.60 | moe_router 0.401 moe_gu 2.201
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.87 gdn 2.60 attn 1.01 hc inject 0.00 moe 6.10 head 1.16 mtp 0.00 | sum 12.80 | uniq 30.35 | moe_router 0.401 moe_gu 3.587
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.87 gdn 2.56 attn 1.01 hc inject 0.00 moe 6.30 head 1.15 mtp 0.00 | sum 12.96 | uniq 32.15 | moe_router 0.405 moe_gu 3.736
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.79 gdn 2.43 attn 0.87 hc inject 0.00 moe 3.50 head 1.16 mtp 0.00 | sum 9.83 | uniq 15.75 | moe_router 0.402 moe_gu 1.922
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.78 gdn 2.32 attn 0.86 hc inject 0.00 moe 2.71 head 1.16 mtp 0.00 | sum 8.89 | uniq 11.32 | moe_router 0.351 moe_gu 1.437
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.76 gdn 2.30 attn 0.86 hc inject 0.00 moe 2.93 head 1.17 mtp 0.00 | sum 9.08 | uniq 12.88 | moe_router 0.349 moe_gu 1.581
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.81 gdn 2.36 attn 0.89 hc inject 0.00 moe 3.38 head 1.18 mtp 0.00 | sum 9.69 | uniq 14.68 | moe_router 0.402 moe_gu 1.843
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.85 gdn 2.58 attn 1.07 hc inject 0.00 moe 6.90 head 1.15 mtp 0.00 | sum 13.61 | uniq 36.23 | moe_router 0.406 moe_gu 4.126
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.83 gdn 2.53 attn 1.05 hc inject 0.00 moe 4.53 head 1.17 mtp 0.00 | sum 11.16 | uniq 20.45 | moe_router 0.403 moe_gu 2.541
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.76 gdn 2.35 attn 0.85 hc inject 0.00 moe 3.47 head 1.18 mtp 0.00 | sum 9.69 | uniq 15.30 | moe_router 0.401 moe_gu 1.908
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.81 gdn 2.40 attn 0.86 hc inject 0.00 moe 2.92 head 1.21 mtp 0.00 | sum 9.25 | uniq 12.38 | moe_router 0.356 moe_gu 1.552
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 2.31 gdn 3.49 attn 1.54 hc inject 0.00 moe 7.22 head 1.50 mtp 0.00 | sum 16.13 | uniq 27.98 | moe_router 0.546 moe_gu 4.052
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 2.45 gdn 4.08 attn 1.52 hc inject 0.00 moe 8.73 head 1.21 mtp 0.00 | sum 18.07 | uniq 24.90 | moe_router 0.576 moe_gu 4.966
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.52 gdn 4.11 attn 1.59 hc inject 0.00 moe 9.18 head 1.51 mtp 0.00 | sum 19.00 | uniq 25.43 | moe_router 0.611 moe_gu 5.226
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.61 gdn 4.33 attn 1.64 hc inject 0.00 moe 7.30 head 1.31 mtp 0.00 | sum 17.27 | uniq 21.35 | moe_router 0.633 moe_gu 4.017
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.15 loop 0.00 hc mix 2.55 gdn 4.04 attn 1.64 hc inject 0.00 moe 6.31 head 1.24 mtp 0.00 | sum 15.94 | uniq 19.48 | moe_router 0.619 moe_gu 3.546
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.01 gdn 2.90 attn 1.04 hc inject 0.00 moe 3.80 head 1.16 mtp 0.00 | sum 11.02 | uniq 15.45 | moe_router 0.461 moe_gu 2.060
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.79 gdn 2.31 attn 0.84 hc inject 0.00 moe 2.80 head 1.16 mtp 0.00 | sum 8.96 | uniq 11.95 | moe_router 0.349 moe_gu 1.489
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.85 gdn 2.49 attn 1.04 hc inject 0.00 moe 5.26 head 1.15 mtp 0.00 | sum 11.84 | uniq 24.30 | moe_router 0.405 moe_gu 3.017
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.82 gdn 2.39 attn 0.84 hc inject 0.00 moe 2.77 head 1.16 mtp 0.00 | sum 9.05 | uniq 11.68 | moe_router 0.349 moe_gu 1.468
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.88 gdn 2.54 attn 1.04 hc inject 0.00 moe 5.87 head 1.17 mtp 0.00 | sum 12.56 | uniq 28.02 | moe_router 0.403 moe_gu 3.411
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.85 gdn 2.57 attn 1.02 hc inject 0.00 moe 6.74 head 1.16 mtp 0.00 | sum 13.40 | uniq 34.73 | moe_router 0.409 moe_gu 4.003
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.90 gdn 2.65 attn 1.03 hc inject 0.00 moe 6.15 head 1.16 mtp 0.00 | sum 12.95 | uniq 31.00 | moe_router 0.407 moe_gu 3.632
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.81 gdn 2.44 attn 0.91 hc inject 0.00 moe 3.66 head 1.15 mtp 0.00 | sum 10.06 | uniq 17.20 | moe_router 0.405 moe_gu 2.037
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.84 gdn 2.44 attn 1.05 hc inject 0.00 moe 4.68 head 1.15 mtp 0.00 | sum 11.23 | uniq 22.02 | moe_router 0.402 moe_gu 2.667
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.89 gdn 2.58 attn 1.05 hc inject 0.00 moe 6.24 head 1.18 mtp 0.00 | sum 12.99 | uniq 27.10 | moe_router 0.409 moe_gu 3.605
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.80 gdn 2.36 attn 0.86 hc inject 0.00 moe 2.75 head 1.21 mtp 0.00 | sum 9.04 | uniq 11.10 | moe_router 0.354 moe_gu 1.446
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 2.03 gdn 2.90 attn 1.08 hc inject 0.00 moe 3.35 head 1.20 mtp 0.00 | sum 10.63 | uniq 12.90 | moe_router 0.410 moe_gu 1.760
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.55 gdn 4.08 attn 1.53 hc inject 0.00 moe 5.46 head 1.48 mtp 0.00 | sum 15.24 | uniq 16.15 | moe_router 0.653 moe_gu 2.960
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.62 gdn 3.92 attn 1.45 hc inject 0.00 moe 4.11 head 1.47 mtp 0.00 | sum 13.68 | uniq 12.45 | moe_router 0.510 moe_gu 2.160
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.68 gdn 4.20 attn 1.60 hc inject 0.00 moe 5.53 head 1.47 mtp 0.00 | sum 15.63 | uniq 14.05 | moe_router 0.666 moe_gu 2.995
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.69 gdn 4.35 attn 1.81 hc inject 0.00 moe 7.80 head 1.50 mtp 0.00 | sum 18.25 | uniq 24.93 | moe_router 0.667 moe_gu 4.297
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.69 gdn 4.28 attn 1.60 hc inject 0.00 moe 5.56 head 1.48 mtp 0.00 | sum 15.75 | uniq 15.97 | moe_router 0.665 moe_gu 3.015
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.64 gdn 4.17 attn 1.58 hc inject 0.00 moe 5.54 head 1.48 mtp 0.00 | sum 15.55 | uniq 16.05 | moe_router 0.666 moe_gu 3.002
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.85 gdn 4.53 attn 1.79 hc inject 0.00 moe 10.23 head 1.51 mtp 0.00 | sum 21.00 | uniq 30.82 | moe_router 0.690 moe_gu 5.807
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.80 gdn 4.70 attn 1.82 hc inject 0.00 moe 11.41 head 1.52 mtp 0.00 | sum 22.35 | uniq 33.12 | moe_router 0.680 moe_gu 6.559
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.01 ple 0.10 loop 0.00 hc mix 2.82 gdn 4.58 attn 1.77 hc inject 0.00 moe 7.82 head 1.49 mtp 0.00 | sum 18.58 | uniq 21.60 | moe_router 0.677 moe_gu 4.292
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.18 loop 0.00 hc mix 2.75 gdn 4.37 attn 1.76 hc inject 0.00 moe 6.83 head 1.48 mtp 0.00 | sum 17.37 | uniq 17.65 | moe_router 0.672 moe_gu 3.851
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.78 gdn 4.38 attn 1.80 hc inject 0.00 moe 7.79 head 1.49 mtp 0.00 | sum 18.33 | uniq 21.82 | moe_router 0.669 moe_gu 4.286
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 2.27 gdn 3.56 attn 1.37 hc inject 0.00 moe 8.40 head 1.17 mtp 0.00 | sum 16.85 | uniq 33.62 | moe_router 0.509 moe_gu 4.855
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.86 gdn 2.67 attn 1.06 hc inject 0.00 moe 5.31 head 1.19 mtp 0.00 | sum 12.14 | uniq 24.70 | moe_router 0.409 moe_gu 3.042
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.84 gdn 2.59 attn 1.09 hc inject 0.00 moe 5.67 head 1.19 mtp 0.00 | sum 12.44 | uniq 26.38 | moe_router 0.435 moe_gu 3.243
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 2.45 gdn 3.94 attn 1.63 hc inject 0.00 moe 7.31 head 1.49 mtp 0.00 | sum 16.90 | uniq 22.70 | moe_router 0.623 moe_gu 4.029
+[qwen4 profile verify] M=16, GPU ms: commit 0.00 tile 0.01 ple 0.15 loop 0.00 hc mix 4.54 gdn 7.88 attn 2.71 hc inject 0.00 moe 21.50 head 2.64 mtp 0.00 | sum 39.43 | uniq 42.10 | moe_router 1.052 moe_gu 12.589
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.17 loop 0.00 hc mix 2.73 gdn 4.80 attn 1.81 hc inject 0.00 moe 6.82 head 1.48 mtp 0.00 | sum 17.82 | uniq 17.98 | moe_router 0.664 moe_gu 3.850
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.18 loop 0.00 hc mix 2.71 gdn 4.37 attn 1.81 hc inject 0.00 moe 6.85 head 1.48 mtp 0.00 | sum 17.40 | uniq 20.35 | moe_router 0.665 moe_gu 3.855
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.69 gdn 4.33 attn 1.81 hc inject 0.00 moe 7.82 head 1.49 mtp 0.00 | sum 18.25 | uniq 24.20 | moe_router 0.664 moe_gu 4.300
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.01 ple 0.09 loop 0.00 hc mix 2.65 gdn 4.50 attn 1.78 hc inject 0.00 moe 9.01 head 1.50 mtp 0.00 | sum 19.53 | uniq 25.90 | moe_router 0.669 moe_gu 5.043
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.57 gdn 4.10 attn 1.57 hc inject 0.00 moe 5.57 head 1.48 mtp 0.00 | sum 15.44 | uniq 16.75 | moe_router 0.663 moe_gu 3.021
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.66 gdn 4.36 attn 1.78 hc inject 0.00 moe 9.00 head 1.50 mtp 0.00 | sum 19.39 | uniq 24.20 | moe_router 0.667 moe_gu 5.039
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.13 loop 0.00 hc mix 2.59 gdn 4.29 attn 1.61 hc inject 0.00 moe 5.59 head 1.48 mtp 0.00 | sum 15.70 | uniq 17.80 | moe_router 0.662 moe_gu 3.036
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.18 loop 0.00 hc mix 2.63 gdn 4.23 attn 1.73 hc inject 0.00 moe 6.87 head 1.56 mtp 0.00 | sum 17.21 | uniq 19.95 | moe_router 0.669 moe_gu 3.874
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.57 gdn 3.82 attn 1.43 hc inject 0.00 moe 4.19 head 1.51 mtp 0.00 | sum 13.64 | uniq 13.05 | moe_router 0.510 moe_gu 2.185
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.56 gdn 3.83 attn 1.43 hc inject 0.00 moe 4.13 head 1.47 mtp 0.00 | sum 13.53 | uniq 12.75 | moe_router 0.510 moe_gu 2.171
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.60 gdn 3.88 attn 1.45 hc inject 0.00 moe 4.07 head 1.47 mtp 0.00 | sum 13.58 | uniq 11.40 | moe_router 0.504 moe_gu 2.141
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.11 loop 0.00 hc mix 2.68 gdn 3.93 attn 1.51 hc inject 0.00 moe 4.12 head 1.47 mtp 0.00 | sum 13.83 | uniq 13.22 | moe_router 0.507 moe_gu 2.168
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.81 gdn 4.51 attn 1.83 hc inject 0.00 moe 10.21 head 1.51 mtp 0.00 | sum 20.97 | uniq 30.95 | moe_router 0.665 moe_gu 5.815
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.79 gdn 4.75 attn 1.81 hc inject 0.00 moe 10.21 head 1.51 mtp 0.00 | sum 21.16 | uniq 29.95 | moe_router 0.674 moe_gu 5.806
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.11 loop 0.00 hc mix 2.71 gdn 4.08 attn 1.55 hc inject 0.00 moe 4.11 head 1.47 mtp 0.00 | sum 14.03 | uniq 12.75 | moe_router 0.505 moe_gu 2.164
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.76 gdn 4.48 attn 1.81 hc inject 0.00 moe 9.05 head 1.50 mtp 0.00 | sum 19.71 | uniq 31.50 | moe_router 0.673 moe_gu 5.065
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.18 loop 0.00 hc mix 2.71 gdn 4.27 attn 1.76 hc inject 0.00 moe 6.86 head 1.48 mtp 0.00 | sum 17.28 | uniq 21.02 | moe_router 0.666 moe_gu 3.862
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.87 gdn 4.59 attn 1.82 hc inject 0.00 moe 10.23 head 1.51 mtp 0.00 | sum 21.10 | uniq 30.07 | moe_router 0.679 moe_gu 5.804
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.13 loop 0.00 hc mix 2.78 gdn 4.42 attn 1.66 hc inject 0.00 moe 5.59 head 1.48 mtp 0.00 | sum 16.08 | uniq 15.05 | moe_router 0.690 moe_gu 3.015
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.18 loop 0.00 hc mix 2.72 gdn 4.27 attn 1.77 hc inject 0.00 moe 6.86 head 1.48 mtp 0.00 | sum 17.28 | uniq 20.25 | moe_router 0.671 moe_gu 3.862
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.65 gdn 3.95 attn 1.46 hc inject 0.00 moe 4.02 head 1.21 mtp 0.00 | sum 13.39 | uniq 12.38 | moe_router 0.496 moe_gu 2.109
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 2.10 gdn 2.97 attn 1.23 hc inject 0.00 moe 6.41 head 1.16 mtp 0.00 | sum 13.93 | uniq 30.38 | moe_router 0.458 moe_gu 3.712
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.83 gdn 2.41 attn 1.05 hc inject 0.00 moe 5.53 head 1.18 mtp 0.00 | sum 12.06 | uniq 28.45 | moe_router 0.405 moe_gu 3.277
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.77 gdn 2.24 attn 0.85 hc inject 0.00 moe 2.80 head 1.22 mtp 0.00 | sum 8.93 | uniq 11.62 | moe_router 0.355 moe_gu 1.493
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 2.13 gdn 3.04 attn 1.27 hc inject 0.00 moe 7.62 head 1.32 mtp 0.00 | sum 15.44 | uniq 36.10 | moe_router 0.453 moe_gu 4.443
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 2.67 gdn 4.53 attn 1.75 hc inject 0.00 moe 10.57 head 1.51 mtp 0.00 | sum 21.12 | uniq 28.62 | moe_router 0.628 moe_gu 6.050
+[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.15 loop 0.00 hc mix 4.90 gdn 8.22 attn 3.00 hc inject 0.00 moe 21.78 head 2.57 mtp 0.00 | sum 40.74 | uniq 48.20 | moe_router 1.053 moe_gu 12.733
+[qwen4 profile verify] M=16, GPU ms: commit 0.00 tile 0.00 ple 0.13 loop 0.00 hc mix 3.54 gdn 5.81 attn 2.07 hc inject 0.00 moe 15.45 head 1.48 mtp 0.00 | sum 28.48 | uniq 49.48 | moe_router 0.769 moe_gu 9.055
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.88 gdn 2.66 attn 1.07 hc inject 0.00 moe 5.75 head 1.15 mtp 0.00 | sum 12.58 | uniq 24.45 | moe_router 0.415 moe_gu 3.294
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.83 gdn 2.42 attn 0.86 hc inject 0.00 moe 2.81 head 1.19 mtp 0.00 | sum 9.19 | uniq 11.88 | moe_router 0.353 moe_gu 1.498
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.84 gdn 2.48 attn 1.03 hc inject 0.00 moe 4.48 head 1.15 mtp 0.00 | sum 11.04 | uniq 19.20 | moe_router 0.405 moe_gu 2.504
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.83 gdn 2.45 attn 1.03 hc inject 0.00 moe 4.61 head 1.17 mtp 0.00 | sum 11.16 | uniq 21.10 | moe_router 0.404 moe_gu 2.602
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.81 gdn 2.36 attn 1.03 hc inject 0.00 moe 3.58 head 1.21 mtp 0.00 | sum 10.08 | uniq 16.52 | moe_router 0.400 moe_gu 1.982
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.87 gdn 2.58 attn 1.04 hc inject 0.00 moe 5.71 head 1.15 mtp 0.00 | sum 12.42 | uniq 25.62 | moe_router 0.403 moe_gu 3.303
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.82 gdn 2.51 attn 1.02 hc inject 0.00 moe 5.22 head 1.18 mtp 0.00 | sum 11.82 | uniq 24.00 | moe_router 0.406 moe_gu 2.995
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.88 gdn 2.60 attn 1.04 hc inject 0.00 moe 6.64 head 1.16 mtp 0.00 | sum 13.38 | uniq 33.85 | moe_router 0.403 moe_gu 3.943
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.78 gdn 2.42 attn 0.87 hc inject 0.00 moe 2.91 head 1.16 mtp 0.00 | sum 9.19 | uniq 12.75 | moe_router 0.350 moe_gu 1.567
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.79 gdn 2.43 attn 1.00 hc inject 0.00 moe 4.77 head 1.18 mtp 0.00 | sum 11.23 | uniq 22.60 | moe_router 0.400 moe_gu 2.732
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.97 gdn 2.95 attn 1.17 hc inject 0.00 moe 6.91 head 1.17 mtp 0.00 | sum 14.23 | uniq 33.65 | moe_router 0.447 moe_gu 4.019
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.89 gdn 2.78 attn 1.11 hc inject 0.00 moe 6.41 head 1.15 mtp 0.00 | sum 13.41 | uniq 27.45 | moe_router 0.412 moe_gu 3.711
+[qwen4 profile verify] M=8, GPU ms: commit 0.07 tile 0.00 ple 0.06 loop 0.00 hc mix 1.88 gdn 2.60 attn 1.08 hc inject 0.00 moe 6.13 head 1.15 mtp 0.00 | sum 12.98 | uniq 26.20 | moe_router 0.406 moe_gu 3.527
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 1.80 gdn 2.41 attn 1.03 hc inject 0.00 moe 4.13 head 1.17 mtp 0.00 | sum 10.65 | uniq 19.20 | moe_router 0.399 moe_gu 2.337
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 1.83 gdn 2.51 attn 1.09 hc inject 0.00 moe 4.21 head 1.15 mtp 0.00 | sum 10.90 | uniq 18.07 | moe_router 0.413 moe_gu 2.370
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.84 gdn 2.51 attn 1.11 hc inject 0.00 moe 3.72 head 1.15 mtp 0.00 | sum 10.41 | uniq 17.05 | moe_router 0.414 moe_gu 2.059
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.08 loop 0.00 hc mix 1.82 gdn 2.48 attn 1.12 hc inject 0.00 moe 3.50 head 1.18 mtp 0.00 | sum 10.20 | uniq 14.95 | moe_router 0.418 moe_gu 1.909
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.80 gdn 2.42 attn 1.03 hc inject 0.00 moe 4.90 head 1.16 mtp 0.00 | sum 11.37 | uniq 24.00 | moe_router 0.402 moe_gu 2.832
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.75 gdn 2.27 attn 0.88 hc inject 0.00 moe 2.90 head 1.17 mtp 0.00 | sum 9.03 | uniq 12.70 | moe_router 0.348 moe_gu 1.556
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.90 gdn 2.63 attn 1.10 hc inject 0.00 moe 5.52 head 1.15 mtp 0.00 | sum 12.36 | uniq 25.40 | moe_router 0.416 moe_gu 3.165
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.85 gdn 2.58 attn 1.04 hc inject 0.00 moe 6.17 head 1.15 mtp 0.00 | sum 12.85 | uniq 31.93 | moe_router 0.403 moe_gu 3.657
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.86 gdn 2.66 attn 1.07 hc inject 0.00 moe 6.78 head 1.19 mtp 0.00 | sum 13.63 | uniq 34.20 | moe_router 0.409 moe_gu 4.033
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.84 gdn 2.70 attn 1.05 hc inject 0.00 moe 6.47 head 1.18 mtp 0.00 | sum 13.29 | uniq 32.20 | moe_router 0.424 moe_gu 3.817
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.11 loop 0.00 hc mix 2.34 gdn 3.76 attn 1.53 hc inject 0.00 moe 6.11 head 1.48 mtp 0.00 | sum 15.34 | uniq 18.35 | moe_router 0.590 moe_gu 3.435
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.58 gdn 4.22 attn 1.75 hc inject 0.00 moe 5.61 head 1.48 mtp 0.00 | sum 15.78 | uniq 15.38 | moe_router 0.735 moe_gu 3.002
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.57 gdn 4.17 attn 1.76 hc inject 0.00 moe 5.53 head 1.48 mtp 0.00 | sum 15.65 | uniq 15.50 | moe_router 0.666 moe_gu 2.990
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.62 gdn 4.30 attn 1.76 hc inject 0.00 moe 7.78 head 1.49 mtp 0.00 | sum 18.05 | uniq 20.52 | moe_router 0.661 moe_gu 4.288
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.67 gdn 4.36 attn 1.78 hc inject 0.00 moe 7.78 head 1.49 mtp 0.00 | sum 18.17 | uniq 19.30 | moe_router 0.665 moe_gu 4.278
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.67 gdn 4.34 attn 1.82 hc inject 0.00 moe 5.53 head 1.48 mtp 0.00 | sum 15.98 | uniq 14.20 | moe_router 0.666 moe_gu 2.995
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.79 gdn 4.69 attn 1.87 hc inject 0.00 moe 11.39 head 1.51 mtp 0.00 | sum 22.35 | uniq 29.05 | moe_router 0.669 moe_gu 6.547
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.11 loop 0.00 hc mix 2.70 gdn 3.93 attn 1.55 hc inject 0.00 moe 4.09 head 1.47 mtp 0.00 | sum 13.85 | uniq 12.20 | moe_router 0.502 moe_gu 2.149
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.72 gdn 4.18 attn 1.83 hc inject 0.00 moe 5.54 head 1.49 mtp 0.00 | sum 15.90 | uniq 14.28 | moe_router 0.673 moe_gu 3.003
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.67 gdn 3.90 attn 1.60 hc inject 0.00 moe 4.12 head 1.47 mtp 0.00 | sum 13.87 | uniq 13.18 | moe_router 0.509 moe_gu 2.166
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.80 gdn 4.54 attn 1.84 hc inject 0.00 moe 10.21 head 1.51 mtp 0.00 | sum 21.00 | uniq 30.00 | moe_router 0.673 moe_gu 5.809
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.18 loop 0.00 hc mix 2.60 gdn 4.18 attn 1.75 hc inject 0.00 moe 6.82 head 1.48 mtp 0.00 | sum 17.01 | uniq 17.77 | moe_router 0.662 moe_gu 3.845
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.55 gdn 3.83 attn 1.52 hc inject 0.00 moe 4.11 head 1.47 mtp 0.00 | sum 13.59 | uniq 12.70 | moe_router 0.506 moe_gu 2.156
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.57 gdn 3.87 attn 1.48 hc inject 0.00 moe 4.10 head 1.47 mtp 0.00 | sum 13.59 | uniq 11.85 | moe_router 0.508 moe_gu 2.162
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.61 gdn 4.16 attn 1.83 hc inject 0.00 moe 5.58 head 1.48 mtp 0.00 | sum 15.81 | uniq 16.10 | moe_router 0.666 moe_gu 3.035
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.71 gdn 4.47 attn 1.82 hc inject 0.00 moe 10.21 head 1.51 mtp 0.00 | sum 20.83 | uniq 29.70 | moe_router 0.666 moe_gu 5.817
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.59 gdn 4.30 attn 1.83 hc inject 0.00 moe 5.56 head 1.48 mtp 0.00 | sum 15.90 | uniq 15.88 | moe_router 0.667 moe_gu 3.012
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.01 ple 0.10 loop 0.00 hc mix 2.57 gdn 3.86 attn 1.50 hc inject 0.00 moe 4.17 head 1.47 mtp 0.00 | sum 13.68 | uniq 13.72 | moe_router 0.509 moe_gu 2.190
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.59 gdn 4.15 attn 1.83 hc inject 0.00 moe 5.56 head 1.48 mtp 0.00 | sum 15.75 | uniq 15.65 | moe_router 0.669 moe_gu 3.016
+[qwen4 profile verify] M=2, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.57 gdn 3.83 attn 1.47 hc inject 0.00 moe 4.11 head 1.47 mtp 0.00 | sum 13.55 | uniq 12.53 | moe_router 0.508 moe_gu 2.159
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.68 gdn 4.45 attn 1.79 hc inject 0.00 moe 10.22 head 1.51 mtp 0.00 | sum 20.75 | uniq 29.77 | moe_router 0.672 moe_gu 5.825
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.63 gdn 4.39 attn 1.76 hc inject 0.00 moe 7.84 head 1.49 mtp 0.00 | sum 18.21 | uniq 26.45 | moe_router 0.667 moe_gu 4.317
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.64 gdn 4.39 attn 1.77 hc inject 0.00 moe 7.81 head 1.50 mtp 0.00 | sum 18.21 | uniq 23.82 | moe_router 0.667 moe_gu 4.299
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.59 gdn 4.14 attn 1.76 hc inject 0.00 moe 5.55 head 1.48 mtp 0.00 | sum 15.66 | uniq 16.25 | moe_router 0.667 moe_gu 3.008
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.68 gdn 4.61 attn 1.83 hc inject 0.00 moe 11.37 head 1.52 mtp 0.00 | sum 22.10 | uniq 28.45 | moe_router 0.668 moe_gu 6.555
+[qwen4 profile verify] M=6, GPU ms: commit 0.00 tile 0.01 ple 0.10 loop 0.00 hc mix 2.66 gdn 4.58 attn 1.79 hc inject 0.00 moe 8.99 head 1.50 mtp 0.00 | sum 19.63 | uniq 24.35 | moe_router 0.667 moe_gu 5.037
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.66 gdn 4.44 attn 1.79 hc inject 0.00 moe 10.20 head 1.51 mtp 0.00 | sum 20.70 | uniq 28.18 | moe_router 0.669 moe_gu 5.800
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.68 gdn 4.44 attn 1.78 hc inject 0.00 moe 10.22 head 1.51 mtp 0.00 | sum 20.73 | uniq 31.23 | moe_router 0.667 moe_gu 5.824
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.68 gdn 4.53 attn 1.82 hc inject 0.00 moe 11.40 head 1.52 mtp 0.00 | sum 22.05 | uniq 33.17 | moe_router 0.671 moe_gu 6.558
+[qwen4 profile verify] M=4, GPU ms: commit 0.00 tile 0.00 ple 0.17 loop 0.00 hc mix 2.63 gdn 4.45 attn 1.75 hc inject 0.00 moe 6.84 head 1.49 mtp 0.00 | sum 17.33 | uniq 18.02 | moe_router 0.668 moe_gu 3.855
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.57 gdn 4.22 attn 1.77 hc inject 0.00 moe 5.53 head 1.48 mtp 0.00 | sum 15.70 | uniq 13.97 | moe_router 0.667 moe_gu 2.999
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.60 gdn 4.20 attn 1.79 hc inject 0.00 moe 5.57 head 1.48 mtp 0.00 | sum 15.77 | uniq 15.95 | moe_router 0.665 moe_gu 3.018
+[qwen4 profile verify] M=7, GPU ms: commit 0.00 tile 0.00 ple 0.10 loop 0.00 hc mix 2.66 gdn 4.44 attn 1.79 hc inject 0.00 moe 10.18 head 1.51 mtp 0.00 | sum 20.68 | uniq 27.23 | moe_router 0.665 moe_gu 5.790
+[qwen4 profile verify] M=5, GPU ms: commit 0.00 tile 0.00 ple 0.09 loop 0.00 hc mix 2.67 gdn 4.51 attn 1.81 hc inject 0.00 moe 7.81 head 1.49 mtp 0.00 | sum 18.38 | uniq 21.43 | moe_router 0.665 moe_gu 4.301
+[qwen4 profile verify] M=3, GPU ms: commit 0.00 tile 0.00 ple 0.14 loop 0.00 hc mix 2.59 gdn 4.14 attn 1.80 hc inject 0.00 moe 5.56 head 1.48 mtp 0.00 | sum 15.71 | uniq 16.32 | moe_router 0.671 moe_gu 3.003
+Benchmark (qwen4, 4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV)
+  Prompt:  512 tok (realistic)
+  Memory:  weights=21.61 GB (mmap) | cache+spec=0.10 GB
+  Load:    504.3 ms
+  Prefill: 512 tok in 321.5 ms (1592.5 tok/s)
+  Decode:  512 tok in 6546.4 ms (78.21 tok/s | avg 12.79 ms/tok | min 9.89 ms/rnd | max 41.23 ms/rnd)
+  Spec:    accepted=352/627 (56.1%) | 3.20 tok/round (160 rounds)

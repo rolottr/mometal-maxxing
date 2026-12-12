@@ -1,0 +1,136 @@
+=== SWAP START ===
+total = 15360.00M  used = 14477.12M  free = 882.88M  (encrypted)
+=== 1. CTEST ===
+ 1/24 Test  #1: test_host_core ...................   Passed    1.41 sec
+ 2/24 Test  #2: test_host_speculation ............   Passed    3.22 sec
+ 3/24 Test  #3: test_v2_invariants ...............   Passed    0.25 sec
+ 4/24 Test  #4: test_v2_gpu_gates ................***Failed    2.79 sec
+[FAIL] embedded_metallibs_present_and_under_5mb
+[FAIL] embedded_tfc_ops_m30_present
+[FAIL] embedded_common_m30_present
+[FAIL] embedded_tfc_head_m30_present
+[vision] Failed to open local image (Not a directory)
+[vision] Failed to open local image (Too many levels of symbolic links)
+ 5/24 Test  #5: test_tfc_shaders .................   Passed    7.33 sec
+ 6/24 Test  #6: test_kernels_core ................   Passed    1.53 sec
+ 7/24 Test  #7: test_kernels_parity ..............   Passed    1.73 sec
+ 8/24 Test  #8: test_qwen4_hc ....................***Skipped   0.01 sec
+ 9/24 Test  #9: test_qwen4_moe ...................***Skipped   0.01 sec
+10/24 Test #10: test_qwen4_ple ...................***Skipped   0.01 sec
+11/24 Test #11: test_qwen4_layers ................***Skipped   0.01 sec
+12/24 Test #12: test_qwen4_ane ...................***Skipped   0.01 sec
+13/24 Test #13: test_qwen4_ple_synthetic .........   Passed    2.20 sec
+14/24 Test #14: test_quant_max ...................   Passed   17.80 sec
+15/24 Test #15: test_qwen4_model_turns ...........***Skipped   0.00 sec
+16/24 Test #16: test_qwen4_model_pairs ...........***Skipped   0.00 sec
+17/24 Test #17: test_qwen4_model_mtphead .........***Skipped   0.00 sec
+18/24 Test #18: test_qwen4_model_abort ...........***Skipped   0.00 sec
+19/24 Test #19: test_qwen4_model_cache ...........***Skipped   0.00 sec
+20/24 Test #20: test_qwen4_qsa ...................   Passed   18.39 sec
+21/24 Test #21: test_qwen4_qsa_layer .............***Skipped   0.00 sec
+22/24 Test #22: test_qwen4_loop ..................   Passed    0.84 sec
+23/24 Test #23: test_e2e_synthetic ...............   Passed    9.44 sec
+24/24 Test #24: python_syntax ....................   Passed    0.05 sec
+96% tests passed, 1 tests failed out of 24
+	  8 - test_qwen4_hc (Skipped)
+	  9 - test_qwen4_moe (Skipped)
+	 10 - test_qwen4_ple (Skipped)
+	 11 - test_qwen4_layers (Skipped)
+	 12 - test_qwen4_ane (Skipped)
+	 15 - test_qwen4_model_turns (Skipped)
+	 16 - test_qwen4_model_pairs (Skipped)
+	 17 - test_qwen4_model_mtphead (Skipped)
+	 18 - test_qwen4_model_abort (Skipped)
+	 19 - test_qwen4_model_cache (Skipped)
+	 21 - test_qwen4_qsa_layer (Skipped)
+	  4 - test_v2_gpu_gates (Failed)
+--- PRESET: q4g32_hc8 (hc=8 moe=auto) ---
+  [ppl512] {"passages":1,"scored_tokens":128,"mean_nll":0.182962,"ppl":1.2008,"elapsed_s":2.24,"mean_kl":6.028e-04,"median_kl":2.158e-05,"top1_agree_pct":99.22,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [ppl16k] {"passages":1,"scored_tokens":128,"mean_nll":0.528662,"ppl":1.6967,"elapsed_s":9.79,"mean_kl":1.503e-03,"median_kl":4.735e-05,"top1_agree_pct":98.44,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [M1]       Decode:  512 tok in 3631.0 ms (141.01 tok/s | avg 7.09 ms/tok | min 6.71 ms/rnd | max 9.35 ms/rnd)
+  [DF]       Decode:  512 tok in 1961.7 ms (260.99 tok/s | avg 3.83 ms/tok | min 9.40 ms/rnd | max 21.73 ms/rnd) |   Spec:    accepted=352/627 (56.1%) | 3.20 tok/round (160 rounds)
+  [Copy16] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1037.0 ms (1962.4 tok/s) | decode: 1200 tok in 1688.6 ms (710.05 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+--- PRESET: q4g64_hc8 (hc=8 moe=auto) ---
+  [ppl512] {"passages":1,"scored_tokens":128,"mean_nll":0.190905,"ppl":1.2103,"elapsed_s":1.45,"mean_kl":8.549e-03,"median_kl":1.728e-04,"top1_agree_pct":96.09,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [ppl16k] {"passages":1,"scored_tokens":128,"mean_nll":0.545907,"ppl":1.7262,"elapsed_s":10.48,"mean_kl":1.412e-02,"median_kl":7.579e-04,"top1_agree_pct":97.66,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [M1]       Decode:  512 tok in 6930.8 ms (73.87 tok/s | avg 13.54 ms/tok | min 6.74 ms/rnd | max 199.52 ms/rnd)
+  [DF]       Decode:  512 tok in 3179.8 ms (161.02 tok/s | avg 6.21 ms/tok | min 9.10 ms/rnd | max 51.05 ms/rnd) |   Spec:    accepted=332/582 (57.0%) | 2.84 tok/round (180 rounds)
+  [Copy16] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1036.1 ms (1964.2 tok/s) | decode: 1200 tok in 1706.2 ms (702.74 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+--- PRESET: q4g64_hc6 (hc=6 moe=auto) ---
+  [ppl512] {"passages":1,"scored_tokens":128,"mean_nll":0.191194,"ppl":1.2107,"elapsed_s":1.27,"mean_kl":8.997e-03,"median_kl":1.356e-04,"top1_agree_pct":96.09,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [ppl16k] {"passages":1,"scored_tokens":128,"mean_nll":0.551251,"ppl":1.7354,"elapsed_s":9.52,"mean_kl":1.801e-02,"median_kl":7.249e-04,"top1_agree_pct":96.88,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [M1]       Decode:  512 tok in 3542.1 ms (144.55 tok/s | avg 6.92 ms/tok | min 6.58 ms/rnd | max 11.36 ms/rnd)
+  [DF]       Decode:  512 tok in 1939.0 ms (264.05 tok/s | avg 3.79 ms/tok | min 9.07 ms/rnd | max 21.76 ms/rnd) |   Spec:    accepted=353/671 (52.6%) | 3.22 tok/round (159 rounds)
+--- PRESET: q4g64_hc4 (hc=4 moe=auto) ---
+  [ppl512] {"passages":1,"scored_tokens":128,"mean_nll":0.195069,"ppl":1.2154,"elapsed_s":1.25,"mean_kl":9.551e-03,"median_kl":2.464e-04,"top1_agree_pct":97.66,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [ppl16k] {"passages":1,"scored_tokens":128,"mean_nll":0.551978,"ppl":1.7367,"elapsed_s":9.55,"mean_kl":2.010e-02,"median_kl":1.254e-03,"top1_agree_pct":96.88,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [M1]       Decode:  512 tok in 3567.5 ms (143.52 tok/s | avg 6.97 ms/tok | min 6.35 ms/rnd | max 18.04 ms/rnd)
+  [DF]       Decode:  512 tok in 2102.9 ms (243.48 tok/s | avg 4.11 ms/tok | min 8.80 ms/rnd | max 23.42 ms/rnd) |   Spec:    accepted=332/594 (55.9%) | 2.84 tok/round (180 rounds)
+  [Copy16] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1036.9 ms (1962.5 tok/s) | decode: 1200 tok in 1669.4 ms (718.23 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+--- PRESET: q3_hc6 (hc=6 moe=3) ---
+  [ppl512] {"passages":1,"scored_tokens":128,"mean_nll":0.181521,"ppl":1.1990,"elapsed_s":6.81,"mean_kl":2.285e-02,"median_kl":4.967e-04,"top1_agree_pct":97.66,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [ppl16k] {"passages":1,"scored_tokens":128,"mean_nll":0.594148,"ppl":1.8115,"elapsed_s":10.74,"mean_kl":6.024e-02,"median_kl":3.904e-03,"top1_agree_pct":92.97,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [M1]       Decode:  512 tok in 3678.0 ms (139.20 tok/s | avg 7.18 ms/tok | min 6.78 ms/rnd | max 8.77 ms/rnd)
+  [DF]       Decode:  512 tok in 2370.7 ms (215.97 tok/s | avg 4.63 ms/tok | min 9.46 ms/rnd | max 18.46 ms/rnd) |   Spec:    accepted=332/564 (58.9%) | 2.84 tok/round (180 rounds)
+  [Copy16] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1042.1 ms (1952.8 tok/s) | decode: 1200 tok in 2188.7 ms (547.81 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+--- PRESET: q3_hc4 (hc=4 moe=3) ---
+  [ppl512] {"passages":1,"scored_tokens":128,"mean_nll":0.180650,"ppl":1.1980,"elapsed_s":1.28,"mean_kl":2.252e-02,"median_kl":4.066e-04,"top1_agree_pct":98.44,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [ppl16k] {"passages":1,"scored_tokens":128,"mean_nll":0.617022,"ppl":1.8534,"elapsed_s":9.59,"mean_kl":6.745e-02,"median_kl":4.034e-03,"top1_agree_pct":91.41,"ref_top1_in_top5_pct":99.22,"argmax_in_ref_top5_pct":100.00}
+  [M1]       Decode:  512 tok in 3769.5 ms (135.83 tok/s | avg 7.36 ms/tok | min 6.55 ms/rnd | max 14.86 ms/rnd)
+  [DF]       Decode:  512 tok in 2573.7 ms (198.94 tok/s | avg 5.03 ms/tok | min 9.37 ms/rnd | max 28.04 ms/rnd) |   Spec:    accepted=330/643 (51.3%) | 2.81 tok/round (182 rounds)
+--- PRESET: q25_hc6 (hc=6 moe=2.5) ---
+  [ppl512] {"passages":1,"scored_tokens":128,"mean_nll":0.256229,"ppl":1.2920,"elapsed_s":5.86,"mean_kl":4.910e-02,"median_kl":2.143e-03,"top1_agree_pct":96.09,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [ppl16k] {"passages":1,"scored_tokens":128,"mean_nll":0.621586,"ppl":1.8619,"elapsed_s":9.55,"mean_kl":1.078e-01,"median_kl":6.643e-03,"top1_agree_pct":92.97,"ref_top1_in_top5_pct":98.44,"argmax_in_ref_top5_pct":96.88}
+  [M1]       Decode:  512 tok in 3660.8 ms (139.86 tok/s | avg 7.15 ms/tok | min 6.77 ms/rnd | max 7.85 ms/rnd)
+  [DF]       Decode:  512 tok in 2180.8 ms (234.78 tok/s | avg 4.26 ms/tok | min 9.42 ms/rnd | max 24.24 ms/rnd) |   Spec:    accepted=337/600 (56.2%) | 2.93 tok/round (175 rounds)
+  [Copy16] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1034.4 ms (1967.4 tok/s) | decode: 1200 tok in 1847.3 ms (649.05 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+--- PRESET: q25_hc4 (hc=4 moe=2.5) ---
+  [ppl512] {"passages":1,"scored_tokens":128,"mean_nll":0.266146,"ppl":1.3049,"elapsed_s":1.27,"mean_kl":5.445e-02,"median_kl":1.530e-03,"top1_agree_pct":95.31,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+  [ppl16k] {"passages":1,"scored_tokens":128,"mean_nll":0.611106,"ppl":1.8425,"elapsed_s":9.49,"mean_kl":1.035e-01,"median_kl":8.505e-03,"top1_agree_pct":93.75,"ref_top1_in_top5_pct":98.44,"argmax_in_ref_top5_pct":97.66}
+  [M1]       Decode:  512 tok in 3554.2 ms (144.05 tok/s | avg 6.94 ms/tok | min 6.54 ms/rnd | max 8.16 ms/rnd)
+  [DF]       Decode:  512 tok in 2604.4 ms (196.59 tok/s | avg 5.09 ms/tok | min 7.20 ms/rnd | max 30.39 ms/rnd) |   Spec:    accepted=343/613 (56.0%) | 3.03 tok/round (169 rounds)
+  [Copy16] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1040.4 ms (1956.0 tok/s) | decode: 1200 tok in 3658.9 ms (327.69 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+=== 5. STAGE ROOFLINE PROFILE (M=1 & M=16 for Q4_g64_hc8, Q3_hc6, Q25_hc4) ===
+  [prof q4g64_hc8]
+fwd    M= 1 n=127 tile=0.001 ple=0.049 hc mix=1.745 gdn=2.141 attn=0.807 moe=2.221 head=1.203 sum=8.171
+verify M= 7 n=  1 commit=0.120 ple=0.050 hc mix=1.840 gdn=2.760 attn=1.210 moe=6.090 head=1.300 sum=13.370
+verify M= 8 n=  3 commit=0.067 ple=0.057 hc mix=2.080 gdn=2.807 attn=1.297 moe=6.790 head=1.203 sum=14.300
+verify M=16 n= 21 commit=0.120 ple=0.093 hc mix=2.732 gdn=4.509 attn=2.073 moe=11.709 head=1.459 sum=22.695
+  [prof q3_hc6]
+fwd    M= 1 n=127 ple=0.054 hc mix=2.092 gdn=2.234 attn=0.896 moe=2.966 head=1.223 sum=9.470
+verify M= 7 n=  1 commit=0.120 ple=0.050 hc mix=1.860 gdn=2.760 attn=1.210 moe=9.190 head=1.190 sum=16.390
+verify M= 8 n=  3 commit=0.063 ple=0.057 hc mix=1.867 gdn=2.633 attn=1.197 moe=10.100 head=1.173 sum=17.093
+verify M=16 n= 21 commit=0.118 ple=0.080 hc mix=2.563 gdn=4.417 attn=2.039 moe=18.082 head=1.418 sum=28.717
+  [prof q25_hc4]
+fwd    M= 1 n=127 ple=0.045 hc mix=1.406 gdn=2.017 attn=0.773 moe=2.323 head=1.203 sum=7.772
+verify M= 7 n=  1 commit=0.140 ple=0.060 hc mix=1.770 gdn=2.970 attn=1.310 moe=7.300 head=1.220 sum=14.760
+verify M= 8 n=  3 commit=0.067 ple=0.057 hc mix=1.790 gdn=2.797 attn=1.273 moe=7.777 head=1.190 sum=14.950
+verify M=16 n= 21 commit=0.120 ple=0.081 hc mix=2.482 gdn=4.510 attn=2.089 moe=13.979 head=1.427 sum=24.689
+=== 6. COPY M=16 TRACES ===
+== /Users/dev/projects/rolottr/qwen4-m4-maxxing/bench/results/w1_quant/q4g32_hc8_copy.err
+  M= 3 pld n=  1 acc=2.00 draft_wall=0.000 draft_gpu=0.000 verify_wall=10.496 verify_gpu=10.285 enc=0.243 host_gap=0.211
+  M= 8 df  n=  2 acc=7.00 draft_wall=3.478 draft_gpu=1.044 verify_wall=16.572 verify_gpu=16.390 enc=3.474 host_gap=0.182
+  M= 8 pld n=  2 acc=7.00 draft_wall=0.001 draft_gpu=0.000 verify_wall=13.881 verify_gpu=13.378 enc=0.360 host_gap=0.503
+  M=16 pld n= 72 acc=14.94 draft_wall=0.000 draft_gpu=0.000 verify_wall=21.981 verify_gpu=21.792 enc=0.211 host_gap=0.189
+  rounds=78
+== /Users/dev/projects/rolottr/qwen4-m4-maxxing/bench/results/w1_quant/q4g64_hc8_copy.err
+  M= 3 pld n=  1 acc=2.00 draft_wall=0.001 draft_gpu=0.000 verify_wall=10.192 verify_gpu=10.034 enc=0.374 host_gap=0.158
+  M= 8 df  n=  2 acc=7.00 draft_wall=4.540 draft_gpu=1.056 verify_wall=14.692 verify_gpu=14.528 enc=1.686 host_gap=0.164
+  M= 8 pld n=  2 acc=7.00 draft_wall=0.001 draft_gpu=0.000 verify_wall=13.700 verify_gpu=13.104 enc=0.518 host_gap=0.596
+  M=16 pld n= 72 acc=14.94 draft_wall=0.000 draft_gpu=0.000 verify_wall=22.239 verify_gpu=22.034 enc=0.265 host_gap=0.205
+  rounds=78
+== /Users/dev/projects/rolottr/qwen4-m4-maxxing/bench/results/w1_quant/q3_hc6_copy.err
+  M= 3 pld n=  1 acc=2.00 draft_wall=0.003 draft_gpu=0.000 verify_wall=10.479 verify_gpu=10.264 enc=0.231 host_gap=0.215
+  M= 8 df  n=  2 acc=7.00 draft_wall=4.492 draft_gpu=1.041 verify_wall=18.709 verify_gpu=18.433 enc=2.483 host_gap=0.275
+  M= 8 pld n=  2 acc=7.00 draft_wall=0.002 draft_gpu=0.000 verify_wall=17.811 verify_gpu=17.115 enc=0.567 host_gap=0.696
+  M=16 pld n= 72 acc=14.94 draft_wall=0.001 draft_gpu=0.000 verify_wall=28.573 verify_gpu=28.315 enc=0.329 host_gap=0.258
+  rounds=78
+== /Users/dev/projects/rolottr/qwen4-m4-maxxing/bench/results/w1_quant/q25_hc4_copy.err
+  M= 3 pld n=  1 acc=2.00 draft_wall=0.001 draft_gpu=0.000 verify_wall=21.836 verify_gpu=10.344 enc=0.657 host_gap=11.492
+  M= 8 df  n=  2 acc=7.00 draft_wall=3.924 draft_gpu=1.054 verify_wall=21.451 verify_gpu=15.160 enc=1.569 host_gap=6.291
+  M= 8 pld n=  2 acc=7.00 draft_wall=0.002 draft_gpu=0.000 verify_wall=45.675 verify_gpu=38.785 enc=24.746 host_gap=6.890
+  M=16 pld n= 72 acc=14.94 draft_wall=0.001 draft_gpu=0.000 verify_wall=47.061 verify_gpu=34.333 enc=11.375 host_gap=12.728
+  rounds=78
+=== SWAP END ===
+total = 15360.00M  used = 14469.12M  free = 890.88M  (encrypted)
+QUANT_GATE_DONE

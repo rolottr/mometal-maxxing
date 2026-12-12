@@ -1,0 +1,3 @@
+  Load:    440.9 ms
+  Prefill: 512 tok in 314.4 ms (1628.4 tok/s)
+  Decode:  512 tok in 3589.1 ms (142.65 tok/s | avg 7.01 ms/tok | min 6.70 ms/rnd | max 7.19 ms/rnd)

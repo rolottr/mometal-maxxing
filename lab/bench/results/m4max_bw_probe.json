@@ -1,0 +1,37 @@
+{
+  "device": "Apple M4 Max",
+  "apple9": true,
+  "recommended_max_working_set_gib": 51.8400,
+  "max_buffer_length_gib": 38.8800,
+  "simdgroup_bfloat8x8": true,
+  "dram_bw": {
+    "read_gib_s": 468.7042,
+    "read_gb_s": 503.2673,
+    "copy_rw_gib_s": 421.2004,
+    "copy_rw_gb_s": 452.2605
+  },
+  "gemm_4096_tflops": {
+    "fp16": 14.0634,
+    "bf16": 14.0552
+  },
+  "q4_g32_dense_2048x2048": [
+    {"R": 1, "kernel": "mr1", "ms_total": 0.9663, "us_per_mat": 7.5492, "eff_gib_s": 324.4119, "tflops": 1.1112},
+    {"R": 2, "kernel": "mr2", "ms_total": 1.1866, "us_per_mat": 9.2703, "eff_gib_s": 265.0025, "tflops": 1.8098},
+    {"R": 4, "kernel": "mr4", "ms_total": 1.7550, "us_per_mat": 13.7113, "eff_gib_s": 180.2842, "tflops": 2.4472},
+    {"R": 8, "kernel": "mr8", "ms_total": 3.1077, "us_per_mat": 24.2788, "eff_gib_s": 103.0710, "tflops": 2.7641},
+    {"R": 16, "kernel": "mr8", "ms_total": 4.9738, "us_per_mat": 38.8576, "eff_gib_s": 65.9711, "tflops": 3.4541},
+    {"R": 32, "kernel": "sg32x32", "ms_total": 7.4593, "us_per_mat": 58.2760, "eff_gib_s": 46.0832, "tflops": 4.6063},
+    {"R": 64, "kernel": "sg32x32", "ms_total": 9.6406, "us_per_mat": 75.3174, "eff_gib_s": 38.8979, "tflops": 7.1281},
+    {"R": 128, "kernel": "sg32x32", "ms_total": 15.2259, "us_per_mat": 118.9521, "eff_gib_s": 28.7340, "tflops": 9.0267}
+  ],
+  "q4_g32_moe_512x2048": [
+    {"R": 1, "kernel": "mr1", "ms_total": 2.4546, "us_per_mat": 4.7942, "eff_gib_s": 128.3042, "tflops": 0.4374},
+    {"R": 2, "kernel": "mr2", "ms_total": 3.3037, "us_per_mat": 6.4526, "eff_gib_s": 96.0674, "tflops": 0.6500},
+    {"R": 4, "kernel": "mr4", "ms_total": 4.6062, "us_per_mat": 8.9964, "eff_gib_s": 69.9640, "tflops": 0.9324},
+    {"R": 8, "kernel": "mr8", "ms_total": 7.4050, "us_per_mat": 14.4628, "eff_gib_s": 44.8389, "tflops": 1.1600},
+    {"R": 16, "kernel": "mr8", "ms_total": 7.6123, "us_per_mat": 14.8678, "eff_gib_s": 46.1833, "tflops": 2.2568},
+    {"R": 32, "kernel": "mr8", "ms_total": 11.2110, "us_per_mat": 21.8966, "eff_gib_s": 34.8429, "tflops": 3.0648},
+    {"R": 64, "kernel": "mr8", "ms_total": 20.6422, "us_per_mat": 40.3169, "eff_gib_s": 22.7083, "tflops": 3.3291},
+    {"R": 128, "kernel": "sg32x32", "ms_total": 29.7401, "us_per_mat": 58.0861, "eff_gib_s": 21.0154, "tflops": 4.6213}
+  ]
+}

@@ -1,0 +1,140 @@
+Test project /Users/dev/projects/rolottr/qwen4-m4-maxxing/vendor/mometal/build
+      Start  1: test_host_core
+ 1/27 Test  #1: test_host_core ...................   Passed    1.60 sec
+      Start  2: test_host_speculation
+ 2/27 Test  #2: test_host_speculation ............   Passed    3.78 sec
+      Start  3: test_v2_invariants
+ 3/27 Test  #3: test_v2_invariants ...............   Passed    0.24 sec
+      Start  4: test_serve_batch
+ 4/27 Test  #4: test_serve_batch .................   Passed    0.35 sec
+      Start  5: test_v2_gpu_gates
+ 5/27 Test  #5: test_v2_gpu_gates ................***Failed    0.81 sec
+[FAIL] embedded_metallibs_present_and_under_5mb
+[FAIL] embedded_tfc_ops_m30_present
+[FAIL] embedded_common_m30_present
+[FAIL] embedded_tfc_head_m30_present
+[ane-share] MOMETAL_SIMULATE_SIP=1 active: skipping ANE weight sharing (GPU fallback)
+[vision] Failed to open local image (Not a directory)
+[vision] Failed to open local image (Too many levels of symbolic links)
+[PASS] metal_ctx_init
+[PASS] metal_gpu_core_count_detected
+[PASS] agx_occupancy_qmm_q4_g64_tiled_ge_128
+[PASS] agx_occupancy_qmm_q4_g64_m8_ge_128
+[PASS] agx_occupancy_unified_attn_bq48_ge_128
+[PASS] metal_ctx_4thread_load_shader_source_and_flush
+[PASS] placement_arena_aliases_disjoint_phases
+[PASS] placement_arena_separates_overlapping_phases
+[PASS] placement_arena_reduces_heap_footprint
+[PASS] compute_pass_imp_dispatch_exact
+[PASS] v2_compact_nopen_occupancy_256
+[PASS] v2_compact_pen_occupancy_256
+[PASS] v2_compact_pen_exact_count_4
+[PASS] v2_compact_pen_sampler_parity_l1_1e12
+[PASS] v2_compact_z_fixed_q32_matches_fp64
+[PASS] logit_compactor_negative_logits_penalty_parity_l1_1e12
+[PASS] logit_compactor_rp1_pos_pp_midblock_parity_l1_1e12
+[PASS] logit_compactor_rp1_neg_pp_midblock_parity_l1_1e12
+[PASS] embedded_tfc_ops_newLibraryWithData_ok
+[PASS] tfc_ane_transpose_occupancy_256
+[PASS] tfc_ane_transpose_exact_parity
+[PASS] tfc_rmsnorm_occupancy_256
+[PASS] tfc_rmsnorm_fp64_parity
+[PASS] tfc_gemv_q4_m1_occupancy_128
+[PASS] tfc_gemv_q4_m4_occupancy_128
+[PASS] embedded_tfc_head_newLibraryWithData_ok
+[PASS] tfc_ab_proj8_occupancy_128
+[PASS] tfc_ab_proj16_occupancy_128
+[PASS] tfc_head_mma_max_occupancy_256
+[PASS] tfc_bs_score_p8_nsg4_occupancy_128
+[PASS] tfc_bs_select_occupancy_256
+[PASS] tfc_df_bs_topk_occupancy_256
+[PASS] embedded_tfc_moe_m30_loaded
+[PASS] tfc_moe_sort_bm32_tg512_occ
+[PASS] tfc_moe_sort_bm64_tg512_occ
+[PASS] tfc_moe_sort_bm32_tg512_exact_parity
+[PASS] tfc_moe_sort_bm64_tg512_exact_parity
+[PASS] embedded_tfc_qsa_m30_loaded
+[PASS] tfc_qsa_topk_whole_tg512_occ
+[PASS] tfc_qsa_topk_part_tg512_occ
+[PASS] tfc_qsa_topk_merge_tg512_occ
+[PASS] tfc_qsa_topk_whole_tg512_exact_parity
+[PASS] embedded_q38_and_uattn_loaded_for_slab19
+[PASS] slab19_kv_prep_and_attn2d_psos_built
+[PASS] paged_kv_slab19_gpu_kvprep_and_attn2d_exact_no_alias
+[PASS] ane_policy_simulate_sip_blocks_ane_share
+[PASS] ane_share_graceful_sip_fallback
+[PASS] ane_policy_unset_simulate_sip
+[PASS] gpu_transient_alloc_64mb
+[PASS] gpu_transient_zero_swap_guard
+[PASS] shared_linear_exec_init_ok
+[PASS] shared_gdn_exec_init_ok
+[PASS] shared_attn_exec_init_ok
+[PASS] attn_combine_has_gate_and_out_f16_no_overflow
+[PASS] vision_openat_nofollow_rejects_parent_and_leaf_symlink
+test_v2_gpu_gates: 55 passed, 4 failed
+
+      Start  6: test_tfc_shaders
+ 6/27 Test  #6: test_tfc_shaders .................   Passed    2.44 sec
+      Start  7: test_kernels_core
+ 7/27 Test  #7: test_kernels_core ................   Passed    0.19 sec
+      Start  8: test_kernels_parity
+ 8/27 Test  #8: test_kernels_parity ..............   Passed    0.35 sec
+      Start  9: test_qwen4_hc
+ 9/27 Test  #9: test_qwen4_hc ....................***Skipped   0.00 sec
+      Start 10: test_qwen4_moe
+10/27 Test #10: test_qwen4_moe ...................***Skipped   0.00 sec
+      Start 11: test_qwen4_ple
+11/27 Test #11: test_qwen4_ple ...................***Skipped   0.00 sec
+      Start 12: test_qwen4_layers
+12/27 Test #12: test_qwen4_layers ................***Skipped   0.00 sec
+      Start 13: test_qwen4_ane
+13/27 Test #13: test_qwen4_ane ...................***Skipped   0.00 sec
+      Start 14: test_qwen4_ple_synthetic
+14/27 Test #14: test_qwen4_ple_synthetic .........   Passed    0.76 sec
+      Start 15: test_quant_max
+15/27 Test #15: test_quant_max ...................   Passed   10.26 sec
+      Start 16: test_qwen4_model_turns
+16/27 Test #16: test_qwen4_model_turns ...........***Skipped   0.00 sec
+      Start 17: test_qwen4_model_pairs
+17/27 Test #17: test_qwen4_model_pairs ...........***Skipped   0.00 sec
+      Start 18: test_qwen4_model_mtphead
+18/27 Test #18: test_qwen4_model_mtphead .........***Skipped   0.00 sec
+      Start 19: test_qwen4_model_abort
+19/27 Test #19: test_qwen4_model_abort ...........***Skipped   0.00 sec
+      Start 20: test_qwen4_model_cache
+20/27 Test #20: test_qwen4_model_cache ...........***Skipped   0.00 sec
+      Start 21: test_qwen4_qsa
+21/27 Test #21: test_qwen4_qsa ...................   Passed   19.36 sec
+      Start 22: test_qwen4_qsa_layer
+22/27 Test #22: test_qwen4_qsa_layer .............***Skipped   0.00 sec
+      Start 23: test_qwen4_loop
+23/27 Test #23: test_qwen4_loop ..................   Passed    0.87 sec
+      Start 24: test_qwen4_batch
+24/27 Test #24: test_qwen4_batch .................   Passed    4.02 sec
+      Start 25: test_qwen4_tree
+25/27 Test #25: test_qwen4_tree ..................   Passed    3.44 sec
+      Start 26: test_e2e_synthetic
+26/27 Test #26: test_e2e_synthetic ...............   Passed    2.97 sec
+      Start 27: python_syntax
+27/27 Test #27: python_syntax ....................   Passed    0.07 sec
+
+96% tests passed, 1 tests failed out of 27
+
+Total Test time (real) =  51.56 sec
+
+The following tests did not run:
+	  9 - test_qwen4_hc (Skipped)
+	 10 - test_qwen4_moe (Skipped)
+	 11 - test_qwen4_ple (Skipped)
+	 12 - test_qwen4_layers (Skipped)
+	 13 - test_qwen4_ane (Skipped)
+	 16 - test_qwen4_model_turns (Skipped)
+	 17 - test_qwen4_model_pairs (Skipped)
+	 18 - test_qwen4_model_mtphead (Skipped)
+	 19 - test_qwen4_model_abort (Skipped)
+	 20 - test_qwen4_model_cache (Skipped)
+	 22 - test_qwen4_qsa_layer (Skipped)
+
+The following tests FAILED:
+	  5 - test_v2_gpu_gates (Failed)
+Errors while running CTest

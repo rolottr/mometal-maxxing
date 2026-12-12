@@ -1,0 +1,211 @@
+[qwen4] normalized mlx-vlm layout (prefix=language_model., fused_hc=80, folded_norms=124, deq_gates=40, q4_sh_gates=0)
+[tile-cache] Active MAP_SHARED cache: 1.15 GiB (362 entries, 1 MTLBuffer)
+[qwen4] Tile320+Q8HC dense cache ready (1.15 GiB mapped, 362 entries)
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=2048, Hq=16/2, D=128, rank=256, topk=16) | Q4=154.7 MiB (disk-cache MAP_SHARED hit) + F16=1.2 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 167.1 ms (12 threads)
+[qwen4] DFlash 2 loaded from /Users/dev/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe: 5 layers, block=8, causal=1, top_k=16, taps=[19,23,27,31,35]
+[qwen4] tfc: 12 linear shapes, scratch 241.0/265.2 MiB, specialized in 17 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=2048, causal=1, topk=16) in 161.2 ms
+[qwen4] DFlash 2 draft head: BitScreen over 247808 (+33 special) rows, adaptive 98304 (+33 special) rows while <= 1/64 tokens past them
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 51.8 GB)
+[mometal] Model: qwen4 | 4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV | layers=40 visits=0 | weights=21.61 GB (mmap) | cache=0.10 GB | load=1011.3 ms
+[mometal] Tokenizer loaded (248077 tokens) in 0.0 ms (overlapped)
+[qwen4 profile] 2035 tokens, GPU ms: commit 0.00 tile 0.18 ple 12.51 loop 0.00 hc mix 142.22 gdn 369.44 attn 118.33 hc inject 0.00 moe 410.00 head 1.52 mtp 10.32 | sum 1064.53 | uniq 0.00 | moe_router 0.000 moe_gu 0.000
+```[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.06 loop 0.00 hc mix 1.81 gdn 2.51 attn 1.23 hc inject 0.00 moe 6.59 head 1.18 mtp 0.00 | sum 13.38 | uniq 33.27 | moe_router 0.405 moe_gu 3.897
+python
+#!/usr/bin/env python3[qwen4 profile verify] M=8, GPU ms: commit 0.08 tile 0.00 ple 0.06 loop 0.00 hc mix 1.86 gdn 2.66 attn 1.22 hc inject 0.00 moe 7.03 head 1.18 mtp 0.00 | sum 14.10 | uniq 36.27 | moe_router 0.416 moe_gu 4.212
+
+"""Send a single streaming coding prompt[qwen4 profile verify] M=16, GPU ms: commit 0.07 tile 0.00 ple 0.08 loop 0.00 hc mix 2.82 gdn 4.35 attn 2.11 hc inject 0.00 moe 11.51 head 1.42 mtp 0.00 | sum 22.36 | uniq 50.98 | moe_router 0.590 moe_gu 6.812
+ to an OpenAI-compatible server and report latency, tok/s, and memory."""[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.09 loop 0.00 hc mix 2.81 gdn 4.53 attn 2.12 hc inject 0.00 moe 11.25 head 1.41 mtp 0.00 | sum 22.34 | uniq 47.00 | moe_router 0.589 moe_gu 6.600
+
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.72 gdn 4.46 attn 2.07 hc inject 0.00 moe 11.35 head 1.41 mtp 0.00 | sum 22.22 | uniq 49.58 | moe_router 0.591 moe_gu 6.686
+
+import sys
+import time
+import urllib.request
+
+
+DEFAULT_PROMPT = ([qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.76 gdn 4.49 attn 2.09 hc inject 0.00 moe 11.58 head 1.41 mtp 0.00 | sum 22.55 | uniq 55.10 | moe_router 0.590 moe_gu 6.870
+
+    "Write a concise, bug-free C++20 LRU cache[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.77 gdn 4.49 attn 2.10 hc inject 0.00 moe 11.45 head 1.41 mtp 0.00 | sum 22.42 | uniq 52.83 | moe_router 0.587 moe_gu 6.775
+ class template `LruCache<K, V>` "
+    "with O[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.79 gdn 4.54 attn 2.11 hc inject 0.00 moe 11.44 head 1.41 mtp 0.00 | sum 22.50 | uniq 51.75 | moe_router 0.589 moe_gu 6.763
+(1) `get`, `put`, and `erase`, plus a brief[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.76 gdn 4.50 attn 2.07 hc inject 0.00 moe 11.77 head 1.42 mtp 0.00 | sum 22.72 | uniq 55.98 | moe_router 0.592 moe_gu 7.013
+ complexity summary."
+)
+
+
+def get_macos_swap_gib() -> float[qwen4 profile verify] M=8, GPU ms: commit 0.12 tile 0.00 ple 0.05 loop 0.00 hc mix 1.80 gdn 2.76 attn 1.23 hc inject 0.00 moe 6.72 head 1.22 mtp 0.00 | sum 13.91 | uniq 34.02 | moe_router 0.408 moe_gu 3.974
+:
+    out = subprocess.check_output[qwen4 profile verify] M=16, GPU ms: commit 0.07 tile 0.00 ple 0.08 loop 0.00 hc mix 2.71 gdn 4.30 attn 2.06 hc inject 0.00 moe 11.38 head 1.41 mtp 0.00 | sum 22.02 | uniq 49.90 | moe_router 0.590 moe_gu 6.715
+(["sysctl", "-n", "vm.swapusage"], text=True).strip[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.69 gdn 4.48 attn 2.08 hc inject 0.00 moe 11.59 head 1.42 mtp 0.00 | sum 22.46 | uniq 54.50 | moe_router 0.587 moe_gu 6.889
+()
+    # Example: total = 0.00M  used[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.74 gdn 4.48 attn 2.07 hc inject 0.00 moe 11.36 head 1.41 mtp 0.00 | sum 22.26 | uniq 51.02 | moe_router 0.587 moe_gu 6.706
+ = 0.00M  free = 0.00M[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.80 gdn 4.52 attn 2.09 hc inject 0.00 moe 11.64 head 1.41 mtp 0.00 | sum 22.67 | uniq 53.83 | moe_router 0.585 moe_gu 6.921
+  (encrypted)
+    for tok in out.split():
+        pass
+[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.81 gdn 4.55 attn 2.12 hc inject 0.00 moe 11.55 head 1.41 mtp 0.00 | sum 22.66 | uniq 52.48 | moe_router 0.590 moe_gu 6.838
+    parts = out.split("used =")
+    if len(parts) <[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.77 gdn 4.52 attn 2.08 hc inject 0.00 moe 11.60 head 1.42 mtp 0.00 | sum 22.60 | uniq 54.17 | moe_router 0.592 moe_gu 6.889
+ 2:
+        return -1.0
+    used_str = parts[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.65 gdn 4.41 attn 2.05 hc inject 0.00 moe 11.46 head 1.41 mtp 0.00 | sum 22.19 | uniq 48.48 | moe_router 0.594 moe_gu 6.772
+[1].strip().split()[0]
+    if used_str.endswith("[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.66 gdn 4.48 attn 2.07 hc inject 0.00 moe 11.82 head 1.44 mtp 0.00 | sum 22.67 | uniq 53.02 | moe_router 0.598 moe_gu 7.016
+M"):
+        return float(used_str[:-1]) / 10[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.71 gdn 4.57 attn 2.12 hc inject 0.00 moe 12.07 head 1.53 mtp 0.00 | sum 23.22 | uniq 54.00 | moe_router 0.608 moe_gu 7.141
+24.0
+    if used_str.endswith("G"):
+        return[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.76 gdn 4.73 attn 2.19 hc inject 0.00 moe 12.38 head 1.57 mtp 0.00 | sum 23.84 | uniq 51.73 | moe_router 0.625 moe_gu 7.310
+ float(used_str[:-1])
+    return 0.0
+
+
+def[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.09 loop 0.00 hc mix 2.96 gdn 4.99 attn 2.32 hc inject 0.00 moe 12.83 head 1.57 mtp 0.00 | sum 24.89 | uniq 50.55 | moe_router 0.647 moe_gu 7.558
+ get_pid_footprint_gib(pid: int | None) -> tuple[float |[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.09 loop 0.00 hc mix 3.10 gdn 5.40 attn 2.48 hc inject 0.00 moe 13.67 head 1.81 mtp 0.00 | sum 26.68 | uniq 50.83 | moe_router 0.684 moe_gu 8.013
+ None, float | None]:
+    if not pid:
+        return None[qwen4 profile verify] M=16, GPU ms: commit 0.16 tile 0.00 ple 0.10 loop 0.00 hc mix 3.42 gdn 5.89 attn 2.70 hc inject 0.00 moe 14.89 head 2.03 mtp 0.00 | sum 29.20 | uniq 47.17 | moe_router 0.741 moe_gu 8.727
+, None
+    rss_gib = None
+    phys_gib = None[qwen4 profile verify] M=16, GPU ms: commit 0.18 tile 0.00 ple 0.12 loop 0.00 hc mix 3.80 gdn 6.67 attn 3.09 hc inject 0.00 moe 16.89 head 2.16 mtp 0.00 | sum 32.91 | uniq 51.58 | moe_router 0.831 moe_gu 9.877
+
+    try:
+        rss_kb = int(subprocess.check_output(["ps[qwen4 profile verify] M=16, GPU ms: commit 0.17 tile 0.01 ple 0.12 loop 0.00 hc mix 3.15 gdn 5.35 attn 2.42 hc inject 0.00 moe 13.26 head 1.41 mtp 0.00 | sum 25.88 | uniq 47.35 | moe_router 0.676 moe_gu 7.773
+", "-o", "rss=", "-p", str(pid)], text=True).[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.79 gdn 4.53 attn 2.09 hc inject 0.00 moe 11.53 head 1.41 mtp 0.00 | sum 22.56 | uniq 50.65 | moe_router 0.590 moe_gu 6.825
+strip())
+        rss_gib = rss_kb / (1024[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.80 gdn 4.54 attn 2.10 hc inject 0.00 moe 11.45 head 1.42 mtp 0.00 | sum 22.52 | uniq 50.83 | moe_router 0.591 moe_gu 6.756
+.0 * 1024.0)
+    except Exception:[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.83 gdn 4.55 attn 2.10 hc inject 0.00 moe 11.39 head 1.41 mtp 0.00 | sum 22.48 | uniq 48.35 | moe_router 0.589 moe_gu 6.707
+
+        pass
+    try:
+        out = subprocess.check_output(["foot[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.77 gdn 4.52 attn 2.10 hc inject 0.00 moe 11.51 head 1.41 mtp 0.00 | sum 22.52 | uniq 51.65 | moe_router 0.589 moe_gu 6.811
+print", "-p", str(pid)], text=True, stderr=subprocess.DEVNULL[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.71 gdn 4.45 attn 2.06 hc inject 0.00 moe 11.50 head 1.41 mtp 0.00 | sum 22.35 | uniq 47.70 | moe_router 0.590 moe_gu 6.809
+)
+        for line in out.splitlines():
+            if "phys_foot[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 3.50 gdn 6.11 attn 2.92 hc inject 0.00 moe 16.36 head 2.64 mtp 0.00 | sum 31.73 | uniq 50.95 | moe_router 0.808 moe_gu 9.643
+print:" in line:
+                val = line.split("phys_footprint:[qwen4 profile verify] M=16, GPU ms: commit 0.23 tile 0.00 ple 0.16 loop 0.00 hc mix 4.79 gdn 8.41 attn 3.84 hc inject 0.00 moe 21.41 head 2.65 mtp 0.00 | sum 41.51 | uniq 49.45 | moe_router 1.045 moe_gu 12.516
+")[1].strip().split()
+                num = float(val[0])[qwen4 profile verify] M=16, GPU ms: commit 0.23 tile 0.00 ple 0.15 loop 0.00 hc mix 4.89 gdn 8.49 attn 3.93 hc inject 0.00 moe 21.84 head 2.65 mtp 0.00 | sum 42.17 | uniq 52.95 | moe_router 1.052 moe_gu 12.759
+
+                unit = val[1].upper() if len(val) > [qwen4 profile verify] M=16, GPU ms: commit 0.23 tile 0.00 ple 0.15 loop 0.00 hc mix 4.88 gdn 8.48 attn 3.96 hc inject 0.00 moe 21.92 head 2.64 mtp 0.00 | sum 42.27 | uniq 54.08 | moe_router 1.054 moe_gu 12.806
+1 else "B"
+                mult = {"B": 1 / [qwen4 profile verify] M=16, GPU ms: commit 0.23 tile 0.00 ple 0.16 loop 0.00 hc mix 4.69 gdn 8.13 attn 3.70 hc inject 0.00 moe 20.85 head 2.01 mtp 0.00 | sum 39.77 | uniq 53.48 | moe_router 1.006 moe_gu 12.225
+1024**3, "KB": 1 / 10[qwen4 profile verify] M=16, GPU ms: commit 0.18 tile 0.00 ple 0.12 loop 0.00 hc mix 3.03 gdn 5.08 attn 2.28 hc inject 0.00 moe 12.56 head 1.41 mtp 0.00 | sum 24.66 | uniq 47.83 | moe_router 0.644 moe_gu 7.385
+24**2, "MB": 1 / 1024[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.76 gdn 4.53 attn 2.10 hc inject 0.00 moe 11.30 head 1.41 mtp 0.00 | sum 22.30 | uniq 45.95 | moe_router 0.590 moe_gu 6.644
+, "GB": 1.0, "K": 1 / [qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.80 gdn 4.54 attn 2.13 hc inject 0.00 moe 11.27 head 1.42 mtp 0.00 | sum 22.37 | uniq 45.40 | moe_router 0.590 moe_gu 6.621
+1024**2, "M": 1 / 10[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.70 gdn 4.45 attn 2.05 hc inject 0.00 moe 11.42 head 1.42 mtp 0.00 | sum 22.25 | uniq 48.90 | moe_router 0.588 moe_gu 6.742
+24, "G": 1.0}.get(unit, 1[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.09 loop 0.00 hc mix 3.55 gdn 6.34 attn 2.97 hc inject 0.00 moe 16.67 head 2.64 mtp 0.00 | sum 32.38 | uniq 51.15 | moe_router 0.817 moe_gu 9.733
+.0)
+                phys_gib = num * mult
+                break
+[qwen4 profile verify] M=16, GPU ms: commit 0.22 tile 0.00 ple 0.15 loop 0.00 hc mix 4.78 gdn 8.45 attn 3.92 hc inject 0.00 moe 21.72 head 2.64 mtp 0.00 | sum 41.89 | uniq 50.15 | moe_router 1.057 moe_gu 12.700
+    except Exception:
+        pass
+    return rss_gib, phys_g[qwen4 profile verify] M=16, GPU ms: commit 0.23 tile 0.00 ple 0.15 loop 0.00 hc mix 4.82 gdn 8.44 attn 3.93 hc inject 0.00 moe 21.81 head 2.65 mtp 0.00 | sum 42.02 | uniq 51.58 | moe_router 1.057 moe_gu 12.769
+ib
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+[qwen4 profile verify] M=16, GPU ms: commit 0.23 tile 0.00 ple 0.15 loop 0.00 hc mix 4.75 gdn 8.51 attn 3.90 hc inject 0.00 moe 21.94 head 2.66 mtp 0.00 | sum 42.15 | uniq 58.17 | moe_router 1.058 moe_gu 12.828
+    ap.add_argument("--url", default="http://127.0[qwen4 profile verify] M=16, GPU ms: commit 0.23 tile 0.00 ple 0.16 loop 0.00 hc mix 4.87 gdn 8.51 attn 3.98 hc inject 0.00 moe 21.87 head 2.65 mtp 0.00 | sum 42.25 | uniq 51.20 | moe_router 1.060 moe_gu 12.780
+.0.1:8000/v1/chat/completions")[qwen4 profile verify] M=16, GPU ms: commit 0.23 tile 0.00 ple 0.16 loop 0.00 hc mix 3.86 gdn 6.72 attn 3.01 hc inject 0.00 moe 17.14 head 1.49 mtp 0.00 | sum 32.61 | uniq 49.15 | moe_router 0.835 moe_gu 10.112
+
+    ap.add_argument("--model", required=True)
+    ap.add_argument[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.09 loop 0.00 hc mix 2.77 gdn 4.54 attn 2.10 hc inject 0.00 moe 11.44 head 1.41 mtp 0.00 | sum 22.49 | uniq 49.60 | moe_router 0.590 moe_gu 6.737
+("--prompt", default=DEFAULT_PROMPT)
+    ap.add_argument("--max[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.79 gdn 4.52 attn 2.11 hc inject 0.00 moe 11.53 head 1.41 mtp 0.00 | sum 22.57 | uniq 52.58 | moe_router 0.588 moe_gu 6.833
+-tokens", type=int, default=512)
+    ap.add[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.79 gdn 4.51 attn 2.09 hc inject 0.00 moe 11.64 head 1.41 mtp 0.00 | sum 22.65 | uniq 56.45 | moe_router 0.589 moe_gu 6.924
+_argument("--temperature", type=float, default=0.2[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.07 loop 0.00 hc mix 1.92 gdn 2.81 attn 1.30 hc inject 0.00 moe 7.05 head 1.16 mtp 0.00 | sum 14.31 | uniq 36.35 | moe_router 0.409 moe_gu 4.211
+)
+    ap.add_argument("--reason[qwen4 profile verify] M=16, GPU ms: commit 0.07 tile 0.00 ple 0.08 loop 0.00 hc mix 2.82 gdn 4.37 attn 2.10 hc inject 0.00 moe 11.56 head 1.41 mtp 0.00 | sum 22.41 | uniq 51.00 | moe_router 0.590 moe_gu 6.860
+ing-effort", default="none", help="Set to empty string to omit[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.81 gdn 4.51 attn 2.12 hc inject 0.00 moe 11.66 head 1.41 mtp 0.00 | sum 22.72 | uniq 52.67 | moe_router 0.589 moe_gu 6.940
+")
+    ap.add_argument("--server-pid", type=int, default=None[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.72 gdn 4.47 attn 2.08 hc inject 0.00 moe 11.45 head 1.41 mtp 0.00 | sum 22.34 | uniq 50.33 | moe_router 0.591 moe_gu 6.774
+)
+    ap.add_argument("--json-out", default=None)
+    args[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.94 gdn 5.07 attn 2.35 hc inject 0.00 moe 13.14 head 1.48 mtp 0.00 | sum 25.19 | uniq 52.65 | moe_router 0.659 moe_gu 7.751
+ = ap.parse_args()
+
+    payload = {
+        "model": args[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.72 gdn 4.56 attn 2.18 hc inject 0.00 moe 11.93 head 1.80 mtp 0.00 | sum 23.39 | uniq 48.50 | moe_router 0.608 moe_gu 7.024
+.model,
+        "messages": [{"role": "user", "content":[qwen4 profile verify] M=16, GPU ms: commit 0.15 tile 0.00 ple 0.10 loop 0.00 hc mix 3.68 gdn 6.59 attn 3.01 hc inject 0.00 moe 17.12 head 2.02 mtp 0.00 | sum 32.68 | uniq 48.65 | moe_router 0.849 moe_gu 10.036
+ args.prompt}],
+        "max_tokens": args.max_tokens,
+        "[qwen4 profile verify] M=16, GPU ms: commit 0.22 tile 0.00 ple 0.15 loop 0.00 hc mix 4.19 gdn 7.57 attn 3.42 hc inject 0.00 moe 19.18 head 1.79 mtp 0.00 | sum 36.52 | uniq 49.08 | moe_router 0.941 moe_gu 11.223
+temperature": args.temperature,
+        "stream": True,
+        "stream[qwen4 profile verify] M=16, GPU ms: commit 0.14 tile 0.00 ple 0.09 loop 0.00 hc mix 2.95 gdn 4.96 attn 2.27 hc inject 0.00 moe 12.64 head 1.41 mtp 0.00 | sum 24.46 | uniq 53.35 | moe_router 0.640 moe_gu 7.444
+_options": {"include_usage": True},
+    }
+    if args.reason[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.79 gdn 4.56 attn 2.10 hc inject 0.00 moe 11.36 head 1.41 mtp 0.00 | sum 22.42 | uniq 47.55 | moe_router 0.587 moe_gu 6.694
+ing_effort:
+        payload["reasoning_effort"] = args.reason[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.78 gdn 4.53 attn 2.10 hc inject 0.00 moe 11.57 head 1.44 mtp 0.00 | sum 22.63 | uniq 53.77 | moe_router 0.592 moe_gu 6.860
+ing_effort
+
+    req = urllib.request.Request(
+        args.url,[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.68 gdn 4.41 attn 2.04 hc inject 0.00 moe 11.57 head 1.43 mtp 0.00 | sum 22.35 | uniq 50.00 | moe_router 0.597 moe_gu 6.842
+
+        data=json.dumps(payload).encode("utf-8"),
+        headers[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 3.01 gdn 4.48 attn 2.08 hc inject 0.00 moe 11.44 head 1.41 mtp 0.00 | sum 22.64 | uniq 49.23 | moe_router 0.588 moe_gu 6.761
+={"Content-Type": "application/json"},
+        method="POST",
+   [qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.80 gdn 4.56 attn 2.11 hc inject 0.00 moe 11.46 head 1.41 mtp 0.00 | sum 22.54 | uniq 50.20 | moe_router 0.591 moe_gu 6.757
+ )
+
+    t0 = time.perf_counter()
+    t_first =[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.73 gdn 4.45 attn 2.08 hc inject 0.00 moe 11.35 head 1.41 mtp 0.00 | sum 22.24 | uniq 48.05 | moe_router 0.589 moe_gu 6.692
+ None
+    chunks = 0
+    content_parts: list[str] =[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.75 gdn 4.49 attn 2.08 hc inject 0.00 moe 11.33 head 1.41 mtp 0.00 | sum 22.26 | uniq 47.25 | moe_router 0.594 moe_gu 6.663
+ []
+    reasoning_parts: list[str] = []
+    usage = None[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.82 gdn 4.53 attn 2.10 hc inject 0.00 moe 11.51 head 1.41 mtp 0.00 | sum 22.58 | uniq 51.95 | moe_router 0.589 moe_gu 6.776
+
+    timings = None
+
+    with urllib.request.urlopen(req, timeout=3[qwen4 profile verify] M=16, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 2.80 gdn 4.51 attn 2.08 hc inject 0.00 moe 11.42 head 1.41 mtp 0.00 | sum 22.43 | uniq 50.08 | moe_router 0.592 moe_gu 6.739
+00) as resp:
+        for raw_line in resp:
+           [qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.74 gdn 4.46 attn 2.07 hc inject 0.00 moe 11.45 head 1.41 mtp 0.00 | sum 22.32 | uniq 49.50 | moe_router 0.584 moe_gu 6.761
+ line = raw_line.decode("utf-8", errors="replace").strip()[qwen4 profile verify] M=16, GPU ms: commit 0.12 tile 0.00 ple 0.08 loop 0.00 hc mix 2.71 gdn 4.47 attn 2.07 hc inject 0.00 moe 11.39 head 1.41 mtp 0.00 | sum 22.26 | uniq 47.80 | moe_router 0.588 moe_gu 6.718
+
+            if not line or not line.startswith("data:"):
+                continue[qwen4 profile verify] M=16, GPU ms: commit 0.15 tile 0.00 ple 0.08 loop 0.00 hc mix 2.85 gdn 4.88 attn 2.31 hc inject 0.00 moe 12.82 head 1.79 mtp 0.00 | sum 24.88 | uniq 47.77 | moe_router 0.641 moe_gu 7.554
+
+            data_str = line[5:].strip()
+            if data_str[qwen4 profile verify] M=16, GPU ms: commit 0.15 tile 0.00 ple 0.09 loop 0.00 hc mix 4.50 gdn 8.18 attn 3.82 hc inject 0.00 moe 21.31 head 2.64 mtp 0.00 | sum 40.70 | uniq 51.08 | moe_router 1.038 moe_gu 12.492
+ == "[DONE]":
+                break
+            obj = json.loads(data_str[qwen4 profile verify] M=16, GPU ms: commit 0.22 tile 0.00 ple 0.15 loop 0.00 hc mix 4.55 gdn 8.30 attn 3.84 hc inject 0.00 moe 21.51 head 2.64 mtp 0.00 | sum 41.21 | uniq 50.02 | moe_router 1.049 moe_gu 12.598
+)
+            if obj.get("usage"):
+                usage = obj["usage[qwen4 profile verify] M=16, GPU ms: commit 0.22 tile 0.00 ple 0.15 loop 0.00 hc mix 4.71 gdn 8.42 attn 3.87 hc inject 0.00 moe 21.65 head 2.64 mtp 0.00 | sum 41.65 | uniq 49.67 | moe_router 1.050 moe_gu 12.674
+"]
+            if obj.get("timings"):
+                timings = obj["[qwen4 profile verify] M=16, GPU ms: commit 0.23 tile 0.00 ple 0.15 loop 0.00 hc mix 4.84 gdn 8.48 attn 3.97 hc inject 0.00 moe 21.83 head 2.64 mtp 0.00 | sum 42.15 | uniq 51.83 | moe_router 1.058 moe_gu 12.786
+timings"]
+            choices = obj.get("choices") or []
+           [qwen4 profile verify] M=16, GPU ms: commit 0.23 tile 0.00 ple 0.16 loop 0.00 hc mix 4.81 gdn 8.45 attn 3.91 hc inject 0.00 moe 21.68 head 2.65 mtp 0.00 | sum 41.89 | uniq 49.90 | moe_router 1.053 moe_gu 12.675
+ if choices:
+                delta = choices[0].get("delta") or[qwen4 profile verify] M=16, GPU ms: commit 0.23 tile 0.00 ple 0.16 loop 0.00 hc mix 4.84 gdn 8.47 attn 3.93 hc inject 0.00 moe 21.86 head 2.65 mtp 0.00 | sum 42.14 | uniq 47.35 | moe_router 1.060 moe_gu 12.752
+ {}
+                txt = delta.get("content") or ""
+                rtxt[qwen4 profile verify] M=16, GPU ms: commit 0.23 tile 0.00 ple 0.16 loop 0.00 hc mix 4.36 gdn 7.67 attn 3.51 hc inject 0.00 moe 19.46 head 1.80 mtp 0.00 | sum 37.20 | uniq 48.58 | moe_router 0.965 moe_gu 11.434
+ = delta.get("reasoning_content") or delta.get("reasoning") or[qwen4 profile verify] M=16, GPU ms: commit 0.16 tile 0.00 ple 0.09 loop 0.00 hc mix 2.83 gdn 4.71 attn 2.18 hc inject 0.00 moe 11.82 head 1.41 mtp 0.00 | sum 23.21 | uniq 49.83 | moe_router 0.607 moe_gu 6.980
+ ""
+                if (txt or rtxt) and t_first is None:[qwen4 profile verify] M=3, GPU ms: commit 0.13 tile 0.00 ple 0.08 loop 0.00 hc mix 1.84 gdn 2.67 attn 1.13 hc inject 0.00 moe 3.93 head 1.17 mtp 0.00 | sum 10.95 | uniq 19.18 | moe_router 0.401 moe_gu 2.228
+
+                    t
+[stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1064.5 ms (1911.6 tok/s) | decode: 1200 tok in 4640.4 ms (258.38 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+

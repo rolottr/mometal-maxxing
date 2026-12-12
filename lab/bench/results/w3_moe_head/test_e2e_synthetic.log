@@ -1,0 +1,166 @@
+=== End-to-End Synthetic Qwen3.8 Engine Suite ===
+Device: Apple M4 Max
+[RUN ] 1. KV16/KV8/KV4 prefill vs incremental M=1 decode parity
+[tile-cache] Building 0.00 GiB lane-interleaved Q4 cache (21 entries) -> /tmp/mometal_e2e_neEr3Z/tile_cache/tileq4_ef8b2455b4b0b66a.bin ...
+[tile-cache] Built 0.00 GiB cache in 0.00s (2.22 GB/s)
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 13 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 2 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+    KV16: prefill vs M=1 incremental max_diff=0.00009, argmax=1441 (ref=1441)
+    KV8 : prefill vs M=1 incremental max_diff=0.00007, argmax=1441 (ref=1441)
+    KV4 : prefill vs M=1 incremental max_diff=0.00009, argmax=1441 (ref=1441)
+[PASS] 1. KV16/KV8/KV4 prefill vs incremental M=1 decode parity
+[RUN ] 2. RAM snapshot & MICACHE3 disk save/restore fork parity
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+    RAM restore diff=0.00007, Disk MICACHE3 restore diff=0.00007 (argmax=1517)
+[PASS] 2. RAM snapshot & MICACHE3 disk save/restore fork parity
+[RUN ] 3. Bundled 1-layer MTP greedy + sampled speculative + BitScreen
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 109 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 1 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+    MTP speculative OK: greedy=6 tok (6 rnd), sampled=6 tok (6 rnd)
+[PASS] 3. Bundled 1-layer MTP greedy + sampled speculative + BitScreen
+[RUN ] 4. Quest sparse KV (3300 tok) + mid-prefill cancel/resume
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+    Quest sparse KV (3300+4 tok, budget=1152): OK (pos=3304)
+    Mid-prefill cancel + resume: salvaged=512 -> finished=1100 OK
+[PASS] 4. Quest sparse KV (3300 tok) + mid-prefill cancel/resume
+[RUN ] 5. Native Tokenizer E2E (round-trip, NFC, chat template, breakpoints)
+    Tokenizer E2E: round-trip + NFC (O(N log N)) + chat/thinking/spaced-tool-JSON (54 tok, bp=26) OK
+[PASS] 5. Native Tokenizer E2E (round-trip, NFC, chat template, breakpoints)
+[RUN ] 6. MICACHE3 tamper rejection, weight fingerprint, and reset() determinism
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+[prefix_cache] Checksum mismatch in /tmp/mometal_e2e_neEr3Z/tamper/bad_hdr.micache (corrupted/truncated file)
+[prefix_cache] Missing required MICACHE3 checksum flag in /tmp/mometal_e2e_neEr3Z/tamper/bad_nochecksum.micache
+[prefix_cache] Checksum mismatch in /tmp/mometal_e2e_neEr3Z/tamper/bad_payload.micache (corrupted/truncated file)
+    Determinism diff=0.000000, 5/5 MICACHE3 tamper rejections, weight-content hash invalidation OK
+[PASS] 6. MICACHE3 tamper rejection, weight fingerprint, and reset() determinism
+[RUN ] 7. ANE builder partial-build guard & pack fingerprint verification
+[ane-build] Native C++ NEON streaming builder | ANE=h16g | format=hf4 | tag=hf4 | layout=conv4d | rows=256 | dims=(256x512, 2 sb) | workers=2 | building 2/2 layers -> /tmp/mometal_e2e_neEr3Z/ane_pack_hf4
+[ane-build] 2/2 layers (0.0s)
+[ane-build] Built 2 layers (+0 cached) in 0.00s -> /tmp/mometal_e2e_neEr3Z/ane_pack_hf4
+[ane-build] Native C++ NEON streaming builder | ANE=h16g | format=hf4 | tag=hf4 | layout=conv4d | rows=256 | dims=(256x512, 2 sb) | workers=2 | building 4/4 layers -> /tmp/mometal_e2e_neEr3Z/ane_pack_hf4
+[ane-build] 4/4 layers (0.0s)
+[ane-build] Built 4 layers (+0 cached) in 0.00s -> /tmp/mometal_e2e_neEr3Z/ane_pack_hf4
+    ANE builder (partial-cert guard, full build 4ms, fingerprint & missing-layer rejection) OK
+[PASS] 7. ANE builder partial-build guard & pack fingerprint verification
+[RUN ] 8. HTTP server protocol, chunked framing, Anthropic usage, and AsyncSseWriter SSE
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+[req] prefill prompt=424 (cached=0[none], new=424, tools=0, stream=0, api=anthropic)...
+[req] prompt=424 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=4 tools=0 ttft=2.4ms decode=3565.2 tok/s
+[req] prefill prompt=34 (cached=0[none], new=34, tools=0, stream=1, api=anthropic)...
+[req] prompt=34 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=4 tools=0 ttft=0.4ms decode=3588.5 tok/s
+[req] prefill prompt=34 (cached=0[none], new=34, tools=0, stream=0, api=openai)...
+[req] prompt=34 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=2 tools=0 ttft=0.4ms decode=3777.1 tok/s
+[req] prefill prompt=30 (cached=0[none], new=30, tools=0, stream=0, api=openai)...
+[req] prompt=30 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=2 tools=0 ttft=0.4ms decode=4137.9 tok/s
+[req] prefill prompt=27 (cached=0[none], new=27, tools=0, stream=0, api=openai)...
+[req] prompt=27 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=2 tools=0 ttft=0.3ms decode=4161.6 tok/s
+    HTTP server (health, Keep-Alive, tool_choice 400, Host/Origin/CORS, pre-body auth, effort, chunk smuggling, SSE) OK
+[PASS] 8. HTTP server protocol, chunked framing, Anthropic usage, and AsyncSseWriter SSE
+[RUN ] 9. Qwen4 DFlash 2 + PLD parity, seen-mask penalty forwarding, and verify_linear_block
+[tile-cache] Building 0.04 GiB lane-interleaved Q4 cache (39 entries) -> /tmp/mometal_e2e_neEr3Z/tile_cache/tileq4_735dc43701264b7b.bin ...
+[tile-cache] Built 0.04 GiB cache in 0.01s (3.33 GB/s)
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 6 linear shapes, scratch 60.3/76.6 MiB, specialized in 18 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[dflash] Loaded 2-layer DFlash2 drafter (block=8, win=256, H=2048, Hq=16/2, D=128, rank=64, topk=16) | Q4=28.7 MiB (native-Q4 MAP_SHARED) + F16=0.3 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 1.1 ms (12 threads)
+[qwen4] DFlash 2 loaded from /tmp/mometal_e2e_neEr3Z/tiny_qwen4_df2: 2 layers, block=8, causal=1, top_k=16, taps=[1,2]
+[qwen4] tfc: 6 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=256, causal=1, topk=16) in 1.8 ms
+[qwen4] DFlash 2 draft head: Q4 MMA over 2048 rows
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[dflash] Loaded 2-layer DFlash2 drafter (block=8, win=256, H=2048, Hq=16/2, D=128, rank=64, topk=16) | Q4=28.7 MiB (native-Q4 MAP_SHARED) + F16=0.3 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 1.0 ms (12 threads)
+[qwen4] DFlash 2 loaded from /tmp/mometal_e2e_neEr3Z/tiny_qwen4_df2: 2 layers, block=8, causal=1, top_k=16, taps=[1,2]
+[qwen4] tfc: 6 linear shapes, scratch 60.3/76.6 MiB, specialized in 3 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=256, causal=1, topk=16) in 0.3 ms
+[qwen4] DFlash 2 draft head: Q4 MMA over 2048 rows
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 6 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[dflash] Loaded 2-layer DFlash2 drafter (block=8, win=256, H=2048, Hq=16/2, D=128, rank=64, topk=16) | Q4=28.7 MiB (native-Q4 MAP_SHARED) + F16=0.3 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 1.0 ms (12 threads)
+[qwen4] DFlash 2 loaded from /tmp/mometal_e2e_neEr3Z/tiny_qwen4_df2: 2 layers, block=8, causal=1, top_k=16, taps=[1,2]
+[qwen4] tfc: 6 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=256, causal=1, topk=16) in 0.2 ms
+[qwen4] DFlash 2 draft head: Q4 MMA over 2048 rows
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[dflash] Loaded 2-layer DFlash2 drafter (block=8, win=256, H=2048, Hq=16/2, D=128, rank=64, topk=16) | Q4=28.7 MiB (native-Q4 MAP_SHARED) + F16=0.3 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 1.0 ms (12 threads)
+[qwen4] DFlash 2 loaded from /tmp/mometal_e2e_neEr3Z/tiny_qwen4_df2: 2 layers, block=8, causal=1, top_k=16, taps=[1,2]
+[qwen4] tfc: 6 linear shapes, scratch 60.3/76.6 MiB, specialized in 3 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=256, causal=1, topk=16) in 0.3 ms
+[qwen4] DFlash 2 draft head: Q4 MMA over 2048 rows
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 6 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[qwen4] Runtime edit loaded from /tmp/mometal_e2e_neEr3Z/tiny_qwen4_edit.safetensors: 3 branch + 3 MLP layers (3 unique rank-2 bases, 48.0 KiB, s=0.00)
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 6 linear shapes, scratch 60.3/76.6 MiB, specialized in 3 ms
+[qwen4] Runtime edit loaded from /tmp/mometal_e2e_neEr3Z/tiny_qwen4_edit.safetensors: 3 branch + 3 MLP layers (3 unique rank-2 bases, 48.0 KiB, s=1.00)
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 6 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[qwen4] Runtime edit loaded from /tmp/mometal_e2e_neEr3Z/tiny_qwen4_edit.safetensors: 3 branch + 3 MLP layers (3 unique rank-2 bases, 48.0 KiB, s=1.50)
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 6 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[qwen4] Runtime edit loaded from /tmp/mometal_e2e_neEr3Z/tiny_qwen4_edit.safetensors: 3 branch + 3 MLP layers (3 unique rank-2 bases, 48.0 KiB, s=1.50)
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[dflash] Loaded 2-layer DFlash2 drafter (block=8, win=256, H=2048, Hq=16/2, D=128, rank=64, topk=16) | Q4=28.7 MiB (native-Q4 MAP_SHARED) + F16=0.3 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 1.0 ms (12 threads)
+[qwen4] DFlash 2 loaded from /tmp/mometal_e2e_neEr3Z/tiny_qwen4_df2: 2 layers, block=8, causal=1, top_k=16, taps=[1,2]
+[qwen4] tfc: 6 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=256, causal=1, topk=16) in 0.3 ms
+[qwen4] DFlash 2 draft head: Q4 MMA over 2048 rows
+  [OK] Qwen4 DFlash2+PLD+Edit: greedy/penalized bit-exact (pld=5), runtime edit s=1.0 orth (<1e-5) & s=1.5 parity OK
+[PASS] 9. Qwen4 DFlash 2 + PLD parity, seen-mask penalty forwarding, and verify_linear_block
+[RUN ] 10. Model::rewind_to() exact snapshot rollback, reset, and unsnapshotted GDN guard
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+    rewind_to(snapshot/0/noop/refusal) parity exact: max_diff=0.000000
+[PASS] 10. Model::rewind_to() exact snapshot rollback, reset, and unsnapshotted GDN guard
+=== E2E Synthetic Summary: 10 PASSED, 0 FAILED ===

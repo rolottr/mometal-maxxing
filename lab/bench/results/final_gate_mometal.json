@@ -1,0 +1,63 @@
+{
+  "model": "donedynamics/Qwen4-35B-A3B-MLX-4bit",
+  "url": "http://127.0.0.1:8089/v1/chat/completions",
+  "runs": [
+    {
+      "label": "gate_b1_2k_t0",
+      "B": 1,
+      "prompt_tokens_avg": 2477.0,
+      "cache_tokens_avg": 0.0,
+      "total_completion_tokens": 512,
+      "wall_s": 4.01,
+      "decode_span_s": 2.64,
+      "agg_decode_tok_s": 193.6,
+      "agg_e2e_tok_s": 127.5,
+      "per_stream_med_tok_s": 193.2,
+      "ttft_med_ms": 1367.6,
+      "ttft_max_ms": 1367.6,
+      "swap_delta_gib": 0.0,
+      "engine_phys_footprint_gib": 15.0,
+      "streams": [
+        {
+          "prompt_tokens": 2477,
+          "cache_tokens": 0,
+          "completion_tokens": 512,
+          "finish_reason": "length",
+          "ttft_ms": 1367.6,
+          "decode_s": 2.644,
+          "decode_tok_s": 193.2,
+          "prefill_tok_s": 0.0
+        }
+      ]
+    },
+    {
+      "label": "gate_b1_16k_t0",
+      "B": 1,
+      "prompt_tokens_avg": 18954.0,
+      "cache_tokens_avg": 0.0,
+      "total_completion_tokens": 512,
+      "wall_s": 12.86,
+      "decode_span_s": 2.77,
+      "agg_decode_tok_s": 185.1,
+      "agg_e2e_tok_s": 39.8,
+      "per_stream_med_tok_s": 184.8,
+      "ttft_med_ms": 10090.3,
+      "ttft_max_ms": 10090.3,
+      "swap_delta_gib": -0.023,
+      "engine_phys_footprint_gib": 15.0,
+      "streams": [
+        {
+          "prompt_tokens": 18954,
+          "cache_tokens": 0,
+          "completion_tokens": 512,
+          "finish_reason": "length",
+          "ttft_ms": 10090.3,
+          "decode_s": 2.765,
+          "decode_tok_s": 184.8,
+          "prefill_tok_s": 0.0
+        }
+      ]
+    }
+  ],
+  "S_gate_b1_t0_geomean": 188.95
+}

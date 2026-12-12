@@ -1,0 +1,89 @@
+[tile-cache] Building 0.04 GiB lane-interleaved Q4 cache (39 entries) -> /Users/dev/.cache/mometal/tileq4_f689c0a43336770e.bin ...
+[tile-cache] Built 0.04 GiB cache in 0.04s (1.05 GB/s)
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 18 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 3 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 3 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 3 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[dflash] Loaded 2-layer DFlash2 drafter (block=8, win=256, H=2048, Hq=16/2, D=128, rank=64, topk=16) | Q4=28.7 MiB (native-Q4 MAP_SHARED) + F16=0.3 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 1.0 ms (12 threads)
+[qwen4] DFlash 2 loaded from /var/folders/nc/9vswhd9d7fb0z6n485clq7qh0000gn/T/mometal_qwen4_batch_test_98573/df2: 2 layers, block=8, causal=1, top_k=16, taps=[1,2]
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=256, causal=1, topk=16) in 2.2 ms
+[qwen4] DFlash 2 draft head: Q4 MMA over 2048 rows
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 5 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[dflash] Loaded 2-layer DFlash2 drafter (block=8, win=256, H=2048, Hq=16/2, D=128, rank=64, topk=16) | Q4=28.7 MiB (native-Q4 MAP_SHARED) + F16=0.3 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 1.0 ms (12 threads)
+[qwen4] DFlash 2 loaded from /var/folders/nc/9vswhd9d7fb0z6n485clq7qh0000gn/T/mometal_qwen4_batch_test_98573/df2: 2 layers, block=8, causal=1, top_k=16, taps=[1,2]
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=256, causal=1, topk=16) in 0.3 ms
+[qwen4] DFlash 2 draft head: Q4 MMA over 2048 rows
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 3 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[dflash] Loaded 2-layer DFlash2 drafter (block=8, win=256, H=2048, Hq=16/2, D=128, rank=64, topk=16) | Q4=28.7 MiB (native-Q4 MAP_SHARED) + F16=0.3 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 1.0 ms (12 threads)
+[qwen4] DFlash 2 loaded from /var/folders/nc/9vswhd9d7fb0z6n485clq7qh0000gn/T/mometal_qwen4_batch_test_98573/df2: 2 layers, block=8, causal=1, top_k=16, taps=[1,2]
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 3 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=256, causal=1, topk=16) in 0.3 ms
+[qwen4] DFlash 2 draft head: Q4 MMA over 2048 rows
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 3 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[dflash] Loaded 2-layer DFlash2 drafter (block=8, win=256, H=2048, Hq=16/2, D=128, rank=64, topk=16) | Q4=28.7 MiB (native-Q4 MAP_SHARED) + F16=0.3 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 0.9 ms (12 threads)
+[qwen4] DFlash 2 loaded from /var/folders/nc/9vswhd9d7fb0z6n485clq7qh0000gn/T/mometal_qwen4_batch_test_98573/df2: 2 layers, block=8, causal=1, top_k=16, taps=[1,2]
+[qwen4] tfc: 12 linear shapes, scratch 60.3/76.6 MiB, specialized in 3 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=256, causal=1, topk=16) in 0.3 ms
+[qwen4] DFlash 2 draft head: Q4 MMA over 2048 rows
+[RUN ] test_batch_parity_dense_and_sparse
+  [PASS] test_batch_parity_dense_and_sparse (B=1..4, dense+sparse QSA+PLE, worst_rel_l2=2.57e-03, worst_abs=4.98e-02)
+[RUN ] test_slot0_strict_isolation
+  [PASS] test_slot0_strict_isolation (max_abs_diff=0.0 bit-exact)
+[RUN ] test_cow_snapshot_isolation
+  [PASS] test_cow_snapshot_isolation (3 slots sharing tail page -> COW diverge, worst_diff=4.62e-02)
+[RUN ] test_dflash_batch_roundtrip
+  [PASS] test_dflash_batch_roundtrip (DFlash2 -> forward_batch -> DFlash2 bit-exact on both slots)
+[RUN ] test_slot_api_and_errors
+  [PASS] test_slot_api_and_errors
+[RUN ] test_batch_zero_crosstalk_bit_exact
+  [PASS] test_batch_zero_crosstalk_bit_exact (row0+dense vs row1+sparse partner, worst_diff=0.00e+00)
+[RUN ] test_batch_spec_greedy_bit_exact
+  [PASS] test_batch_spec_greedy_bit_exact (B=2..4, 64/64 greedy exact, drafted=139, B=1 resume exact)
+[RUN ] test_batch_spec_sampled_and_mixed
+  [PASS] test_batch_spec_sampled_and_mixed (greedy slot 0 bit-exact; sampled pp=1.5/1.2 slots=12/12 toks)
+[RUN ] test_pinned_snapshot_reuse_and_promotion
+  [PASS] test_pinned_snapshot_reuse_and_promotion (12x shared restore + pin 1->2 promotion exact)
+
+=== test_qwen4_batch: 9 passed, 0 failed ===

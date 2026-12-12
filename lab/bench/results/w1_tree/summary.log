@@ -1,0 +1,194 @@
+=== SWAP START ===
+total = 15360.00M  used = 14722.44M  free = 637.56M  (encrypted)
+=== 1. CTEST ===
+ 1/27 Test  #1: test_host_core ...................   Passed    1.60 sec
+ 2/27 Test  #2: test_host_speculation ............   Passed    3.78 sec
+ 3/27 Test  #3: test_v2_invariants ...............   Passed    0.24 sec
+ 4/27 Test  #4: test_serve_batch .................   Passed    0.35 sec
+ 5/27 Test  #5: test_v2_gpu_gates ................***Failed    0.81 sec
+[FAIL] embedded_metallibs_present_and_under_5mb
+[FAIL] embedded_tfc_ops_m30_present
+[FAIL] embedded_common_m30_present
+[FAIL] embedded_tfc_head_m30_present
+[vision] Failed to open local image (Not a directory)
+[vision] Failed to open local image (Too many levels of symbolic links)
+ 6/27 Test  #6: test_tfc_shaders .................   Passed    2.44 sec
+ 7/27 Test  #7: test_kernels_core ................   Passed    0.19 sec
+ 8/27 Test  #8: test_kernels_parity ..............   Passed    0.35 sec
+ 9/27 Test  #9: test_qwen4_hc ....................***Skipped   0.00 sec
+10/27 Test #10: test_qwen4_moe ...................***Skipped   0.00 sec
+11/27 Test #11: test_qwen4_ple ...................***Skipped   0.00 sec
+12/27 Test #12: test_qwen4_layers ................***Skipped   0.00 sec
+13/27 Test #13: test_qwen4_ane ...................***Skipped   0.00 sec
+14/27 Test #14: test_qwen4_ple_synthetic .........   Passed    0.76 sec
+15/27 Test #15: test_quant_max ...................   Passed   10.26 sec
+16/27 Test #16: test_qwen4_model_turns ...........***Skipped   0.00 sec
+17/27 Test #17: test_qwen4_model_pairs ...........***Skipped   0.00 sec
+18/27 Test #18: test_qwen4_model_mtphead .........***Skipped   0.00 sec
+19/27 Test #19: test_qwen4_model_abort ...........***Skipped   0.00 sec
+20/27 Test #20: test_qwen4_model_cache ...........***Skipped   0.00 sec
+21/27 Test #21: test_qwen4_qsa ...................   Passed   19.36 sec
+22/27 Test #22: test_qwen4_qsa_layer .............***Skipped   0.00 sec
+23/27 Test #23: test_qwen4_loop ..................   Passed    0.87 sec
+24/27 Test #24: test_qwen4_batch .................   Passed    4.02 sec
+25/27 Test #25: test_qwen4_tree ..................   Passed    3.44 sec
+26/27 Test #26: test_e2e_synthetic ...............   Passed    2.97 sec
+27/27 Test #27: python_syntax ....................   Passed    0.07 sec
+96% tests passed, 1 tests failed out of 27
+	  9 - test_qwen4_hc (Skipped)
+	 10 - test_qwen4_moe (Skipped)
+	 11 - test_qwen4_ple (Skipped)
+	 12 - test_qwen4_layers (Skipped)
+	 13 - test_qwen4_ane (Skipped)
+	 16 - test_qwen4_model_turns (Skipped)
+	 17 - test_qwen4_model_pairs (Skipped)
+	 18 - test_qwen4_model_mtphead (Skipped)
+	 19 - test_qwen4_model_abort (Skipped)
+	 20 - test_qwen4_model_cache (Skipped)
+	 22 - test_qwen4_qsa_layer (Skipped)
+	  5 - test_v2_gpu_gates (Failed)
+=== 2. EVAL-PPL 512 ===
+{"passages":1,"scored_tokens":128,"mean_nll":0.182962,"ppl":1.2008,"elapsed_s":3.57,"mean_kl":6.028e-04,"median_kl":2.158e-05,"top1_agree_pct":99.22,"ref_top1_in_top5_pct":100.00,"argmax_in_ref_top5_pct":100.00}
+=== 3. GREEDY T=0 PARITY (CODING + COPY-EDIT) ===
+PARITY_CODE chain8 vs m1: DIFF (8 lines) | [stats] prefill: 57 tok (cached=0, rest=0.0ms) in 90.8 ms (627.9 tok/s) | decode: 256 tok in 751.0 ms (339.54 tok/s) | spec: 196/257 (76.3%, 4.32 tok/rnd, pld=0)
+PARITY_CODE tree16 vs m1: DIFF (8 lines) | [stats] prefill: 57 tok (cached=0, rest=0.0ms) in 91.6 ms (622.4 tok/s) | decode: 256 tok in 723.2 ms (352.62 tok/s) | spec: 196/257 (76.3%, 4.32 tok/rnd, pld=0)
+PARITY_CODE tree24 vs m1: DIFF (8 lines) | [stats] prefill: 57 tok (cached=0, rest=0.0ms) in 85.8 ms (664.0 tok/s) | decode: 256 tok in 727.4 ms (350.59 tok/s) | spec: 196/257 (76.3%, 4.32 tok/rnd, pld=0)
+PARITY_CODE auto vs m1: DIFF (8 lines) | [stats] prefill: 57 tok (cached=0, rest=0.0ms) in 90.0 ms (633.4 tok/s) | decode: 256 tok in 726.8 ms (350.87 tok/s) | spec: 196/257 (76.3%, 4.32 tok/rnd, pld=0)
+PARITY_COPY chain8 vs m1: EXACT | [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1057.1 ms (1925.1 tok/s) | decode: 512 tok in 895.3 ms (570.77 tok/s) | spec: 477/477 (100.0%, 15.03 tok/rnd, pld=33)
+PARITY_COPY copy32 vs m1: EXACT | [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1061.8 ms (1916.6 tok/s) | decode: 512 tok in 909.0 ms (562.14 tok/s) | spec: 493/493 (100.0%, 28.39 tok/rnd, pld=17)
+PARITY_COPY auto vs m1: EXACT | [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1047.7 ms (1942.4 tok/s) | decode: 512 tok in 737.2 ms (693.14 tok/s) | spec: 477/477 (100.0%, 15.03 tok/rnd, pld=33)
+=== 4. A/B BENCHMARKS (M=1, T=0 SPEC MODES, T=0.7 PP=1.5, COPY M=16 vs M=32) ===
+[M1 raw]   Decode:  512 tok in 3775.3 ms (135.62 tok/s | avg 7.37 ms/tok | min 6.75 ms/rnd | max 8.71 ms/rnd)
+[T=0 chain8_b1]   Decode:  512 tok in 2033.0 ms (251.85 tok/s | avg 3.97 ms/tok | min 9.57 ms/rnd | max 22.43 ms/rnd) |   Spec:    accepted=352/627 (56.1%) | 3.20 tok/round (160 rounds)
+[T=0 tree16_b1]   Decode:  512 tok in 2242.0 ms (228.37 tok/s | avg 4.38 ms/tok | min 9.62 ms/rnd | max 22.23 ms/rnd) |   Spec:    accepted=330/625 (52.8%) | 2.81 tok/round (182 rounds)
+[T=0 tree16_b2]   Decode:  512 tok in 2168.9 ms (236.07 tok/s | avg 4.24 ms/tok | min 9.28 ms/rnd | max 23.04 ms/rnd) |   Spec:    accepted=330/625 (52.8%) | 2.81 tok/round (182 rounds)
+[T=0 tree24_b2]   Decode:  512 tok in 2315.2 ms (221.15 tok/s | avg 4.52 ms/tok | min 9.22 ms/rnd | max 44.78 ms/rnd) |   Spec:    accepted=329/667 (49.3%) | 2.80 tok/round (183 rounds)
+[T=0 auto_b2_dyn]   Decode:  512 tok in 1964.5 ms (260.63 tok/s | avg 3.84 ms/tok | min 9.31 ms/rnd | max 22.04 ms/rnd) |   Spec:    accepted=352/627 (56.1%) | 3.20 tok/round (160 rounds)
+[T=0 auto_b2_nodyn]   Decode:  512 tok in 2365.9 ms (216.41 tok/s | avg 4.62 ms/tok | min 12.67 ms/rnd | max 22.54 ms/rnd) |   Spec:    accepted=357/1137 (31.4%) | 3.30 tok/round (155 rounds)
+[T=0.7 pp=1.5 chain8_b1]   Decode:  512 tok in 2293.6 ms (223.23 tok/s | avg 4.48 ms/tok | min 9.26 ms/rnd | max 21.62 ms/rnd) |   Spec:    accepted=337/738 (45.7%) | 2.93 tok/round (175 rounds)
+[T=0.7 pp=1.5 tree16_b2]   Decode:  512 tok in 2089.2 ms (245.07 tok/s | avg 4.08 ms/tok | min 9.36 ms/rnd | max 21.83 ms/rnd) |   Spec:    accepted=351/681 (51.5%) | 3.18 tok/round (161 rounds)
+[T=0.7 pp=1.5 tree24_b2]   Decode:  512 tok in 2245.8 ms (227.98 tok/s | avg 4.39 ms/tok | min 7.44 ms/rnd | max 25.25 ms/rnd) |   Spec:    accepted=341/661 (51.6%) | 2.99 tok/round (171 rounds)
+[T=0.7 pp=1.5 auto_b2]   Decode:  512 tok in 2186.3 ms (234.19 tok/s | avg 4.27 ms/tok | min 9.42 ms/rnd | max 62.82 ms/rnd) |   Spec:    accepted=357/692 (51.6%) | 3.30 tok/round (155 rounds)
+[copy_m16] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1052.6 ms (1933.3 tok/s) | decode: 1200 tok in 1740.3 ms (688.97 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+[copy_m32_auto] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1052.4 ms (1933.7 tok/s) | decode: 1200 tok in 1890.4 ms (634.26 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+[copy_m32_force] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1091.9 ms (1863.7 tok/s) | decode: 1200 tok in 2192.4 ms (546.89 tok/s) | spec: 1157/1162 (99.6%, 28.55 tok/rnd, pld=40)
+=== 5. ROOFLINE PROFILE (M=8, M=16, M=24, M=32) ===
+fwd    M= 1 n=  2 tile=0.005 ple=0.065 hc mix=1.765 gdn=2.185 attn=0.730 moe=2.450 head=1.275 mtp=0.055 sum=8.530
+verify M= 2 n=  1 commit=0.240 ple=0.050 hc mix=1.770 gdn=2.150 attn=0.830 moe=2.980 head=1.170 sum=9.200
+verify M= 6 n=  1 commit=0.190 ple=0.050 hc mix=1.960 gdn=3.060 attn=1.180 moe=5.880 head=1.210 sum=13.530
+verify M= 7 n=  1 commit=0.120 ple=0.060 hc mix=1.890 gdn=2.750 attn=1.230 moe=6.300 head=1.170 sum=13.530
+verify M= 8 n= 18 commit=0.039 tile=0.002 ple=0.058 hc mix=1.878 gdn=2.573 attn=1.054 moe=6.591 head=1.191 sum=13.388
+verify M=15 n=  1 ple=0.080 hc mix=2.660 gdn=4.360 attn=1.490 moe=10.750 head=1.410 sum=20.740
+verify M=16 n= 21 commit=0.119 ple=0.080 hc mix=2.679 gdn=4.570 attn=2.108 moe=11.719 head=1.429 sum=22.705
+verify M=24 n=  1 commit=0.120 ple=0.240 hc mix=4.120 gdn=9.470 attn=2.530 moe=26.180 head=2.640 sum=45.300
+verify M=25 n=  1 commit=0.190 ple=0.230 hc mix=4.260 gdn=10.010 attn=3.440 moe=27.080 head=2.810 sum=48.030
+verify M=32 n=  9 commit=0.190 tile=0.001 ple=0.240 hc mix=4.437 gdn=10.944 attn=3.847 moe=32.337 head=2.840 sum=54.832
+--- copy M16 vs M32 traces ---
+== /Users/dev/projects/rolottr/qwen4-m4-maxxing/bench/results/w1_tree/copy_m16.err
+  M= 3 pld n=  1 acc=2.00 draft_wall=0.001 draft_gpu=0.000 verify_wall=11.044 verify_gpu=10.831 enc=0.277 host_gap=0.213
+  M= 8 df  n=  2 acc=7.00 draft_wall=5.011 draft_gpu=1.558 verify_wall=16.248 verify_gpu=16.010 enc=2.700 host_gap=0.238
+  M= 8 pld n=  2 acc=7.00 draft_wall=0.002 draft_gpu=0.000 verify_wall=14.905 verify_gpu=14.200 enc=0.836 host_gap=0.705
+  M=16 pld n= 72 acc=14.94 draft_wall=0.001 draft_gpu=0.000 verify_wall=22.541 verify_gpu=22.307 enc=0.677 host_gap=0.234
+  rounds=78
+== /Users/dev/projects/rolottr/qwen4-m4-maxxing/bench/results/w1_tree/copy_m32_auto.err
+  M= 3 pld n=  1 acc=2.00 draft_wall=0.001 draft_gpu=0.000 verify_wall=11.714 verify_gpu=11.471 enc=0.782 host_gap=0.243
+  M= 8 df  n=  2 acc=7.00 draft_wall=7.830 draft_gpu=1.584 verify_wall=29.166 verify_gpu=28.895 enc=15.607 host_gap=0.271
+  M= 8 pld n=  2 acc=7.00 draft_wall=0.003 draft_gpu=0.000 verify_wall=15.770 verify_gpu=15.085 enc=1.276 host_gap=0.685
+  M=16 pld n= 72 acc=14.94 draft_wall=0.004 draft_gpu=0.000 verify_wall=23.229 verify_gpu=22.672 enc=1.172 host_gap=0.557
+  rounds=78
+== /Users/dev/projects/rolottr/qwen4-m4-maxxing/bench/results/w1_tree/copy_m32_force.err
+  M= 3 pld n=  1 acc=2.00 draft_wall=0.001 draft_gpu=0.000 verify_wall=11.066 verify_gpu=10.874 enc=0.307 host_gap=0.192
+  M= 8 df  n=  2 acc=7.00 draft_wall=3.702 draft_gpu=1.100 verify_wall=15.328 verify_gpu=15.090 enc=1.323 host_gap=0.238
+  M= 8 pld n=  2 acc=7.00 draft_wall=0.002 draft_gpu=0.000 verify_wall=15.143 verify_gpu=14.430 enc=0.751 host_gap=0.714
+  M=24 pld n=  1 acc=23.00 draft_wall=0.002 draft_gpu=0.000 verify_wall=47.959 verify_gpu=47.194 enc=0.791 host_gap=0.765
+  M=25 pld n=  1 acc=24.00 draft_wall=0.001 draft_gpu=0.000 verify_wall=50.456 verify_gpu=49.530 enc=0.949 host_gap=0.926
+  M=32 pld n= 34 acc=30.85 draft_wall=0.001 draft_gpu=0.000 verify_wall=57.273 verify_gpu=56.309 enc=0.974 host_gap=0.964
+  rounds=42
+=== 6. HTTP SERVER SMOKE + STRESS ===
+{"object":"engine.info","version":"0.1.0 (e8bc996)","model_name":"donedynamics/Qwen4-35B-A3B-MLX-4bit","model_path":"/Users/dev/projects/rolottr/qwen4-m4-maxxing/models/donedynamics-qwen4-mlx-4bit","arch":"qwen4","quant_desc":"4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV","bpw":5,"moe_bits":"4","hc_bits":8,"kv_bits":8,"ane_loaded":true,"ane_prefill_enabled":true,"ane_enabled":true,"ane_rows":256
+# LRU Cache in C++20
+
+## Implementation
+
+```cpp
+#include <list>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <cstddef>
+
+template <typename K, typename V>
+class LruCache {
+public:
+    using Key   = K;
+    using Value = V;
+
+    explicit LruCache(std::size_t capacity) : capacity_(capacity) {}
+
+    // Returns a copy of the value if found; promotes the key to most-recently-used.
+    std::optional<V> get(const K& key) {
+        auto it = map_.find(key);
+        if (it == map_.end())
+            return std::nullopt;
+
+        // Move the accessed node to the front (most-recently-used position).
+        order_.splice(order_.begin(), order_, it->second);
+        return it->second->second;
+    }
+
+    // Inserts or updates a key-value pair; evicts the least-recently-used
+    // entry if the cache exceeds its capacity.
+    void put(const K& key, const V& value) {
+        auto it = map_.find(key);
+        if (it != map_.end()) {
+            // Key already exists — update value and promote to front.
+            it->second->second = value;
+            order_.splice(order_.begin(), order_, it->second);
+            return;
+        }
+
+        // Evict least-recently-used entry if at capacity.
+        if (order_.size() >= capacity_) {
+            map_.erase(order_.back().first);
+            order_.pop_back();
+        }
+
+        // Insert at front (most-recently-used position).
+        order_.emplace_front(key, value);
+        map_[key] = order_.begin();
+    }
+
+    // Removes a key from the cache. Returns true if the key was found.
+    bool erase(const K& key) {
+        auto it = map_.find(key);
+        if (it == map_.end())
+            return false;
+
+        order_.erase(it->second);
+        map_.erase(it);
+        return true;
+    }
+
+    std::size_t size() const noexcept { return map_.size(); }
+    std::size_t capacity() const noexcept { return capacity_; }
+   
+
+=== Smoke Prompt Metrics ===
+Prompt tokens     : 67
+Completion tokens : 512
+TTFT              : 165.2 ms
+Decode speed      : 303.2 tok/s  (e2e 276.7 tok/s, 1.85 s total)
+macOS swap used   : 14.260 GiB
+Saved metrics to bench/results/w1_tree_smoke.json
+[1a_high_reason_pp15     ] ctx=   76 (cache=    0) | out=2048 (length) | TTFT=  131.7ms | prefill=   0.0 | decode=160.5 tok/s | 1.00 tok/step (0.0% acc) | dSwap=+0.000GiB
+[1b_high_reason_pp0      ] ctx=   76 (cache=    0) | out=2048 (length) | TTFT=  121.1ms | prefill=   0.0 | decode=188.2 tok/s | 1.00 tok/step (0.0% acc) | dSwap=-0.008GiB
+[2_prose_sampled_pp15    ] ctx=   64 (cache=    0) | out= 900 (length) | TTFT=  100.9ms | prefill=   0.0 | decode=146.9 tok/s | 1.00 tok/step (0.0% acc) | dSwap=-0.023GiB
+[3_code_edit_2k          ] ctx= 5482 (cache=    0) | out=1536 (length) | TTFT= 2891.4ms | prefill=   0.0 | decode=317.1 tok/s | 1.00 tok/step (0.0% acc) | dSwap=-0.008GiB
+[4_16k_cold_prefill      ] ctx=18060 (cache=    0) | out=1024 (length) | TTFT= 7896.1ms | prefill=   0.0 | decode=195.9 tok/s | 1.00 tok/step (0.0% acc) | dSwap=-0.008GiB
+[5_16k_warm_cache_hit    ] ctx=18036 (cache=    0) | out= 750 (stop) | TTFT= 7153.3ms | prefill=   0.0 | decode=185.7 tok/s | 1.00 tok/step (0.0% acc) | dSwap=-0.008GiB
+
+Engine phys_footprint after 16k run: 3.96 GiB
+Saved results to bench/results/w1_tree_stress.json
+=== SWAP END ===
+total = 15360.00M  used = 14546.44M  free = 813.56M  (encrypted)
+TREE_GATE_DONE SPID=89448

@@ -1,0 +1,92 @@
+{
+  "B1": {
+    "B": 1,
+    "wall_s": 1.066,
+    "total_toks": 0,
+    "agg_e2e_tok_s": 0.0,
+    "agg_dec_tok_s": 0.0,
+    "streams": [
+      {
+        "idx": 0,
+        "toks": 0,
+        "ttft_ms": 69.3,
+        "dec_s": 0.996,
+        "wall_s": 1.065,
+        "chars": 995,
+        "head": "The user wants a C++20 lock-free SPSC ring buffer with acqui"
+      }
+    ]
+  },
+  "B2": {
+    "B": 2,
+    "wall_s": 2.505,
+    "total_toks": 0,
+    "agg_e2e_tok_s": 0.0,
+    "agg_dec_tok_s": 0.0,
+    "streams": [
+      {
+        "idx": 0,
+        "toks": 0,
+        "ttft_ms": 65.9,
+        "dec_s": 2.35,
+        "wall_s": 2.416,
+        "chars": 957,
+        "head": "The user wants a C++20 lock-free SPSC ring buffer with acqui"
+      },
+      {
+        "idx": 1,
+        "toks": 0,
+        "ttft_ms": 173.2,
+        "dec_s": 2.331,
+        "wall_s": 2.505,
+        "chars": 1116,
+        "head": "The user wants a Python asyncio rate limiter using token buc"
+      }
+    ]
+  },
+  "B4": {
+    "B": 4,
+    "wall_s": 3.359,
+    "total_toks": 0,
+    "agg_e2e_tok_s": 0.0,
+    "agg_dec_tok_s": 0.0,
+    "streams": [
+      {
+        "idx": 0,
+        "toks": 0,
+        "ttft_ms": 277.9,
+        "dec_s": 3.081,
+        "wall_s": 3.359,
+        "chars": 966,
+        "head": "The user wants a C++20 lock-free SPSC ring buffer with acqui"
+      },
+      {
+        "idx": 1,
+        "toks": 0,
+        "ttft_ms": 144.1,
+        "dec_s": 3.214,
+        "wall_s": 3.358,
+        "chars": 1218,
+        "head": "The user wants a Python asyncio rate limiter using token buc"
+      },
+      {
+        "idx": 2,
+        "toks": 0,
+        "ttft_ms": 70.6,
+        "dec_s": 3.262,
+        "wall_s": 3.333,
+        "chars": 1017,
+        "head": "The user wants a Rust B-tree node split implementation with "
+      },
+      {
+        "idx": 3,
+        "toks": 0,
+        "ttft_ms": 206.7,
+        "dec_s": 3.151,
+        "wall_s": 3.358,
+        "chars": 990,
+        "head": "The user wants a Metal compute kernel for Blelloch scan (wor"
+      }
+    ]
+  }
+}

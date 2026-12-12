@@ -1,0 +1,29 @@
+[qwen4] normalized mlx-vlm layout (prefix=language_model., fused_hc=80, folded_norms=124, deq_gates=40, q4_sh_gates=0)
+[tile-cache] Active MAP_SHARED cache: 1.15 GiB (362 entries, 1 MTLBuffer)
+[qwen4] Tile320+Q8HC dense cache ready (1.15 GiB mapped, 362 entries)
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=2048, Hq=16/2, D=128, rank=256, topk=16) | Q4=154.7 MiB (disk-cache MAP_SHARED hit) + F16=1.2 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 15.0 ms (12 threads)
+[qwen4] DFlash 2 loaded from /Users/dev/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe: 5 layers, block=8, causal=1, top_k=16, taps=[19,23,27,31,35]
+[qwen4] tfc: 12 linear shapes, scratch 241.0/265.2 MiB, specialized in 24 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=2048, causal=1, topk=16) in 2.3 ms
+[qwen4] DFlash 2 draft head: BitScreen over 247808 (+33 special) rows, adaptive 98304 (+33 special) rows while <= 1/64 tokens past them
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 51.8 GB)
+[mometal] Model: qwen4 | 4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV | layers=40 visits=0 | weights=21.61 GB (mmap) | cache=0.10 GB | load=816.5 ms
+[mometal] Tokenizer loaded (248077 tokens) in 0.0 ms (overlapped)
+[qwen4 profile] 2035 tokens, GPU ms: commit 0.00 tile 0.16 ple 7.46 loop 0.00 hc mix 140.72 gdn 368.92 attn 121.19 hc inject 0.00 moe 406.10 head 1.52 mtp 10.19 | sum 1056.26
+[qwen4 profile verify] M=8, GPU ms: commit 0.00 tile 0.00 ple 0.05 loop 0.00 hc mix 1.85 gdn 2.46 attn 1.19 hc inject 0.00 moe 6.68 head 1.20 mtp 0.00 | sum 13.44
+[qwen4 profile verify] M=8, GPU ms: commit 0.08 tile 0.00 ple 0.05 loop 0.00 hc mix 1.90 gdn 2.66 attn 1.21 hc inject 0.00 moe 7.12 head 1.18 mtp 0.00 | sum 14.20
+[qwen4 profile verify] M=32, GPU ms: commit 0.07 tile 0.00 ple 0.24 loop 0.00 hc mix 4.43 gdn 10.61 attn 3.87 hc inject 0.00 moe 32.42 head 2.87 mtp 0.00 | sum 54.51
+[qwen4 profile verify] M=32, GPU ms: commit 0.19 tile 0.00 ple 0.24 loop 0.00 hc mix 4.47 gdn 10.97 attn 3.87 hc inject 0.00 moe 32.36 head 2.84 mtp 0.00 | sum 54.94
+[qwen4 profile verify] M=32, GPU ms: commit 0.19 tile 0.00 ple 0.24 loop 0.00 hc mix 4.45 gdn 10.96 attn 3.85 hc inject 0.00 moe 32.33 head 2.84 mtp 0.00 | sum 54.86
+[qwen4 profile verify] M=25, GPU ms: commit 0.19 tile 0.00 ple 0.23 loop 0.00 hc mix 4.26 gdn 10.01 attn 3.44 hc inject 0.00 moe 27.08 head 2.81 mtp 0.00 | sum 48.03
+[qwen4 profile verify] M=32, GPU ms: commit 0.19 tile 0.00 ple 0.24 loop 0.00 hc mix 4.43 gdn 10.83 attn 3.85 hc inject 0.00 moe 32.36 head 2.85 mtp 0.00 | sum 54.74
+[qwen4 profile verify] M=32, GPU ms: commit 0.19 tile 0.00 ple 0.24 loop 0.00 hc mix 4.47 gdn 10.99 attn 3.85 hc inject 0.00 moe 32.34 head 2.83 mtp 0.00 | sum 54.91
+[qwen4 profile verify] M=32, GPU ms: commit 0.19 tile 0.01 ple 0.24 loop 0.00 hc mix 4.38 gdn 10.96 attn 3.84 hc inject 0.00 moe 32.36 head 2.87 mtp 0.00 | sum 54.83
+[qwen4 profile verify] M=32, GPU ms: commit 0.19 tile 0.00 ple 0.24 loop 0.00 hc mix 4.41 gdn 10.98 attn 3.84 hc inject 0.00 moe 32.18 head 2.82 mtp 0.00 | sum 54.66
+[qwen4 profile verify] M=32, GPU ms: commit 0.19 tile 0.00 ple 0.24 loop 0.00 hc mix 4.49 gdn 10.98 attn 3.85 hc inject 0.00 moe 32.29 head 2.82 mtp 0.00 | sum 54.86
+[qwen4 profile verify] M=32, GPU ms: commit 0.19 tile 0.00 ple 0.24 loop 0.00 hc mix 4.41 gdn 10.94 attn 3.86 hc inject 0.00 moe 32.54 head 2.87 mtp 0.00 | sum 55.05
+[qwen4 profile verify] M=32, GPU ms: commit 0.19 tile 0.00 ple 0.24 loop 0.00 hc mix 4.44 gdn 10.94 attn 3.84 hc inject 0.00 moe 32.32 head 2.83 mtp 0.00 | sum 54.80
+[qwen4 profile verify] M=32, GPU ms: commit 0.19 tile 0.00 ple 0.24 loop 0.00 hc mix 4.45 gdn 10.92 attn 3.84 hc inject 0.00 moe 32.31 head 2.83 mtp 0.00 | sum 54.78
+[qwen4 profile verify] M=6, GPU ms: commit 0.19 tile 0.00 ple 0.05 loop 0.00 hc mix 1.96 gdn 3.06 attn 1.18 hc inject 0.00 moe 5.88 head 1.21 mtp 0.00 | sum 13.53
+
+[stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1056.3 ms (1926.6 tok/s) | decode: 400 tok in 968.9 ms (411.81 tok/s) | spec: 384/384 (100.0%, 26.60 tok/rnd, pld=14)

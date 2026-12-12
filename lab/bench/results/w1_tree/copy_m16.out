@@ -1,0 +1,119 @@
+```python
+#!/usr/bin/env python3
+"""Send a single streaming coding prompt to an OpenAI-compatible server and report latency, tok/s, and memory."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+import urllib.request
+
+
+DEFAULT_PROMPT = (
+    "Write a concise, bug-free C++20 LRU cache class template `LruCache<K, V>` "
+    "with O(1) `get`, `put`, and `erase`, plus a brief complexity summary."
+)
+
+
+def get_macos_swap_gib() -> float:
+    out = subprocess.check_output(["sysctl", "-n", "vm.swapusage"], text=True).strip()
+    # Example: total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)
+    for tok in out.split():
+        pass
+    parts = out.split("used =")
+    if len(parts) < 2:
+        return -1.0
+    used_str = parts[1].strip().split()[0]
+    if used_str.endswith("M"):
+        return float(used_str[:-1]) / 1024.0
+    if used_str.endswith("G"):
+        return float(used_str[:-1])
+    return 0.0
+
+
+def get_pid_footprint_gib(pid: int | None) -> tuple[float | None, float | None]:
+    if not pid:
+        return None, None
+    rss_gib = None
+    phys_gib = None
+    try:
+        rss_kb = int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True).strip())
+        rss_gib = rss_kb / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(["footprint", "-p", str(pid)], text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines():
+            if "phys_footprint:" in line:
+                val = line.split("phys_footprint:")[1].strip().split()
+                num = float(val[0])
+                unit = val[1].upper() if len(val) > 1 else "B"
+                mult = {"B": 1 / 1024**3, "KB": 1 / 1024**2, "MB": 1 / 1024, "GB": 1.0, "K": 1 / 1024**2, "M": 1 / 1024, "G": 1.0}.get(unit, 1.0)
+                phys_gib = num * mult
+                break
+    except Exception:
+        pass
+    return rss_gib, phys_gib
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", default="http://127.0.0.1:8000/v1/chat/completions")
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--prompt", default=DEFAULT_PROMPT)
+    ap.add_argument("--max-tokens", type=int, default=512)
+    ap.add_argument("--temperature", type=float, default=0.2)
+    ap.add_argument("--reasoning-effort", default="none", help="Set to empty string to omit")
+    ap.add_argument("--server-pid", type=int, default=None)
+    ap.add_argument("--json-out", default=None)
+    args = ap.parse_args()
+
+    payload = {
+        "model": args.model,
+        "messages": [{"role": "user", "content": args.prompt}],
+        "max_tokens": args.max_tokens,
+        "temperature": args.temperature,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if args.reasoning_effort:
+        payload["reasoning_effort"] = args.reasoning_effort
+
+    req = urllib.request.Request(
+        args.url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    t0 = time.perf_counter()
+    t_first = None
+    chunks = 0
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    usage = None
+    timings = None
+
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            obj = json.loads(data_str)
+            if obj.get("usage"):
+                usage = obj["usage"]
+            if obj.get("timings"):
+                timings = obj["timings"]
+            choices = obj.get("choices") or []
+            if choices:
+                delta = choices[0].get("delta") or {}
+                txt = delta.get("content") or ""
+                rtxt = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                if (txt or rtxt) and t_first is None:
+                    t

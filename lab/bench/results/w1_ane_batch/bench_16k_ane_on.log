@@ -1,0 +1,16 @@
+[qwen4] normalized mlx-vlm layout (prefix=language_model., fused_hc=80, folded_norms=124, deq_gates=40, q4_sh_gates=0)
+[tile-cache] Active MAP_SHARED cache: 1.15 GiB (362 entries, 1 MTLBuffer)
+[qwen4] Tile320+Q8HC dense cache ready (1.15 GiB mapped, 362 entries)
+[qwen4] tfc: 12 linear shapes, scratch 241.0/265.2 MiB, specialized in 1647 ms
+[qwen4] ANE prefill: 120 packs (f16, 256 rows, sh, out) from /Users/dev/projects/rolottr/qwen4-m4-maxxing/models/donedynamics-ane-f16-r256, loaded in 935 ms
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 51.8 GB)
+[mometal] Model: qwen4 | 4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV | layers=40 visits=0 | weights=21.61 GB (mmap) | cache=0.09 GB | load=2658.4 ms
+[qwen4 ane profile] 2048+2048+2048 tok: span 2131.5 ms | gpu_active 2877.1 (A 948.6 B 1919.0) | gaps 180.3 (A 2.5 B 177.8)
+[qwen4 ane profile] 2048+2048+2048 tok: span 2104.2 ms | gpu_active 3010.5 (A 1025.0 B 1980.0) | gaps 119.6 (A 8.3 B 111.3)
+[qwen4 ane profile] 1536+1280+1280 tok: span 1490.4 ms | gpu_active 2025.5 (A 656.9 B 1363.6) | gaps 98.9 (A 5.3 B 93.6)
+Benchmark (qwen4, 4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV)
+  Prompt:  16384 tok (realistic)
+  Memory:  weights=21.61 GB (mmap) | cache+spec=0.43 GB
+  Load:    2658.4 ms
+  Prefill: 16384 tok in 5726.1 ms (2861.3 tok/s)
+  Decode:  8 tok in 68.6 ms (116.54 tok/s | avg 8.58 ms/tok | min 7.11 ms/rnd | max 9.17 ms/rnd)

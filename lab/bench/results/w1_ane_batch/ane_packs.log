@@ -1,0 +1,21 @@
+[qwen4] tfc: 8 linear shapes, scratch 60.3/76.5 MiB, specialized in 2119 ms
+ok   verify_ane_linear_packs(120 packs, rows 256) on /Users/dev/projects/rolottr/qwen4-m4-maxxing/models/donedynamics-ane-f16-r256: accepted (482 ms)
+ok   AneProj: rows 256, subs 8, sh 1, out 1, OUT_ATTN 9856 channels (q,k,v,idx = 9856), loaded in 161 ms
+ok   L0_in   300 rows slot 0: rel L2 2.67e-04
+ok   L0_out  300 rows slot 0: rel L2 3.58e-04
+ok   L0_sh   300 rows slot 0: rel L2 9.85e-04
+ok   L3_in   300 rows slot 1: rel L2 2.65e-04 | q 2.70e-04 | k 2.59e-04 | v 2.58e-04 | idx 2.38e-04
+ok   L3_out  300 rows slot 1: rel L2 3.50e-04
+ok   L3_sh   300 rows slot 1: rel L2 8.37e-04
+ok   L0_in  2048 rows slot 2: rel L2 2.67e-04
+ok   L0_out 2048 rows slot 2: rel L2 3.59e-04
+ok   L0_sh  2048 rows slot 2: rel L2 9.70e-04
+ok   L3_in  2048 rows slot 0: rel L2 2.65e-04 | q 2.70e-04 | k 2.60e-04 | v 2.58e-04 | idx 2.38e-04
+ok   L3_out 2048 rows slot 0: rel L2 3.50e-04
+ok   L3_sh  2048 rows slot 0: rel L2 8.28e-04
+time 2048 tok (8 x 256 rows): GDN in 5.77 ms (17.9 TFLOPS) | attn in 4.73 | out 2.50 | sh 1.00 ms -> per 30 GDN + 10 attn layers 361 ms
+ok   safety: non-monotonic submit rejected
+ok   safety: abandon() skipped stale pack without touching IOSurface (usable=1)
+ok   safety: gpu_completion_hook unblocked GPU wait in 0.1 ms (err recorded=1)
+ok   safety: post-abandon recovery L0_out rel L2 3.60e-04
+test_qwen4_ane_packs: passed

@@ -1,0 +1,10 @@
+[qwen4] normalized mlx-vlm layout (prefix=language_model., fused_hc=80, folded_norms=124, deq_gates=40, q4_sh_gates=40)
+[tile-cache] Building 1.43 GiB lane-interleaved Q4 cache (367 entries) -> /Users/dev/.cache/mometal/tileq4_qhc_708703f20d4187f5.bin ...
+[tile-cache] Built 1.43 GiB cache in 1.82s (0.84 GB/s)
+[tile-cache] Active MAP_SHARED cache: 1.43 GiB (367 entries, 1 MTLBuffer)
+[qwen4] Tile288+Q6HC dense cache ready (1.43 GiB mapped, 367 entries)
+[qwen4] tfc: 12 linear shapes, scratch 241.0/265.2 MiB, specialized in 115 ms
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 51.8 GB)
+[mometal] Model: qwen4 | 4-bit affine g64 (mlx, Q6 head, Q6 HC), kv8 KV | layers=40 visits=0 | weights=19.78 GB (mmap) | cache=0.09 GB | load=2110.5 ms
+[eval-ppl] passage 1/1 done | running ppl=1.1715
+{"passages":1,"scored_tokens":128,"mean_nll":0.158257,"ppl":1.1715,"elapsed_s":1.59,"mean_kl":5.184e-02,"median_kl":6.059e-04,"top1_agree_pct":96.88,"ref_top1_in_top5_pct":98.44,"argmax_in_ref_top5_pct":100.00}

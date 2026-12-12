@@ -1,0 +1,33 @@
+# LRU Cache in C++20
+
+```cpp
+#include <list>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <cstddef>
+
+template <typename K, typename V>
+class LruCache {
+    std::size_t capacity_;
+    std::list<K> order_; // front = most-recently used, back = least-recently used
+    std::unordered_map<K, std::pair<V, typename std::list<K>::iterator>> map_;
+
+public:
+    explicit LruCache(std::size_t capacity) : capacity_(capacity) {}
+
+    // O(1) — retrieve value and promote key to front
+    std::optional<V> get(const K& key) {
+        auto it = map_.find(key);
+        if (it == map_.end())
+            return std::nullopt;
+
+        // Move key to front (most-recently used)
+        order_.erase(it->second.second);
+        order_.push_front(key);
+        it->second.second = order_.begin();
+
+        return it->second.first;
+    }
+
+    // O(1) — insert or update; ev

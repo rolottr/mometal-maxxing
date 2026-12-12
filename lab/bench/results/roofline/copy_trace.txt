@@ -1,0 +1,210 @@
+[qwen4] normalized mlx-vlm layout (prefix=language_model., fused_hc=80, folded_norms=124, deq_gates=40, q4_sh_gates=0)
+[tile-cache] Active MAP_SHARED cache: 1.15 GiB (362 entries, 1 MTLBuffer)
+[qwen4] Tile320+Q8HC dense cache ready (1.15 GiB mapped, 362 entries)
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=2048, Hq=16/2, D=128, rank=256, topk=16) | Q4=154.7 MiB (disk-cache MAP_SHARED hit) + F16=1.2 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 14.0 ms (12 threads)
+[qwen4] DFlash 2 loaded from /Users/dev/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe: 5 layers, block=8, causal=1, top_k=16, taps=[19,23,27,31,35]
+[qwen4] tfc: 12 linear shapes, scratch 241.0/265.2 MiB, specialized in 27 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=2048, causal=1, topk=16) in 2.8 ms
+[qwen4] DFlash 2 draft head: BitScreen over 247808 (+33 special) rows, adaptive 98304 (+33 special) rows while <= 1/64 tokens past them
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 51.8 GB)
+[mometal] Model: qwen4 | 4-bit affine g32 (mlx, Q8 head, Q8 HC), kv8 KV | layers=40 visits=0 | weights=21.61 GB (mmap) | cache=0.10 GB | load=535.3 ms
+[mometal] Tokenizer loaded (248077 tokens) in 0.0 ms (overlapped)
+```[dflash] pos 2035 k 7 accepted 7 | draft wall 7.343 gpu 0.982 | verify wall 13.821 gpu 13.583 enc 1.404 ms
+python
+#!/usr/bin/env python3[dflash] pos 2043 k 7 accepted 7 [pld] | draft wall 0.002 gpu 0.000 | verify wall 15.049 gpu 13.616 enc 0.831 ms
+
+"""Send a single streaming coding prompt[dflash] pos 2051 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 23.450 gpu 23.258 enc 2.472 ms
+ to an OpenAI-compatible server and report latency, tok/s, and memory."""[dflash] pos 2067 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 21.838 gpu 21.619 enc 0.284 ms
+
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess[dflash] pos 2083 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.812 gpu 21.587 enc 0.244 ms
+
+import sys
+import time
+import urllib.request
+
+
+DEFAULT_PROMPT = ([dflash] pos 2099 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.058 gpu 21.873 enc 0.196 ms
+
+    "Write a concise, bug-free C++20 LRU cache[dflash] pos 2115 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.994 gpu 21.771 enc 0.265 ms
+ class template `LruCache<K, V>` "
+    "with O[dflash] pos 2131 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.399 gpu 22.158 enc 0.298 ms
+(1) `get`, `put`, and `erase`, plus a brief[dflash] pos 2147 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.197 gpu 21.990 enc 0.217 ms
+ complexity summary."
+)
+
+
+def get_macos_swap_gib() -> float[dflash] pos 2163 k 7 accepted 7 [pld] | draft wall 0.000 gpu 0.000 | verify wall 13.669 gpu 13.462 enc 0.263 ms
+:
+    out = subprocess.check_output[dflash] pos 2171 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 21.937 gpu 21.745 enc 0.229 ms
+(["sysctl", "-n", "vm.swapusage"], text=True).strip[dflash] pos 2187 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.101 gpu 21.878 enc 0.217 ms
+()
+    # Example: total = 0.00M  used[dflash] pos 2203 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.798 gpu 21.612 enc 0.197 ms
+ = 0.00M  free = 0.00M[dflash] pos 2219 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.081 gpu 21.906 enc 0.272 ms
+  (encrypted)
+    for tok in out.split():
+        pass
+[dflash] pos 2235 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.056 gpu 21.837 enc 0.238 ms
+    parts = out.split("used =")
+    if len(parts) <[dflash] pos 2251 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.041 gpu 21.864 enc 0.207 ms
+ 2:
+        return -1.0
+    used_str = parts[dflash] pos 2267 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.802 gpu 21.618 enc 0.189 ms
+[1].strip().split()[0]
+    if used_str.endswith("[dflash] pos 2283 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.091 gpu 21.906 enc 0.176 ms
+M"):
+        return float(used_str[:-1]) / 10[dflash] pos 2299 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.075 gpu 21.912 enc 0.196 ms
+24.0
+    if used_str.endswith("G"):
+        return[dflash] pos 2315 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.984 gpu 21.815 enc 0.189 ms
+ float(used_str[:-1])
+    return 0.0
+
+
+def[dflash] pos 2331 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.003 gpu 21.808 enc 0.183 ms
+ get_pid_footprint_gib(pid: int | None) -> tuple[float |[dflash] pos 2347 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.870 gpu 21.681 enc 0.183 ms
+ None, float | None]:
+    if not pid:
+        return None[dflash] pos 2363 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.778 gpu 21.594 enc 0.176 ms
+, None
+    rss_gib = None
+    phys_gib = None[dflash] pos 2379 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.930 gpu 21.760 enc 0.183 ms
+
+    try:
+        rss_kb = int(subprocess.check_output(["ps[dflash] pos 2395 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.774 gpu 21.618 enc 0.177 ms
+", "-o", "rss=", "-p", str(pid)], text=True).[dflash] pos 2411 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.121 gpu 21.922 enc 0.234 ms
+strip())
+        rss_gib = rss_kb / (1024[dflash] pos 2427 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.081 gpu 21.817 enc 0.295 ms
+.0 * 1024.0)
+    except Exception:[dflash] pos 2443 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.952 gpu 21.698 enc 0.252 ms
+
+        pass
+    try:
+        out = subprocess.check_output(["foot[dflash] pos 2459 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.170 gpu 21.828 enc 0.277 ms
+print", "-p", str(pid)], text=True, stderr=subprocess.DEVNULL[dflash] pos 2475 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.060 gpu 21.829 enc 0.321 ms
+)
+        for line in out.splitlines():
+            if "phys_foot[dflash] pos 2491 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.168 gpu 21.937 enc 0.264 ms
+print:" in line:
+                val = line.split("phys_footprint:[dflash] pos 2507 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.181 gpu 21.762 enc 0.308 ms
+")[1].strip().split()
+                num = float(val[0])[dflash] pos 2523 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.152 gpu 21.904 enc 0.294 ms
+
+                unit = val[1].upper() if len(val) > [dflash] pos 2539 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.134 gpu 21.883 enc 0.232 ms
+1 else "B"
+                mult = {"B": 1 / [dflash] pos 2555 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.218 gpu 21.859 enc 0.296 ms
+1024**3, "KB": 1 / 10[dflash] pos 2571 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 21.856 gpu 21.611 enc 0.413 ms
+24**2, "MB": 1 / 1024[dflash] pos 2587 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.819 gpu 21.572 enc 0.224 ms
+, "GB": 1.0, "K": 1 / [dflash] pos 2603 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.774 gpu 21.560 enc 0.210 ms
+1024**2, "M": 1 / 10[dflash] pos 2619 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.943 gpu 21.704 enc 0.261 ms
+24, "G": 1.0}.get(unit, 1[dflash] pos 2635 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.043 gpu 21.802 enc 0.244 ms
+.0)
+                phys_gib = num * mult
+                break
+[dflash] pos 2651 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.880 gpu 21.683 enc 0.274 ms
+    except Exception:
+        pass
+    return rss_gib, phys_g[dflash] pos 2667 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.875 gpu 21.691 enc 0.217 ms
+ib
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+[dflash] pos 2683 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.209 gpu 22.018 enc 0.196 ms
+    ap.add_argument("--url", default="http://127.0[dflash] pos 2699 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.798 gpu 21.633 enc 0.198 ms
+.0.1:8000/v1/chat/completions")[dflash] pos 2715 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.844 gpu 21.657 enc 0.185 ms
+
+    ap.add_argument("--model", required=True)
+    ap.add_argument[dflash] pos 2731 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.873 gpu 21.659 enc 0.313 ms
+("--prompt", default=DEFAULT_PROMPT)
+    ap.add_argument("--max[dflash] pos 2747 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 22.008 gpu 21.813 enc 0.225 ms
+-tokens", type=int, default=512)
+    ap.add[dflash] pos 2763 k 15 accepted 11 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.114 gpu 21.971 enc 0.200 ms
+_argument("--temperature", type=float, default=0.2[dflash] pos 2775 k 7 accepted 7 | draft wall 1.359 gpu 1.096 | verify wall 14.984 gpu 14.797 enc 1.682 ms
+)
+    ap.add_argument("--reason[dflash] pos 2783 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 21.844 gpu 21.641 enc 0.218 ms
+ing-effort", default="none", help="Set to empty string to omit[dflash] pos 2799 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.103 gpu 21.906 enc 0.193 ms
+")
+    ap.add_argument("--server-pid", type=int, default=None[dflash] pos 2815 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.870 gpu 21.682 enc 0.201 ms
+)
+    ap.add_argument("--json-out", default=None)
+    args[dflash] pos 2831 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.925 gpu 21.738 enc 0.176 ms
+ = ap.parse_args()
+
+    payload = {
+        "model": args[dflash] pos 2847 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.784 gpu 21.593 enc 0.216 ms
+.model,
+        "messages": [{"role": "user", "content":[dflash] pos 2863 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.824 gpu 21.645 enc 0.212 ms
+ args.prompt}],
+        "max_tokens": args.max_tokens,
+        "[dflash] pos 2879 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.754 gpu 21.577 enc 0.190 ms
+temperature": args.temperature,
+        "stream": True,
+        "stream[dflash] pos 2895 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.624 gpu 22.441 enc 0.234 ms
+_options": {"include_usage": True},
+    }
+    if args.reason[dflash] pos 2911 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 21.774 gpu 21.630 enc 0.271 ms
+ing_effort:
+        payload["reasoning_effort"] = args.reason[dflash] pos 2927 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.586 gpu 22.392 enc 0.265 ms
+ing_effort
+
+    req = urllib.request.Request(
+        args.url,[dflash] pos 2943 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.860 gpu 21.680 enc 0.261 ms
+
+        data=json.dumps(payload).encode("utf-8"),
+        headers[dflash] pos 2959 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.931 gpu 21.684 enc 0.201 ms
+={"Content-Type": "application/json"},
+        method="POST",
+   [dflash] pos 2975 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.905 gpu 21.690 enc 0.229 ms
+ )
+
+    t0 = time.perf_counter()
+    t_first =[dflash] pos 2991 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.784 gpu 21.607 enc 0.188 ms
+ None
+    chunks = 0
+    content_parts: list[str] =[dflash] pos 3007 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.714 gpu 21.550 enc 0.162 ms
+ []
+    reasoning_parts: list[str] = []
+    usage = None[dflash] pos 3023 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.945 gpu 21.732 enc 0.206 ms
+
+    timings = None
+
+    with urllib.request.urlopen(req, timeout=3[dflash] pos 3039 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 21.880 gpu 21.678 enc 0.183 ms
+00) as resp:
+        for raw_line in resp:
+           [dflash] pos 3055 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.912 gpu 21.726 enc 0.204 ms
+ line = raw_line.decode("utf-8", errors="replace").strip()[dflash] pos 3071 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.778 gpu 21.615 enc 0.187 ms
+
+            if not line or not line.startswith("data:"):
+                continue[dflash] pos 3087 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.911 gpu 21.681 enc 0.225 ms
+
+            data_str = line[5:].strip()
+            if data_str[dflash] pos 3103 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 22.083 gpu 21.894 enc 0.225 ms
+ == "[DONE]":
+                break
+            obj = json.loads(data_str[dflash] pos 3119 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.911 gpu 21.698 enc 0.197 ms
+)
+            if obj.get("usage"):
+                usage = obj["usage[dflash] pos 3135 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.963 gpu 21.792 enc 0.166 ms
+"]
+            if obj.get("timings"):
+                timings = obj["[dflash] pos 3151 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.892 gpu 21.737 enc 0.162 ms
+timings"]
+            choices = obj.get("choices") or []
+           [dflash] pos 3167 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 21.867 gpu 21.693 enc 0.218 ms
+ if choices:
+                delta = choices[0].get("delta") or[dflash] pos 3183 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.862 gpu 21.678 enc 0.167 ms
+ {}
+                txt = delta.get("content") or ""
+                rtxt[dflash] pos 3199 k 15 accepted 15 [pld] | draft wall 0.000 gpu 0.000 | verify wall 21.816 gpu 21.628 enc 0.221 ms
+ = delta.get("reasoning_content") or delta.get("reasoning") or[dflash] pos 3215 k 15 accepted 15 [pld] | draft wall 0.001 gpu 0.000 | verify wall 21.949 gpu 21.782 enc 0.184 ms
+ ""
+                if (txt or rtxt) and t_first is None:[dflash] pos 3231 k 2 accepted 2 [pld] | draft wall 0.000 gpu 0.000 | verify wall 10.472 gpu 10.293 enc 0.203 ms
+
+                    t
+[stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1041.9 ms (1953.2 tok/s) | decode: 1200 tok in 1686.2 ms (711.07 tok/s) | spec: 1121/1125 (99.6%, 15.37 tok/rnd, pld=76)
+

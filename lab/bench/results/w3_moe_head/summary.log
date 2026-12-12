@@ -1,0 +1,41 @@
+=== W3 MOE+HEAD HEAD=4cc833b | SWAP START ===
+total = 17408.00M  used = 16419.81M  free = 988.19M  (encrypted)
+=== 1. TARGETED TESTS ===
+  [test_quant_max] [PASS] moe_quant_cache_empty_state (metric=0.0000e+00) === Summary: 35 passed, 0 failed === 
+  [test_tfc_shaders] test_tfc_shaders: M=12, 16 Qwen4 Verify (Tile320, BF16 HC m31, Q8/Q4 head, MoE decode) parity OK test_tfc_shaders: Wave 1 Grouped MoE (M=4..32, MTL3/MTL4), Stream-Split Q8/BF16 HC (M=4..32), Q8/Q4 Head (M=17..32) parity OK 
+  [test_qwen4_tree] [PASS] paged_tree_shrink_next_followup_and_bk_slab_parity (metric=4.178e-05) === Summary: 28 passed, 0 failed === 
+  [test_qwen4_batch]  === test_qwen4_batch: 9 passed, 0 failed === 
+  [test_e2e_synthetic] [PASS] 10. Model::rewind_to() exact snapshot rollback, reset, and unsnapshotted GDN guard === E2E Synthetic Summary: 10 PASSED, 0 FAILED === 
+=== 2. LOSSLESS Q4_g32 (Q8_head M=32 fix + Copy32 + Tree24) ===
+  [Q4_g32 Copy32 parity=EXACT] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1067.9 ms (1905.6 tok/s) | decode: 512 tok in 693.1 ms (737.32 tok/s) | spec: 493/493 (100.0%, 28.39 tok/rnd, pld=17)
+  [Q4_g32 Copy32 1200t grp] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1074.5 ms (1893.9 tok/s) | decode: 1200 tok in 1597.4 ms (750.60 tok/s) | spec: 1157/1162 (99.6%, 28.55 tok/rnd, pld=40)
+== /Users/dev/projects/rolottr/qwen4-m4-maxxing/bench/results/w3_moe_head/g32_copy32_grp.err
+  M=24 pld n=  1 acc=23.00 draft_wall=0.002 draft_gpu=0.000 verify_wall=36.075 verify_gpu=35.911 enc=0.491 host_gap=0.164
+  M=32 pld n= 34 acc=30.85 draft_wall=0.001 draft_gpu=0.000 verify_wall=41.204 verify_gpu=40.994 enc=0.312 host_gap=0.210
+  [Q4_g32 Tree24 T=0]     Decode:  512 tok in 2072.2 ms (247.08 tok/s | avg 4.05 ms/tok | min 9.76 ms/rnd | max 35.10 ms/rnd) |   Spec:    accepted=353/639 (55.2%) | 3.22 tok/round (159 rounds)
+  [Q4_g32 Tree24 T=0.7]   Decode:  512 tok in 2180.1 ms (234.85 tok/s | avg 4.26 ms/tok | min 7.38 ms/rnd | max 21.74 ms/rnd) |   Spec:    accepted=341/661 (51.6%) | 2.99 tok/round (171 rounds)
+  [Q4_g32 stage prof M=32]
+verify M= 8 n=  2 commit=0.040 ple=0.050 hc mix=1.935 gdn=2.615 attn=1.210 moe=6.930 head=1.260 sum=14.045
+verify M=25 n=  1 commit=0.190 ple=0.230 hc mix=4.340 gdn=10.290 attn=3.440 moe=17.610 head=2.460 sum=38.570
+verify M=32 n=  9 commit=0.191 ple=0.237 hc mix=4.304 gdn=11.141 attn=3.863 moe=19.784 head=2.583 sum=42.106
+=== 3. g64-full + Q3_g64 GROUPED MoE AT M=17..32 ===
+  [g64full_q3_hc4_h4 Copy32 grouped] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1079.7 ms (1884.9 tok/s) | decode: 1200 tok in 1530.5 ms (783.39 tok/s) | spec: 1157/1161 (99.7%, 28.55 tok/rnd, pld=40)
+  [g64full_q3_hc4_h4 Copy32 per-slot] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1078.2 ms (1887.4 tok/s) | decode: 1200 tok in 1600.1 ms (749.33 tok/s) | spec: 1157/1161 (99.7%, 28.55 tok/rnd, pld=40)
+  [Q3 Copy32 grouped vs per-slot parity: EXACT]
+  [g64full_q4_hc4_h4 Copy32 grp] [stats] prefill: 2035 tok (cached=0, rest=0.0ms) in 1075.2 ms (1892.7 tok/s) | decode: 1200 tok in 1513.0 ms (792.45 tok/s) | spec: 1157/1161 (99.7%, 28.55 tok/rnd, pld=40)
+== /Users/dev/projects/rolottr/qwen4-m4-maxxing/bench/results/w3_moe_head/q3_copy32_grouped.err
+  M=32 pld n= 34 acc=30.88 draft_wall=0.003 draft_gpu=0.000 verify_wall=39.471 verify_gpu=39.251 enc=0.389 host_gap=0.221
+== /Users/dev/projects/rolottr/qwen4-m4-maxxing/bench/results/w3_moe_head/q3_copy32_per-slot.err
+  M=32 pld n= 34 acc=30.88 draft_wall=0.001 draft_gpu=0.000 verify_wall=41.353 verify_gpu=41.141 enc=0.289 host_gap=0.212
+== /Users/dev/projects/rolottr/qwen4-m4-maxxing/bench/results/w3_moe_head/g64full_copy32_grp.err
+  M=32 pld n= 34 acc=30.88 draft_wall=0.001 draft_gpu=0.000 verify_wall=39.096 verify_gpu=38.889 enc=0.308 host_gap=0.207
+  [g64full_q3_hc4_h4 stage prof M=32]
+verify M=32 n=  9 commit=0.197 ple=0.239 hc mix=4.343 gdn=10.103 attn=3.570 moe=19.744 head=2.407 sum=40.613
+=== 4. LIVE :8089 SERVER + B=2/B=4 BATCHED SPEC ===
+  [B-spec T0_B2] toks= 512 wall=2.44s agg_e2e=209.6 tok/s agg_dec=226.6 tok/s ttft=[101.5, 182.8]
+  [B-spec T0_B4] toks=1024 wall=4.24s agg_e2e=241.4 tok/s agg_dec=255.0 tok/s ttft=[70.3, 183.8, 333.8, 261.7]
+  [B-spec T07_pp15_B2] toks= 512 wall=2.24s agg_e2e=228.4 tok/s agg_dec=235.5 tok/s ttft=[139.9, 67.2]
+  [B-spec T07_pp15_B4] toks=1024 wall=4.33s agg_e2e=236.6 tok/s agg_dec=245.0 tok/s ttft=[265.1, 66.0, 200.0, 138.1]
+=== SWAP END ===
+total = 17408.00M  used = 16411.81M  free = 996.19M  (encrypted)
+W3_MOE_HEAD_DONE

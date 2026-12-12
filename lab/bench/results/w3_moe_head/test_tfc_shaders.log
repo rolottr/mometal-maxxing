@@ -1,0 +1,9 @@
+test_tfc_shaders: 16 embedded metallibs + 65 TFC linear/MLP PSOs OK (gdn_core_m1=1584 B, m8=12608 B)
+test_tfc_shaders: reg4d split SRAM OK (nq1=1312 B, nq2=2624 B, nq3=3936 B)
+test_tfc_shaders: Tile288/Tile576 GPU vs CPU parity (M=1,5,7,13,21,73 + split-K reduce1_norm) OK
+test_tfc_shaders: Qwen4 Tile288 GPU vs CPU parity (seg4, out_inj, head_max, hc_down+up) OK
+test_tfc_shaders: Q4_g32 + BF16/Q8_HC + Q8_g32 LM Head / BitScreen / DFlash GPU vs CPU parity OK
+test_tfc_shaders: Qwen4 Tile320 + tuned MoE (fused top-K) GPU vs CPU parity OK
+test_tfc_shaders: Wave 2 DFlash 2 (dflash_attn_p1 BQ=32 + tfc_bs_score_p7_nsg2) parity OK
+test_tfc_shaders: M=12, 16 Qwen4 Verify (Tile320, BF16 HC m31, Q8/Q4 head, MoE decode) parity OK
+test_tfc_shaders: Wave 1 Grouped MoE (M=4..32, MTL3/MTL4), Stream-Split Q8/BF16 HC (M=4..32), Q8/Q4 Head (M=17..32) parity OK

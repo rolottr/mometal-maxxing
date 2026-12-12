@@ -1,0 +1,260 @@
+Test project /Users/dev/projects/rolottr/qwen4-m4-maxxing/vendor/mometal/build
+      Start  1: test_host_core
+ 1/23 Test  #1: test_host_core ...................   Passed    1.39 sec
+      Start  2: test_host_speculation
+ 2/23 Test  #2: test_host_speculation ............   Passed    3.10 sec
+      Start  3: test_v2_invariants
+ 3/23 Test  #3: test_v2_invariants ...............   Passed    0.24 sec
+      Start  4: test_v2_gpu_gates
+ 4/23 Test  #4: test_v2_gpu_gates ................***Failed    2.28 sec
+[FAIL] embedded_metallibs_present_and_under_5mb
+[FAIL] embedded_tfc_ops_m30_present
+[FAIL] embedded_common_m30_present
+[FAIL] embedded_tfc_head_m30_present
+[ane-share] MOMETAL_SIMULATE_SIP=1 active: skipping ANE weight sharing (GPU fallback)
+[vision] Failed to open local image (Not a directory)
+[vision] Failed to open local image (Too many levels of symbolic links)
+[PASS] metal_ctx_init
+[PASS] metal_gpu_core_count_detected
+[PASS] agx_occupancy_qmm_q4_g64_tiled_ge_128
+[PASS] agx_occupancy_qmm_q4_g64_m8_ge_128
+[PASS] agx_occupancy_unified_attn_bq48_ge_128
+[PASS] metal_ctx_4thread_load_shader_source_and_flush
+[PASS] placement_arena_aliases_disjoint_phases
+[PASS] placement_arena_separates_overlapping_phases
+[PASS] placement_arena_reduces_heap_footprint
+[PASS] compute_pass_imp_dispatch_exact
+[PASS] v2_compact_nopen_occupancy_256
+[PASS] v2_compact_pen_occupancy_256
+[PASS] v2_compact_pen_exact_count_4
+[PASS] v2_compact_pen_sampler_parity_l1_1e12
+[PASS] v2_compact_z_fixed_q32_matches_fp64
+[PASS] logit_compactor_negative_logits_penalty_parity_l1_1e12
+[PASS] logit_compactor_rp1_pos_pp_midblock_parity_l1_1e12
+[PASS] logit_compactor_rp1_neg_pp_midblock_parity_l1_1e12
+[PASS] embedded_tfc_ops_newLibraryWithData_ok
+[PASS] tfc_ane_transpose_occupancy_256
+[PASS] tfc_ane_transpose_exact_parity
+[PASS] tfc_rmsnorm_occupancy_256
+[PASS] tfc_rmsnorm_fp64_parity
+[PASS] tfc_gemv_q4_m1_occupancy_128
+[PASS] tfc_gemv_q4_m4_occupancy_128
+[PASS] embedded_tfc_head_newLibraryWithData_ok
+[PASS] tfc_ab_proj8_occupancy_128
+[PASS] tfc_ab_proj16_occupancy_128
+[PASS] tfc_head_mma_max_occupancy_256
+[PASS] tfc_bs_score_p8_nsg4_occupancy_128
+[PASS] tfc_bs_select_occupancy_256
+[PASS] tfc_df_bs_topk_occupancy_256
+[PASS] embedded_tfc_moe_m30_loaded
+[PASS] tfc_moe_sort_bm32_tg512_occ
+[PASS] tfc_moe_sort_bm64_tg512_occ
+[PASS] tfc_moe_sort_bm32_tg512_exact_parity
+[PASS] tfc_moe_sort_bm64_tg512_exact_parity
+[PASS] embedded_tfc_qsa_m30_loaded
+[PASS] tfc_qsa_topk_whole_tg512_occ
+[PASS] tfc_qsa_topk_part_tg512_occ
+[PASS] tfc_qsa_topk_merge_tg512_occ
+[PASS] tfc_qsa_topk_whole_tg512_exact_parity
+[PASS] embedded_q38_and_uattn_loaded_for_slab19
+[PASS] slab19_kv_prep_and_attn2d_psos_built
+[PASS] paged_kv_slab19_gpu_kvprep_and_attn2d_exact_no_alias
+[PASS] ane_policy_simulate_sip_blocks_ane_share
+[PASS] ane_share_graceful_sip_fallback
+[PASS] ane_policy_unset_simulate_sip
+[PASS] gpu_transient_alloc_64mb
+[PASS] gpu_transient_zero_swap_guard
+[PASS] shared_linear_exec_init_ok
+[PASS] shared_gdn_exec_init_ok
+[PASS] shared_attn_exec_init_ok
+[PASS] attn_combine_has_gate_and_out_f16_no_overflow
+[PASS] vision_openat_nofollow_rejects_parent_and_leaf_symlink
+test_v2_gpu_gates: 55 passed, 4 failed
+
+      Start  5: test_tfc_shaders
+ 5/23 Test  #5: test_tfc_shaders .................   Passed   12.46 sec
+      Start  6: test_kernels_core
+ 6/23 Test  #6: test_kernels_core ................   Passed    0.75 sec
+      Start  7: test_kernels_parity
+ 7/23 Test  #7: test_kernels_parity ..............   Passed    0.50 sec
+      Start  8: test_qwen4_hc
+ 8/23 Test  #8: test_qwen4_hc ....................***Skipped   0.00 sec
+      Start  9: test_qwen4_moe
+ 9/23 Test  #9: test_qwen4_moe ...................***Skipped   0.00 sec
+      Start 10: test_qwen4_ple
+10/23 Test #10: test_qwen4_ple ...................***Skipped   0.00 sec
+      Start 11: test_qwen4_layers
+11/23 Test #11: test_qwen4_layers ................***Skipped   0.00 sec
+      Start 12: test_qwen4_ane
+12/23 Test #12: test_qwen4_ane ...................***Skipped   0.00 sec
+      Start 13: test_qwen4_ple_synthetic
+13/23 Test #13: test_qwen4_ple_synthetic .........   Passed    0.72 sec
+      Start 14: test_qwen4_model_turns
+14/23 Test #14: test_qwen4_model_turns ...........***Skipped   0.00 sec
+      Start 15: test_qwen4_model_pairs
+15/23 Test #15: test_qwen4_model_pairs ...........***Skipped   0.00 sec
+      Start 16: test_qwen4_model_mtphead
+16/23 Test #16: test_qwen4_model_mtphead .........***Skipped   0.00 sec
+      Start 17: test_qwen4_model_abort
+17/23 Test #17: test_qwen4_model_abort ...........***Skipped   0.00 sec
+      Start 18: test_qwen4_model_cache
+18/23 Test #18: test_qwen4_model_cache ...........***Skipped   0.00 sec
+      Start 19: test_qwen4_qsa
+19/23 Test #19: test_qwen4_qsa ...................   Passed   16.89 sec
+      Start 20: test_qwen4_qsa_layer
+20/23 Test #20: test_qwen4_qsa_layer .............***Skipped   0.00 sec
+      Start 21: test_qwen4_loop
+21/23 Test #21: test_qwen4_loop ..................   Passed    0.76 sec
+      Start 22: test_e2e_synthetic
+22/23 Test #22: test_e2e_synthetic ...............***Failed    8.98 sec
+=== End-to-End Synthetic Qwen3.8 Engine Suite ===
+Device: Apple M4 Max
+[RUN ] 1. KV16/KV8/KV4 prefill vs incremental M=1 decode parity
+[tile-cache] Building 0.00 GiB lane-interleaved Q4 cache (21 entries) -> /tmp/mometal_e2e_OHAd2w/tile_cache/tileq4_f390145cb0fa99cd.bin ...
+[tile-cache] Built 0.00 GiB cache in 0.00s (2.53 GB/s)
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1986 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 376 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+    KV16: prefill vs M=1 incremental max_diff=0.00009, argmax=1441 (ref=1441)
+    KV8 : prefill vs M=1 incremental max_diff=0.00007, argmax=1441 (ref=1441)
+    KV4 : prefill vs M=1 incremental max_diff=0.00009, argmax=1441 (ref=1441)
+[PASS] 1. KV16/KV8/KV4 prefill vs incremental M=1 decode parity
+[RUN ] 2. RAM snapshot & MICACHE3 disk save/restore fork parity
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+    RAM restore diff=0.00007, Disk MICACHE3 restore diff=0.00007 (argmax=1517)
+[PASS] 2. RAM snapshot & MICACHE3 disk save/restore fork parity
+[RUN ] 3. Bundled 1-layer MTP greedy + sampled speculative + BitScreen
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 109 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 173 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 88 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+    MTP speculative OK: greedy=6 tok (6 rnd), sampled=6 tok (6 rnd)
+[PASS] 3. Bundled 1-layer MTP greedy + sampled speculative + BitScreen
+[RUN ] 4. Quest sparse KV (3300 tok) + mid-prefill cancel/resume
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+    Quest sparse KV (3300+4 tok, budget=1152): OK (pos=3304)
+    Mid-prefill cancel + resume: salvaged=512 -> finished=1100 OK
+[PASS] 4. Quest sparse KV (3300 tok) + mid-prefill cancel/resume
+[RUN ] 5. Native Tokenizer E2E (round-trip, NFC, chat template, breakpoints)
+    Tokenizer E2E: round-trip + NFC (O(N log N)) + chat/thinking/spaced-tool-JSON (54 tok, bp=26) OK
+[PASS] 5. Native Tokenizer E2E (round-trip, NFC, chat template, breakpoints)
+[RUN ] 6. MICACHE3 tamper rejection, weight fingerprint, and reset() determinism
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+[prefix_cache] Checksum mismatch in /tmp/mometal_e2e_OHAd2w/tamper/bad_hdr.micache (corrupted/truncated file)
+[prefix_cache] Missing required MICACHE3 checksum flag in /tmp/mometal_e2e_OHAd2w/tamper/bad_nochecksum.micache
+[prefix_cache] Checksum mismatch in /tmp/mometal_e2e_OHAd2w/tamper/bad_payload.micache (corrupted/truncated file)
+    Determinism diff=0.000000, 5/5 MICACHE3 tamper rejections, weight-content hash invalidation OK
+[PASS] 6. MICACHE3 tamper rejection, weight fingerprint, and reset() determinism
+[RUN ] 7. ANE builder partial-build guard & pack fingerprint verification
+[ane-build] Native C++ NEON streaming builder | ANE=h16g | format=hf4 | tag=hf4 | layout=conv4d | rows=256 | dims=(256x512, 2 sb) | workers=2 | building 2/2 layers -> /tmp/mometal_e2e_OHAd2w/ane_pack_hf4
+[ane-build] 2/2 layers (0.0s)
+[ane-build] Built 2 layers (+0 cached) in 0.00s -> /tmp/mometal_e2e_OHAd2w/ane_pack_hf4
+[ane-build] Native C++ NEON streaming builder | ANE=h16g | format=hf4 | tag=hf4 | layout=conv4d | rows=256 | dims=(256x512, 2 sb) | workers=2 | building 4/4 layers -> /tmp/mometal_e2e_OHAd2w/ane_pack_hf4
+[ane-build] 4/4 layers (0.0s)
+[ane-build] Built 4 layers (+0 cached) in 0.00s -> /tmp/mometal_e2e_OHAd2w/ane_pack_hf4
+    ANE builder (partial-cert guard, full build 4ms, fingerprint & missing-layer rejection) OK
+[PASS] 7. ANE builder partial-build guard & pack fingerprint verification
+[RUN ] 8. HTTP server protocol, chunked framing, Anthropic usage, and AsyncSseWriter SSE
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+[req] prefill prompt=424 (cached=0[none], new=424, tools=0, stream=0, api=anthropic)...
+[req] prompt=424 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=4 tools=0 ttft=4.2ms decode=3053.6 tok/s
+[req] prefill prompt=34 (cached=0[none], new=34, tools=0, stream=1, api=anthropic)...
+[req] prompt=34 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=4 tools=0 ttft=0.4ms decode=3120.5 tok/s
+[req] prefill prompt=34 (cached=0[none], new=34, tools=0, stream=0, api=openai)...
+[req] prompt=34 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=2 tools=0 ttft=0.4ms decode=3477.8 tok/s
+[req] prefill prompt=30 (cached=0[none], new=30, tools=0, stream=0, api=openai)...
+[req] prompt=30 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=2 tools=0 ttft=0.4ms decode=3582.1 tok/s
+[req] prefill prompt=27 (cached=0[none], new=27, tools=0, stream=0, api=openai)...
+[req] prompt=27 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=2 tools=0 ttft=0.4ms decode=3675.3 tok/s
+    HTTP server (health, Keep-Alive, tool_choice 400, Host/Origin/CORS, pre-body auth, effort, chunk smuggling, SSE) OK
+[PASS] 8. HTTP server protocol, chunked framing, Anthropic usage, and AsyncSseWriter SSE
+[RUN ] 9. Qwen4 DFlash 2 + PLD parity, seen-mask penalty forwarding, and verify_linear_block
+[tile-cache] Building 0.04 GiB lane-interleaved Q4 cache (39 entries) -> /tmp/mometal_e2e_OHAd2w/tile_cache/tileq4_de8ca0211119da9d.bin ...
+[tile-cache] Built 0.04 GiB cache in 0.01s (3.02 GB/s)
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[qwen4] tfc: 6 linear shapes, scratch 60.3/76.6 MiB, specialized in 3019 ms
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[dflash] Loaded 2-layer DFlash2 drafter (block=8, win=256, H=2048, Hq=16/2, D=128, rank=64, topk=16) | Q4=28.7 MiB (native-Q4 MAP_SHARED) + F16=0.3 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 1.1 ms (12 threads)
+[qwen4] DFlash 2 loaded from /tmp/mometal_e2e_OHAd2w/tiny_qwen4_df2: 2 layers, block=8, causal=1, top_k=16, taps=[1,2]
+[qwen4] tfc: 6 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=256, causal=1, topk=16) in 384.8 ms
+[qwen4] DFlash 2 draft head: Q4 MMA over 2048 rows
+[tile-cache] Active MAP_SHARED cache: 0.04 GiB (39 entries, 1 MTLBuffer)
+[qwen4] Tile288 dense cache ready (0.04 GiB mapped, 39 entries)
+[dflash] Loaded 2-layer DFlash2 drafter (block=8, win=256, H=2048, Hq=16/2, D=128, rank=64, topk=16) | Q4=28.7 MiB (native-Q4 MAP_SHARED) + F16=0.3 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 0.9 ms (12 threads)
+[qwen4] DFlash 2 loaded from /tmp/mometal_e2e_OHAd2w/tiny_qwen4_df2: 2 layers, block=8, causal=1, top_k=16, taps=[1,2]
+[qwen4] tfc: 6 linear shapes, scratch 60.3/76.6 MiB, specialized in 4 ms
+[dflash] Specialized 26 offline TFC pipelines (H=2048, Hq=16/2, win=256, causal=1, topk=16) in 0.3 ms
+[qwen4] DFlash 2 draft head: Q4 MMA over 2048 rows
+  [FAIL] /Users/dev/projects/rolottr/qwen4-m4-maxxing/vendor/mometal/tests/test_e2e_synthetic.mm:1510: Qwen4 DFlash2 greedy (--no-pld) diverged from plain reference
+[FAIL] 9. Qwen4 DFlash 2 + PLD parity, seen-mask penalty forwarding, and verify_linear_block
+[RUN ] 10. Model::rewind_to() exact snapshot rollback, reset, and unsnapshotted GDN guard
+[tile-cache] Active MAP_SHARED cache: 0.00 GiB (21 entries, 1 MTLBuffer)
+[tfc] fused MLP paths off for H=256 I=512: hidden and intermediate sizes must be positive multiples of 1024
+[tfc] 102 linear/MLP PSOs (1 SwiGLU shape, 7 linear shapes, fused MLP off) specialized in 1 ms
+[tfc] recurrent layer (prefill, 1..8-row, WY, commit) specialized in 0 ms
+[tfc] 1-row decode: value heads must be a multiple of 8 (a/b projection); using the hand-written path
+    rewind_to(snapshot/0/noop/refusal) parity exact: max_diff=0.000000
+[PASS] 10. Model::rewind_to() exact snapshot rollback, reset, and unsnapshotted GDN guard
+=== E2E Synthetic Summary: 9 PASSED, 1 FAILED ===
+
+      Start 23: python_syntax
+23/23 Test #23: python_syntax ....................   Passed    0.06 sec
+
+91% tests passed, 2 tests failed out of 23
+
+Total Test time (real) =  48.18 sec
+
+The following tests did not run:
+	  8 - test_qwen4_hc (Skipped)
+	  9 - test_qwen4_moe (Skipped)
+	 10 - test_qwen4_ple (Skipped)
+	 11 - test_qwen4_layers (Skipped)
+	 12 - test_qwen4_ane (Skipped)
+	 14 - test_qwen4_model_turns (Skipped)
+	 15 - test_qwen4_model_pairs (Skipped)
+	 16 - test_qwen4_model_mtphead (Skipped)
+	 17 - test_qwen4_model_abort (Skipped)
+	 18 - test_qwen4_model_cache (Skipped)
+	 20 - test_qwen4_qsa_layer (Skipped)
+
+The following tests FAILED:
+	  4 - test_v2_gpu_gates (Failed)
+	 22 - test_e2e_synthetic (Failed)
+Errors while running CTest

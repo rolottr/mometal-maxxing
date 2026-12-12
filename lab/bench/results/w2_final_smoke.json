@@ -1,0 +1,25 @@
+{
+  "model": "donedynamics/Qwen4-35B-A3B-MLX-4bit",
+  "url": "http://127.0.0.1:8089/v1/chat/completions",
+  "temperature": 0.0,
+  "reasoning_effort": "none",
+  "prompt_tokens": 67,
+  "completion_tokens": 512,
+  "ttft_ms": 167.14,
+  "decode_s": 1.712,
+  "total_s": 1.88,
+  "decode_tok_s": 298.4,
+  "e2e_tok_s": 272.39,
+  "macos_swap_gib": 14.166,
+  "server_rss_gib": null,
+  "server_phys_footprint_gib": null,
+  "usage": {
+    "prompt_tokens": 67,
+    "completion_tokens": 512,
+    "total_tokens": 579,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "timings": null
+}

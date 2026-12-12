@@ -1,0 +1,32 @@
+# LRU Cache in C++20
+
+```cpp
+#include <list>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+
+template <typename K, typename V>
+class LruCache {
+    std::size_t capacity_;
+    std::list<K> order_;  // front = MRU, back = LRU
+    std::unordered_map<K, std::pair<V, typename std::list<K>::iterator>> map_;
+
+public:
+    explicit LruCache(std::size_t capacity) : capacity_(capacity) {}
+
+    // Insert or update; evicts LRU entry if over capacity.
+    void put(const K& key, const V& value) {
+        if (auto it = map_.find(key); it != map_.end()) {
+            it->second.first = value;
+            order_.erase(it->second.second);
+        } else if (map_.size() >= capacity_) {
+            order_.pop_back();
+            map_.erase(order_.front());
+            order_.pop_front();
+        }
+        order_.push_front(key);
+        map_[key] = {value, order_.begin()};
+    }
+
+
